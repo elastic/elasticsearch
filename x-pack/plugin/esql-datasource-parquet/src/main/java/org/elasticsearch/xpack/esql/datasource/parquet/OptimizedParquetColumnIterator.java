@@ -2297,6 +2297,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
+    /** Row groups rejected completely by two-phase Phase 1 (all rows filtered). */
+    long twoPhaseRowGroupsAllFiltered() {
+        return twoPhaseRowGroupsAllFiltered;
+    }
+
     /**
      * Returns the smallest row group ordinal {@code >= from} that survives the pre-computed
      * row-group level filter. When no filter is set, {@code from} is returned unchanged.
@@ -2470,7 +2475,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 totalSurvivors += batch.survivorCount;
                 rowsConsumed += rowsToRead;
             }
-        } catch (Exception e) {
+        } catch (Exception | Error e) {
             // Mirror the success path's cleanup so a partially-decoded row group doesn't leak the
             // predicate PageReadStore / PageColumnReaders even if the caller forgets to close()
             // the iterator. close() itself is still defensive against this state, so doing the
@@ -2481,7 +2486,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             try {
                 closePageColumnReaders();
-            } catch (RuntimeException | AssertionError cleanupEx) {
+            } catch (RuntimeException | Error cleanupEx) {
                 if (cleanupEx != e) {
                     e.addSuppressed(cleanupEx);
                 }
@@ -2489,7 +2494,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (rowGroup != null) {
                 try {
                     rowGroup.close();
-                } catch (Exception closeEx) {
+                } catch (Exception | Error closeEx) {
                     if (closeEx != e) {
                         e.addSuppressed(closeEx);
                     }
@@ -2516,33 +2521,42 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             releaseHeldGroup();
             return false;
         }
-        // Phase 1 chunks are no longer referenced by any reader. Retarget to the phase-2
-        // footer bound before releasing those buffers: growth is ≤ the bytes released next
-        // because P2 ≤ R (#161464 folded decode into both phase inputs).
-        retargetGroupHold(phaseAdmitBytes(block, projectionOnlyColumnPaths));
-        releaseCurrentReservation();
-        rowsEliminatedByLateMaterialization += (rowsConsumed - totalSurvivors);
+        RowRanges survivorRanges;
+        boolean usePageFiltering;
+        try {
+            // Phase 1 chunks are no longer referenced by any reader. Retarget to the phase-2
+            // footer bound before releasing those buffers: growth is ≤ the bytes released next
+            // because P2 ≤ R (#161464 folded decode into both phase inputs).
+            retargetGroupHold(phaseAdmitBytes(block, projectionOnlyColumnPaths));
+            releaseCurrentReservation();
+            rowsEliminatedByLateMaterialization += (rowsConsumed - totalSurvivors);
 
-        RowRanges survivorRanges = WordMaskRowRangesConverter.fromWordMask(globalSurvivors, rowGroupRowCount);
-        // Phase-2 fetch path:
-        // - If projection-only columns is empty (shouldn't happen because the gate excludes that
-        // case, but defend against it): no fetch needed, projection store is empty.
-        // - If survivorRanges.shouldDiscard(): the survivors are too dense or fragmented to
-        // benefit from page skipping; fetch full projection chunks instead.
-        // - Otherwise: fetch only pages that overlap survivor ranges.
-        boolean usePageFiltering = survivorRanges.shouldDiscard() == false;
-        phase2Pending = new Phase2Pending(
-            block,
-            predicateBatches,
-            survivorPositionsPerBatch,
-            toIntArray(survivorCountsPerBatch),
-            toIntArray(sourceRowsPerBatch),
-            totalSurvivors,
-            survivorRanges,
-            usePageFiltering,
-            rowGroupRowCount,
-            false
-        );
+            survivorRanges = WordMaskRowRangesConverter.fromWordMask(globalSurvivors, rowGroupRowCount);
+            // Phase-2 fetch path:
+            // - If projection-only columns is empty (shouldn't happen because the gate excludes that
+            // case, but defend against it): no fetch needed, projection store is empty.
+            // - If survivorRanges.shouldDiscard(): the survivors are too dense or fragmented to
+            // benefit from page skipping; fetch full projection chunks instead.
+            // - Otherwise: fetch only pages that overlap survivor ranges.
+            usePageFiltering = survivorRanges.shouldDiscard() == false;
+            phase2Pending = new Phase2Pending(
+                block,
+                predicateBatches,
+                survivorPositionsPerBatch,
+                toIntArray(survivorCountsPerBatch),
+                toIntArray(sourceRowsPerBatch),
+                totalSurvivors,
+                survivorRanges,
+                usePageFiltering,
+                rowGroupRowCount,
+                false
+            );
+        } catch (Exception | Error e) {
+            for (Block[] arr : predicateBatches) {
+                ParquetReadFailures.closePreservingCause(e, arr);
+            }
+            throw e;
+        }
         if (startPhase2Fetch(block, usePageFiltering ? survivorRanges : null) == false) {
             if (completePhase2()) {
                 return true;
@@ -2607,21 +2621,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // and survivorCount==rowsToRead) we keep the full-size blocks as-is.
             if (positions != null) {
                 for (int col = 0; col < columnInfos.length; col++) {
-                    if (isPredicateColumn[col] && predicateBlocks[col] != null) {
-                        predicateBlocks[col] = PageColumnReader.filterBlock(predicateBlocks[col], positions, survivorCount, blockFactory);
+                    Block source = predicateBlocks[col];
+                    if (isPredicateColumn[col] && source != null) {
+                        Block filtered = PageColumnReader.filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+                        if (filtered != source) {
+                            predicateBlocks[col] = filtered;
+                            source.close();
+                        }
                     }
                 }
             } else if (survivorCount == 0) {
                 // Nothing survives: drop the predicate blocks; the batch contributes 0 rows.
                 for (int col = 0; col < columnInfos.length; col++) {
-                    if (predicateBlocks[col] != null) {
-                        predicateBlocks[col].close();
+                    Block block = predicateBlocks[col];
+                    if (block != null) {
                         predicateBlocks[col] = null;
+                        block.close();
                     }
                 }
             }
             return new BatchPredicateResult(predicateBlocks, positions, survivorCount);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw e;
         }
@@ -3983,6 +4003,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int sourceRows = state.currentSourceRows();
         int survivorCount = state.currentSurvivorCount();
         int[] survivorPositions = state.currentSurvivorPositions();
+        // Allocate the output array before detaching predicateBlocks from state so an OOM here
+        // leaves the iterator state owning the batch for close().
+        Block[] blocks = new Block[attributes.size()];
         Block[] predicateBlocks = state.takeCurrentPredicateBlocks();
 
         // Ownership invariant for the rest of this method: every predicate Block lives in EXACTLY
@@ -3996,9 +4019,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // CircuitBreakingException from a projection allocation) then triggered a double-release
         // when the catch closed both arrays — observed as the production crash on q23 with a
         // selective LIKE filter.
-        Block[] blocks = new Block[attributes.size()];
         int emitCount = survivorCount;
         boolean budgetExhaustsBatch = false;
+        Page page;
         try {
             // Apply the row budget to survivor count: if the budget is smaller than the number of
             // surviving rows in this batch, truncate predicate and projection blocks to the first
@@ -4081,13 +4104,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);
                 }
             }
-        } catch (CircuitBreakingException e) {
+            page = new Page(blocks);
+        } catch (CircuitBreakingException | Error e) {
             // Invariant: blocks[] and predicateBlocks[] hold disjoint references at every point
             // in the loop above (eager null-on-transfer for predicate slots; readColumnBlockNoCleanup
             // for projection slots leaves blocks[] alone on failure). Closing both arrays here
-            // therefore releases each Block exactly once. Surface the breaker exception unwrapped
-            // to match the sibling iterator paths so upstream operators (LIMIT, exchange, breaker
-            // telemetry) classify it correctly.
+            // therefore releases each Block exactly once. Surface breaker exceptions and Errors
+            // unwrapped so upstream handlers classify them correctly.
             ParquetReadFailures.closePreservingCause(e, blocks);
             ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw e;
@@ -4120,7 +4143,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (counters != null) {
             counters.addRowsEmitted(emitCount);
         }
-        return new Page(blocks);
+        return page;
     }
 
     /**
@@ -4146,7 +4169,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (newCount == source.getPositionCount()) {
             return source;
         }
-        int[] head = UninitializedArrays.newIntArray(newCount);
+        int[] head;
+        try {
+            head = UninitializedArrays.newIntArray(newCount);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, source);
+            throw e;
+        }
         for (int i = 0; i < newCount; i++) {
             head[i] = i;
         }
@@ -4154,18 +4183,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     /**
-     * Calls {@link PageColumnReader#filterBlock} and, on any {@link RuntimeException}, closes
-     * {@code source} via {@link ParquetReadFailures#closePreservingCause} before rethrowing.
-     * Use only when {@code source} is a local variable not yet stored in a {@code blocks[]} array
-     * that an outer catch can clean up; leave in-array sources owned by their array.
+     * Calls {@link PageColumnReader#filterAndRelease} and, on any {@link RuntimeException} or
+     * {@link Error} during filtering, closes {@code source} before rethrowing; on a failure while
+     * closing {@code source}, releases any allocated replacement without double-closing
+     * {@code source}. Use only when {@code source} is a local variable not yet stored in a
+     * {@code blocks[]} array that an outer catch can clean up; leave in-array sources owned by
+     * their array.
      */
     private Block filterBlockClosingOnFailure(Block source, int[] positions, int count) {
-        try {
-            return PageColumnReader.filterBlock(source, positions, count, blockFactory);
-        } catch (RuntimeException e) {
-            ParquetReadFailures.closePreservingCause(e, source);
-            throw e;
-        }
+        return PageColumnReader.filterAndRelease(source, positions, count, blockFactory);
     }
 
     private void closeTwoPhaseState() {
@@ -4295,8 +4321,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     positions = mask.survivingPositions();
                     // Compact predicate blocks
                     for (int col = 0; col < columnInfos.length; col++) {
-                        if (isPredicateColumn[col] && blocks[col] != null) {
-                            blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, survivorCount, blockFactory);
+                        Block source = blocks[col];
+                        if (isPredicateColumn[col] && source != null) {
+                            Block filtered = PageColumnReader.filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+                            if (filtered != source) {
+                                blocks[col] = filtered;
+                                source.close();
+                            }
                         }
                     }
                 }
@@ -4350,7 +4381,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 counters.addRowsEmitted(survivorCount);
             }
             return new Page(blocks);
-        } catch (CircuitBreakingException e) {
+        } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
         } catch (Exception e) {

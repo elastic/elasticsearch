@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NestedScopeAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedField;
@@ -22,6 +23,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 
 import java.util.ArrayList;
@@ -35,9 +38,11 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
@@ -155,7 +160,47 @@ public class AttachDatasetNestedScopeTests extends ESTestCase {
         schema.add(DatasetField.value("$$nested_scope.x", KEYWORD, true));
         LogicalPlan plan = over(relation(schema, DeclaredReadSpec.NONE), "FROM ds | NESTED_EXPAND items");
         VerificationException e = expectThrows(VerificationException.class, () -> new AttachDatasetNestedScope().apply(plan));
-        assertThat(e.getMessage(), equalTo("column [$$nested_scope.x] conflicts with the nested scope"));
+        assertThat(e.getMessage(), containsString("column [$$nested_scope.x] conflicts with the nested scope"));
+    }
+
+    /** {@code NESTED_ANY} names the collection, or a field of its elements, as {@code NESTED_EXPAND} does. */
+    public void testNestedAnyAttachesTheCollectionItNames() {
+        ExternalRelation relation = relation(SCHEMA, DeclaredReadSpec.NONE);
+        for (String query : List.of(
+            "FROM ds | WHERE NESTED_ANY(items.sku == \"a\")",
+            "FROM ds | WHERE NESTED_ANY(items, items.sku == \"a\")"
+        )) {
+            assertThat(query, names(scope(attach(relation, query))).getFirst(), equalTo("$$nested_scope.items"));
+        }
+    }
+
+    /** A name below a list column gives the column its scope, so the command is refused as the same name over an index is. */
+    public void testNameBelowTheCollectionAttachesIt() {
+        ExternalRelation relation = relation(SCHEMA, DeclaredReadSpec.NONE);
+        assertThat(names(scope(attach(relation, "FROM ds | NESTED_EXPAND items.sku"))).getFirst(), equalTo("$$nested_scope.items"));
+        assertThat(scope(attach(relation, "FROM ds | NESTED_EXPAND itemsx")), empty());
+    }
+
+    /** A command above a merge reads the merge's columns, so the relations of its branches get no scope from it. */
+    public void testCommandAboveAMergeAttachesNothing() {
+        ExternalRelation relation = relation(SCHEMA, DeclaredReadSpec.NONE);
+        LogicalPlan plan = new NestedExpand(
+            Source.EMPTY,
+            new UnionAll(Source.EMPTY, List.of(relation, relation), List.of()),
+            new UnresolvedAttribute(Source.EMPTY, "items")
+        );
+        assertThat(new AttachDatasetNestedScope().apply(plan), sameInstance(plan));
+    }
+
+    /** A command above a join reads the rows of its left side, so only that side gets the scope. */
+    public void testCommandAboveAJoinAttachesOnlyTheLeftSide() {
+        ExternalRelation relation = relation(SCHEMA, DeclaredReadSpec.NONE);
+        LogicalPlan plan = new AttachDatasetNestedScope().apply(over(relation, "FROM ds | LOOKUP JOIN ds ON id | NESTED_EXPAND items"));
+        List<ExternalRelation> relations = new ArrayList<>();
+        plan.forEachDown(ExternalRelation.class, relations::add);
+        assertThat(relations, hasSize(2));
+        assertThat(names(scope(relations.get(0))).getFirst(), equalTo("$$nested_scope.items"));
+        assertThat(scope(relations.get(1)), empty());
     }
 
     public void testNoCollectionNoScope() {

@@ -62,6 +62,7 @@ public final class NestedScopeAttribute extends TypedAttribute {
         NameId id,
         boolean synthetic
     ) {
+        // Like a metadata attribute, a scope attribute belongs to its relation and takes no qualifier
         return new NestedScopeAttribute(source, name, type, nullability, id, synthetic, field);
     }
 

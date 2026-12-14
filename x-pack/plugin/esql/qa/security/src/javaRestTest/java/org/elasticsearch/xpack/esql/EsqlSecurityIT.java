@@ -2138,7 +2138,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
      * Field-level security hides a key of a flattened field as it hides a mapped field: it reads as null and no filter on it
      * matches, while the other keys read as usual.
      */
-    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/166914")
+    @AwaitsFix(bugUrl = "TODO")
     public void testFLS_HidesAKeyOfAFlattenedField() throws Exception {
         assumeTrue(
             "a name under a flattened field is a field",

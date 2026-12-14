@@ -615,11 +615,10 @@ public class PlanExecutorMetricsTests extends ESTestCase {
     }
 
     /**
-     * Regression test for losing response {@code Warning} headers emitted during analysis when
-     * {@code EsqlResolveFieldsAction} completes on another thread before downstream listeners are
-     * subscribed on the {@code SubscribableListener} chain.
+     * A warning added while field resolution completes on another thread, before the rest of the chain is wired,
+     * must still reach the response. Only that warning fails without the fix: analysis runs on the caller here.
      */
-    public void testAnalysisWarningsPreservedWhenResolveFieldsCompletesOnAnotherThreadBeforeReturn() throws Exception {
+    public void testWarningsPreservedWhenResolveFieldsCompletesOnAnotherThread() throws Exception {
         String[] indices = new String[] { "test" };
         String asyncStageWarning = "resolve-fields async warning";
         TestThreadPool resolveThreadPool = new TestThreadPool("resolve-fields-test", threadContext, Settings.EMPTY);

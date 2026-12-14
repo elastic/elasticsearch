@@ -109,11 +109,52 @@ setup:
           n: 8
           other: "o2"
 
+  # The same with an object: "location" is in _source only, as an object, and is mapped as a geo_point afterwards.
+  - do:
+      indices.create:
+        index: mapped-later-object
+        body:
+          settings:
+            index.number_of_replicas: 0
+            index.routing.rebalance.enable: none
+          mappings:
+            dynamic: false
+            properties:
+              id:
+                type: keyword
+  - do:
+      index:
+        index: mapped-later-object
+        id: "1"
+        refresh: true
+        body:
+          id: "1"
+          location:
+            lat: 1.5
+            lon: 2.5
+  - do:
+      indices.put_mapping:
+        index: mapped-later-object
+        body:
+          properties:
+            location:
+              type: geo_point
+  - do:
+      index:
+        index: mapped-later-object
+        id: "2"
+        refresh: true
+        body:
+          id: "2"
+          location:
+            lat: 3.5
+            lon: 4.5
+
 ---
 teardown:
   - do:
       indices.delete:
-        index: mapped-later-stored,mapped-later-synthetic
+        index: mapped-later-stored,mapped-later-synthetic,mapped-later-object
         ignore_unavailable: true
 
 ---
@@ -186,3 +227,23 @@ teardown:
         body:
           query: 'FROM mapped-later-synthetic METADATA _source | SORT id | KEEP id, _source | LIMIT 5'
   - match: { values.0: [ "1", { id: "1", f: v1, n: 7, other: o1 } ] }
+
+---
+'the keys of an object that is mapped later are null for every document':
+  # The old document has {location: {lat, lon}} in _source. Once location is mapped as a geo_point, which takes an object as its value,
+  # its keys are not loaded from _source: they are null for the old document and for the newer one, where they are part of the mapped
+  # field. Whether location itself has a value for the old document depends on how its type is read, so it is not asserted. This pins the
+  # behavior (see https://github.com/elastic/elasticsearch/issues/164031); it does not mean it is desired.
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="LOAD"; FROM mapped-later-object | SORT id | KEEP id, location.lat, location.lon | LIMIT 5'
+  - length: { values: 2 }
+  - match: { values.0: [ "1", null, null ] }
+  - match: { values.1: [ "2", null, null ] }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM mapped-later-object METADATA _source | SORT id | KEEP id, _source | LIMIT 5'
+  - match: { values.0: [ "1", { id: "1", location: { lat: 1.5, lon: 2.5 } } ] }

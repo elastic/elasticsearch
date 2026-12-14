@@ -1081,8 +1081,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      *     <li>when {@code attributes} carry the file's own types rather than the query's ({@code queryTypes} false),
      *     every declared column, since the pair is unknown.</li>
      * </ul>
-     * A column absent from the file has no stripe statistics to push against, so it is not included. Package-private
-     * for tests.
+     * A column absent from the file has no stripe statistics to push against, so the type-pair and shape checks skip it;
+     * it is included only through a declaration when {@code queryTypes} is false. Package-private for tests.
      */
     Set<String> conversionCanNull(TypeDescription schema, List<DatasetField> attributes, boolean queryTypes) {
         Set<String> canNull = new HashSet<>(declaredDateFormats.keySet());

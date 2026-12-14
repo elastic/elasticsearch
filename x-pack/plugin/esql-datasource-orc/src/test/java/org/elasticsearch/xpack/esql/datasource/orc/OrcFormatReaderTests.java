@@ -3938,16 +3938,44 @@ public class OrcFormatReaderTests extends ESTestCase {
 
     /** Null cells of {@code column}, the first block, that a {@code null_field} read through {@code readRange} returns. */
     private int countNullCells(OrcFormatReader reader, byte[] orcData, String column, List<DatasetField> plannerSchema) throws IOException {
+        return rowsAndNullCells(reader, orcData, column, plannerSchema, false)[1];
+    }
+
+    /**
+     * Rows read, and null cells of {@code column} (the first block), under {@code null_field}: through the whole-file
+     * {@code read} when {@code wholeFile}, otherwise through {@code readRange} with {@code plannerSchema} as its resolved
+     * attributes, which may be empty.
+     */
+    private int[] rowsAndNullCells(
+        OrcFormatReader reader,
+        byte[] orcData,
+        String column,
+        List<DatasetField> plannerSchema,
+        boolean wholeFile
+    ) throws IOException {
+        int rows = 0;
         int nulls = 0;
+        StorageObject object = createStorageObject(orcData);
         try (
-            CloseableIterator<Page> it = reader.readRange(
-                createStorageObject(orcData),
-                new RangeReadContext(List.of(column), 1000, 0, orcData.length, plannerSchema, ErrorPolicy.PERMISSIVE)
-            )
+            CloseableIterator<Page> it = wholeFile
+                ? reader.read(
+                    object,
+                    FormatReadContext.builder()
+                        .readSchema(plannerSchema)
+                        .projectedColumns(List.of(column))
+                        .batchSize(1000)
+                        .errorPolicy(ErrorPolicy.PERMISSIVE)
+                        .build()
+                )
+                : reader.readRange(
+                    object,
+                    new RangeReadContext(List.of(column), 1000, 0, orcData.length, plannerSchema, ErrorPolicy.PERMISSIVE)
+                )
         ) {
             while (it.hasNext()) {
                 Page page = it.next();
                 try {
+                    rows += page.getPositionCount();
                     for (int p = 0; p < page.getPositionCount(); p++) {
                         if (page.getBlock(0).isNull(p)) {
                             nulls++;
@@ -3958,7 +3986,7 @@ public class OrcFormatReaderTests extends ESTestCase {
                 }
             }
         }
-        return nulls;
+        return new int[] { rows, nulls };
     }
 
     /**
@@ -3979,7 +4007,8 @@ public class OrcFormatReaderTests extends ESTestCase {
                 l.offsets[i] = i;
                 l.lengths[i] = stripe == 0 ? 0 : 1;
                 if (stripe == 1) {
-                    // Distinct values: a list column whose every element is the same string fails to read at all.
+                    // Distinct values: when a batch's element vector comes back repeating, the list read fails
+                    // with "bytes is null", a pre-existing defect apart from the null count.
                     elements.setVal(i, ("a" + i).getBytes(StandardCharsets.UTF_8));
                 }
             }
@@ -3992,11 +4021,13 @@ public class OrcFormatReaderTests extends ESTestCase {
             for (boolean declared : new boolean[] { true, false }) {
                 OrcFormatReader base = declared ? declaredReader("l") : new OrcFormatReader(blockFactory);
                 OrcFormatReader reader = (OrcFormatReader) base.withPushedFilter(new OrcPushedExpressions(List.of(filter)));
-                assertEquals(
-                    "declared=" + declared + " filter=" + filter.nodeString(),
-                    100,
-                    countNullCells(reader, orcData, "l", plannerSchema)
-                );
+                for (boolean wholeFile : new boolean[] { false, true }) {
+                    assertEquals(
+                        "declared=" + declared + " wholeFile=" + wholeFile + " filter=" + filter.nodeString(),
+                        100,
+                        rowsAndNullCells(reader, orcData, "l", plannerSchema, wholeFile)[1]
+                    );
+                }
             }
         }
     }
@@ -4025,19 +4056,22 @@ public class OrcFormatReaderTests extends ESTestCase {
             for (boolean declared : new boolean[] { true, false }) {
                 OrcFormatReader base = declared ? declaredReader("a.b") : new OrcFormatReader(blockFactory);
                 OrcFormatReader reader = (OrcFormatReader) base.withPushedFilter(new OrcPushedExpressions(List.of(filter)));
-                assertEquals(
-                    "declared=" + declared + " filter=" + filter.nodeString(),
-                    50,
-                    countNullCells(reader, orcData, "a.b", plannerSchema)
-                );
+                for (boolean wholeFile : new boolean[] { false, true }) {
+                    assertEquals(
+                        "declared=" + declared + " wholeFile=" + wholeFile + " filter=" + filter.nodeString(),
+                        50,
+                        rowsAndNullCells(reader, orcData, "a.b", plannerSchema, wholeFile)[1]
+                    );
+                }
             }
         }
     }
 
     /**
-     * The whole-file {@code read} carries the file's own types, not the query's, so it cannot tell which pairs convert
-     * and declines {@code IS NULL} over every declared column, as it did before the decline followed the type pair.
-     * Pushed, it pruned the stripe here, though the query reads {@code x} as {@code boolean} and every value as null.
+     * The whole-file {@code read}, and a {@code readRange} given no resolved attributes, carry the file's own types, not
+     * the query's, so they cannot tell which pairs convert and decline {@code IS NULL} over every declared column, as
+     * both did before the decline followed the type pair. Pushed, it pruned the stripe here, though the query reads
+     * {@code x} as {@code boolean} and every value as null.
      */
     public void testWholeFileReadDeclinesIsNullOnADeclaredColumn() throws Exception {
         TypeDescription schema = TypeDescription.createStruct().addField("x", TypeDescription.createLong());
@@ -4051,21 +4085,17 @@ public class OrcFormatReaderTests extends ESTestCase {
         OrcFormatReader reader = (OrcFormatReader) declaredReader("x").withPushedFilter(
             new OrcPushedExpressions(List.of(new IsNull(Source.EMPTY, x)))
         );
-        FormatReadContext ctx = FormatReadContext.builder()
-            .readSchema(List.of(datasetColumn("x", DataType.BOOLEAN, true)))
-            .projectedColumns(List.of("x"))
-            .batchSize(10)
-            .errorPolicy(ErrorPolicy.PERMISSIVE)
-            .build();
-        int rows = 0;
-        try (CloseableIterator<Page> it = reader.read(createStorageObject(orcData), ctx)) {
-            while (it.hasNext()) {
-                Page page = it.next();
-                rows += page.getPositionCount();
-                page.releaseBlocks();
-            }
-        }
-        assertEquals("the stripe is read, for the filter above the source to decide", 2, rows);
+        List<DatasetField> plannerSchema = List.of(datasetColumn("x", DataType.BOOLEAN, true));
+        assertEquals(
+            "whole-file read: the stripe is read, for the filter above the source to decide",
+            2,
+            rowsAndNullCells(reader, orcData, "x", plannerSchema, true)[0]
+        );
+        assertEquals(
+            "range read without resolved attributes carries the file's types too, so it declines the same way",
+            2,
+            rowsAndNullCells(reader, orcData, "x", List.of(), false)[0]
+        );
     }
 
     /**

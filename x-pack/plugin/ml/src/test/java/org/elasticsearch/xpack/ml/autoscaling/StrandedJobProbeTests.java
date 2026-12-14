@@ -11,7 +11,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.ml.MachineLearning;
-import org.elasticsearch.xpack.ml.autoscaling.StrandedJobProbe.WaitingJob;
+import org.elasticsearch.xpack.ml.autoscaling.StrandedJobProbe.JobDemand;
 import org.elasticsearch.xpack.ml.job.NodeLoad;
 
 import java.util.List;
@@ -40,7 +40,7 @@ public class StrandedJobProbeTests extends ESTestCase {
     }
 
     private static OptionalInt minNodes(Function<DiscoveryNode, String> filter, Map<DiscoveryNode, NodeLoad> loads) {
-        return StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, filter)), List.copyOf(loads.keySet()), n -> loads.get(n));
+        return StrandedJobProbe.minNodes(List.of(new JobDemand(JOB_MEMORY, filter)), List.copyOf(loads.keySet()), n -> loads.get(n));
     }
 
     public void testJobThatFitsNowhereShouldRequestOneMoreNode() {
@@ -89,7 +89,7 @@ public class StrandedJobProbeTests extends ESTestCase {
 
     public void testNoActiveNodeShouldGiveNoFloor() {
         assertThat(
-            StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, n -> null)), List.of(), n -> null),
+            StrandedJobProbe.minNodes(List.of(new JobDemand(JOB_MEMORY, n -> null)), List.of(), n -> null),
             equalTo(OptionalInt.empty())
         );
     }

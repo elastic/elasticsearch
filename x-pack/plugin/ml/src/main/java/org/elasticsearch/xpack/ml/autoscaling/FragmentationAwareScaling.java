@@ -16,8 +16,8 @@ import java.util.function.LongSupplier;
 
 /**
  * Gate and observability for the fragmentation-aware ML autoscaling decision.
- * With the feature flag on, the tracker also computes the fragmentation-aware decision, but it still returns the legacy one.
- * This class logs when the two decisions differ, so a rollout can be watched before the decision is used.
+ * With the feature flag on, the tracker returns the fragmentation-aware decision. Otherwise it returns the legacy one.
+ * This class logs when the two decisions differ, so a rollout can be watched.
  */
 public final class FragmentationAwareScaling {
 
@@ -27,9 +27,13 @@ public final class FragmentationAwareScaling {
     static final TimeValue RENOTIFY_INTERVAL = TimeValue.timeValueMinutes(30);
 
     /** The scaling signals that the two modes can disagree on. */
-    record Decision(int minNodes, boolean removeNode) {
+    record Decision(int minNodes, boolean removeNode, RemovalGuard.Denial denial) {
+        Decision(int minNodes, boolean removeNode) {
+            this(minNodes, removeNode, RemovalGuard.Denial.NONE);
+        }
+
         private String describe() {
-            return "[" + minNodes + "] nodes and " + (removeNode ? "a node removal" : "no node removal");
+            return "[" + minNodes + "] nodes and " + (removeNode ? "a node removal" : "no node removal" + denial.description);
         }
     }
 
@@ -83,7 +87,7 @@ public final class FragmentationAwareScaling {
         diverging = true;
         lastLegacy = legacy;
         lastAware = aware;
-        String message = "{} Fragmentation-aware autoscaling is observation only. It would request {}. Legacy autoscaling requests {}. "
+        String message = "{} ML autoscaling requests {}. Legacy autoscaling would request {}. "
             + "[{}] jobs wait for a node. [{}] ML nodes are active.";
         if (changed) {
             lastDivergenceLogMillis = now;

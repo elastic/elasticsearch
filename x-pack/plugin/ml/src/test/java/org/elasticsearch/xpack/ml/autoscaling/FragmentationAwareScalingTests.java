@@ -44,9 +44,8 @@ public class FragmentationAwareScalingTests extends ESTestCase {
 
         assertLogged(
             Level.INFO,
-            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would request [7] nodes "
-                + "and no node removal. Legacy autoscaling requests [1] nodes and no node removal. "
-                + "[1] jobs wait for a node. [6] ML nodes are active.",
+            "[ml_autoscaling_fragmentation] ML autoscaling requests [7] nodes and no node removal. "
+                + "Legacy autoscaling would request [1] nodes and no node removal. [1] jobs wait for a node. [6] ML nodes are active.",
             true,
             report
         );
@@ -55,12 +54,7 @@ public class FragmentationAwareScalingTests extends ESTestCase {
         assertLogged(Level.INFO, "[ml_autoscaling_fragmentation]", false, report);
 
         clock.addAndGet(1);
-        assertLogged(
-            Level.INFO,
-            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would request [7] nodes",
-            true,
-            report
-        );
+        assertLogged(Level.INFO, "[ml_autoscaling_fragmentation] ML autoscaling requests [7] nodes", true, report);
     }
 
     public void testChangedDivergenceShouldBeLoggedAgain() {
@@ -68,7 +62,7 @@ public class FragmentationAwareScalingTests extends ESTestCase {
         scaling.report(LEGACY, AWARE, 1, 6);
         assertLogged(
             Level.INFO,
-            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would request [8] nodes",
+            "[ml_autoscaling_fragmentation] ML autoscaling requests [8] nodes",
             true,
             () -> scaling.report(LEGACY, new Decision(8, false), 2, 6)
         );
@@ -86,6 +80,16 @@ public class FragmentationAwareScalingTests extends ESTestCase {
     public void testAgreeingDecisionsShouldNotBeLogged() {
         FragmentationAwareScaling scaling = scaling(true);
         assertLogged(Level.INFO, "[ml_autoscaling_fragmentation]", false, () -> scaling.report(LEGACY, LEGACY, 0, 6));
+    }
+
+    public void testDeniedRemovalShouldNameTheReason() {
+        FragmentationAwareScaling scaling = scaling(true);
+        assertLogged(
+            Level.INFO,
+            "[ml_autoscaling_fragmentation] ML autoscaling requests [1] nodes and no node removal (mixed victim).",
+            true,
+            () -> scaling.report(new Decision(1, true), new Decision(1, false, RemovalGuard.Denial.MIXED_VICTIM), 0, 3)
+        );
     }
 
     public void testFailureShouldBeLoggedAsWarningAtMostOncePerInterval() {

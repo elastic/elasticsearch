@@ -25,7 +25,7 @@ final class StrandedJobProbe {
      * @param memoryBytes the memory the tracker requires for the job
      * @param nodeFilter  the allocator's compatibility check for the job: null if the node can run it, else the reason it cannot
      */
-    record WaitingJob(long memoryBytes, Function<DiscoveryNode, String> nodeFilter) {}
+    record JobDemand(long memoryBytes, Function<DiscoveryNode, String> nodeFilter) {}
 
     private StrandedJobProbe() {}
 
@@ -34,7 +34,7 @@ final class StrandedJobProbe {
      * but no compatible active node has a free slot and enough free memory for it.
      * Returns empty if nothing is stranded or if the loads cannot be trusted.
      */
-    static OptionalInt minNodes(List<WaitingJob> waitingJobs, List<DiscoveryNode> activeNodes, Function<DiscoveryNode, NodeLoad> loadOf) {
+    static OptionalInt minNodes(List<JobDemand> waitingJobs, List<DiscoveryNode> activeNodes, Function<DiscoveryNode, NodeLoad> loadOf) {
         if (waitingJobs.isEmpty() || activeNodes.isEmpty()) {
             return OptionalInt.empty();
         }
@@ -53,7 +53,7 @@ final class StrandedJobProbe {
         return nodeMemory > 0 && loads.stream().allMatch(l -> l.getError() == null && l.isUseMemory() && l.getMaxMlMemory() == nodeMemory);
     }
 
-    private static boolean isStranded(WaitingJob job, long nodeMemory, List<DiscoveryNode> activeNodes, List<NodeLoad> loads) {
+    private static boolean isStranded(JobDemand job, long nodeMemory, List<DiscoveryNode> activeNodes, List<NodeLoad> loads) {
         // A job larger than an empty node needs a larger node, not one more node of this size.
         if (job.memoryBytes() + MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes() > nodeMemory) {
             return false;
@@ -72,7 +72,7 @@ final class StrandedJobProbe {
     }
 
     /** Mirrors the allocator: a permanent slot and enough memory. The transient opening throttle is ignored. */
-    private static boolean hasRoomFor(WaitingJob job, NodeLoad load) {
+    private static boolean hasRoomFor(JobDemand job, NodeLoad load) {
         return load.remainingJobs() > 0 && job.memoryBytes() <= load.getFreeMemoryExcludingPerNodeOverhead();
     }
 }

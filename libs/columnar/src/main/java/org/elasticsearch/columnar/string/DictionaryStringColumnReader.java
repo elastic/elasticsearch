@@ -49,6 +49,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
 
     /** The terms, and an ordinal into them for every value. */
     private final ValueStream.Reader dictionary;
+    private final StringColumnMetadata.Dictionary dictionaryMeta;
     private final NumericColumnReader ordinals;
     /** The bounds of the ordinals by interval, or null where the column has none. */
     private final NumericColumnMetadata.Skipper ordinalSkipperMeta;
@@ -83,6 +84,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         // The ordinals are what this column addresses in blocks; the dictionary keeps one term to a block.
         super(column, inputs, column.ordinals().blockSize());
         this.dictionary = column.dictionary().open(inputs);
+        this.dictionaryMeta = column;
         this.ordinals = new NumericColumnReader(column.ordinals(), inputs);
         this.ordinalSkipperMeta = column.ordinals().skipper();
         this.skipIndex = skipIndex;
@@ -181,8 +183,10 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     }
 
     @Override
-    public ValueStream.Reader dictionaryTerms() {
-        return dictionary;
+    public ValueStream.Reader dictionaryTerms() throws IOException {
+        // Opened afresh rather than handed out: a reader keeps one decoded block that a read overwrites, so sharing the one
+        // this column reads its own terms through would let either side change a term the other still holds.
+        return dictionaryMeta.dictionary().open(inputs);
     }
 
     @Override

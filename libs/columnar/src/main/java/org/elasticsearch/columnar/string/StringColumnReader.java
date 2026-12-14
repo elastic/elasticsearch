@@ -345,10 +345,12 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
      * what makes a prefix lookup cheap. It holds the terms the dictionary names and nothing else, so a value
      * that escaped it is not here.
      *
-     * <p>The reader is shared with this column's own reads and keeps a decoded block, so it is for one
-     * thread at a time, like the column.
+     * <p>Each call returns a reader of its own, so reading terms through it never disturbs the column's own reads
+     * or another call's reader. It keeps a decoded block, so it is for one thread at a time, and a term read
+     * through it is valid only until its next read. A reader starts with nothing cached, so open one per
+     * enumeration and reuse it rather than one per seek.
      */
-    public ValueStream.Reader dictionaryTerms() {
+    public ValueStream.Reader dictionaryTerms() throws IOException {
         return null;
     }
 
@@ -375,7 +377,8 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
     /**
      * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value of this column,
      * so a list of terms built from them leaves nothing out. A false answer means the lists may be missing values,
-     * not that they are.
+     * not that they are. The two lists can overlap, since a summary may name terms the dictionary also names, so a
+     * caller combining them must drop the duplicates.
      *
      * <p>Two things prove it. A dictionary that left no value to escape names all of them. Otherwise the summary's
      * counts, which never exceed how often a term occurs, add up to the number of values it was taken over: then no
@@ -403,18 +406,7 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         if (summary.numValues() != nonNullValues) {
             return false;
         }
-        // Cloned rather than read in place: the caller's own reads are interleaved with these.
-        final IndexInput in = inputs.data().clone();
-        in.seek(summary.countsOffset());
-        final long end = summary.countsOffset() + summary.countsLength();
-        long counted = 0;
-        while (in.getFilePointer() < end) {
-            counted += in.readVLong();
-            if (counted > nonNullValues) {
-                return false;
-            }
-        }
-        return counted == nonNullValues;
+        return SummaryFormat.sumCounts(summary, inputs, nonNullValues) == nonNullValues;
     }
 
     /** What a summary that stored no terms of its own is read from, which only a dictionary column has. */

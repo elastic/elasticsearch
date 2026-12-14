@@ -66,6 +66,25 @@ final class SummaryFormat {
         );
     }
 
+    /**
+     * The counts written beside a summary's terms, summed, or -1 as soon as the sum passes {@code limit}. It lives
+     * here, beside {@link #write} and {@link #read}, so a change to how the counts are encoded is made in this file.
+     */
+    static long sumCounts(StringColumnMetadata.Summary summary, ColumnInputs inputs, long limit) throws IOException {
+        // Cloned rather than read in place: the caller's own reads are interleaved with these.
+        final IndexInput in = inputs.data().clone();
+        in.seek(summary.countsOffset());
+        final long end = summary.countsOffset() + summary.countsLength();
+        long sum = 0;
+        while (in.getFilePointer() < end) {
+            sum += in.readVLong();
+            if (sum > limit) {
+                return -1;
+            }
+        }
+        return sum;
+    }
+
     /** Reads {@code size} terms from {@code source} and the counts written beside them. */
     static void read(
         StringColumnMetadata.Summary summary,

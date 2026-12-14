@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.hamcrest.Matchers.greaterThan;
@@ -614,6 +615,97 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
                 list.get(i, term);
                 assertEquals(terms[i], term.utf8ToString());
             }
+        });
+    }
+
+    /**
+     * A reader keeps one decoded block that each read overwrites, and a dictionary larger than a chunk is read through a
+     * single reused buffer. So a term held from the list must survive the column's own reads, and a value the column
+     * returned must survive reads through the list, which is why each call opens a reader of its own.
+     */
+    public void testDictionaryTermsDoNotShareABufferWithTheColumn() throws IOException {
+        final int distinct = 2000;
+        // About 60 KB of dictionary, past the 32 KiB a chunk holds, with every term held twice so the dictionary admits it.
+        final BytesRef[] docValues = new BytesRef[distinct * 2];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(String.format(Locale.ROOT, "term-%05d-%s", d / 2, "x".repeat(20)));
+        }
+        final String first = docValues[0].utf8ToString();
+        final String last = docValues[docValues.length - 1].utf8ToString();
+        withColumn(
+            singleValued(docValues),
+            optionsFor(new DictionaryPolicy(512 * 1024, 0.5, 1.0), SummaryPolicy.NONE),
+            (metadata, reader) -> {
+                assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
+                final ValueStream.Reader list = reader.dictionaryTerms();
+                assertEquals(distinct, list.numValues());
+
+                // A term held from the list, then the column reads a term from the far end of the dictionary.
+                final BytesRef held = new BytesRef();
+                list.get(0, held);
+                assertEquals(first, held.utf8ToString());
+                assertEquals(last, reader.valueAt(docValues.length - 1).utf8ToString());
+                assertEquals("the column's read changed a term held from the list", first, held.utf8ToString());
+
+                // A value the column returned, then the list reads a term from the other end.
+                final BytesRef fromColumn = reader.valueAt(docValues.length - 1);
+                list.get(0, new BytesRef());
+                reader.dictionaryTerms().get(0, new BytesRef());
+                assertEquals("a read through the list changed a value the column returned", last, fromColumn.utf8ToString());
+            }
+        );
+    }
+
+    /** Each call opens a reader of its own. */
+    public void testDictionaryTermsOpensAReaderPerCall() throws IOException {
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("term-" + (d % 3));
+        }
+        withDictionary(docValues, (metadata, reader) -> assertNotSame(reader.dictionaryTerms(), reader.dictionaryTerms()));
+    }
+
+    /** A dictionary column's summary may name terms the dictionary names too, so the two lists can overlap. */
+    public void testTheTwoListsCanNameTheSameTerm() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = d % 11 == 5 ? new BytesRef("escaped-" + d) : new BytesRef(terms[d % terms.length]);
+        }
+        withColumn(singleValued(docValues), optionsFor(ROOMY, StringColumnOptions.DEFAULT_SUMMARY), (metadata, reader) -> {
+            assertTrue("expected values to have escaped", dictionaryOf(metadata).hasEscapes());
+            final List<String> dictionary = new ArrayList<>();
+            final BytesRef term = new BytesRef();
+            final ValueStream.Reader dictionaryList = reader.dictionaryTerms();
+            for (long i = 0; i < dictionaryList.numValues(); i++) {
+                dictionaryList.get(i, term);
+                dictionary.add(term.utf8ToString());
+            }
+            final ValueStream.Reader summaryList = reader.summaryTerms();
+            assertNotNull(summaryList);
+            boolean overlap = false;
+            for (long i = 0; i < summaryList.numValues(); i++) {
+                summaryList.get(i, term);
+                overlap |= dictionary.contains(term.utf8ToString());
+            }
+            assertTrue("the summary repeats a term the dictionary names", overlap);
+        });
+    }
+
+    /**
+     * The sum of a summary's counts is read where the counts are written and read back, so what it adds up must be what
+     * {@link StringColumnReader#readSummary} reads, and it gives up once the sum passes its limit.
+     */
+    public void testSumOfCountsIsWhatTheSummaryHolds() throws IOException {
+        withDictionary(everyTermTwice(300), (metadata, reader) -> {
+            final List<BytesRef> terms = new ArrayList<>();
+            final List<Long> counts = new ArrayList<>();
+            reader.readSummary(terms, counts);
+            final long expected = counts.stream().mapToLong(Long::longValue).sum();
+            assertEquals("every value of the column is counted once", 600L, expected);
+            assertEquals(expected, SummaryFormat.sumCounts(metadata.summary(), reader.inputs, Long.MAX_VALUE));
+            assertEquals(expected, SummaryFormat.sumCounts(metadata.summary(), reader.inputs, expected));
+            assertEquals(-1L, SummaryFormat.sumCounts(metadata.summary(), reader.inputs, expected - 1));
         });
     }
 

@@ -3490,7 +3490,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // path probes this same set.
         // Legacy FilterPredicateCompat (predicateColumnPaths == null) skips this and preloads
         // nothing here (no predicate column names). withSkipFilterLevelUsefulness preloads every
-        // predicate column. All-false masks still fetch ColumnIndex/OffsetIndex.
+        // predicate column. All-false dictionary/bloom masks still fetch ColumnIndex/OffsetIndex for
+        // groups STATISTICS kept; groups STATISTICS dropped fetch none.
         if (FilterCompat.isFilteringRequired(recordFilter)
             && predicateColumnPaths != null
             && filterPredicate != null
@@ -3516,7 +3517,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             externalIoThreads,
             dictUseful,
             bloomUseful,
-            dictionaryColumns
+            dictionaryColumns,
+            statsSurvivors
         );
         boolean metadataHandedOff = false;
         try {
@@ -3791,8 +3793,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * predicate is still applied per row.
      *
      * <p>The DICTIONARY level reads only the columns in {@code dictionaryColumns} (or, when that
-     * list is null, the columns {@link DictionaryPruning#columns} selects) and probes them with
-     * parquet-mr's {@code DictionaryFilter}. That set includes a large dictionary and a range
+     * list is null, the columns {@link DictionaryPruning#columns} selects). An equality or a small
+     * {@code IN} scans the dictionary bytes; every other shape uses parquet-mr's {@code DictionaryFilter}.
+     * The probed columns include a large dictionary and a range
      * whose min/max does not already decide the leaf. An exact numeric bound that already
      * matches, and a bound that contains every value, are left unread. Preload fetched the same
      * pages. On the pushed-expressions path a column that
@@ -3842,6 +3845,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             List<BlockMetaData> bloomCandidates = new ArrayList<>(blocks.size());
             for (int i = 0; i < blocks.size(); i++) {
                 if (statsSurvivors[i] == false) {
+                    bloomSkipped++;
                     continue;
                 }
                 BlockMetaData block = blocks.get(i);
@@ -3906,7 +3910,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (bloomSkipped > 0) {
             logger.debug(
                 "Skipped BLOOMFILTER row-group filtering for [{}] of [{}] row groups in [{}]: "
-                    + "bloom filters of the predicate columns were not pre-warmed",
+                    + "rejected by statistics, or bloom filters of the predicate columns were not pre-warmed",
                 bloomSkipped,
                 blocks.size(),
                 fileLocation
@@ -3917,6 +3921,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 counters.addRowGroupFiltered(flags[i]);
             }
             counters.addRowGroupsDictionaryFilterSkipped(dictionarySkipped);
+            counters.addRowGroupsBloomFilterSkipped(bloomSkipped);
         }
         return flags;
     }
@@ -3970,7 +3975,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (bloomSkipped > 0) {
             logger.debug(
                 "Skipped BLOOMFILTER row-group filtering for [{}] of [{}] row groups in [{}]: "
-                    + "bloom filters of the predicate columns were not pre-warmed",
+                    + "rejected by statistics, or bloom filters of the predicate columns were not pre-warmed",
                 bloomSkipped,
                 blocks.size(),
                 fileLocation
@@ -3981,6 +3986,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 counters.addRowGroupFiltered(flags[i]);
             }
             counters.addRowGroupsDictionaryFilterSkipped(dictionarySkipped);
+            counters.addRowGroupsBloomFilterSkipped(bloomSkipped);
         }
         return flags;
     }

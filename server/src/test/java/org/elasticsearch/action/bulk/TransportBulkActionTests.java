@@ -1029,8 +1029,10 @@ public class TransportBulkActionTests extends ESTestCase {
             )
             .build();
 
-        // The broader template enables the failure store, but the data stream uses the template for its name
-        assertThat(bulkAction.resolveFailureInternal(UNMANAGED_SYSTEM_DATA_STREAM, projectMetadata, randomMillisUpToYear9999()), is(false));
+        // The broader template enables the failure store, but the data stream uses the template for its name, also with date math
+        for (String name : List.of(UNMANAGED_SYSTEM_DATA_STREAM, "<" + UNMANAGED_SYSTEM_DATA_STREAM + ">")) {
+            assertThat(bulkAction.resolveFailureInternal(name, projectMetadata, randomMillisUpToYear9999()), is(false));
+        }
     }
 
     /**

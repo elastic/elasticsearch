@@ -366,11 +366,11 @@ public class SystemDataStreamIT extends ESIntegTestCase {
         String dataStreamName = ".test-unmanaged";
         RequestOptions productHeader = RequestOptions.DEFAULT.toBuilder().addHeader("X-elastic-product-origin", "product").build();
         try (RestClient restClient = createRestClient()) {
-            // A broader template with a higher priority doesn't apply, so it can't take the data stream over
+            // A broader template with a higher priority doesn't apply, not even its pipeline, so it can't take the data stream over
             Request broaderTemplate = new Request("PUT", "/_index_template/test-broader");
             broaderTemplate.setJsonEntity("""
-                {"index_patterns":[".test-*"],"priority":500,"data_stream":{},"template":{"settings":{"index.refresh_interval":"5s"},
-                "mappings":{"properties":{"broader":{"type":"keyword"}}}}}""");
+                {"index_patterns":[".test-*"],"priority":500,"data_stream":{},"template":{"settings":{"index.refresh_interval":"5s",
+                "index.default_pipeline":"missing"},"mappings":{"properties":{"broader":{"type":"keyword"}}}}}""");
             restClient.performRequest(broaderTemplate);
             Request indexRequest = new Request("POST", "/" + dataStreamName + "/_doc");
             indexRequest.setOptions(productHeader);

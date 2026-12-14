@@ -27,10 +27,12 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.gateway.GatewayService;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.mockito.ArgumentCaptor;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -328,9 +330,19 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
             .numberOfReplicas(0)
             .system(true)
             .build();
+        IndexMetadata failureIndex = IndexMetadata.builder(
+            DataStream.getDefaultFailureStoreName(dataStreamName, 1, System.currentTimeMillis())
+        ).settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(0).system(true).build();
         ProjectMetadata.Builder project = ProjectMetadata.builder(Metadata.DEFAULT_PROJECT_ID)
             .put(backingIndex, false)
-            .put(DataStream.builder(dataStreamName, List.of(backingIndex.getIndex())).setSystem(true).setHidden(true).build());
+            .put(failureIndex, false)
+            .put(
+                DataStream.builder(dataStreamName, List.of(backingIndex.getIndex()))
+                    .setFailureIndices(DataStream.DataStreamIndices.failureIndicesBuilder(List.of(failureIndex.getIndex())).build())
+                    .setSystem(true)
+                    .setHidden(true)
+                    .build()
+            );
         boolean hasTemplate = randomBoolean();
         if (hasTemplate) {
             project.put(
@@ -339,7 +351,7 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
                     .indexPatterns(List.of(dataStreamName))
                     .template(
                         Template.builder()
-                            .settings(Settings.builder().put(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-1"))
+                            .settings(Settings.builder().put(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-3"))
                     )
                     .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
                     .build()
@@ -352,15 +364,25 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
         service.clusterChanged(event(withSetting, withSetting)); // prime: marks flag true
         verifyNoInteractions(updateService);
 
-        // Cluster API removes the setting → the value of the template for the data stream name is used, or the generic default "false"
+        // Cluster API removes the setting → the backing index gets the value of the template for the data stream name, or the generic
+        // default "false", and the failure index gets the failure store default "0-1", as on creation
         ClusterState withoutSetting = masterState(Metadata.builder(metadata).persistentSettings(Settings.EMPTY).build());
         service.clusterChanged(event(withoutSetting, withSetting));
 
         ArgumentCaptor<UpdateSettingsClusterStateUpdateRequest> captor = ArgumentCaptor.forClass(
             UpdateSettingsClusterStateUpdateRequest.class
         );
-        verify(updateService).updateSettings(captor.capture(), any());
-        assertThat(captor.getValue().settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS), equalTo(hasTemplate ? "0-1" : "false"));
+        verify(updateService, times(2)).updateSettings(captor.capture(), any());
+        Map<String, String> autoExpandReplicas = new HashMap<>();
+        for (UpdateSettingsClusterStateUpdateRequest request : captor.getAllValues()) {
+            for (Index index : request.indices()) {
+                autoExpandReplicas.put(index.getName(), request.settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS));
+            }
+        }
+        assertThat(
+            autoExpandReplicas,
+            equalTo(Map.of(backingIndex.getIndex().getName(), hasTemplate ? "0-3" : "false", failureIndex.getIndex().getName(), "0-1"))
+        );
     }
 
     public void testNoUpdateWhenNoSystemIndicesExist() {

@@ -1652,12 +1652,13 @@ public class MetadataIndexTemplateService {
         String indexName,
         SystemIndices systemIndices
     ) {
-        if (systemIndices.isUnmanagedSystemDataStream(indexName) == false) {
+        final String resolvedIndexName = IndexNameExpressionResolver.DateMathExpressionResolver.resolveExpression(indexName);
+        if (systemIndices.isUnmanagedSystemDataStream(resolvedIndexName) == false) {
             return templates.entrySet();
         }
         return templates.entrySet()
             .stream()
-            .filter(entry -> indexName.equals(systemIndices.findUnmanagedDataStreamForTemplate(entry.getValue())))
+            .filter(entry -> resolvedIndexName.equals(systemIndices.findUnmanagedDataStreamForTemplate(entry.getValue())))
             .toList();
     }
 

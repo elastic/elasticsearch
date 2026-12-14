@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.metadata.DataStreamFailureStoreDefinition;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.MetadataUpdateSettingsService;
@@ -180,8 +181,12 @@ public class SystemIndexSettingsUpdateService implements ClusterStateListener {
                 for (Index idx : ds.getIndices()) {
                     backingIndexToDescriptorSettings.put(idx.getName(), dsSettings);
                 }
+                // failure indices get their replica settings from the failure store definition, not from templates
                 for (Index idx : ds.getFailureIndices()) {
-                    backingIndexToDescriptorSettings.put(idx.getName(), dsSettings);
+                    backingIndexToDescriptorSettings.put(
+                        idx.getName(),
+                        DataStreamFailureStoreDefinition.DATA_STREAM_FAILURE_STORE_SETTINGS
+                    );
                 }
             }
         }

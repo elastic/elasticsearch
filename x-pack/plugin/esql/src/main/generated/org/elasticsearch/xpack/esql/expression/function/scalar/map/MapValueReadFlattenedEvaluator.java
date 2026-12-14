@@ -7,11 +7,9 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
-import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -28,7 +26,7 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
 
   private final Source source;
 
-  private final ExpressionEvaluator map;
+  private final ExpressionEvaluator maps;
 
   private final String path;
 
@@ -36,67 +34,41 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
 
   private Warnings warnings;
 
-  public MapValueReadFlattenedEvaluator(Source source, ExpressionEvaluator map, String path,
+  public MapValueReadFlattenedEvaluator(Source source, ExpressionEvaluator maps, String path,
       DriverContext driverContext) {
     this.source = source;
-    this.map = map;
+    this.maps = maps;
     this.path = path;
     this.driverContext = driverContext;
   }
 
   @Override
   public Block eval(Page page) {
-    try (BytesRefBlock mapBlock = (BytesRefBlock) map.eval(page)) {
-      BytesRefVector mapVector = mapBlock.asVector();
-      if (mapVector == null) {
-        return eval(page.getPositionCount(), mapBlock);
-      }
-      return eval(page.getPositionCount(), mapVector);
+    try (BytesRefBlock mapsBlock = (BytesRefBlock) maps.eval(page)) {
+      return eval(page.getPositionCount(), mapsBlock);
     }
   }
 
   @Override
   public long baseRamBytesUsed() {
     long baseRamBytesUsed = BASE_RAM_BYTES_USED;
-    baseRamBytesUsed += map.baseRamBytesUsed();
+    baseRamBytesUsed += maps.baseRamBytesUsed();
     return baseRamBytesUsed;
   }
 
-  public BytesRefBlock eval(int positionCount, BytesRefBlock mapBlock) {
+  public BytesRefBlock eval(int positionCount, BytesRefBlock mapsBlock) {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
-      BytesRef mapScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (mapBlock.isNull(p)) {
+        boolean allBlocksAreNulls = true;
+        if (!mapsBlock.isNull(p)) {
+          allBlocksAreNulls = false;
+        }
+        if (allBlocksAreNulls) {
           result.appendNull();
           continue position;
         }
-        switch (mapBlock.getValueCount(p)) {
-          case 1:
-              break;
-          default:
-              warnings().registerException(new IllegalArgumentException("single-value function encountered multi-value"));
-              result.appendNull();
-              continue position;
-        }
-        BytesRef map = mapBlock.getBytesRef(mapBlock.getFirstValueIndex(p), mapScratch);
         try {
-          MapValueRead.processFlattened(result, map, this.path);
-        } catch (IllegalArgumentException e) {
-          warnings().registerException(e);
-          result.appendNull();
-        }
-      }
-      return result.build();
-    }
-  }
-
-  public BytesRefBlock eval(int positionCount, BytesRefVector mapVector) {
-    try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
-      BytesRef mapScratch = new BytesRef();
-      position: for (int p = 0; p < positionCount; p++) {
-        BytesRef map = mapVector.getBytesRef(p, mapScratch);
-        try {
-          MapValueRead.processFlattened(result, map, this.path);
+          MapValueRead.processFlattened(result, p, mapsBlock, this.path);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -108,12 +80,12 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
 
   @Override
   public String toString() {
-    return "MapValueReadFlattenedEvaluator[" + "map=" + map + ", path=" + path + "]";
+    return "MapValueReadFlattenedEvaluator[" + "maps=" + maps + ", path=" + path + "]";
   }
 
   @Override
   public void close() {
-    Releasables.closeExpectNoException(map);
+    Releasables.closeExpectNoException(maps);
   }
 
   private Warnings warnings() {
@@ -126,24 +98,24 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
   static class Factory implements ExpressionEvaluator.Factory {
     private final Source source;
 
-    private final ExpressionEvaluator.Factory map;
+    private final ExpressionEvaluator.Factory maps;
 
     private final String path;
 
-    public Factory(Source source, ExpressionEvaluator.Factory map, String path) {
+    public Factory(Source source, ExpressionEvaluator.Factory maps, String path) {
       this.source = source;
-      this.map = map;
+      this.maps = maps;
       this.path = path;
     }
 
     @Override
     public MapValueReadFlattenedEvaluator get(DriverContext context) {
-      return new MapValueReadFlattenedEvaluator(source, map.get(context), path, context);
+      return new MapValueReadFlattenedEvaluator(source, maps.get(context), path, context);
     }
 
     @Override
     public String toString() {
-      return "MapValueReadFlattenedEvaluator[" + "map=" + map + ", path=" + path + "]";
+      return "MapValueReadFlattenedEvaluator[" + "maps=" + maps + ", path=" + path + "]";
     }
   }
 }

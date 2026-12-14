@@ -88,40 +88,51 @@ public class MapValueReadTests extends ESTestCase {
     }
 
     /**
-     * A row with several maps has no single map to read from.
+     * A row with several maps has the children of all of them, in the order of the maps. A map without the child adds nothing,
+     * and a value that two maps hold is there twice.
      */
-    public void testSeveralMapsAreNullWithAWarning() {
-        Literal maps = new Literal(
-            Source.EMPTY,
-            List.of(new BytesRef("{\"host\":\"a\"}"), new BytesRef("{\"host\":\"b\"}")),
-            DataType.FLATTENED
-        );
-        assertThat(read(maps, "host").fold(FoldContext.small()), nullValue());
+    public void testSeveralMapsGiveTheChildrenOfAllOfThem() {
+        Literal maps = flattened("{\"host\":\"a\"}", "{\"port\":\"1\"}", "{\"host\":[\"b\",\"a\"]}");
+        assertThat(read(maps, "host").fold(FoldContext.small()), equalTo(List.of(new BytesRef("a"), new BytesRef("b"), new BytesRef("a"))));
+        assertThat(read(maps, "port").fold(FoldContext.small()), equalTo(new BytesRef("1")));
+        assertThat(read(maps, "zone").fold(FoldContext.small()), nullValue());
+    }
+
+    /**
+     * A map that cannot be parsed fails the row, also when the other maps of the row hold the child.
+     */
+    public void testOneInvalidMapOfSeveralIsNullWithAWarning() {
+        assertThat(read(flattened("{\"host\":\"a\"}", "{\"host\":"), "host").fold(FoldContext.small()), nullValue());
         assertWarnings(
             "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
-            "Line -1:-1: java.lang.IllegalArgumentException: single-value function encountered multi-value"
+            "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
         );
     }
 
     /**
-     * Runs the evaluator on a page, where rows with the child, without the child and without a map are next to each other.
+     * Runs the evaluator on a page, where rows with the child, without the child, without a map and with several maps are next to each other.
      */
     public void testRowsWithAndWithoutAMap() {
         List<CircuitBreaker> breakers = new ArrayList<>();
         DriverContext context = driverContext(breakers);
         ExpressionEvaluator.Factory factory = evaluator(read(field("attrs"), "host"));
-        try (BytesRefBlock.Builder maps = context.blockFactory().newBytesRefBlockBuilder(4)) {
+        try (BytesRefBlock.Builder maps = context.blockFactory().newBytesRefBlockBuilder(5)) {
             maps.appendBytesRef(new BytesRef("{\"host\":\"a\"}"));
             maps.appendNull();
             maps.appendBytesRef(new BytesRef("{\"port\":\"1\"}"));
             maps.appendBytesRef(new BytesRef("{\"host\":[\"b\",\"c\"]}"));
+            maps.beginPositionEntry();
+            maps.appendBytesRef(new BytesRef("{\"host\":\"d\"}"));
+            maps.appendBytesRef(new BytesRef("{\"host\":\"e\"}"));
+            maps.endPositionEntry();
             Page page = new Page(maps.build());
             try (ExpressionEvaluator evaluator = factory.get(context); Block block = evaluator.eval(page)) {
-                assertThat(block.getPositionCount(), equalTo(4));
+                assertThat(block.getPositionCount(), equalTo(5));
                 assertThat(toJavaObject(block, 0), equalTo(new BytesRef("a")));
                 assertThat(block.isNull(1), equalTo(true));
                 assertThat(block.isNull(2), equalTo(true));
                 assertThat(toJavaObject(block, 3), equalTo(List.of(new BytesRef("b"), new BytesRef("c"))));
+                assertThat(toJavaObject(block, 4), equalTo(List.of(new BytesRef("d"), new BytesRef("e"))));
             } finally {
                 page.releaseBlocks();
             }
@@ -171,6 +182,15 @@ public class MapValueReadTests extends ESTestCase {
 
     private static Literal flattened(String json) {
         return new Literal(Source.EMPTY, new BytesRef(json), DataType.FLATTENED);
+    }
+
+    private static Literal flattened(String first, String... more) {
+        List<BytesRef> maps = new ArrayList<>();
+        maps.add(new BytesRef(first));
+        for (String json : more) {
+            maps.add(new BytesRef(json));
+        }
+        return new Literal(Source.EMPTY, maps, DataType.FLATTENED);
     }
 
     private static FieldAttribute field(String name) {

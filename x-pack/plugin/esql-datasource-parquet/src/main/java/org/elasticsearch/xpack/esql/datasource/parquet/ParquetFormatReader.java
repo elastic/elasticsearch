@@ -1622,7 +1622,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
         List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
-        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
+        Map<String, Map<String, DataType>> nestedSchemas = nestedSchemasOf(parquetSchema);
+        Map<String, Object> sourceMetadata = nestedSchemas.isEmpty()
+            ? Map.of()
+            : Map.of(SourceMetadata.NESTED_SCHEMAS_KEY, SourceMetadata.stampNestedSchemas(nestedSchemas));
+        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null, sourceMetadata, null);
     }
 
     /**
@@ -4720,6 +4724,81 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
             collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, out, budget);
+        }
+    }
+
+    /** The structure that is the element of {@code list}, or {@code null} when the elements are not structures. */
+    private static GroupType listElementStruct(GroupType list) {
+        if (list.getFieldCount() != 1 || list.getType(0).isRepetition(Type.Repetition.REPEATED) == false) {
+            return null;
+        }
+        Type repeated = list.getType(0);
+        Type element = isListElementType(repeated, list.getName()) ? repeated : repeated.asGroupType().getType(0);
+        if (element.isPrimitive() || element.getLogicalTypeAnnotation() != null) {
+            return null;
+        }
+        return element.asGroupType();
+    }
+
+    /**
+     * The lists of structures of {@code schema}, by dotted path, with the type of each leaf under an element by its name relative
+     * to the element. A query is to read them only through {@code NESTED_ANY}, so they are described apart from
+     * the columns of {@link #collectAttributes}.
+     */
+    static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema) {
+        Map<String, Map<String, DataType>> collections = new LinkedHashMap<>();
+        for (Type field : schema.getFields()) {
+            collectNestedSchemas(field, field.getName(), collections);
+        }
+        return collections;
+    }
+
+    private static void collectNestedSchemas(Type field, String dottedPath, Map<String, Map<String, DataType>> out) {
+        if (field.isPrimitive()) {
+            return;
+        }
+        GroupType group = field.asGroupType();
+        LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
+        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation) {
+            if (isCollectionOfStructs(group)) {
+                out.put(dottedPath, elementLeaves(listElementStruct(group)));
+            }
+            return;
+        }
+        if (logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
+            return;
+        }
+        for (Type child : group.getFields()) {
+            collectNestedSchemas(child, dottedPath + "." + child.getName(), out);
+        }
+    }
+
+    private static boolean isCollectionOfStructs(GroupType list) {
+        GroupType element = listElementStruct(list);
+        return element != null && elementLeaves(element).isEmpty() == false;
+    }
+
+    private static Map<String, DataType> elementLeaves(GroupType element) {
+        Map<String, DataType> leaves = new LinkedHashMap<>();
+        collectElementLeaves(element, "", leaves);
+        return leaves;
+    }
+
+    private static void collectElementLeaves(GroupType struct, String prefix, Map<String, DataType> leaves) {
+        for (Type child : struct.getFields()) {
+            if (child.isRepetition(Type.Repetition.REPEATED)) {
+                continue;
+            }
+            String name = prefix + child.getName();
+            if (child.isPrimitive()) {
+                DataType type = convertParquetTypeToEsql(child);
+                if (type != DataType.UNSUPPORTED && type != DataType.NULL) {
+                    leaves.put(name, type);
+                }
+            } else if (child.getLogicalTypeAnnotation() == null) {
+                collectElementLeaves(child.asGroupType(), name + ".", leaves);
+            }
         }
     }
 

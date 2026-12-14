@@ -571,6 +571,194 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(OptionalLong.of(0L), cols.get("s.a").nullCount());
     }
 
+    public void testNestedSchemasOfListOfStructs() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary type (UTF8);
+                    optional int64 ttl;
+                    optional group origin {
+                      optional binary host (UTF8);
+                      optional int32 port;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+
+        assertEquals(
+            Map.of(
+                "answers",
+                Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG, "origin.host", DataType.KEYWORD, "origin.port", DataType.INTEGER)
+            ),
+            ParquetFormatReader.nestedSchemasOf(schema)
+        );
+    }
+
+    public void testNestedSchemasOfListUnderStruct() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group dns {
+                optional group answers (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional binary type (UTF8);
+                    }
+                  }
+                }
+              }
+            }
+            """);
+
+        assertEquals(Map.of("dns.answers", Map.of("type", DataType.KEYWORD)), ParquetFormatReader.nestedSchemasOf(schema));
+    }
+
+    public void testNestedSchemasOfLegacyTwoLevelList() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group answers (LIST) {
+                repeated group array {
+                  required binary type (UTF8);
+                  required int64 ttl;
+                }
+              }
+            }
+            """);
+
+        assertEquals(
+            Map.of("answers", Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)),
+            ParquetFormatReader.nestedSchemasOf(schema)
+        );
+    }
+
+    public void testNestedSchemasOfSeveralLists() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary type (UTF8);
+                  }
+                }
+              }
+              optional group tags (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary key (UTF8);
+                    optional binary value (UTF8);
+                  }
+                }
+              }
+            }
+            """);
+
+        Map<String, Map<String, DataType>> described = ParquetFormatReader.nestedSchemasOf(schema);
+        assertThat(described.keySet(), contains("answers", "tags"));
+        assertEquals(Map.of("type", DataType.KEYWORD), described.get("answers"));
+        assertEquals(Map.of("key", DataType.KEYWORD, "value", DataType.KEYWORD), described.get("tags"));
+    }
+
+    public void testNestedSchemasOfIgnoresWhatIsNotAListOfStructs() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group scalars (LIST) {
+                repeated group list {
+                  optional int64 element;
+                }
+              }
+              optional group m (MAP) {
+                repeated group key_value {
+                  required binary key (UTF8);
+                  optional int32 value;
+                }
+              }
+              optional group s {
+                required int64 a;
+              }
+              optional group lists_only (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional group inner (LIST) {
+                      repeated group list {
+                        optional int64 element;
+                      }
+                    }
+                  }
+                }
+              }
+              optional group list_of_lists (LIST) {
+                repeated group list {
+                  optional group element (LIST) {
+                    repeated group list {
+                      optional int64 element;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+
+        assertThat(ParquetFormatReader.nestedSchemasOf(schema).keySet(), empty());
+    }
+
+    public void testMetadataDescribesListsOfStructs() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary type (UTF8);
+                    optional int64 ttl;
+                  }
+                }
+              }
+            }
+            """);
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> rows = new ArrayList<>();
+            for (int r = 0; r < 3; r++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) r);
+                g.addGroup("answers").addGroup("list").addGroup("element").append("type", "A").append("ttl", 60L + r);
+                rows.add(g);
+            }
+            return rows;
+        });
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        SourceMetadata metadata = reader.metadata(createStorageObject(parquetData));
+
+        assertEquals(Map.of("answers", Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)), metadata.nestedSchemas());
+        assertTrue(metadata.sourceMetadata().containsKey(SourceMetadata.NESTED_SCHEMAS_KEY));
+    }
+
+    public void testMetadataWithoutListsOfStructsStampsNothing() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+            }
+            """);
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g = factory.newGroup();
+            g.add("id", 1L);
+            return List.of(g);
+        });
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        SourceMetadata metadata = reader.metadata(createStorageObject(parquetData));
+
+        assertThat(metadata.nestedSchemas().keySet(), empty());
+        assertFalse(metadata.sourceMetadata().containsKey(SourceMetadata.NESTED_SCHEMAS_KEY));
+    }
+
     /**
      * A MAP whose value is a LIST ({@code map<string,list<int>>}): a nested-collection variant that must
      * also resolve without a 500 and publish no map stats.

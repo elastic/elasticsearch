@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
@@ -168,6 +169,17 @@ public class EsRelation extends LeafPlan implements ClassifiedAs.Index {
         return concreteIndices;
     }
 
+    /**
+     * Whether this relation resolves to any index on a remote cluster or a linked project.
+     */
+    public boolean hasRemoteIndices() {
+        return switch (concreteIndices.size()) {
+            case 0 -> false;
+            case 1 -> concreteIndices.containsKey(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) == false;
+            default -> true;
+        };
+    }
+
     public Map<String, IndexProperties> indexProperties() {
         return indexProperties;
     }
@@ -223,7 +235,7 @@ public class EsRelation extends LeafPlan implements ClassifiedAs.Index {
         if (indexMode != IndexMode.STANDARD) {
             sb.append('[').append(indexMode.name()).append(']');
         }
-        if (slices.isSpecified()) {
+        if (slices.isRestricted()) {
             sb.append("[slice=").append(slices.toSearchSlice()).append(']');
         }
         // The concrete indices a pattern resolved to, each routed through the index mapper. Rendered

@@ -64,6 +64,7 @@ import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
+import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.action.FetchShardCommitsInUseAction;
 import org.elasticsearch.xpack.stateless.action.GetVirtualBatchedCompoundCommitChunkRequest;
 import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
@@ -71,6 +72,7 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationResponse;
 import org.elasticsearch.xpack.stateless.action.TransportFetchShardCommitsInUseAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
@@ -111,7 +113,7 @@ import java.util.stream.Stream;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.newShardRouting;
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
-import static org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit.blobNameFromGeneration;
+import static org.elasticsearch.xpack.stateless.commits.BccBlob.blobNameFromGeneration;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.SHARD_INACTIVITY_DURATION_TIME_SETTING;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.SHARD_INACTIVITY_MONITOR_INTERVAL_TIME_SETTING;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.STATELESS_UPLOAD_MAX_AMOUNT_COMMITS;
@@ -789,11 +791,11 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 .primaryTermAndGeneration()
                 .generation();
 
-            Set<BlobFile> trackedUploadedBlobFiles = testHarness.commitService.getTrackedUploadedBlobFilesUpTo(
+            Set<BccBlob> trackedUploadedBccBlobs = testHarness.commitService.getTrackedUploadedBccBlobsUpTo(
                 testHarness.shardId,
                 maxUploadedGeneration
             );
-            Set<Long> trackedUploadedGenerations = trackedUploadedBlobFiles.stream()
+            Set<Long> trackedUploadedGenerations = trackedUploadedBccBlobs.stream()
                 .map(bf -> bf.termAndGeneration().generation())
                 .collect(Collectors.toSet());
 
@@ -806,9 +808,9 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
 
             // Verify the blob names returned match the actually uploaded BCC blobs
-            Set<String> uploadedBlobNames = trackedUploadedBlobFiles.stream().map(BlobFile::blobName).collect(Collectors.toSet());
+            Set<String> uploadedBlobNames = trackedUploadedBccBlobs.stream().map(BccBlob::blobName).collect(Collectors.toSet());
             Set<String> capturedBccBlobs = actuallyUploadedBccBlobs.stream()
-                .filter(BatchedCompoundCommit::startsWithBlobPrefix)
+                .filter(BccBlob::startsWithBlobPrefix)
                 .collect(Collectors.toSet());
             assertThat(uploadedBlobNames, equalTo(capturedBccBlobs));
 
@@ -929,7 +931,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             // waitUntilBCCIsUploaded returns after the generation listener fires, but before search node notification processing
             // (which closes external readers on older BlobReferences) on the same shard write pool thread. Flush all threads
             // to ensure notification processing is complete and external references released.
-            flushThreadPoolExecutor(testHarness.threadPool, StatelessPlugin.SHARD_WRITE_THREAD_POOL);
+            flushThreadPoolExecutor(testHarness.threadPool, StatelessThreadPools.SHARD_WRITE_THREAD_POOL);
 
             final var future = new PlainActionFuture<Void>();
             when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
@@ -1024,7 +1026,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
             indexEngineLocalReaderListenerForShard.onLocalReaderClosed(
                 firstCommit.getGeneration(),
-                Set.of(getPrimaryTermAndGenerationForCommit(secondCommit))
+                Set.of(new BccBlob(getPrimaryTermAndGenerationForCommit(secondCommit)))
             );
 
             List<String> expectedDeletedFiles = firstCommit.getCommitFiles()
@@ -1408,7 +1410,10 @@ public class StatelessCommitServiceTests extends ESTestCase {
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
                 .onLocalReaderClosed(
                     initialCommits.get(initialCommits.size() - 1).getGeneration(),
-                    Set.of(getPrimaryTermAndGenerationForCommit(firstCommit), getPrimaryTermAndGenerationForCommit(mergedCommit))
+                    Set.of(
+                        new BccBlob(getPrimaryTermAndGenerationForCommit(firstCommit)),
+                        new BccBlob(getPrimaryTermAndGenerationForCommit(mergedCommit))
+                    )
                 );
 
             var expectedDeletedCommits = initialCommits.stream()
@@ -1793,7 +1798,10 @@ public class StatelessCommitServiceTests extends ESTestCase {
             assert recoveryCommit.getGeneration() == indexingShardState.latestCommit().lastCompoundCommit().generation();
             commitService.markCommitDeleted(shardId, recoveryCommit.getGeneration());
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
-                .onLocalReaderClosed(recoveryCommit.getGeneration(), Set.of(getPrimaryTermAndGenerationForCommit(mergedCommit)));
+                .onLocalReaderClosed(
+                    recoveryCommit.getGeneration(),
+                    Set.of(new BccBlob(getPrimaryTermAndGenerationForCommit(mergedCommit)))
+                );
 
             // The search node is still using commit 9, that contains references to all previous commits;
             // therefore we should retain all commits.
@@ -1827,11 +1835,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 "xx",
                 Map.of(
                     "segments_2",
-                    new BlobLocation(
-                        new BlobFile(BatchedCompoundCommit.blobNameFromGeneration(1), new PrimaryTermAndGeneration(2, 1)),
-                        12,
-                        12
-                    )
+                    new BlobLocation(new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(2, 1)), 12, 12)
                 ),
                 10,
                 Set.of("segments_2"),
@@ -1842,7 +1846,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
             int count = rarely() ? 50000 : 10000;
             var unreferencedFiles = IntStream.range(1, count)
-                .mapToObj(i -> new BlobFile(BatchedCompoundCommit.blobNameFromGeneration(i), new PrimaryTermAndGeneration(1, i)))
+                .mapToObj(i -> new BccBlob(BccBlob.blobNameFromGeneration(i), new PrimaryTermAndGeneration(1, i)))
                 .collect(Collectors.toSet());
             testHarness.commitService.markRecoveredBcc(
                 testHarness.shardId,
@@ -1969,7 +1973,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
 
             commitService.markCommitDeleted(shardId, recoveryCommit.getGeneration());
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
-                .onLocalReaderClosed(recoveryCommit.getGeneration(), Set.of(getPrimaryTermAndGenerationForCommit(newCommit)));
+                .onLocalReaderClosed(recoveryCommit.getGeneration(), Set.of(new BccBlob(getPrimaryTermAndGenerationForCommit(newCommit))));
             HashSet<StaleCompoundCommit> newDeleted = new HashSet<>(expectedDeletedCommits);
             newDeleted.add(staleCommit(shardId, recoveryCommit));
             // markCommitDeleted and onLocalReaderClosed release the recovery commit's local references synchronously, but the commit is
@@ -2853,7 +2857,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 commitService.markCommitDeleted(shardId, initialCommit.getGeneration());
             }
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
-                .onLocalReaderClosed(commit.getGeneration(), Set.of(mergedCommitPTG));
+                .onLocalReaderClosed(commit.getGeneration(), Set.of(new BccBlob(mergedCommitPTG)));
 
             assertThat(deletedBCCs, is(empty()));
 
@@ -2948,6 +2952,14 @@ public class StatelessCommitServiceTests extends ESTestCase {
             final var commitService = testHarness.commitService;
             final var commit = uploadSingleCommit(testHarness);
             commitService.closeShard(shardId);
+            if (randomBoolean()) {
+                // Index removal: IndicesService#removeIndex deregisters the IndexService before closing its shards
+                when(testHarness.indicesService.indexService(shardId.getIndex())).thenReturn(null);
+            } else {
+                // Shard removal: IndexService#removeShard deregisters the shard before closing it
+                final var indexService = testHarness.indicesService.indexService(shardId.getIndex());
+                when(indexService.getShardOrNull(shardId.id())).thenReturn(null);
+            }
 
             final var uploadBoundListener = new SubscribableListener<Long>();
             when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
@@ -2962,6 +2974,39 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 AlreadyClosedException.class,
                 () -> commitService.markRelocating(shardId, commit.getGeneration(), new PlainActionFuture<>())
             );
+            assertThat(commitService.getMaxGenerationToUpload(shardId), equalTo(Long.MAX_VALUE));
+        }
+    }
+
+    public void testInstallUploadBoundListenerOnDeregisteredShardBeforeClose() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            final var shardId = testHarness.shardId;
+            final var commitService = testHarness.commitService;
+            final var commit = uploadSingleCommit(testHarness);
+            // The shard is deregistered but not yet closed, so the commit state is still running
+            if (randomBoolean()) {
+                // Index removal: IndicesService#removeIndex deregisters the IndexService before closing its shards
+                when(testHarness.indicesService.indexService(shardId.getIndex())).thenReturn(null);
+            } else {
+                // Shard removal: IndexService#removeShard deregisters the shard before closing it
+                final var indexService = testHarness.indicesService.indexService(shardId.getIndex());
+                when(indexService.getShardOrNull(shardId.id())).thenReturn(null);
+            }
+
+            final var uploadBoundListener = new SubscribableListener<Long>();
+            when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
+            commitService.installUploadBoundListener(testHarness.indexShard, uploadBoundListener);
+            assertTrue(commitService.relocationUploadBoundIsInstalled(shardId));
+            assertFalse(uploadBoundListener.isDone());
+
+            // The removal then closes the shard, so markRelocating throws and the relocation source fails the listener
+            commitService.closeShard(shardId);
+            final var closed = expectThrows(
+                AlreadyClosedException.class,
+                () -> commitService.markRelocating(shardId, commit.getGeneration(), new PlainActionFuture<>())
+            );
+            uploadBoundListener.onFailure(closed);
+            assertFalse(commitService.relocationUploadBoundIsInstalled(shardId));
             assertThat(commitService.getMaxGenerationToUpload(shardId), equalTo(Long.MAX_VALUE));
         }
     }
@@ -3227,7 +3272,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 final List<BatchedCompoundCommit> allBatchedCompoundCommits = blobContainer.listBlobs(OperationPurpose.INDICES)
                     .values()
                     .stream()
-                    .filter(blobMetadata -> BatchedCompoundCommit.startsWithBlobPrefix(blobMetadata.name()))
+                    .filter(blobMetadata -> BccBlob.startsWithBlobPrefix(blobMetadata.name()))
                     .map(blobMetadata -> {
                         try {
                             return BatchedCompoundCommit.readFromStore(
@@ -3273,7 +3318,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 assertBusy(
                     () -> assertTrue(
                         testHarness.getShardContainer()
-                            .blobExists(OperationPurpose.INDICES, BatchedCompoundCommit.blobNameFromGeneration(commitRef.getGeneration()))
+                            .blobExists(OperationPurpose.INDICES, BccBlob.blobNameFromGeneration(commitRef.getGeneration()))
                     )
                 );
             }
@@ -3332,6 +3377,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             // Reference that we use to know the size of the uploaded commit.
             var referenceVbcc = new VirtualBatchedCompoundCommit(
                 testHarness.shardId,
+                testHarness.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithGenerationalFiles.getLast().getGeneration() + 1,
@@ -3353,7 +3399,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 referenceVbcc.appendCommit(
                     commitRef,
                     testHarness.commitService.useReplicatedRanges(),
-                    new StatelessCompoundCommit.TimestampFieldValueRange(100, 200)
+                    new LuceneSegmentsMetadata(new TimestampFieldValueRange(100, 200), Map.of())
                 );
                 testHarness.commitService.onCommitCreation(commitRef);
             } while (testHarness.commitService.getCurrentVirtualBcc(testHarness.shardId) != null);
@@ -3445,7 +3491,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
             indexEngineLocalReaderListenerForShard.onLocalReaderClosed(
                 bccsWithNonMergedCommits.get(bccsWithNonMergedCommits.size() - 1).generation(),
-                Set.of(mergePrimaryTermAndGeneration)
+                Set.of(new BccBlob(mergePrimaryTermAndGeneration))
             );
             fakeSearchNode.respondWithUsedCommitsToUploadNotify(mergePrimaryTermAndGeneration, mergePrimaryTermAndGeneration);
 
@@ -3656,7 +3702,8 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 sameInstance(expectedException)
             );
             final var virtualBcc = testHarness.commitService.getCurrentVirtualBcc(testHarness.shardId);
-            assertThat(virtualBcc.getLastPendingCompoundCommit().getCommitReference(), sameInstance(commitRef));
+            assertThat(virtualBcc.getLastPendingCompoundCommit().getGeneration(), equalTo(commitRef.getGeneration()));
+            assertThat(virtualBcc.getDirectory(), sameInstance(commitRef.getDirectory()));
             verify(commitRef, never()).close();
         }
     }
@@ -3688,7 +3735,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                         long blobSize,
                         boolean failIfAlreadyExists
                     ) throws IOException {
-                        assertTrue(blobName, BatchedCompoundCommit.startsWithBlobPrefix(blobName));
+                        assertTrue(blobName, BccBlob.startsWithBlobPrefix(blobName));
                         safeAwait(commitUploadStarted);
                         safeAwait(commitUploadBlocked);
                         super.writeBlobAtomic(purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
@@ -4069,7 +4116,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                         long blobSize,
                         boolean failIfAlreadyExists
                     ) throws IOException {
-                        assertTrue(blobName, BatchedCompoundCommit.startsWithBlobPrefix(blobName));
+                        assertTrue(blobName, BccBlob.startsWithBlobPrefix(blobName));
                         compoundCommitFileConsumer.accept(
                             blobName,
                             () -> super.writeBlobAtomic(purpose, blobName, inputStream, blobSize, failIfAlreadyExists)
@@ -4123,33 +4170,35 @@ public class StatelessCommitServiceTests extends ESTestCase {
         boolean markDeleted
     ) {
         var indexEngineLocalReaderListenerForShard = commitService.getIndexEngineLocalReaderListenerForShard(shardId);
-        Map<Long, Set<PrimaryTermAndGeneration>> openReaders = Stream.concat(usedCommits.stream(), unusedCommits.stream())
+        Map<Long, Set<Blob>> openReaders = Stream.concat(usedCommits.stream(), unusedCommits.stream())
             .collect(
                 Collectors.toMap(
                     FilterIndexCommit::getGeneration,
-                    commit -> resolveBCCDependenciesForCommit(commitService, shardId, getPrimaryTermAndGenerationForCommit(commit))
+                    commit -> resolveBlobDependenciesForCommit(commitService, shardId, getPrimaryTermAndGenerationForCommit(commit))
                 )
             );
 
         for (StatelessCommitRef indexCommit : unusedCommits) {
-            var referencedBCCs = openReaders.remove(indexCommit.getGeneration());
-            assert referencedBCCs.isEmpty() == false;
+            var referencedBlobs = openReaders.remove(indexCommit.getGeneration());
+            assert referencedBlobs.isEmpty() == false;
 
-            Set<PrimaryTermAndGeneration> openLocalBCCs = openReaders.values()
-                .stream()
-                .flatMap(Collection::stream)
-                .collect(Collectors.toSet());
-            long bccHoldingCommit = referencedBCCs.stream().max(PrimaryTermAndGeneration::compareTo).get().generation();
+            Set<Blob> openLocalBlobs = openReaders.values().stream().flatMap(Collection::stream).collect(Collectors.toSet());
+            long bccHoldingCommit = referencedBlobs.stream()
+                .filter(BccBlob.class::isInstance)
+                .map(blob -> ((BccBlob) blob).termAndGeneration())
+                .max(PrimaryTermAndGeneration::compareTo)
+                .get()
+                .generation();
 
             boolean deleteFirst = markDeleted && randomBoolean();
             if (deleteFirst == false) {
-                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBCCs);
+                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBlobs);
             }
             if (markDeleted) {
                 commitService.markCommitDeleted(shardId, indexCommit.getGeneration());
             }
             if (deleteFirst || randomBoolean()) {
-                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBCCs);
+                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBlobs);
             }
         }
     }
@@ -4158,12 +4207,12 @@ public class StatelessCommitServiceTests extends ESTestCase {
         return new PrimaryTermAndGeneration(initialCommit.getPrimaryTerm(), initialCommit.getGeneration());
     }
 
-    private static Set<PrimaryTermAndGeneration> resolveBCCDependenciesForCommit(
+    private static Set<Blob> resolveBlobDependenciesForCommit(
         StatelessCommitService commitService,
         ShardId shardId,
         PrimaryTermAndGeneration commit
     ) {
-        return commitService.getCommitBCCResolverForShard(shardId).resolveReferencedBCCsForCommit(commit.generation());
+        return commitService.getCommitBlobsDependenciesResolverForShard(shardId).resolveReferencedBlobsForCommit(commit.generation());
     }
 
     private void randomlyUseInitializingEmpty(FakeStatelessNode testHarness) {

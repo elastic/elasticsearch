@@ -18,11 +18,9 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -42,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -284,9 +283,9 @@ public class CsvModeReadTests extends ESTestCase {
         assertThat(csvReader(Map.of("multiline_fields", true)).recordSplitter(1024), instanceOf(CsvRecordSplitter.class));
     }
 
-    private static final List<Attribute> TWO_KEYWORDS = List.of(
-        new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-        new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
+    private static final List<DatasetField> TWO_KEYWORDS = List.of(
+        datasetColumn("a", DataType.KEYWORD, false),
+        datasetColumn("b", DataType.KEYWORD, false)
     );
 
     private static FormatReadContext splitContext(boolean firstSplit, boolean lastSplit, boolean recordAligned) {
@@ -524,10 +523,7 @@ public class CsvModeReadTests extends ESTestCase {
      * block of a file cut in the middle of the {@code 2,bb} row.
      */
     public void testByteRangeSplitWithPinnedSchemaDropsLeadingPartialRecord() throws IOException {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReadContext split = FormatReadContext.builder()
             .batchSize(100)
             .firstSplit(false)
@@ -548,10 +544,7 @@ public class CsvModeReadTests extends ESTestCase {
      * quote. A quote inside the tail is just as inert.
      */
     public void testByteRangeSplitDiscardsLeadingPartialRecordUpToTheNewline() throws IOException {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReadContext split = FormatReadContext.builder()
             .batchSize(100)
             .firstSplit(false)
@@ -585,6 +578,19 @@ public class CsvModeReadTests extends ESTestCase {
         assertTrue(tsvReader(Map.of("multiline_fields", false)).configWarnings().isEmpty());
         assertTrue(tsvReader(Map.of("mode", "escaped", "multiline_fields", true)).configWarnings().isEmpty());
         assertTrue(csvReader(Map.of("multiline_fields", true)).configWarnings().isEmpty());
+    }
+
+    /**
+     * {@code pad_short_rows: true} has nothing to pad in a headerless file, which states no width, so it is accepted
+     * but reported, as {@code multiline_fields} on a plain dialect is.
+     */
+    public void testPadShortRowsOnAHeaderlessFileIsNoticed() {
+        assertEquals(
+            List.of(CsvFormatReader.PAD_SHORT_ROWS_HEADERLESS_MESSAGE),
+            csvReader(Map.of("header_row", false, "pad_short_rows", true)).configWarnings()
+        );
+        assertTrue(csvReader(Map.of("header_row", true, "pad_short_rows", true)).configWarnings().isEmpty());
+        assertTrue(csvReader(Map.of("header_row", false, "pad_short_rows", false)).configWarnings().isEmpty());
     }
 
     private static int drain(CsvFormatReader reader, StorageObject object, FormatReadContext context) throws IOException {

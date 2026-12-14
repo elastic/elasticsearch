@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.planner;
 import org.elasticsearch.compute.operator.topn.SharedGlobalTopK;
 import org.elasticsearch.compute.operator.topn.SharedMinCompetitive;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 /**
  * Path B wiring for {@code SORT @timestamp DESC | LIMIT N} over Lucene: shared side-channel state
@@ -18,13 +19,13 @@ import org.elasticsearch.core.Nullable;
  * <p>{@code globalTopK} is non-null when the global-merge optimization is wired: a {@link SharedGlobalTopK}
  * that aggregates local heaps across all drivers and publishes tighter competitive bounds than per-driver
  * publishing alone.
+ *
+ * <p>{@code includeBound} whether to keep the rows that equal the bound
  */
 public record LuceneMinCompetitiveTimestampTopN(
     SharedMinCompetitive.Supplier supplier,
     String sortFieldName,
-    @Nullable SharedGlobalTopK.Supplier globalTopK
-) {
-    public LuceneMinCompetitiveTimestampTopN(SharedMinCompetitive.Supplier supplier, String sortFieldName) {
-        this(supplier, sortFieldName, null);
-    }
-}
+    DataType sortFieldType,
+    @Nullable SharedGlobalTopK.Supplier globalTopK,
+    boolean includeBound
+) {}

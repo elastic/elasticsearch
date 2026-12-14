@@ -58,6 +58,30 @@ public final class ColumnarTestUtils {
 
     private ColumnarTestUtils() {}
 
+    /** The last format version with null slots. Readers still decode them, so a test of null slots writes in this version. */
+    public static final FormatVersion LAST_VERSION_WITH_NULL_SLOTS = FormatVersion.VERSION_VALUES_LENGTH;
+
+    /** The current version, or {@link #LAST_VERSION_WITH_NULL_SLOTS} for a column with null slots. */
+    public static FormatVersion writeVersionFor(final boolean holdsNullSlots) {
+        return holdsNullSlots ? LAST_VERSION_WITH_NULL_SLOTS : FormatVersion.CURRENT;
+    }
+
+    /** The default format, written in {@link #writeVersionFor} the given null slots. */
+    public static ColumNARDocValuesFormat formatFor(final ColumnarFieldTypeSelector typeSelector, final boolean holdsNullSlots) {
+        return new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            typeSelector,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            writeVersionFor(holdsNullSlots)
+        );
+    }
+
     /** Returns a random valid block size: a power of 2 in [{@code 128}, {@code 8192}]. */
     public static int randomValidBlockSize() {
         return 128 << randomIntBetween(0, 6);
@@ -148,6 +172,53 @@ public final class ColumnarTestUtils {
         };
     }
 
+    /**
+     * Returns a cursor over each document's values, in array order, where a {@code null} or empty entry means the document
+     * has no value. {@link NumericColumnValues#advance} is not supported.
+     */
+    public static NumericColumnValues multiValuedCursor(final long[][] docValues) {
+        return new NumericColumnValues() {
+            private int doc = -1;
+            private int valueIndex;
+
+            @Override
+            public int valueCount() {
+                return docValues[doc].length;
+            }
+
+            @Override
+            public long nextValue() {
+                return docValues[doc][valueIndex++];
+            }
+
+            @Override
+            public int docID() {
+                return doc;
+            }
+
+            @Override
+            public int nextDoc() {
+                for (doc = doc + 1; doc < docValues.length; doc++) {
+                    if (docValues[doc] != null && docValues[doc].length > 0) {
+                        valueIndex = 0;
+                        return doc;
+                    }
+                }
+                return doc = DocIdSetIterator.NO_MORE_DOCS;
+            }
+
+            @Override
+            public int advance(int target) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long cost() {
+                return docValues.length;
+            }
+        };
+    }
+
     /** Records every temporary file the columnar writers ask the directory for, by suffix. */
     public static final class TempOutputRecorder extends FilterDirectory {
         public final Set<String> columnarSuffixes = ConcurrentHashMap.newKeySet();
@@ -232,7 +303,8 @@ public final class ColumnarTestUtils {
                 (fieldName, type) -> NumericPipeline::defaultPipeline,
                 field -> ColumnarFieldType.STRING,
                 ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-                StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(true))
+                StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(true)),
+                FormatVersion.CURRENT
             )
         );
     }

@@ -187,13 +187,13 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Values strictly below the 1 MB minimum are rejected so the cached value is unchanged.
+     * Values strictly below the 1 KB minimum are rejected so the cached value is unchanged.
      */
     public void testMemoryAccountingThresholdRejectsBelowMinimum() {
         String key = ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey();
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.builder().put(key, "512kb").build())
+            () -> ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.builder().put(key, "512b").build())
         );
         assertThat(e.getMessage(), containsString(key));
     }

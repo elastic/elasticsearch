@@ -48,6 +48,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BiConsumer;
 import java.util.stream.Stream;
 
 public class ObjectMapper extends Mapper {
@@ -254,6 +255,17 @@ public class ObjectMapper extends Mapper {
         }
 
         /**
+         * Descends into the children: an object contributes no field of its own.
+         */
+        @Override
+        public void collectFieldBuilders(@Nullable String parentPath, BiConsumer<String, Mapper.Builder> consumer) {
+            String fullPath = fullPath(parentPath);
+            for (Mapper.Builder child : mappersBuilders) {
+                child.collectFieldBuilders(fullPath, consumer);
+            }
+        }
+
+        /**
          * The context this builder's children are normalized and built under
          */
         protected MapperBuilderContext childContext(MapperBuilderContext context) {
@@ -338,8 +350,8 @@ public class ObjectMapper extends Mapper {
         }
 
         /**
-         * Writes the children under {@code properties}, sorted by name as {@link ObjectMapper#serializeMappers} sorts
-         * the mappers built from them. A flattened child has a dotted name, which sorts the same way its full path does.
+         * Writes the children under {@code properties}, sorted by name, which keeps the serialized
+         * mapping deterministic across nodes. A flattened child has a dotted name, which sorts the same way its full path does.
          */
         protected final void serializeChildren(XContentBuilder builder, Params params) throws IOException {
             List<Mapper.Builder> sortedChildren = mappersBuilders.stream()
@@ -748,6 +760,29 @@ public class ObjectMapper extends Mapper {
             }
         }
 
+        /**
+         * Returns whether {@code dynamic: false} on {@code objectName} must be ignored, warning when it is. Strict columnar modes keep
+         * unmapped fields out of {@code _source} too, so {@code dynamic: false} would silently discard them. Indices created on or after
+         * {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore it and leave {@code dynamic} unset, so the object inherits its
+         * parent's setting, or keeps its current one on a mapping update. It is ignored rather than rejected because shared templates
+         * (OTel, APM, ...) set it and also apply to columnar indices. Older indices keep honoring it.
+         */
+        static boolean ignoreDynamicFalse(MappingParserContext parserContext, String objectName) {
+            if (parserContext.getIndexSettings().getMode().isStrictColumnar()
+                && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE)) {
+                // Fixed key so the logger deduplicates: templates and dynamic templates re-parse their mapping repeatedly.
+                deprecationLogger.warn(
+                    DeprecationCategory.MAPPINGS,
+                    "dynamic_false_ignored_in_columnar",
+                    "[dynamic: false] on object [{}] is ignored in columnar index modes, because unmapped fields can't be kept in "
+                        + "_source. The [dynamic] setting the object already has, or inherits, applies instead.",
+                    objectName
+                );
+                return true;
+            }
+            return false;
+        }
+
         @SuppressWarnings({ "unchecked", "rawtypes" })
         protected static boolean parseObjectOrDocumentTypeProperties(
             String fieldName,
@@ -769,7 +804,10 @@ public class ObjectMapper extends Mapper {
                     builder.dynamic(Dynamic.FLATTENED);
                 } else {
                     boolean dynamic = XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".dynamic");
-                    builder.dynamic(dynamic ? Dynamic.TRUE : Dynamic.FALSE);
+                    // Leaving dynamic unset keeps an ignored false out of the persisted mapping.
+                    if (dynamic || ignoreDynamicFalse(parserContext, builder.leafName()) == false) {
+                        builder.dynamic(dynamic ? Dynamic.TRUE : Dynamic.FALSE);
+                    }
                 }
                 return true;
             } else if (fieldName.equals("enabled")) {
@@ -1100,63 +1138,6 @@ public class ObjectMapper extends Mapper {
      */
     protected void validateSubField(Mapper mapper, MappingLookup mappers) {
         mapper.validate(mappers);
-    }
-
-    @Override
-    public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
-        toXContent(builder, params, null);
-        return builder;
-    }
-
-    void toXContent(XContentBuilder builder, Params params, ToXContent custom) throws IOException {
-        builder.startObject(leafName());
-        if (mappers.isEmpty() && custom == null) {
-            // only write the object content type if there are no properties, otherwise, it is automatically detected
-            builder.field("type", CONTENT_TYPE);
-        }
-        if (dynamic != null) {
-            builder.field("dynamic", dynamic.name().toLowerCase(Locale.ROOT));
-        }
-        if (isEnabled() != Defaults.ENABLED) {
-            builder.field("enabled", enabled.value());
-        }
-        if (subobjects.explicit()) {
-            builder.field("subobjects", subobjects.value().printedValue);
-        }
-        if (sourceKeepMode.isPresent()) {
-            builder.field("synthetic_source_keep", sourceKeepMode.get());
-        }
-        if (custom != null) {
-            custom.toXContent(builder, params);
-        }
-
-        doXContent(builder, params);
-        serializeMappers(builder, params);
-        builder.endObject();
-    }
-
-    protected void serializeMappers(XContentBuilder builder, Params params) throws IOException {
-        // sort the mappers so we get consistent serialization format
-        Mapper[] sortedMappers = mappers.values().toArray(Mapper[]::new);
-        Arrays.sort(sortedMappers, Comparator.comparing(Mapper::fullPath));
-
-        int count = 0;
-        for (Mapper mapper : sortedMappers) {
-            if (mapper instanceof MetadataFieldMapper) {
-                continue;
-            }
-            if (count++ == 0) {
-                builder.startObject("properties");
-            }
-            mapper.toXContent(builder, params);
-        }
-        if (count > 0) {
-            builder.endObject();
-        }
-    }
-
-    protected void doXContent(XContentBuilder builder, Params params) throws IOException {
-
     }
 
     public ObjectMapper findParentMapper(String leafFieldPath) {
@@ -1555,20 +1536,15 @@ public class ObjectMapper extends Mapper {
             }
 
             class IgnoredSource implements FieldWriter {
-                private final XContentParserConfiguration parserConfig;
+                private final SourceFilter filter;
+                // Compiled on first use, see parserConfig().
+                private XContentParserConfiguration parserConfig;
                 private final String fieldName;
                 private final String leafName;
                 private final List<BytesRef> encodedValues;
 
                 IgnoredSource(SourceFilter filter, IgnoredSourceFieldMapper.NameValue initialValue) {
-                    parserConfig = filter == null
-                        ? XContentParserConfiguration.EMPTY
-                        : XContentParserConfiguration.EMPTY.withFiltering(
-                            initialValue.name(),
-                            filter.getIncludes() != null ? Set.of(filter.getIncludes()) : null,
-                            filter.getExcludes() != null ? Set.of(filter.getExcludes()) : null,
-                            true
-                        );
+                    this.filter = filter;
                     this.fieldName = initialValue.name();
                     this.leafName = initialValue.getFieldName();
                     this.encodedValues = new ArrayList<>();
@@ -1577,9 +1553,32 @@ public class ObjectMapper extends Mapper {
                     }
                 }
 
+                /**
+                 * The configuration to parse a value with, so that it is filtered, when it is stored as XContent. Compiling the filter
+                 * costs time in the number of paths it has, and is only needed for such a value: a value stored in one of the dedicated
+                 * scalar encodings is written as it is, and so are several of them, which are merged into an array that is assembled
+                 * when it is written and not parsed. Which one a value is depends on how it was stored and not on what it holds, so a
+                 * value that a mapper keeps whole as XContent needs it even when it is a single scalar. It is compiled here, when the
+                 * first value that is parsed is written, rather than for every ignored value of every document, which took time in the
+                 * square of the number of unmapped fields that a query names.
+                 */
+                private XContentParserConfiguration parserConfig() {
+                    if (parserConfig == null) {
+                        parserConfig = filter == null
+                            ? XContentParserConfiguration.EMPTY
+                            : XContentParserConfiguration.EMPTY.withFiltering(
+                                fieldName,
+                                filter.getIncludes() != null ? Set.of(filter.getIncludes()) : null,
+                                filter.getExcludes() != null ? Set.of(filter.getExcludes()) : null,
+                                true
+                            );
+                    }
+                    return parserConfig;
+                }
+
                 @Override
                 public void writeTo(XContentBuilder builder) throws IOException {
-                    XContentDataHelper.writeMerged(parserConfig, builder, leafName, encodedValues);
+                    XContentDataHelper.writeMerged(this::parserConfig, builder, leafName, encodedValues);
                 }
 
                 @Override

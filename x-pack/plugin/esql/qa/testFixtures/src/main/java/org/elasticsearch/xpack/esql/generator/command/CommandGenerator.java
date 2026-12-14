@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.generator.command;
 
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
+import org.elasticsearch.xpack.esql.LoadAllFromLoad;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.GenerationContext;
@@ -118,6 +119,106 @@ public interface CommandGenerator {
         List<Column> columns,
         List<List<Object>> output
     );
+
+    /**
+     * The columns without the {@code _unmapped_fields} column that {@code unmapped_fields="load_all"} adds.
+     * That column always stays last, after the columns a command adds, so a validator that expects "previous columns, then the
+     * columns this command adds" has to compare both sides without it. Without that column the list is returned as is.
+     */
+    static List<Column> withoutUnmappedFieldsColumn(List<Column> columns) {
+        return columns.stream().filter(c -> LoadAllFromLoad.UNMAPPED_FIELDS_COLUMN.equals(c.name()) == false).toList();
+    }
+
+    /**
+     * Validates the output of a command that appends a fixed set of columns, named {@code prefix.<field>}, to its input columns:
+     * the previous columns come first, unchanged and in order, followed by the appended ones. The {@code _unmapped_fields} column
+     * that {@code unmapped_fields="load_all"} adds is left out on both sides, see {@link #withoutUnmappedFieldsColumn}.
+     *
+     * @param commandName  the command's name, used in the messages
+     * @param prefix       the prefix of the appended columns
+     * @param outputFields the appended columns without the prefix, in output order, mapped to their types
+     */
+    static ValidationResult validateAppendedColumns(
+        String commandName,
+        String prefix,
+        Map<String, String> outputFields,
+        List<Column> previousOutputColumns,
+        List<Column> outputColumns
+    ) {
+        List<Column> previousColumns = withoutUnmappedFieldsColumn(previousOutputColumns);
+        List<Column> columns = withoutUnmappedFieldsColumn(outputColumns);
+
+        int expectedColumns = outputFields.size();
+        int expectedTotal = previousColumns.size() + expectedColumns;
+        if (columns.size() != expectedTotal) {
+            return new ValidationResult(
+                false,
+                "Expecting ["
+                    + expectedTotal
+                    + "] columns ("
+                    + previousColumns.size()
+                    + " previous + "
+                    + expectedColumns
+                    + " "
+                    + commandName
+                    + "), got ["
+                    + columns.size()
+                    + "]"
+            );
+        }
+
+        var it = columns.iterator();
+        int pos = 0;
+
+        // Previous columns must appear first, in order, with the same name and type
+        for (Column prev : previousColumns) {
+            if (it.hasNext() == false) {
+                return new ValidationResult(false, "Missing previous column [" + prev.name() + "] in output");
+            }
+            Column actual = it.next();
+            pos++;
+            if (actual.name().equals(prev.name()) == false) {
+                return new ValidationResult(
+                    false,
+                    "At position " + pos + ": expected column [" + prev.name() + "], got [" + actual.name() + "]"
+                );
+            }
+            if (actual.type().equals(prev.type()) == false) {
+                return new ValidationResult(
+                    false,
+                    "Column [" + prev.name() + "] type changed from [" + prev.type() + "] to [" + actual.type() + "]"
+                );
+            }
+        }
+
+        // The appended columns must follow, in order, with the correct name and type
+        for (Map.Entry<String, String> e : outputFields.entrySet()) {
+            String expectedName = prefix + "." + e.getKey();
+            String expectedType = e.getValue();
+            if (it.hasNext() == false) {
+                return new ValidationResult(
+                    false,
+                    "Missing " + commandName + " column [" + expectedName + "] (expected type [" + expectedType + "])"
+                );
+            }
+            Column actual = it.next();
+            pos++;
+            if (actual.name().equals(expectedName) == false) {
+                return new ValidationResult(
+                    false,
+                    "At position " + pos + ": expected " + commandName + " column [" + expectedName + "], got [" + actual.name() + "]"
+                );
+            }
+            if (actual.type().equals(expectedType) == false) {
+                return new ValidationResult(
+                    false,
+                    commandName + " column [" + expectedName + "] expected type [" + expectedType + "], got [" + actual.type() + "]"
+                );
+            }
+        }
+
+        return VALIDATION_OK;
+    }
 
     static ValidationResult expectSameRowCount(
         List<CommandDescription> previousCommands,

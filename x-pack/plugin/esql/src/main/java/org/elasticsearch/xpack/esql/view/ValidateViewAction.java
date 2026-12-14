@@ -19,6 +19,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.esql.EsqlViewActionNames;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -26,7 +27,7 @@ import java.util.Objects;
  * rather than on the master, so that analyzing the query — which fans out field-caps and runs the full analyzer — does not load the
  * master node.
  */
-public class ValidateViewAction extends ActionType<ActionResponse.Empty> {
+public class ValidateViewAction extends ActionType<ValidateViewAction.Response> {
 
     public static final ValidateViewAction INSTANCE = new ValidateViewAction();
     public static final String NAME = EsqlViewActionNames.ESQL_VALIDATE_VIEW_ACTION_NAME;
@@ -82,6 +83,48 @@ public class ValidateViewAction extends ActionType<ActionResponse.Empty> {
         @Override
         public IndicesOptions indicesOptions() {
             return PutViewAction.DEFAULT_INDICES_OPTIONS;
+        }
+    }
+
+    /**
+     * Carries what is wrong with the query of the view, as the texts of warnings, or nothing if all is well. They are returned in
+     * the response, instead of written to the response headers where they are created, because the analysis completes on another
+     * thread.
+     * <p>
+     * This action is only executed on the node that received the REST request, so the response is never sent to a node of another
+     * version. Executing it remotely would require a {@code TransportVersion} guard, as the wire format differs from
+     * {@link ActionResponse.Empty}.
+     */
+    public static class Response extends ActionResponse {
+        private final List<String> warnings;
+
+        public Response(List<String> warnings) {
+            this.warnings = List.copyOf(warnings);
+        }
+
+        public Response(StreamInput in) throws IOException {
+            warnings = in.readStringCollectionAsImmutableList();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeStringCollection(warnings);
+        }
+
+        public List<String> warnings() {
+            return warnings;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            return warnings.equals(((Response) o).warnings);
+        }
+
+        @Override
+        public int hashCode() {
+            return warnings.hashCode();
         }
     }
 }

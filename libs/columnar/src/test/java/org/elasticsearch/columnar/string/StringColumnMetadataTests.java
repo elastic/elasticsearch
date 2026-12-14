@@ -9,18 +9,28 @@
 
 package org.elasticsearch.columnar.string;
 
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.ByteArrayDataInput;
 import org.apache.lucene.store.ByteArrayDataOutput;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
+import static org.hamcrest.Matchers.containsString;
 
 /** What a string column records about itself, written and read back on its own. */
 public class StringColumnMetadataTests extends ColumnarStringTestCase {
+
+    private static final StringColumnOptions NO_SUMMARY = StringColumnOptions.DEFAULT.withPolicies(
+        DictionaryPolicy.NONE,
+        SummaryPolicy.NONE
+    );
 
     /** Everything a column records survives the round trip, over a column that was really written. */
     public void testRoundTrip() throws IOException {
@@ -187,6 +197,247 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         );
     }
 
+    public void testABaselinePlainColumnEndsWhereTheNextFieldBegins() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumnWithSummary(docValues, (metadata, reader) -> {
+            assertEquals(StringColumnLayout.PLAIN, metadata.layout());
+            assertTrue("the column recorded a summary that follows its body", metadata.hasSummary());
+            final long sentinel = randomLong();
+            final byte[] buffer = new byte[1 << 16];
+            final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
+            metadata.writeTo(out, FormatVersion.BASELINE);
+            metadata.writeTo(out, FormatVersion.BASELINE);
+            out.writeLong(sentinel);
+            final ByteArrayDataInput in = new ByteArrayDataInput(buffer, 0, out.getPosition());
+            for (int column = 0; column < 2; column++) {
+                final StringColumnMetadata read = StringColumnMetadata.readFrom(in, docValues.length, FormatVersion.BASELINE);
+                assertNull(plainOf(read).skipper());
+                assertSameSummary(metadata.summary(), read.summary());
+                assertEquals(metadata.numValues(), read.numValues());
+            }
+            assertEquals(sentinel, in.readLong());
+            assertTrue(in.eof());
+        });
+    }
+
+    public void testVersionOneAddsOnlyTheSkipperKindByte() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
+            assertFalse(metadata.hasSummary());
+            assertNull(plainOf(metadata).skipper());
+            final byte[] baseline = written(metadata, FormatVersion.BASELINE);
+            final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
+            final int presence = presenceOffset(baseline);
+            assertEquals(baseline.length + 1, current.length);
+            assertEquals("no skipper", 0, current[presence]);
+            assertArrayEquals(Arrays.copyOfRange(baseline, 0, presence), Arrays.copyOfRange(current, 0, presence));
+            assertArrayEquals(
+                Arrays.copyOfRange(baseline, presence, baseline.length),
+                Arrays.copyOfRange(current, presence + 1, current.length)
+            );
+        });
+    }
+
+    /** {@link FormatVersion#VERSION_NO_NULL_SLOTS} leaves out only the null count, in either layout. */
+    public void testTheNoNullSlotsLayoutDropsOnlyTheNullCount() throws IOException {
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), randomFrom(1, 6), randomBoolean(), false);
+        for (DictionaryPolicy policy : new DictionaryPolicy[] { DictionaryPolicy.NONE, new DictionaryPolicy(512 * 1024, 0.0, 1.0) }) {
+            withColumn(docSlots, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
+                assertFalse(metadata.hasNullSlots());
+                final byte[] legacy = written(metadata, FormatVersion.VERSION_VALUES_LENGTH);
+                final byte[] current = written(metadata, FormatVersion.VERSION_NO_NULL_SLOTS);
+                assertEquals("a null count of zero is one byte", legacy.length - 1, current.length);
+                final StringColumnMetadata fromLegacy = roundTrip(metadata, docSlots.length, FormatVersion.VERSION_VALUES_LENGTH);
+                final StringColumnMetadata fromCurrent = roundTrip(metadata, docSlots.length, FormatVersion.VERSION_NO_NULL_SLOTS);
+                assertEquals(0L, fromCurrent.numNullSlots());
+                assertFalse(fromCurrent.hasNullSlots());
+                assertEquals(fromLegacy.layout(), fromCurrent.layout());
+                assertEquals(fromLegacy.numDocsWithField(), fromCurrent.numDocsWithField());
+                assertEquals(fromLegacy.numValues(), fromCurrent.numValues());
+                assertEquals(fromLegacy.valueBytes(), fromCurrent.valueBytes());
+                assertEquals(fromLegacy.minLength(), fromCurrent.minLength());
+                assertEquals(fromLegacy.maxLength(), fromCurrent.maxLength());
+                assertEquals(fromLegacy.hasValueAddresses(), fromCurrent.hasValueAddresses());
+                assertArrayEquals("same bytes from either version", current, written(fromLegacy, FormatVersion.CURRENT));
+            });
+        }
+    }
+
+    /** Null slots fail to write in {@link FormatVersion#VERSION_NO_NULL_SLOTS} and round-trip in every earlier version. */
+    public void testTheNoNullSlotsLayoutHasNoRoomForNullSlots() throws IOException {
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), 6, randomBoolean(), true);
+        docSlots[0] = new BytesRef[] { null, new BytesRef("a") };
+        withColumn(docSlots, (metadata, reader) -> {
+            assertTrue(metadata.hasNullSlots());
+            final IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> written(metadata, FormatVersion.VERSION_NO_NULL_SLOTS)
+            );
+            assertThat(e.getMessage(), containsString("has no room for null slots"));
+            for (int v = FormatVersion.BASELINE.version(); v < FormatVersion.VERSION_NO_NULL_SLOTS.version(); v++) {
+                final FormatVersion legacy = new FormatVersion(v);
+                assertEquals(legacy.toString(), metadata.numNullSlots(), roundTrip(metadata, docSlots.length, legacy).numNullSlots());
+            }
+        });
+    }
+
+    public void testACurrentPlainColumnRoundTripsWithAndWithoutASkipper() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumnWithSummary(docValues, (metadata, reader) -> {
+            final StringColumnMetadata.Plain.Skipper skipper = new StringColumnMetadata.Plain.Skipper(
+                SortedSeparatorsSkip.ID,
+                randomLongBetween(0, 1L << 40),
+                between(1, docValues.length),
+                randomLongBetween(0, 1L << 30)
+            );
+            final StringColumnMetadata with = plainOf(metadata).withSkipper(skipper);
+            assertEquals(skipper, plainOf(roundTrip(with, docValues.length)).skipper());
+            assertNull(plainOf(roundTrip(plainOf(metadata).withSkipper(null), docValues.length)).skipper());
+            assertSameSummary(metadata.summary(), roundTrip(with, docValues.length).summary());
+        });
+    }
+
+    public void testTheBaselineLayoutHasNoRoomForAPlainSkipper() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumnWithSummary(docValues, (metadata, reader) -> {
+            final StringColumnMetadata with = plainOf(metadata).withSkipper(
+                new StringColumnMetadata.Plain.Skipper(SortedSeparatorsSkip.ID, 0, 1, 1)
+            );
+            expectThrows(IllegalStateException.class, () -> written(with, FormatVersion.BASELINE));
+        });
+    }
+
+    public void testAnUnknownSkipperKindIsCorrupt() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
+            assertFalse(metadata.hasSummary());
+            final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
+            final int presence = presenceOffset(written(metadata, FormatVersion.BASELINE));
+            final byte unknown = randomFrom((byte) 3, (byte) 127, (byte) -1);
+            current[presence] = unknown;
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(
+                    new ByteArrayDataInput(current),
+                    docValues.length,
+                    FormatVersion.VERSION_SKIP_INDEX_PLAIN
+                )
+            );
+            assertThat(e.getMessage(), containsString("unknown plain skip kind [" + unknown + "]"));
+        });
+    }
+
+    public void testADictionaryColumnIsTheSameInBaselineAndVersionOne() throws IOException {
+        final BytesRef[] docValues = new BytesRef[between(50, 400)];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(randomBoolean() ? "head" : "tail");
+        }
+        withColumn(
+            docValues,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE),
+            (metadata, reader) -> {
+                assertEquals(StringColumnLayout.DICTIONARY, metadata.layout());
+                assertArrayEquals(written(metadata, FormatVersion.BASELINE), written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN));
+            }
+        );
+    }
+
+    /**
+     * Every version writes the column counts in the order it always has. The bytes are decoded here rather than by
+     * {@code readFrom}, so a change to an existing version's layout fails even when the writer and the reader change together.
+     */
+    public void testEveryVersionKeepsTheLayoutOfItsColumnCounts() throws IOException {
+        for (int v = FormatVersion.BASELINE.version(); v <= FormatVersion.CURRENT.version(); v++) {
+            assertTheLayoutOfTheColumnCounts(new FormatVersion(v));
+        }
+    }
+
+    private void assertTheLayoutOfTheColumnCounts(FormatVersion version) throws IOException {
+        // A version without null slots records no null count, and cannot write a column holding one.
+        final boolean nullSlots = version.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS) == false;
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), 6, randomBoolean(), nullSlots);
+        docSlots[0] = nullSlots ? new BytesRef[] { null, new BytesRef("a") } : new BytesRef[] { new BytesRef("a") };
+        long valueBytes = 0;
+        int minLength = Integer.MAX_VALUE;
+        int maxLength = 0;
+        for (BytesRef[] slots : docSlots) {
+            for (BytesRef slot : slots == null ? new BytesRef[0] : slots) {
+                if (slot != null) {
+                    valueBytes += slot.length;
+                    minLength = Math.min(minLength, slot.length);
+                    maxLength = Math.max(maxLength, slot.length);
+                }
+            }
+        }
+        final long expectedValueBytes = valueBytes;
+        final int expectedMinLength = minLength;
+        final int expectedMaxLength = maxLength;
+        // The counts come before the layout, so a plain column, whose valueBytes is exactly the sum of its values, pins them for both.
+        withColumn(
+            docSlots,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            DictionaryPolicy.NONE,
+            (metadata, reader) -> {
+                final String label = "v" + version.version() + " ";
+                final ByteArrayDataInput in = new ByteArrayDataInput(written(metadata, version));
+                ColumnIteratorMetadata.readFrom(in, docSlots.length, version);
+                assertEquals(label + "numDocsWithField", numDocsWithField(docSlots), in.readVInt());
+                assertEquals(label + "numValues", numValues(docSlots), in.readVLong());
+                if (nullSlots) {
+                    assertEquals(label + "numNullSlots", numNullSlots(docSlots), in.readVLong());
+                }
+                assertEquals(label + "valueBytes", expectedValueBytes, in.readVLong());
+                // Both lengths are shifted by one on disk.
+                assertEquals(label + "minLength", expectedMinLength + 1, in.readVInt());
+                assertEquals(label + "maxLength", expectedMaxLength + 1, in.readVInt());
+            }
+        );
+    }
+
+    private void withColumnWithSummary(BytesRef[] docValues, ColumnCheck check) throws IOException {
+        withColumn(
+            docValues,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            StringColumnOptions.DEFAULT_DICTIONARY,
+            check
+        );
+    }
+
+    private static BytesRef[] uniqueValues(int count) {
+        final BytesRef[] values = new BytesRef[count];
+        for (int d = 0; d < count; d++) {
+            values[d] = new BytesRef("value-" + d + "-" + randomAlphaOfLength(12));
+        }
+        return values;
+    }
+
+    private static byte[] written(StringColumnMetadata metadata, FormatVersion formatVersion) throws IOException {
+        final byte[] buffer = new byte[1 << 16];
+        final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
+        metadata.writeTo(out, formatVersion);
+        return Arrays.copyOf(buffer, out.getPosition());
+    }
+
+    /** Where the current layout puts the presence byte of a column with no summary: just ahead of the flag that says so. */
+    private static int presenceOffset(byte[] baselineWithoutSummary) {
+        return baselineWithoutSummary.length - 1;
+    }
+
+    private static void assertSameSummary(StringColumnMetadata.Summary expected, StringColumnMetadata.Summary actual) {
+        assertEquals(expected.countsOffset(), actual.countsOffset());
+        assertEquals(expected.countsLength(), actual.countsLength());
+        assertEquals(expected.numValues(), actual.numValues());
+        assertEquals(expected.bestCoverage(), actual.bestCoverage());
+        assertEquals(expected.terms() == null, actual.terms() == null);
+    }
+
     private static void assertRoundTrips(StringColumnMetadata metadata, int maxDoc) throws IOException {
         final StringColumnMetadata read = roundTrip(metadata, maxDoc);
         assertEquals("numDocsWithField", metadata.numDocsWithField(), read.numDocsWithField());
@@ -228,10 +479,15 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     }
 
     private static StringColumnMetadata roundTrip(StringColumnMetadata metadata, int maxDoc) throws IOException {
+        return roundTrip(metadata, maxDoc, ColumnarTestUtils.writeVersionFor(metadata.hasNullSlots()));
+    }
+
+    private static StringColumnMetadata roundTrip(StringColumnMetadata metadata, int maxDoc, FormatVersion formatVersion)
+        throws IOException {
         final byte[] buffer = new byte[1 << 16];
         final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-        metadata.writeTo(out);
+        metadata.writeTo(out, formatVersion);
         final ByteArrayDataInput in = new ByteArrayDataInput(buffer, 0, out.getPosition());
-        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), FormatVersion.CURRENT);
+        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), formatVersion);
     }
 }

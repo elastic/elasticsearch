@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.OptionalArgument;
 import org.elasticsearch.xpack.esql.expression.function.Param;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
+import org.elasticsearch.xpack.esql.expression.unit.UnitAware;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
@@ -47,7 +48,7 @@ import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAs
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.bigIntegerToUnsignedLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.longToUnsignedLong;
 
-public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNullIsNull, NonFiniteSupport {
+public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNullIsNull, NonFiniteSupport, UnitAware.PreservesUnit {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Round", Round::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Round.class)
         .binary(Round::new)
@@ -77,7 +78,8 @@ public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNu
             Rounds a number to the specified number of decimal places.
             Defaults to 0, which returns the nearest integer. If the
             precision is a negative number, rounds to the number of digits left
-            of the decimal point.""",
+            of the decimal point. A value halfway between two results is
+            rounded away from zero, so `2.5` rounds to `3` and `-2.5` to `-3`.""",
         examples = @Example(file = "docs", tag = "round")
     )
     public Round(
@@ -264,5 +266,10 @@ public class Round extends EsqlScalarFunction implements OptionalArgument, AnyNu
         }
         var decimalsEvaluator = Cast.cast(source(), decimals().dataType(), DataType.LONG, toEvaluator.apply(decimals()));
         return withDecimals.apply(source(), fieldEvaluator, decimalsEvaluator);
+    }
+
+    @Override
+    public Expression unitSource() {
+        return field();
     }
 }

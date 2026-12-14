@@ -93,7 +93,7 @@ public class ExternalWorkerFirstStateIT extends AbstractExternalDataSourceIT {
      */
     public static class ParkFirstApplyPlugin extends Plugin {
         private static final Logger PARK_LOGGER = LogManager.getLogger(ParkFirstApplyPlugin.class);
-        static final Setting<Boolean> PARK = Setting.boolSetting(
+        public static final Setting<Boolean> PARK = Setting.boolSetting(
             "test.esql.park_first_cluster_state_apply",
             false,
             Setting.Property.NodeScope
@@ -102,16 +102,16 @@ public class ExternalWorkerFirstStateIT extends AbstractExternalDataSourceIT {
         private static volatile CountDownLatch parked = new CountDownLatch(1);
         private static volatile CountDownLatch release = new CountDownLatch(1);
 
-        static void arm() {
+        public static void arm() {
             parked = new CountDownLatch(1);
             release = new CountDownLatch(1);
         }
 
-        static void awaitParked() {
+        public static void awaitParked() {
             safeAwait(parked);
         }
 
-        static void releaseApplier() {
+        public static void releaseApplier() {
             release.countDown();
         }
 
@@ -212,9 +212,12 @@ public class ExternalWorkerFirstStateIT extends AbstractExternalDataSourceIT {
             try (var mockLog = MockLog.capture(READINESS_LOGGER)) {
                 mockLog.addExpectation(released(parked));
                 ParkFirstApplyPlugin.releaseApplier();
+                // Every node that held the worker logs this line, and the appender cannot tell which. The first
+                // line can be another node's while this coordinator still has the worker pending, so the ready set
+                // is what the following query and probe actually use.
+                assertBusy(() -> assertReleased(coordinator, parkedClusterService));
                 mockLog.awaitAllExpectationsMatched();
             }
-            assertReleased(coordinator, parkedClusterService);
             ensureStableCluster(4);
             try (var response = client(coordinator).execute(EsqlQueryAction.INSTANCE, request(dataset, true)).actionGet(TIMEOUT)) {
                 assertThat(getValuesList(response), equalTo(List.of(List.of(ROWS, ID_SUM))));

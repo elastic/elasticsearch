@@ -48,6 +48,7 @@ import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
 import org.elasticsearch.lucene.comparators.XLongComparator;
 import org.elasticsearch.lucene.comparators.XNumericComparator;
+import org.elasticsearch.lucene.queries.SortFieldRange;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.MultiValueMode;
 import org.elasticsearch.search.sort.BucketedSort;
@@ -67,6 +68,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
     private final NumericType targetNumericType;
 
     private boolean alwaysMatchTailQuery = false;
+    private SortFieldRange matchTailRange = SortFieldRange.ALL;
 
     public LongValuesComparatorSource(
         IndexNumericFieldData indexFieldData,
@@ -98,16 +100,38 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
     }
 
     public void setMatchTailQuery() {
+        setMatchTailQuery(SortFieldRange.ALL);
+    }
+
+    /**
+     * Reads only the documents at the end of the range of each segment that the query matches, instead of the whole segment. The
+     * query must match exactly the documents that have a value in {@code queryRange} on the sort field, see {@link SortFieldRange#exact}.
+     */
+    public void setMatchTailQuery(SortFieldRange queryRange) {
         this.alwaysMatchTailQuery = true;
+        this.matchTailRange = queryRange;
+    }
+
+    /**
+     * Like {@link #maybeMarkAsMatchTail(IndexSortConfig, MappingLookup, Sort, SortFieldRange)} for a query that matches all documents.
+     */
+    public static void maybeMarkAsMatchTail(IndexSortConfig indexSortConfig, MappingLookup mappingLookup, @Nullable Sort sort) {
+        maybeMarkAsMatchTail(indexSortConfig, mappingLookup, sort, SortFieldRange.ALL);
     }
 
     /**
      * Enables the match tail optimization if {@code sort} has one key that is ascending on {@code @timestamp}, the index is sorted
      * by descending {@code @timestamp}, and the data stream timestamp mapper is enabled. The caller must check that the query matches
-     * all documents and has no {@code search_after}. The tail is set before the first hit, so the caller must also check that the
-     * collector does not filter or count hits.
+     * exactly the documents with a value in {@code queryRange} on {@code @timestamp}, see {@link SortFieldRange#exact}, and has no
+     * {@code search_after}. The tail is set before the first hit, so the caller must also check that the collector does not filter
+     * or count hits.
      */
-    public static void maybeMarkAsMatchTail(IndexSortConfig indexSortConfig, MappingLookup mappingLookup, @Nullable Sort sort) {
+    public static void maybeMarkAsMatchTail(
+        IndexSortConfig indexSortConfig,
+        MappingLookup mappingLookup,
+        @Nullable Sort sort,
+        SortFieldRange queryRange
+    ) {
         if (sort == null || indexSortConfig.containsDescendingTimestampSort() == false) {
             return;
         }
@@ -125,7 +149,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
             return;
         }
         if (primarySort.getComparatorSource() instanceof LongValuesComparatorSource source) {
-            source.setMatchTailQuery();
+            source.setMatchTailQuery(queryRange);
         }
     }
 
@@ -185,7 +209,10 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                             return super.buildCompetitiveDISIBuilder(context);
                         }
                         int maxDoc = context.reader().maxDoc();
-                        int start = Math.max(0, context.reader().numDocs() - numHits - 1);
+                        int start = matchTailStart(context.reader(), fieldname, numHits);
+                        if (start == NO_MATCH_TAIL) {
+                            return super.buildCompetitiveDISIBuilder(context);
+                        }
                         return new CompetitiveDISIBuilder(this) {
                             @Override
                             protected void setScorer(Scorable scorer) throws IOException {
@@ -326,6 +353,51 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
             return false;
         }
         return false;
+    }
+
+    private static final int NO_MATCH_TAIL = -1;
+
+    /**
+     * The first document that the match tail reads in a segment where every document has exactly one value, or
+     * {@link #NO_MATCH_TAIL} if the range of the query cannot be found. The query matches only documents in the range, so it
+     * still filters the documents from there on.
+     * <p>
+     * The segment is sorted by descending value, so the documents in the range are one range of the segment, and the ones with the
+     * smallest values are at its end, just before the first document below the lower bound. The skipper tells which blocks have
+     * only values in the range. A document at the end of the last of those blocks is in the tail, and so are the
+     * {@code numHits + 1} ones before it. Deleted documents may be among them, so the tail starts that many documents earlier.
+     * If there are not that many blocks in the range, the tail starts at the first document that can be in the range.
+     */
+    private int matchTailStart(LeafReader reader, String field, int numHits) throws IOException {
+        if (matchTailRange.equals(SortFieldRange.ALL)) {
+            return Math.max(0, reader.numDocs() - numHits - 1);
+        }
+        DocValuesSkipper skipper = DocValuesSkippers.get(reader, field);
+        if (skipper == null) {
+            return NO_MATCH_TAIL;
+        }
+        long lower = matchTailRange.lower();
+        long upper = matchTailRange.upper();
+        int maxDoc = reader.maxDoc();
+        if (lower > upper || lower > skipper.maxValue() || upper < skipper.minValue()) {
+            return maxDoc;
+        }
+        // The first document that can be in the range, and from where on all documents are at most the upper bound
+        int firstPossible = 0;
+        int below = 0;
+        if (skipper.maxValue() > upper) {
+            skipper.advance(Long.MIN_VALUE, upper);
+            firstPossible = skipper.minDocID(0);
+            below = skipper.maxDocID(0) + 1;
+        }
+        // Before this document all documents are at least the lower bound
+        int above = maxDoc;
+        if (skipper.minValue() < lower) {
+            skipper.advance(Long.MIN_VALUE, lower - 1);
+            above = skipper.minDocID(0);
+        }
+        int needed = numHits + 1 + (maxDoc - reader.numDocs());
+        return above - below >= needed ? above - needed : firstPossible;
     }
 
     /**

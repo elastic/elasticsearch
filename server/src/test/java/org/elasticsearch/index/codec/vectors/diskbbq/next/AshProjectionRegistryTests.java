@@ -15,6 +15,7 @@ import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.test.ESTestCase;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -146,6 +147,40 @@ public class AshProjectionRegistryTests extends ESTestCase {
             assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
             assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
         }
+    }
+
+    private static AshProjectionMatrix.Header header(AshProjectionMatrix matrix) {
+        return new AshProjectionMatrix.Header(
+            matrix.originalDim(),
+            matrix.nDims(),
+            matrix.kind(),
+            matrix.id(),
+            matrix.trainingSampleSize(),
+            matrix.retainedEnergy()
+        );
+    }
+
+    /**
+     * An opened segment's W is shared, and read, only if learned from a full sample while the field has no shared W of any
+     * shape, which it never replaces; sharing it discards the field's accumulator.
+     */
+    public void testOfferOpenedSharesOnlyFullSampleProjectionOfFieldWithout() throws IOException {
+        AshProjectionRegistry registry = registry();
+        long empty = registry.ramBytesUsed();
+        registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE).orElseThrow();
+        AshProjectionMatrix partial = learned(N_DIMS, FULL_SAMPLE - 1);
+        registry.offerOpened("f", header(partial), () -> { throw new AssertionError("read"); }, FULL_SAMPLE);
+        assertThat(shared(registry), isEmpty());
+
+        AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
+        registry.offerOpened("f", header(full), () -> full, FULL_SAMPLE);
+        assertThat(shared(registry), isPresentWith(sameInstance(full)));
+        assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+        assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
+
+        AshProjectionMatrix otherShape = learned(N_DIMS + 1, FULL_SAMPLE);
+        registry.offerOpened("f", header(otherShape), () -> { throw new AssertionError("read"); }, FULL_SAMPLE);
+        assertThat(shared(registry), isPresentWith(sameInstance(full)));
     }
 
     private static AshProjectionRegistry.PendingSum pendingSum() {

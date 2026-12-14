@@ -77,8 +77,8 @@ import java.util.UUID;
  *
  * <h2>Sharing across a shard's segments</h2>
  * The segments of a shard share one W per field, so that a search projects its query once (see
- * {@code QueryTransformCache}) and flushes skip learning W. The shard's shared W is per-shard state that writers keep in
- * {@code AshProjectionRegistry}; only a W learned from a full sample, with dimensionality reduction, is shared.
+ * {@code QueryTransformCache}) and flushes skip learning W. The shard's shared W is per-shard state that writers and
+ * readers keep in {@code AshProjectionRegistry}; only a W learned from a full sample, with dimensionality reduction, is shared.
  * <ul>
  *     <li>A flush uses the shared W if, on a sample of its vectors, W retains at least {@code 1 - retainedEnergyTolerance}
  *     (5%, experimental) of its recorded retained energy: 0.986-0.996 on Cohere, GIST and dbpedia, 0.51 after a shift between
@@ -87,9 +87,11 @@ import java.util.UUID;
  *     <li>A merge tries the shared W first, with the check above.</li>
  *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
  *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
- *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
- *     flush or merge writes, or a merge learns from the flushes' sum (below), becomes shared: a merge reuses the W most of
- *     its inputs' vectors use, if it fits, and a flush learns one, onto which later merges move the older segments.</li>
+ *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation, and each segment offers it
+ *     its W as it opens, so the shard's segments share again the first full-sample W of theirs that opens. Otherwise the
+ *     first full-sample W a flush or merge writes, or a merge learns from the flushes' sum (below), becomes shared: a merge
+ *     reuses the W most of its inputs' vectors use, if it fits, and a flush learns one, onto which later merges move the
+ *     older segments.</li>
  *     <li>Until a W is shared, each flush too small to learn W from a full sample itself deposits its training sample,
  *     centered by cluster and normalized, per field in the registry, where the deposits are summed into one second-moment
  *     matrix, see {@link SecondMomentAccumulator}. Once the sum covers a full sample, the next merge of the field learns W

@@ -1,0 +1,6 @@
+area: Engine
+issues:
+ - 164538
+pr: 168802
+summary: Release resources if engine construction fails
+type: bug

@@ -245,8 +245,9 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         assert shardAssigned == false || allocation.routingNodes().hasInactiveShards()
             : "expect initializing shard, but got " + allocation.routingNodes();
 
-        assert (shardMoved == false && shardBalanced == false) || allocation.routingNodes().getRelocatingShardCount() > 0
-            : "expect relocating shard, but got " + allocation.routingNodes();
+        assert (shardMoved == false && shardBalanced == false)
+            || allocation.routingNodes().getRelocatingShardCount() > 0
+            || allocation.inlineShardStarter() != null : "expect relocating shard, but got " + allocation.routingNodes();
         return true;
     }
 
@@ -1033,7 +1034,8 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     logger.trace("[{}][{}] can't move: [{}]", shardRouting.index(), shardRouting.id(), moveDecision);
                 }
 
-                if (shardMoved.get() && completeEarlyOnShardAssignmentChange) {
+                // when the simulation starts the moves as they are made they are applied, so the rest of the batch can be decided too
+                if (shardMoved.get() && completeEarlyOnShardAssignmentChange && allocation.inlineShardStarter() == null) {
                     break;
                 }
             }
@@ -1137,7 +1139,13 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 allocation.changes(),
                 type.recoveryPriority()
             );
-            final ShardRouting shard = relocatingShards.v2();
+            final var inlineShardStarter = allocation.inlineShardStarter();
+            assert inlineShardStarter == null || allocation.isSimulating() : "In-line shard starter should only be active when simulating";
+            // A cannot-remain move is started in-line when simulating, so the model and the next decision in this call see it applied.
+            // Not-preferred and rebalancing moves end the call after one move, so they are left in flight for the caller to start.
+            final ShardRouting shard = inlineShardStarter == null || type != MoveType.CANNOT_REMAIN
+                ? relocatingShards.v2()
+                : inlineShardStarter.apply(relocatingShards.v2());
             targetNode.addShard(projectIndex(shard), shard);
             if (logger.isTraceEnabled()) {
                 logger.trace("Moved shard [{}] to node [{}]", shardRouting, targetNode.getRoutingNode());

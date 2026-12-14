@@ -82,12 +82,14 @@ public class AzureConfiguration extends FileDataSourceConfiguration {
         return secretFieldNamesFrom(FIELDS);
     }
 
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static AzureConfiguration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new AzureConfiguration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static AzureConfiguration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new AzureConfiguration(raw, preexistingSecretKeys);
+        return new AzureConfiguration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -177,14 +179,16 @@ public class AzureConfiguration extends FileDataSourceConfiguration {
         return hasExplicitCredentials();
     }
 
+    static final String UNRESOLVED_AUTH_MESSAGE = "Azure data source requires credentials: set connection_string, or account and key, "
+        + "or account and sas_token; "
+        + "set auth=anonymous for public containers; "
+        + "set auth=managed_identity to use the node's managed identity "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with tenant_id and client_id";
+
     @Override
     public String unresolvedAuthMessage() {
-        return "Azure data source requires credentials: set connection_string, or account and key, "
-            + "or account and sas_token; "
-            + "set auth=anonymous for public containers; "
-            + "set auth=managed_identity to use the node's managed identity "
-            + "(requires the esql.external.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with tenant_id and client_id";
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 
     private boolean hasExplicitCredentials() {

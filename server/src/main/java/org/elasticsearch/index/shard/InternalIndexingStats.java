@@ -137,6 +137,8 @@ public final class InternalIndexingStats implements IndexingOperationListener {
                 totalStats.indexFailedDueToVersionConflicts.inc();
             } else if (InternalEngine.isTooManyDocsFailure(failure)) {
                 totalStats.indexFailedDueToTooManyDocs.inc();
+            } else if (InternalEngine.isImmenseTermFailure(failure)) {
+                totalStats.indexFailedDueToImmenseTerm.inc();
             }
         }
     }
@@ -162,6 +164,7 @@ public final class InternalIndexingStats implements IndexingOperationListener {
         long failed = 0;
         long versionConflicts = 0;
         long tooManyDocs = 0;
+        long immenseTerms = 0;
         for (Engine.IndexResult result : results) {
             switch (result.getResultType()) {
                 case SUCCESS -> {
@@ -176,6 +179,8 @@ public final class InternalIndexingStats implements IndexingOperationListener {
                         versionConflicts++;
                     } else if (InternalEngine.isTooManyDocsFailure(failure)) {
                         tooManyDocs++;
+                    } else if (InternalEngine.isImmenseTermFailure(failure)) {
+                        immenseTerms++;
                     }
                 }
                 default -> throw new IllegalArgumentException("unknown result type: " + result.getResultType());
@@ -189,6 +194,7 @@ public final class InternalIndexingStats implements IndexingOperationListener {
         totalStats.indexFailed.inc(failed);
         totalStats.indexFailedDueToVersionConflicts.inc(versionConflicts);
         totalStats.indexFailedDueToTooManyDocs.inc(tooManyDocs);
+        totalStats.indexFailedDueToImmenseTerm.inc(immenseTerms);
     }
 
     /**
@@ -267,6 +273,7 @@ public final class InternalIndexingStats implements IndexingOperationListener {
         private final CounterMetric indexFailed = new CounterMetric();
         private final CounterMetric indexFailedDueToVersionConflicts = new CounterMetric();
         private final CounterMetric indexFailedDueToTooManyDocs = new CounterMetric();
+        private final CounterMetric indexFailedDueToImmenseTerm = new CounterMetric();
         private final CounterMetric deleteCurrent = new CounterMetric();
         private final CounterMetric noopUpdates = new CounterMetric();
 
@@ -333,6 +340,7 @@ public final class InternalIndexingStats implements IndexingOperationListener {
                 indexFailed.count(),
                 indexFailedDueToVersionConflicts.count(),
                 indexFailedDueToTooManyDocs.count(),
+                indexFailedDueToImmenseTerm.count(),
                 deleteMetric.count(),
                 TimeUnit.NANOSECONDS.toMillis(deleteMetric.sum()),
                 deleteCurrent.count(),

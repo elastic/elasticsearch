@@ -19,6 +19,7 @@ import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnPrefetcher;
 import org.elasticsearch.columnar.substrate.internal.ByteArrayInts;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.lucene.store.PrefetchableDocValues;
 
@@ -34,7 +35,11 @@ import java.io.IOException;
  * <p>Which {@link StringColumnLayout} the segment used is invisible here — a layout resolves its own encoding
  * inside the reader, so nothing layout-specific reaches this surface.
  */
-public final class ColumnarStringBinaryDocValues extends BinaryDocValues implements StringColumnSource, PrefetchableDocValues {
+public final class ColumnarStringBinaryDocValues extends BinaryDocValues
+    implements
+        StringColumnSource,
+        PrefetchableDocValues,
+        BytesChargeable {
 
     private final StringColumnReader reader;
     private final ColumnIterator iterator;
@@ -63,6 +68,18 @@ public final class ColumnarStringBinaryDocValues extends BinaryDocValues impleme
         this.singleValued = singleValued;
         this.dictionary = reader instanceof DictionaryStringColumnReader d ? d : null;
         this.prefetchColumn = prefetchColumn;
+    }
+
+    /**
+     * The heap reading the column can hold. It does not include the buffer {@link #binaryValue}
+     * builds a multi-valued document's payload in: that buffer is only allocated by a caller that
+     * asks for the payload, grows with the largest document it is asked for, and no bound on a
+     * document is known before reading it. Callers that scan the column, or read its slots through
+     * {@link StringColumnSource}, never allocate it.
+     */
+    @Override
+    public long bytesToCharge() {
+        return reader.bytesToCharge();
     }
 
     /** Prefetches through a reader of its own, opened on first use; nothing without {@code prefetchColumn}. */

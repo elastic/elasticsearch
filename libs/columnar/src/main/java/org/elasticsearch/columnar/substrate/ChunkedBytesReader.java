@@ -46,6 +46,8 @@ public final class ChunkedBytesReader {
     private long cachedChunk = -1;
     private long cachedStart = 0;
     private int cachedLength = 0;
+    // The largest decoded chunk of a compressed stream, read off the chunk index on first use.
+    private long largestChunk = -1;
 
     public ChunkedBytesReader(
         IndexInput data,
@@ -198,6 +200,29 @@ public final class ChunkedBytesReader {
     /** How many bytes the uncompressed stream holds. */
     public long length() {
         return numChunks == 0 ? 0 : starts.get(numChunks);
+    }
+
+    /**
+     * The maximum heap a read of this stream can use: the largest decoded chunk, and the buffer that
+     * puts a span crossing chunks back together. Chunks stored as they are do not need a decoded chunk
+     * unless there is only one.
+     */
+    public long bytesToCharge() {
+        if (numChunks == 0) {
+            return 0;
+        }
+        final long retained = Math.min(length(), RETAINED_SPAN_BYTES);
+        if (codec.isIdentity()) {
+            return numChunks == 1 ? length() : retained;
+        }
+        if (largestChunk < 0) {
+            long largest = 0;
+            for (long i = 0; i < numChunks; i++) {
+                largest = Math.max(largest, starts.get(i + 1) - starts.get(i));
+            }
+            largestChunk = largest;
+        }
+        return largestChunk + retained;
     }
 
     /** Copies {@code length} bytes at {@code offset} out of however many chunks hold them. */

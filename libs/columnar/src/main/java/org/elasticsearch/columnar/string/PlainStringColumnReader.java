@@ -55,6 +55,11 @@ public final class PlainStringColumnReader extends StringColumnReader {
         this.numValues = column.values() == null ? 0 : column.values().numValues();
     }
 
+    @Override
+    public long bytesToCharge() {
+        return values == null ? 0 : values.bytesToCharge();
+    }
+
     /**
      * The ranks the ends of a match can lie in, from the chunks the region does not rule out. The chunks it keeps are
      * one run, the first holds the lower end or sits just before it, and the last holds the upper end.

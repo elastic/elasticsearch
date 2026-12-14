@@ -22,8 +22,8 @@ package org.elasticsearch.simdvec;
  * <h2>Document layout</h2>
  * Rows are stored one after the other, in the packed-nibble layout of
  * {@link ES940OSQVectorsScorer.QuantEncoding#D4Q4_PACKED} (and of Lucene's int4 vectors): the levels of a vector, padded
- * with zeros to a multiple of {@link #PAD_DIMS} dimensions, are split into two halves, and byte {@code i} of the row holds
- * dimension {@code i} in its high nibble and dimension {@code paddedDims / 2 + i} in its low nibble.
+ * with a zero to an even number of dimensions, are split into two halves, and byte {@code i} of the row holds dimension
+ * {@code i} in its high nibble and dimension {@code paddedDims / 2 + i} in its low nibble.
  *
  * <h2>Query</h2>
  * The projected query is quantized symmetrically, {@code q[j] ~= scale * q8[j]} with {@code q8} in
@@ -37,9 +37,6 @@ public final class AshD4Q8 {
     /** Bits per dimension of the codes this layout holds. */
     public static final int BITS_PER_DIM = 4;
 
-    /** Dimensions are padded to a multiple of this, so that each half of a row is a whole number of 32-byte loads. */
-    public static final int PAD_DIMS = 64;
-
     /** Largest magnitude of a quantized query value, symmetric so that zero stays exact. */
     public static final int MAX_QUERY_VALUE = 127;
 
@@ -49,9 +46,9 @@ public final class AshD4Q8 {
 
     private AshD4Q8() {}
 
-    /** Dimensions after padding to a multiple of {@link #PAD_DIMS}. */
+    /** Dimensions after padding to an even number, so that the two halves of a row have the same length. */
     public static int paddedDims(int nDims) {
-        return (nDims + PAD_DIMS - 1) / PAD_DIMS * PAD_DIMS;
+        return nDims + (nDims & 1);
     }
 
     /** Bytes per row. */
@@ -59,7 +56,11 @@ public final class AshD4Q8 {
         return paddedDims(nDims) / 2;
     }
 
-    /** Packs the {@code nDims} levels of one vector, from {@code levels[offset]}, into its row at {@code out[outOffset ..]}. */
+    /**
+     * Packs the {@code nDims} levels of one vector, from {@code levels[offset]}, into its row at {@code out[outOffset ..]}.
+     * This is the packing of {@code OffHeapQuantizedByteVectorValues.compressBytes}, which simdvec cannot use, without its
+     * padded copy of the levels.
+     */
     public static void packRow(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
         int half = rowBytes(nDims);
         // byte i: dimension i in the high nibble, half + i in the low nibble
@@ -81,6 +82,7 @@ public final class AshD4Q8 {
 
     /** Quantizes the projected query {@code q} of {@code nDims} dimensions, see the class documentation. */
     public static AshPreparedQuery buildQuery(float[] q, int nDims) {
+        assert q.length >= nDims : "query of " + q.length + " dimensions for " + nDims;
         float maxAbs = 0;
         double sum = 0;
         for (int j = 0; j < nDims; j++) {
@@ -91,6 +93,8 @@ public final class AshD4Q8 {
         float scale = maxAbs > 0 ? maxAbs / MAX_QUERY_VALUE : 1f;
         byte[] q8 = new byte[paddedDims(nDims)];
         for (int j = 0; j < nDims; j++) {
+            // the clamp only matters when the scale is subnormal: it loses precision, so the quotient can exceed
+            // MAX_QUERY_VALUE, or it underflows to 0 and the quotient is infinite
             q8[j] = (byte) Math.clamp(Math.round(q[j] / scale), -MAX_QUERY_VALUE, MAX_QUERY_VALUE);
         }
         // the kernels multiply unsigned levels; subtracting CENTER * sum(q) once centers them for every document

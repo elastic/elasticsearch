@@ -23,7 +23,8 @@ import java.lang.foreign.ValueLayout;
 
 /**
  * Scores rows in the {@link AshD4Q8} layout with the native {@code vec_dotd4q8_packed} kernels, which give the same raw
- * scores as {@link D4Q8PackedScorer}.
+ * scores as {@link D4Q8PackedScorer}. It is not a {@link NativeMemorySegmentScorer}: that sealed hierarchy carries OSQ's
+ * bit scales and corrections, while ASH scorers are {@link AshBlockScorer}s.
  */
 public final class NativeD4Q8PackedScorer implements AshBlockScorer {
 
@@ -52,6 +53,7 @@ public final class NativeD4Q8PackedScorer implements AshBlockScorer {
 
     @Override
     public void scoreBulk(ScoringQuery query, int blockSize, float[] scores) throws IOException {
+        assert query.bytes().length == 2 * rowBytes : "query of " + query.bytes().length + " bytes for rows of " + rowBytes;
         MemorySegment q = queryCopy.segmentFor(query);
         MemorySegment out = scoresScratch.apply(blockSize * Float.BYTES);
         IndexInputUtils.withVoidSlice(
@@ -65,6 +67,7 @@ public final class NativeD4Q8PackedScorer implements AshBlockScorer {
 
     @Override
     public void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException {
+        assert query.bytes().length == 2 * rowBytes : "query of " + query.bytes().length + " bytes for rows of " + rowBytes;
         MemorySegment q = queryCopy.segmentFor(query);
         MemorySegment out = scoresScratch.apply(blockSize * Float.BYTES);
         IndexInputUtils.withVoidSlice(

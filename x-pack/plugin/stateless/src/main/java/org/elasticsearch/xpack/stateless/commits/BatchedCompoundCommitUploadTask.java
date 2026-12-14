@@ -7,17 +7,15 @@
 
 package org.elasticsearch.xpack.stateless.commits;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.RetryableAction;
 import org.elasticsearch.common.blobstore.BlobContainer;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -28,13 +26,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.core.Strings.format;
 
 /**
  * Runs a task to upload a new commit to the blob store. Handles errors and retrying by implementing the {@link RetryableAction} interface.
  */
-public class BatchedCompoundCommitUploadTask extends RetryableAction<BccUploadResult> {
+public class BatchedCompoundCommitUploadTask extends UploadRetryableAction<BccUploadResult> {
 
     private static final Logger logger = LogManager.getLogger(BatchedCompoundCommitUploadTask.class);
 
@@ -60,18 +59,9 @@ public class BatchedCompoundCommitUploadTask extends RetryableAction<BccUploadRe
         Function<Long, Boolean> pauseUploadSupplier,
         BiConsumer<ActionListener<Void>, Long> uploadWhenReady,
         VirtualBatchedCompoundCommit virtualBcc,
-        TimeValue initialDelay,
         ActionListener<BccUploadResult> listener
     ) {
-        super(
-            logger,
-            threadPool,
-            initialDelay,
-            TimeValue.timeValueSeconds(5),
-            TimeValue.timeValueMillis(Long.MAX_VALUE),
-            listener,
-            threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL)
-        );
+        super(logger, threadPool, listener);
         assert virtualBcc.isFrozen();
 
         this.threadPool = threadPool;
@@ -115,7 +105,7 @@ public class BatchedCompoundCommitUploadTask extends RetryableAction<BccUploadRe
                 e
             );
         } else {
-            org.apache.logging.log4j.util.Supplier<Object> messageSupplier = () -> format(
+            Supplier<String> messageSupplier = () -> format(
                 "%s failed attempt [%s] to upload commit [%s] to object store, will retry",
                 shardId,
                 uploadTryNumber,

@@ -41,6 +41,7 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
+import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
@@ -1891,6 +1892,15 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         flush(indexName);
 
         final IndexShard sourceShard = findIndexShard(indexName);
+
+        // assert that the `.tim` spans more regions than the header and footer warming covers (same amount of bytes in case of a `.cfs`)
+        final var sourceDirectory = sourceShard.store().directory();
+        for (String file : sourceDirectory.listAll()) {
+            if (file.endsWith(".tim") && IdPostingsFormat.isIdPostingsFile(file)) {
+                assertThat(file, sourceDirectory.fileLength(file), greaterThan(4L * REGION_SIZE.getBytes()));
+            }
+        }
+
         assertTrue(
             getShardEngine(sourceShard, IndexEngine.class).hasRecentIdLookup(ID_LOOKUP_RECENCY_THRESHOLD_SETTING.getDefault(nodeSettings))
         );

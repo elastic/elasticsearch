@@ -3607,10 +3607,33 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
-                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], survivorRowRanges, coercionWarnings(), warningSink);
+                RowRanges readerRanges = allProjectionPagesPresent(String.join(".", desc.getPath()), survivorRowRanges)
+                    ? null
+                    : survivorRowRanges;
+                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], readerRanges, coercionWarnings(), warningSink);
             }
         }
         // Sink intentionally not armed: see Javadoc above.
+    }
+
+    private boolean allProjectionPagesPresent(String path, @Nullable RowRanges survivorRowRanges) {
+        if (survivorRowRanges == null || survivorRowRanges.isAll() || preloadedMetadata == null) {
+            return true;
+        }
+        OffsetIndex oi = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path);
+        if (oi == null) {
+            return true;
+        }
+        int pageCount = oi.getPageCount();
+        long rowGroupRowCount = rowGroup.getRowCount();
+        for (int p = 0; p < pageCount; p++) {
+            long pageStart = oi.getFirstRowIndex(p);
+            long pageEnd = (p + 1 < pageCount) ? oi.getFirstRowIndex(p + 1) : rowGroupRowCount;
+            if (survivorRowRanges.overlaps(pageStart, pageEnd) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

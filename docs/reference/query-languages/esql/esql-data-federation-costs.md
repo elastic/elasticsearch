@@ -25,3 +25,5 @@ To understand, estimate, and reduce these charges, refer to the page for your st
 Elastic doesn't charge separately for Data Federation queries during the technical preview.
 
 On {{ech}}, federated queries use your deployment's capacity and data transfer like any other query. For details, refer to [Cloud Hosted deployment billing dimensions](docs-content://deploy-manage/cloud-organization/billing/cloud-hosted-deployment-billing-dimensions.md).
+
+To limit how much CPU time a single query over an external source can use, set [`esql.external.max_query_cpu_time`](esql-data-federation-cluster-settings.md#esql-external-max-query-cpu-time).

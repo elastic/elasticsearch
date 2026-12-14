@@ -21,7 +21,12 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
@@ -29,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
@@ -58,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -655,6 +662,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
+                List<Expression> pruningConditions = physicalPruningConditions(context);
+                if (pruningConditions.isEmpty() == false) {
+                    format = format.withPruningConditions(pruningConditions);
+                }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
 
                 Map<String, Object> partitionValues = Map.of();
@@ -962,6 +973,50 @@ final class FileSourceFactory implements ExternalSourceFactory {
             physical.add(PhysicalNames.translate(col, renames));
         }
         return physical;
+    }
+
+    private static List<Expression> physicalPruningConditions(SourceOperatorContext context) {
+        List<Expression> conditions = context.pruningConditions();
+        List<Attribute> attrs = context.attributes();
+        if (conditions.isEmpty() || attrs == null || attrs.isEmpty()) {
+            return List.of();
+        }
+        Set<String> partitionCols = context.partitionColumnNames();
+        Map<NameId, Attribute> bindings = new HashMap<>(attrs.size());
+        for (Attribute attr : attrs) {
+            if (isDataFieldBinding(attr) && (partitionCols == null || partitionCols.contains(attr.name()) == false)) {
+                bindings.put(attr.id(), attr);
+            }
+        }
+        if (bindings.isEmpty()) {
+            return List.of();
+        }
+        List<Expression> bound = new ArrayList<>(conditions.size());
+        for (Expression expr : conditions) {
+            Set<Attribute> refs = expr.references();
+            if (refs.isEmpty()) {
+                continue;
+            }
+            boolean valid = true;
+            for (Attribute ref : refs) {
+                Attribute current = ref.id() == null ? null : bindings.get(ref.id());
+                if (current == null || current.dataType().equals(ref.dataType()) == false || isDataFieldBinding(ref) == false) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) {
+                bound.add(expr.transformDown(Attribute.class, a -> bindings.get(a.id())));
+            }
+        }
+        return bound.isEmpty() ? List.of() : PhysicalNames.translateExpressionNames(bound, context.declaredReadSpec().renames());
+    }
+
+    private static boolean isDataFieldBinding(Attribute attr) {
+        return attr.id() != null
+            && attr.synthetic() == false
+            && PushdownPredicates.isVirtualColumn(attr) == false
+            && (attr instanceof ReferenceAttribute || (attr instanceof FieldAttribute && attr instanceof UnsupportedAttribute == false));
     }
 
     /** Delegates to {@link ErrorPolicy#forReader(Map, FormatReader)}, the one resolution the plan-time rules use too.

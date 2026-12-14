@@ -184,7 +184,7 @@ The analyzer also marks a `(class, method)` row as iteration-dependent when its 
 Only counted cases are considered: passes, and `assertion`, `error` or `other` failures, whether real or exempted; skipped cases and suite-timeout or temp-dir-exhausted markers are ignored.
 A row is iteration-dependent when, in every report file with counted cases for it, the first counted case passes and every later one fails, and it has at least two failures in total.
 Files are judged separately because an iteration count above the per-run cap is split across several Gradle runs, and in each run's fresh suite the test passes its first iteration again.
-The flag is informational only: it changes no count, outcome, severity or table, and `render.ts` only adds a note under the "Failures by test" and "Non-blocking failures" tables naming the rows of that table that have it.
+The flag is informational only: it changes no count, outcome, severity or table, and `render.ts` only adds a note under the "Failures by test" and "Non-blocking failures" tables naming up to 10 of the rows of that table that have it.
 Only the `test` and `internalClusterTest` kinds can ever match, since they repeat with `-Dtests.iters`, which puts all iterations of a method in one Gradle run into one report file.
 The REST and YAML kinds repeat by re-running Gradle, so each of their report files holds one case per method, and a failing case is always the first counted case of its file.
 

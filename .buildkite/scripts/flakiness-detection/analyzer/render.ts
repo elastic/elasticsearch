@@ -5,6 +5,7 @@ const MAX_FAILING_ROWS = 100;
 const MAX_EXAMPLE_MESSAGES = 25;
 const MAX_MESSAGE_CHARS = 400;
 const MAX_TEMP_DIR_EXHAUSTED_CLASSES = 10;
+const MAX_ITERATION_DEPENDENT_NAMES = 10;
 const MAX_ANNOTATION_BYTES = 900_000;
 const TRUNCATION_MARKER = "\n\n_Annotation truncated to stay under the Buildkite size limit._";
 
@@ -32,10 +33,14 @@ function summarizeKinds(kinds: FailureKind[]): string {
 function iterationDependentNote(rows: TestSummary[]): string[] {
   const flagged = rows.filter((t) => t.iterationDependent === true);
   if (flagged.length === 0) return [];
+  const shown = flagged.slice(0, MAX_ITERATION_DEPENDENT_NAMES).map((t) => `> - \`${t.className}.${t.method}\``);
+  if (flagged.length > shown.length) {
+    shown.push(`> - and ${flagged.length - shown.length} more`);
+  }
   return [
     "",
-    "> These tests passed their first iteration and failed every repeat after it:",
-    ...flagged.map((t) => `> - \`${t.className}.${t.method}\``),
+    "> In each run, these tests passed their first iteration and never passed again:",
+    ...shown,
     ">",
     "> That usually means a test leaves something behind, such as an index or a static field, and is broken rather than flaky. Running it with `-Dtests.iters=2` should reproduce the failure.",
   ];

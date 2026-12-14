@@ -275,8 +275,8 @@ describe("renderMarkdown / severity with non-blocking failures", () => {
 
 describe("renderMarkdown with iteration-dependent rows", () => {
   const NOTE = (...names: string[]) => [
-    "> These tests passed their first iteration and failed every repeat after it:",
-    ...names.map((n) => `> - \`${n}\``),
+    "> In each run, these tests passed their first iteration and never passed again:",
+    ...names.map((n) => (n.endsWith(" more") ? `> - ${n}` : `> - \`${n}\``)),
     ">",
     "> That usually means a test leaves something behind, such as an index or a static field, and is broken rather than flaky. Running it with `-Dtests.iters=2` should reproduce the failure.",
   ];
@@ -351,9 +351,16 @@ describe("renderMarkdown with iteration-dependent rows", () => {
     expect(md).not.toContain("`X.hidden`");
   });
 
+  test("the note names at most 10 tests and counts the rest", () => {
+    const md = render(Array.from({ length: 12 }, (_, i) => row(`test${i}`, 2, true)));
+    expect(between(md, NOTE()[0], "### Example failure messages").slice(0, 13)).toEqual(
+      NOTE(...Array.from({ length: 10 }, (_, i) => `X.test${i}`), "and 2 more").slice(0, 13)
+    );
+  });
+
   test("no note when no row is flagged", () => {
     const md = render([row("real", 2, false), row("listed", 2, false, "Leaks.")]);
     expect(md).toContain("### Non-blocking failures");
-    expect(md).not.toContain("passed their first iteration");
+    expect(md).not.toContain("passed their first iteration and never passed again");
   });
 });

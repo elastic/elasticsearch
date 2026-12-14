@@ -2916,6 +2916,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                     blocks[col] = pageColumnReaders[col].readSurvivors(rowsToRead, blockFactory, positions, survivorCount);
+                } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                    blocks[col] = readListColumnSurvivorsNoCleanup(col, info, rowsToRead, positions, survivorCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);
@@ -4453,6 +4455,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     if (pageColumnReaders[col].lastReadWasBulk()) {
                         bulkDecodedColumns++;
                     }
+                } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                    blocks[col] = readListColumnSurvivorsNoCleanup(col, info, sourceRows, survivorPositions, emitCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);
@@ -4722,6 +4726,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                     blocks[col] = pageColumnReaders[col].readBatchFiltered(rowsToRead, blockFactory, positions, survivorCount);
+                } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                    blocks[col] = readListColumnSurvivorsNoCleanup(col, info, rowsToRead, positions, survivorCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);
@@ -4861,6 +4867,28 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         ParquetColumnDecoding.skipValues(cr, rowsToRead);
         return blockFactory.newConstantNullBlock(rowsToRead);
+    }
+
+    private Block readListColumnSurvivorsNoCleanup(
+        int colIndex,
+        ColumnInfo info,
+        int rowsToRead,
+        int[] survivorPositions,
+        int survivorCount
+    ) {
+        return ParquetColumnDecoding.readListColumnSurvivors(
+            listColumnReaders[colIndex],
+            info,
+            rowsToRead,
+            blockFactory,
+            attributes.get(colIndex).name(),
+            coercionWarnings(),
+            listColumnSink,
+            warningSink,
+            nullListElementWarnings(),
+            survivorPositions,
+            survivorCount
+        );
     }
 
     private void validateListColumnsExhausted() {

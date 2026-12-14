@@ -104,7 +104,6 @@ import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.DriverParallelism;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.LocalExecutionPlannerContext;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.PhysicalOperation;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -641,9 +640,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 directoryBytesRead,
                 singleValueQueryWarnings,
                 context.sortBound(),
-                EsqlFlags.BATCHED_TOP_N_FEATURE_FLAG.isEnabled()
-                    ? LuceneTopNSourceOperator.CollectorKind.BATCHED
-                    : LuceneTopNSourceOperator.CollectorKind.LUCENE
+                LuceneTopNSourceOperator.CollectorKind.AUTO
             );
         } else if (esQueryExec.indexMode().isTsdb()) {
             luceneFactory = new TimeSeriesSourceOperator.Factory(

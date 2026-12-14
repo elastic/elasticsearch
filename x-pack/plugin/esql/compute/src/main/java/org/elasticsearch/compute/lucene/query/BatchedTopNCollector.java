@@ -227,6 +227,18 @@ final class BatchedTopNCollector implements TopNCollector {
             || (fieldType instanceof NumberFieldMapper.NumberFieldType number && number.numberType() == NumberFieldMapper.NumberType.LONG);
     }
 
+    /**
+     * Whether the index sort of the shard leads with a computed key.
+     */
+    static boolean sortedOnComputedKey(ShardContext shardContext) {
+        List<LeafReaderContext> leaves = shardContext.searcher().getIndexReader().leaves();
+        if (leaves.isEmpty()) {
+            return false;
+        }
+        Sort indexSort = leaves.getFirst().reader().getMetaData().sort();
+        return indexSort != null && indexSort.getSort()[0] instanceof ComputedKeySortField;
+    }
+
     BatchedTopNCollector(
         ShardContext shardContext,
         DriverContext driverContext,

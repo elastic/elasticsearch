@@ -165,6 +165,41 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
     }
 
     /**
+     * The planner's default collects with {@link LuceneTopNSourceOperator.CollectorKind#BATCHED} only on an index sort that leads
+     * with a computed key.
+     */
+    public void testAutoPicksBatchedOnComputedKey() throws IOException {
+        Settings.Builder settings = Settings.builder();
+        boolean computed = false;
+        switch (between(0, 2)) {
+            case 0 -> {
+            }
+            case 1 -> settings.putList("index.sort.field", "v");
+            case 2 -> {
+                settings.put("index.sort", "DATE_TRUNC(1 hour, v) DESC");
+                computed = true;
+            }
+            default -> throw new AssertionError();
+        }
+        boolean expected = computed;
+        MapperService mapperService = createMapperService(settings.build(), """
+            {"_doc": {"properties": {"v": {"type": "date"}}}}""");
+        withLuceneIndex(
+            mapperService,
+            iw -> iw.addDocuments(mapperService.documentMapper().parse(source("0", b -> b.field("v", START), null)).docs()),
+            reader -> {
+                var ctx = createSearchExecutionContext(mapperService, newSearcher(reader));
+                ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
+                List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder("v").order(SortOrder.DESC));
+                assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, false), equalTo(expected));
+                assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, true), equalTo(false));
+                assertThat(LuceneTopNSourceOperator.CollectorKind.BATCHED.batched(shardContext, sorts, false), equalTo(true));
+                assertThat(LuceneTopNSourceOperator.CollectorKind.LUCENE.batched(shardContext, sorts, false), equalTo(false));
+            }
+        );
+    }
+
+    /**
      * A breaker too small for the arrays of the collector breaks while they grow, and the collector releases what it charged.
      */
     public void testBreaks() throws IOException {

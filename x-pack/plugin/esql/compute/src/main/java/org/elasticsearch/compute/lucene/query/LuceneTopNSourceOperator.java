@@ -76,7 +76,24 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         /**
          * {@link BatchedTopNCollector} when it supports the sort, the top N collectors of Lucene otherwise.
          */
-        BATCHED
+        BATCHED,
+        /**
+         * {@link BatchedTopNCollector} when it supports the sort and the shard's index sort leads with a computed key, the top N
+         * collectors of Lucene otherwise.
+         */
+        AUTO;
+
+        /**
+         * Whether the operators collect the top N of {@code shardContext} with {@link BatchedTopNCollector}.
+         */
+        public boolean batched(ShardContext shardContext, List<SortBuilder<?>> sorts, boolean needsScore) {
+            return switch (this) {
+                case LUCENE -> false;
+                case BATCHED -> BatchedTopNCollector.supports(shardContext, sorts, needsScore);
+                case AUTO -> BatchedTopNCollector.supports(shardContext, sorts, needsScore)
+                    && BatchedTopNCollector.sortedOnComputedKey(shardContext);
+            };
+        }
     }
 
     /**
@@ -477,7 +494,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     }
 
     private TopNCollector newCollector(ShardContext shardContext) throws IOException {
-        if (collectorKind == CollectorKind.BATCHED && BatchedTopNCollector.supports(shardContext, sorts, needsScore)) {
+        if (collectorKind.batched(shardContext, sorts, needsScore)) {
             return new BatchedTopNCollector(shardContext, driverContext, sorts, limit, sharedBound);
         }
         return new LuceneTopNCollector(shardContext, perShardCollectorProvider, limit, sorts.size(), needsScore, sharedBound);

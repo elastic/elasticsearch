@@ -139,6 +139,11 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
         assertThat(jsonError, containsString("\"reason\":\"no such repository [missing-repo]\""));
     }
 
+    /**
+     * The history item is only written once the snapshot completes, and {@code SnapshotHistoryStore} batches those writes and flushes
+     * them every 5s. So the history wait uses a 30s timeout rather than the default 10s, which is too tight when the first snapshot
+     * is slow, for example on a loaded host.
+     */
     @SuppressWarnings("unchecked")
     public void testFullPolicySnapshot() throws Exception {
         final String indexName = "test";
@@ -175,7 +180,7 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
             assertThat(metadata.get("policy"), equalTo(policyName));
         });
 
-        assertBusy(() -> assertHistoryIsPresent(policyName, true, repoId, CREATE_OPERATION));
+        assertBusy(() -> assertHistoryIsPresent(policyName, true, repoId, CREATE_OPERATION), 30, TimeUnit.SECONDS);
 
         // Check that the last success date was written to the cluster state
         assertBusy(() -> {

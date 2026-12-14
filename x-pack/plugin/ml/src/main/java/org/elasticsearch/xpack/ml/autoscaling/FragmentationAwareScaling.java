@@ -29,7 +29,7 @@ public final class FragmentationAwareScaling {
     /** The scaling signals that the two modes can disagree on. */
     record Decision(int minNodes, boolean removeNode) {
         private String describe() {
-            return "[" + minNodes + "] nodes and " + (removeNode ? "a node removal" : "no node removal");
+            return "minimum [" + minNodes + "] nodes and " + (removeNode ? "a node removal" : "no node removal");
         }
     }
 
@@ -62,14 +62,17 @@ public final class FragmentationAwareScaling {
         return enabled;
     }
 
-    /** Logs INFO when the divergence starts, changes, ends, and every {@link #RENOTIFY_INTERVAL} while it lasts. Otherwise DEBUG. */
+    /**
+     * Logs INFO when the divergence starts, changes, ends, and every {@link #RENOTIFY_INTERVAL} while it lasts.
+     * Repeats inside the interval log at DEBUG.
+     */
     synchronized void report(Decision legacy, Decision aware, int waitingJobs, int activeNodes) {
         long now = relativeTimeMillis.getAsLong();
         if (legacy.equals(aware)) {
             if (diverging) {
                 diverging = false;
                 logger.info(
-                    "{} Fragmentation-aware autoscaling and legacy autoscaling request the same again: {}.",
+                    "{} Fragmentation-aware autoscaling and legacy autoscaling set the same again: {}.",
                     LOG_MARKER,
                     aware.describe()
                 );
@@ -83,7 +86,7 @@ public final class FragmentationAwareScaling {
         diverging = true;
         lastLegacy = legacy;
         lastAware = aware;
-        String message = "{} Fragmentation-aware autoscaling is observation only. It would request {}. Legacy autoscaling requests {}. "
+        String message = "{} Fragmentation-aware autoscaling is observation only. It would set {}. Legacy autoscaling sets {}. "
             + "[{}] jobs wait for a node. [{}] ML nodes are active.";
         if (changed) {
             lastDivergenceLogMillis = now;

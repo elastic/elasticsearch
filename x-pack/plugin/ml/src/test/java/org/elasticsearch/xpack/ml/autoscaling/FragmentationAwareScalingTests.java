@@ -44,8 +44,8 @@ public class FragmentationAwareScalingTests extends ESTestCase {
 
         assertLogged(
             Level.INFO,
-            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would request [7] nodes "
-                + "and no node removal. Legacy autoscaling requests [1] nodes and no node removal. "
+            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would set minimum [7] nodes "
+                + "and no node removal. Legacy autoscaling sets minimum [1] nodes and no node removal. "
                 + "[1] jobs wait for a node. [6] ML nodes are active.",
             true,
             report
@@ -57,7 +57,7 @@ public class FragmentationAwareScalingTests extends ESTestCase {
         clock.addAndGet(1);
         assertLogged(
             Level.INFO,
-            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would request [7] nodes",
+            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would set minimum [7] nodes",
             true,
             report
         );
@@ -68,7 +68,7 @@ public class FragmentationAwareScalingTests extends ESTestCase {
         scaling.report(LEGACY, AWARE, 1, 6);
         assertLogged(
             Level.INFO,
-            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would request [8] nodes",
+            "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling is observation only. It would set minimum [8] nodes",
             true,
             () -> scaling.report(LEGACY, new Decision(8, false), 2, 6)
         );

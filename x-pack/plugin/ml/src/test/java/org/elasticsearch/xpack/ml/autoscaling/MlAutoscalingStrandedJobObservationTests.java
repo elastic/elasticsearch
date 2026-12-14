@@ -235,7 +235,9 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged("It would request [3] nodes and no node removal. Legacy autoscaling requests [1] nodes");
+        assertObservationLeavesStatsUnchanged(
+            "It would set minimum [3] nodes and no node removal. Legacy autoscaling sets minimum [1] nodes"
+        );
     }
 
     public void testStrandedDataFrameAnalyticsJobShouldBeObservedAsOneExtraNode() {
@@ -244,7 +246,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         runningDataFrameAnalyticsJob("running-1", "node-1", mem * 6 / 10);
         waitingDataFrameAnalyticsJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged("It would request [3] nodes");
+        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
     }
 
     public void testStrandedJobAmongFittingJobsShouldBeObservedAsOneExtraNode() {
@@ -254,7 +256,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         waitingAnomalyDetectionJob("waiting-0", mem * 45 / 100);
         waitingDataFrameAnalyticsJob("waiting-1", mem / 20);
 
-        assertObservationLeavesStatsUnchanged("It would request [3] nodes");
+        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
     }
 
     public void testJobThatFitsOnALiveNodeShouldNotBeObserved() {
@@ -280,7 +282,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         runningAnomalyDetectionJob("running-1", "node-1", mem / 10);
         waitingAnomalyDetectionJob("waiting", mem / 10);
 
-        assertObservationLeavesStatsUnchanged("It would request [3] nodes");
+        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
     }
 
     public void testInferenceDeploymentOnEveryNodeShouldNotHideAStrandedJob() {
@@ -290,7 +292,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         inferenceDeploymentOnEveryNode(mem * 7 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 65 / 100);
 
-        assertObservationLeavesStatsUnchanged("It would request [3] nodes");
+        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
     }
 
     public void testFullTierShouldNotBeObserved() {
@@ -316,7 +318,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         shutDown("node-1");
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged("It would request [2] nodes");
+        assertObservationLeavesStatsUnchanged("It would set minimum [2] nodes");
     }
 
     public void testUnknownNodeMemoryShouldNotBeObserved() {

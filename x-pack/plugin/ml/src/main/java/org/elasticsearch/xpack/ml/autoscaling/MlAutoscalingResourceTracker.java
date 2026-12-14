@@ -122,27 +122,28 @@ public final class MlAutoscalingResourceTracker {
         // Todo: MAX_LOW_PRIORITY_MODELS_PER_NODE not checked yet
         int maxOpenJobsPerNode = MAX_OPEN_JOBS_PER_NODE.get(settings);
 
-        // One load view of the active nodes per poll, built only when a lazy job asks for it.
-        NodeLoadDetector nodeLoadDetector = new NodeLoadDetector(mlMemoryTracker);
-        var trainedModelAssignments = TrainedModelAssignmentMetadata.fromState(clusterState);
-        // The allocator reads the dynamic cluster settings, unlike the legacy downscale above, which reads node settings.
-        Function<DiscoveryNode, NodeLoad> nodeLoadOf = node -> nodeLoadDetector.detectNodeLoad(
-            clusterState,
-            trainedModelAssignments,
-            node,
-            clusterSettings.get(MAX_OPEN_JOBS_PER_NODE),
-            clusterSettings.get(MAX_MACHINE_MEMORY_PERCENT),
-            clusterSettings.get(USE_AUTO_MACHINE_MEMORY_PERCENT)
-        );
-        var shuttingDownNodeIds = clusterState.metadata().nodeShutdowns().getAllNodeIds();
-        List<DiscoveryNode> mlNodes = clusterState.nodes()
-            .stream()
-            .filter(node -> node.getRoles().contains(DiscoveryNodeRole.ML_ROLE))
-            .toList();
-        List<DiscoveryNode> activeMlNodes = clusterState.nodes()
-            .stream()
-            .filter(node -> node.getRoles().contains(DiscoveryNodeRole.ML_ROLE) && shuttingDownNodeIds.contains(node.getId()) == false)
-            .toList();
+        // The probe inputs are built only with the feature flag on. With the flag off they stay unused.
+        Function<DiscoveryNode, NodeLoad> nodeLoadOf = node -> {
+            throw new IllegalStateException("node load is only available with the fragmentation feature flag");
+        };
+        List<DiscoveryNode> mlNodes = List.of();
+        List<DiscoveryNode> activeMlNodes = List.of();
+        if (fragmentationAwareScaling.isEnabled()) {
+            NodeLoadDetector nodeLoadDetector = new NodeLoadDetector(mlMemoryTracker);
+            var trainedModelAssignments = TrainedModelAssignmentMetadata.fromState(clusterState);
+            // The allocator reads the dynamic cluster settings, unlike the legacy downscale above, which reads node settings.
+            nodeLoadOf = node -> nodeLoadDetector.detectNodeLoad(
+                clusterState,
+                trainedModelAssignments,
+                node,
+                clusterSettings.get(MAX_OPEN_JOBS_PER_NODE),
+                clusterSettings.get(MAX_MACHINE_MEMORY_PERCENT),
+                clusterSettings.get(USE_AUTO_MACHINE_MEMORY_PERCENT)
+            );
+            var shuttingDownNodeIds = clusterState.metadata().nodeShutdowns().getAllNodeIds();
+            mlNodes = clusterState.nodes().stream().filter(node -> node.getRoles().contains(DiscoveryNodeRole.ML_ROLE)).toList();
+            activeMlNodes = mlNodes.stream().filter(node -> shuttingDownNodeIds.contains(node.getId()) == false).toList();
+        }
 
         getMemoryAndProcessors(
             new MlAutoscalingContext(clusterState),

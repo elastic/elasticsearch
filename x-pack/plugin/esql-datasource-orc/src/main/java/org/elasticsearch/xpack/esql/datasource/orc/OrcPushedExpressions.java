@@ -40,6 +40,7 @@ import java.math.BigDecimal;
 import java.sql.Date;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,6 +68,22 @@ import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
  */
 record OrcPushedExpressions(List<Expression> expressions) {
 
+    /** The columns an {@code IS NULL} or {@code IS NOT NULL} in the pushed expressions names, at any depth. */
+    Set<String> nullCheckedColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expression : expressions) {
+            expression.forEachDown(e -> {
+                Expression field = e instanceof IsNull isNull ? isNull.field()
+                    : e instanceof IsNotNull isNotNull ? isNotNull.field()
+                    : null;
+                if (field instanceof NamedExpression ne) {
+                    names.add(ne.name());
+                }
+            });
+        }
+        return names;
+    }
+
     /**
      * Builds an ORC {@link SearchArgument} using the actual file schema for correct type mapping.
      *
@@ -78,19 +95,19 @@ record OrcPushedExpressions(List<Expression> expressions) {
     }
 
     /**
-     * @param decodeCanNullColumns physical names whose declared coercion can turn a physically-present cell into
-     *                             {@code null} (a format parse failure, an out-of-range narrowing). {@code IS NULL}
-     *                             over such a column must NOT push: ORC's SargApplier prunes a stripe whose physical
-     *                             {@code nullCount == 0}, dropping the rows that decode to null — the same hole this
-     *                             work closed on the parquet side. {@code IS NOT NULL} stays pushable (it only
-     *                             over-includes, which the scan re-filters).
+     * @param decodeCanNullColumns physical names whose read can turn a physically-present cell into {@code null} (a
+     *                             format parse failure, an out-of-range narrowing, an undeclared pair that is not a
+     *                             widening). A null check that reaches the stripe statistics as {@code isNull} over
+     *                             such a column must NOT push: ORC's SargApplier prunes a stripe whose physical
+     *                             {@code nullCount == 0}, dropping the rows that decode to null. That is
+     *                             {@code IS NULL} and {@code IS NOT NULL} under an odd number of {@code NOT}s.
      */
     SearchArgument toSearchArgument(TypeDescription schema, Set<String> decodeCanNullColumns) {
         Map<String, TypeDescription.Category> columnTypes = buildColumnTypeMap(schema);
 
         List<Expression> convertible = new ArrayList<>();
         for (Expression filter : expressions) {
-            if (OrcPushdownFilters.canConvert(filter) && allLeavesPhysicallyCompatible(filter, columnTypes, decodeCanNullColumns)) {
+            if (OrcPushdownFilters.canConvert(filter) && allLeavesPhysicallyCompatible(filter, columnTypes, decodeCanNullColumns, false)) {
                 convertible.add(filter);
             }
         }
@@ -226,14 +243,18 @@ record OrcPushedExpressions(List<Expression> expressions) {
      * declining such a conjunct only makes the SearchArgument less selective — never changes the
      * answer — and {@code FilterExec} re-applies the real ESQL semantics. Genuine columns
      * ({@code keyword}=STRING, {@code long}=LONG, {@code datetime}=TIMESTAMP/DATE, …) stay compatible,
-     * so no legitimate pushdown is lost. IS NULL / IS NOT NULL are type-independent (they consult the
-     * column's null stat, not its value bounds), so they never mis-prune and stay pushable. Mirrors
-     * the Parquet {@code physicalPrimitiveIs} guard.
+     * so no legitimate pushdown is lost. IS NULL / IS NOT NULL consult the column's null stat, not its
+     * value bounds, so this mis-prune cannot reach them; they decline only where the read can null a
+     * stored cell ({@code decodeCanNullColumns}). Mirrors the Parquet {@code physicalPrimitiveIs} guard.
+     *
+     * @param negated whether {@code expr} sits under an odd number of {@code NOT}s, which turns IS NOT NULL into the
+     *                {@code isNull} leaf that prunes on the null count
      */
     private static boolean allLeavesPhysicallyCompatible(
         Expression expr,
         Map<String, TypeDescription.Category> columnTypes,
-        Set<String> decodeCanNullColumns
+        Set<String> decodeCanNullColumns,
+        boolean negated
     ) {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne) {
             return leafPhysicallyCompatible(ne.dataType(), ne.name(), columnTypes);
@@ -247,24 +268,24 @@ record OrcPushedExpressions(List<Expression> expressions) {
         if (expr instanceof StartsWith sw && sw.singleValueField() instanceof NamedExpression ne) {
             return leafPhysicallyCompatible(ne.dataType(), ne.name(), columnTypes);
         }
-        if (expr instanceof IsNull isNull) {
-            // Decode is PARTIAL under a declared coercion: it can null a physically-present cell, and those nulls are
-            // absent from the raw nullCount ORC prunes IS NULL on. Decline for such a column; a plain read still pushes.
-            return isNull.field() instanceof NamedExpression ne && decodeCanNullColumns.contains(ne.name()) == false;
-        }
-        if (expr instanceof IsNotNull) {
-            return true; // IS NOT NULL only over-includes (decode never turns a physical null into a value) — safe
+        if (expr instanceof IsNull || expr instanceof IsNotNull) {
+            // A read that converts the file's type can null a physically-present cell, and those nulls are absent from
+            // the raw nullCount ORC prunes isNull on. IS NULL is isNull, and so is IS NOT NULL under an odd number of
+            // NOTs; either declines for such a column. The other polarity only over-includes, which the scan rechecks.
+            Expression field = expr instanceof IsNull isNull ? isNull.field() : ((IsNotNull) expr).field();
+            boolean prunesOnNullCount = (expr instanceof IsNull) != negated;
+            return field instanceof NamedExpression ne && (prunesOnNullCount == false || decodeCanNullColumns.contains(ne.name()) == false);
         }
         if (expr instanceof And and) {
-            return allLeavesPhysicallyCompatible(and.left(), columnTypes, decodeCanNullColumns)
-                && allLeavesPhysicallyCompatible(and.right(), columnTypes, decodeCanNullColumns);
+            return allLeavesPhysicallyCompatible(and.left(), columnTypes, decodeCanNullColumns, negated)
+                && allLeavesPhysicallyCompatible(and.right(), columnTypes, decodeCanNullColumns, negated);
         }
         if (expr instanceof Or or) {
-            return allLeavesPhysicallyCompatible(or.left(), columnTypes, decodeCanNullColumns)
-                && allLeavesPhysicallyCompatible(or.right(), columnTypes, decodeCanNullColumns);
+            return allLeavesPhysicallyCompatible(or.left(), columnTypes, decodeCanNullColumns, negated)
+                && allLeavesPhysicallyCompatible(or.right(), columnTypes, decodeCanNullColumns, negated);
         }
         if (expr instanceof Not not) {
-            return allLeavesPhysicallyCompatible(not.field(), columnTypes, decodeCanNullColumns);
+            return allLeavesPhysicallyCompatible(not.field(), columnTypes, decodeCanNullColumns, negated == false);
         }
         return true; // an unknown shape canConvert accepted — canConvert already vetted pushability
     }

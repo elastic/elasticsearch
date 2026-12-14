@@ -370,7 +370,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * pinned on this reader; {@code schema()} is what settles the schema.
      * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} instead, which
      * {@code testAPinnedSchemaIsRefusedPastTheReadableWidth} pins. A read that carries the declared columns binds them
-     * by their {@code col<N>} names without resolving the file's width, so it reads the file at the same cap;
+     * by their 0-based {@code col<N>} names without resolving the file's width, so it reads the file at the same cap;
      * raising the cap lets the schema resolve as well. The synthesized columns stay bounded by the breaker
      * ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
      */
@@ -382,10 +382,30 @@ public class CsvFormatReaderTests extends ESTestCase {
             .value();
         expectThrows(ExternalClientException.class, () -> capped.schema(createStorageObject(csv)));
         List<DatasetField> declared = List.of(
-            datasetColumn("col1", DataType.INTEGER, false),
-            datasetColumn("col2", DataType.INTEGER, false)
+            datasetColumn("col0", DataType.INTEGER, false),
+            datasetColumn("col1", DataType.INTEGER, false)
         );
-        assertEquals(2, readRowCount(capped, createStorageObject(csv), declared, null));
+        FormatReadContext context = FormatReadContext.builder()
+            .firstSplit(true)
+            .recordAligned(true)
+            .batchSize(10)
+            .readSchema(declared)
+            .build();
+        List<Integer> values = new ArrayList<>();
+        try (CloseableIterator<Page> it = capped.read(createStorageObject(csv), context)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        values.add(((IntBlock) page.getBlock(0)).getInt(p));
+                        values.add(((IntBlock) page.getBlock(1)).getInt(p));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(List.of(1, 2, 5, 6), values);
 
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(4)
             .withDeclaredProvenanceBinding(true)

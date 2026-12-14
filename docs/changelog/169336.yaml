@@ -10,7 +10,7 @@ breaking:
     `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit only the schema
     a query has to infer from a file. When the first file fixes the columns under `first_file_wins`,
     each later file is matched against them, and a file wider than `schema_max_fields` is no longer
-    refused for its width. Header columns and NDJSON fields the schema doesn't name are skipped. A
+    refused for its width, up to 100,000 columns or fields. Header columns and NDJSON fields the schema doesn't name are skipped. A
     row of a headerless CSV or TSV file with more fields than the schema is a malformed row, which
     `error_mode` handles. A dataset that declares its columns in `mappings` with `dynamic: false`
     already read files wider than `schema_max_fields`, and still does, except where a header

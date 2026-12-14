@@ -632,3 +632,5 @@ $$$parquet-schema-max-fields$$$
     - **Valid values:** An integer from `1` through `100000`
 
     If the file has more columns, the query fails with an HTTP 400 error. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, although a file wider than 100,000 columns can still be refused because the planner reads its footer at that limit to check the declared types. With `dynamic: true`, the file's inferred schema is held to the limit as well. For how the limit applies across files, refer to [Schema width limits](esql-data-federation-schema.md#schema-width-limits).
+
+    {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` With `dynamic: true` and `schema_resolution: first_file_wins`, a later file that's wider isn't refused for its width, and is read with the first file's schema.

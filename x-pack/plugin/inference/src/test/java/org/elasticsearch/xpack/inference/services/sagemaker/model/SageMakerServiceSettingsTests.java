@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.inference.services.sagemaker.model;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.InferenceSettingsTestCase;
 import org.elasticsearch.xpack.inference.services.ServiceFields;
@@ -20,8 +23,12 @@ import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerSche
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerStoredServiceSchema;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -218,17 +225,8 @@ public class SageMakerServiceSettingsTests extends InferenceSettingsTestCase<Sag
         assertThat(apiServiceSettings.elementType(), is(DenseVectorFieldMapper.ElementType.FLOAT));
     }
 
-    public void testUpdateServiceSettings_AllFields_OnlyMutableFieldsAreUpdated() {
-        var settingsMap = buildServiceSettingsMap(
-            TEST_ENDPOINT_NAME,
-            TEST_REGION,
-            TEST_API,
-            TEST_TARGET_MODEL,
-            TEST_TARGET_CONTAINER_HOSTNAME,
-            TEST_INFERENCE_COMPONENT_NAME,
-            TEST_BATCH_SIZE
-        );
-        var originalServiceSettings = new SageMakerServiceSettings(
+    private static SageMakerServiceSettings initialServiceSettings() {
+        return new SageMakerServiceSettings(
             INITIAL_TEST_ENDPOINT_NAME,
             INITIAL_TEST_REGION,
             INITIAL_TEST_API,
@@ -238,23 +236,146 @@ public class SageMakerServiceSettingsTests extends InferenceSettingsTestCase<Sag
             INITIAL_TEST_BATCH_SIZE,
             SageMakerStoredServiceSchema.NO_OP
         );
-        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(settingsMap);
+    }
 
-        assertThat(
-            updatedServiceSettings,
-            is(
-                new SageMakerServiceSettings(
-                    INITIAL_TEST_ENDPOINT_NAME,
-                    INITIAL_TEST_REGION,
-                    INITIAL_TEST_API,
-                    INITIAL_TEST_TARGET_MODEL,
-                    INITIAL_TEST_TARGET_CONTAINER_HOSTNAME,
-                    INITIAL_TEST_INFERENCE_COMPONENT_NAME,
-                    TEST_BATCH_SIZE,
-                    SageMakerStoredServiceSchema.NO_OP
-                )
-            )
+    private static SageMakerServiceSettings initialServiceSettingsWithBatchSize(Integer batchSize) {
+        return new SageMakerServiceSettings(
+            INITIAL_TEST_ENDPOINT_NAME,
+            INITIAL_TEST_REGION,
+            INITIAL_TEST_API,
+            INITIAL_TEST_TARGET_MODEL,
+            INITIAL_TEST_TARGET_CONTAINER_HOSTNAME,
+            INITIAL_TEST_INFERENCE_COMPONENT_NAME,
+            batchSize,
+            SageMakerStoredServiceSchema.NO_OP
         );
+    }
+
+    public void testUpdateServiceSettings_OnlyBatchSize_IsUpdated() {
+        var updateMap = new HashMap<String, Object>(Map.of(SageMakerServiceSettings.BATCH_SIZE, TEST_BATCH_SIZE));
+
+        var updatedServiceSettings = initialServiceSettings().updateServiceSettings(updateMap);
+
+        assertThat(updatedServiceSettings, is(initialServiceSettingsWithBatchSize(TEST_BATCH_SIZE)));
+        // The caller relies on updateServiceSettings consuming the parsed entries to verify that no unknown settings remain.
+        assertThat(updateMap, is(anEmptyMap()));
+    }
+
+    public void testUpdateServiceSettings_BatchSizeNull_ClearsValue() {
+        var updateMap = new HashMap<String, Object>();
+        updateMap.put(SageMakerServiceSettings.BATCH_SIZE, null);
+
+        var updatedServiceSettings = initialServiceSettings().updateServiceSettings(updateMap);
+
+        assertThat(updatedServiceSettings, is(initialServiceSettingsWithBatchSize(null)));
+    }
+
+    public void testUpdateServiceSettings_BatchSizeNotPositive_ThrowsException() {
+        var updateMap = new HashMap<String, Object>(Map.of(SageMakerServiceSettings.BATCH_SIZE, 0));
+
+        var e = expectThrows(XContentParseException.class, () -> initialServiceSettings().updateServiceSettings(updateMap));
+
+        assertThat(e.getCause().getMessage(), containsString("[batch_size] must be a positive integer"));
+    }
+
+    public void testUpdateServiceSettings_CredentialsAreIgnored() {
+        var updateMap = new HashMap<String, Object>(Map.of("access_key", "key", "secret_key", "secret"));
+
+        assertThat(initialServiceSettings().updateServiceSettings(updateMap), is(initialServiceSettings()));
+    }
+
+    public void testUpdateServiceSettings_GivenImmutableFields_ThrowsException() {
+        var immutableFields = List.of(
+            SageMakerServiceSettings.ENDPOINT_NAME,
+            SageMakerServiceSettings.REGION,
+            SageMakerServiceSettings.API,
+            SageMakerServiceSettings.TARGET_MODEL,
+            SageMakerServiceSettings.TARGET_CONTAINER_HOSTNAME,
+            SageMakerServiceSettings.INFERENCE_COMPONENT_NAME
+        );
+        for (var immutableField : immutableFields) {
+            var e = expectThrows(
+                XContentParseException.class,
+                () -> initialServiceSettings().updateServiceSettings(new HashMap<>(Map.of(immutableField, "value")))
+            );
+            assertThat(
+                e.getMessage(),
+                endsWith(Strings.format("[%s] unknown field [%s]", ModelConfigurations.SERVICE_SETTINGS, immutableField))
+            );
+        }
+    }
+
+    public void testFromMap_ConsumesParsedEntries() {
+        var settingsMap = buildServiceSettingsMap(
+            TEST_ENDPOINT_NAME,
+            TEST_REGION,
+            TEST_OPENAI_API,
+            TEST_TARGET_MODEL,
+            TEST_TARGET_CONTAINER_HOSTNAME,
+            TEST_INFERENCE_COMPONENT_NAME,
+            TEST_BATCH_SIZE
+        );
+        settingsMap.put("unknown_field", "value");
+
+        SageMakerServiceSettings.fromMap(SCHEMAS, TaskType.TEXT_EMBEDDING, settingsMap, ConfigurationParseContext.PERSISTENT);
+
+        // Only unknown entries remain so that the caller can reject them.
+        assertThat(settingsMap, is(Map.of("unknown_field", "value")));
+    }
+
+    public void testFromMap_MissingRequiredField_ThrowsException() {
+        for (var field : List.of(SageMakerServiceSettings.ENDPOINT_NAME, SageMakerServiceSettings.REGION, SageMakerServiceSettings.API)) {
+            var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_API, null, null, null, null);
+            settingsMap.remove(field);
+
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> SageMakerServiceSettings.fromMap(SCHEMAS, TaskType.TEXT_EMBEDDING, settingsMap, ConfigurationParseContext.REQUEST)
+            );
+            assertThat(e.getMessage(), is(Strings.format("[service_settings] does not contain the required setting [%s]", field)));
+        }
+    }
+
+    public void testFromMap_ExplicitNullOptionalFields_AreTreatedAsUnset() {
+        var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_OPENAI_API, null, null, null, null);
+        settingsMap.put(SageMakerServiceSettings.TARGET_MODEL, null);
+        settingsMap.put(SageMakerServiceSettings.TARGET_CONTAINER_HOSTNAME, null);
+        settingsMap.put(SageMakerServiceSettings.INFERENCE_COMPONENT_NAME, null);
+        settingsMap.put(SageMakerServiceSettings.BATCH_SIZE, null);
+
+        var serviceSettings = SageMakerServiceSettings.fromMap(
+            SCHEMAS,
+            TaskType.TEXT_EMBEDDING,
+            settingsMap,
+            randomFrom(ConfigurationParseContext.values())
+        );
+
+        assertThat(serviceSettings.targetModel(), is(nullValue()));
+        assertThat(serviceSettings.targetContainerHostname(), is(nullValue()));
+        assertThat(serviceSettings.inferenceComponentName(), is(nullValue()));
+        assertThat(serviceSettings.batchSize(), is(nullValue()));
+        assertThat(settingsMap, is(anEmptyMap()));
+    }
+
+    public void testFromMap_ExplicitNullRequiredField_ThrowsMissingSetting() {
+        var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_API, null, null, null, null);
+        settingsMap.put(SageMakerServiceSettings.REGION, null);
+
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SageMakerServiceSettings.fromMap(SCHEMAS, TaskType.TEXT_EMBEDDING, settingsMap, ConfigurationParseContext.REQUEST)
+        );
+        assertThat(e.getMessage(), is("[service_settings] does not contain the required setting [region]"));
+    }
+
+    public void testFromMap_NonPositiveBatchSize_ThrowsException() {
+        var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_API, null, null, null, -1);
+
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SageMakerServiceSettings.fromMap(SCHEMAS, TaskType.TEXT_EMBEDDING, settingsMap, ConfigurationParseContext.REQUEST)
+        );
+        assertThat(e.getMessage(), containsString("[batch_size] must be a positive integer"));
     }
 
     public void testUpdateServiceSettings_EmptyMap_DoesNotChangeSettings() {

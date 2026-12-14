@@ -76,6 +76,16 @@ public class ConcatFunctionProcessor extends BinaryProcessor {
     }
 
     @Override
+    public Processor left() {
+        return super.left();
+    }
+
+    @Override
+    public Processor right() {
+        return super.right();
+    }
+
+    @Override
     public boolean equals(Object obj) {
         if (this == obj) {
             return true;

@@ -22,8 +22,8 @@ package org.elasticsearch.simdvec;
  * <h2>Document layout</h2>
  * Rows are stored one after the other, in the packed-nibble layout of
  * {@link ES940OSQVectorsScorer.QuantEncoding#D4Q4_PACKED} (and of Lucene's int4 vectors): the levels of a vector, padded
- * with zeros to a multiple of {@link #PAD_DIMS} dimensions, are split into two halves, and byte {@code i} of the row holds
- * dimension {@code i} in its high nibble and dimension {@code paddedDims / 2 + i} in its low nibble.
+ * with a zero to an even number of dimensions, are split into two halves, and byte {@code i} of the row holds dimension
+ * {@code i} in its high nibble and dimension {@code paddedDims / 2 + i} in its low nibble.
  *
  * <h2>Query</h2>
  * The projected query is quantized symmetrically, {@code q[j] ~= scale * q8[j]} with {@code q8} in
@@ -37,12 +37,6 @@ public final class AshD4Q8 {
     /** Bits per dimension of the codes this layout holds. */
     public static final int BITS_PER_DIM = 4;
 
-    /**
-     * Dimensions are padded to a multiple of this, so that a row, and each half of the query, is a multiple of 32 bytes: no
-     * kernel needs a scalar tail.
-     */
-    public static final int PAD_DIMS = 64;
-
     /** Largest magnitude of a quantized query value, symmetric so that zero stays exact. */
     public static final int MAX_QUERY_VALUE = 127;
 
@@ -52,9 +46,9 @@ public final class AshD4Q8 {
 
     private AshD4Q8() {}
 
-    /** Dimensions after padding to a multiple of {@link #PAD_DIMS}. */
+    /** Dimensions after padding to an even number, so that the two halves of a row have the same length. */
     public static int paddedDims(int nDims) {
-        return (nDims + PAD_DIMS - 1) / PAD_DIMS * PAD_DIMS;
+        return nDims + (nDims & 1);
     }
 
     /** Bytes per row. */

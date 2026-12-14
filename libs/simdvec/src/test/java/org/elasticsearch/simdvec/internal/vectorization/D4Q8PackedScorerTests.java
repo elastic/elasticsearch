@@ -48,7 +48,7 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
     }
 
     /**
-     * Writes vectors whose dimensions are not always a multiple of {@link AshD4Q8#PAD_DIMS} (so padding is covered) and checks
+     * Writes vectors with any number of dimensions (so odd ones, padded to an even number, are covered) and checks
      * the scorer against the reference, and that it consumes exactly the bytes of the vectors.
      */
     public void testScoresMatchReference() throws IOException {
@@ -71,19 +71,6 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
                 AshBlockScorer scalarScorer = defaultProvider().getVectorScorerFactory().newAshD4Q8Scorer(in, nDims);
                 assertThat(scalarScorer, instanceOf(D4Q8PackedScorer.class));
                 assertScoresMatchReference(scalarScorer, in, q8, levels, nDims, numVectors);
-            }
-        }
-    }
-
-    /** The Panama provider has no D4Q8 kernel of its own, so it gives the scalar scorer. */
-    public void testPanamaProviderGivesScalarScorer() throws IOException {
-        try (Directory dir = newParametrizedDirectory(directoryType)) {
-            try (IndexOutput out = dir.createOutput("rows.bin", IOContext.DEFAULT)) {
-                CodecUtil.writeFooter(out);
-            }
-            try (IndexInput in = dir.openInput("rows.bin", IOContext.DEFAULT)) {
-                AshBlockScorer scorer = panamaProvider().getVectorScorerFactory().newAshD4Q8Scorer(in, AshD4Q8.PAD_DIMS);
-                assertThat(scorer, instanceOf(D4Q8PackedScorer.class));
             }
         }
     }

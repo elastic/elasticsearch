@@ -95,6 +95,8 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * synthetic fields. The only thing done at a view is answering an outer reference at the view branch's output with
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
+ * <p>
+ * A name under a map-like column in scope is not unmapped, see {@link ResolveMapValueReads#isChildOfMapInScope}, and is left alone.
  */
 public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 

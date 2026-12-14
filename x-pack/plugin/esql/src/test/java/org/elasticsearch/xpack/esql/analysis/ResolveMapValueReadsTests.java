@@ -12,15 +12,18 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -133,7 +136,10 @@ public class ResolveMapValueReadsTests extends ESTestCase {
             allOf(containsString("Unknown column [nope]"), not(containsString("Unknown column [attrs.host]")))
         );
         // But a name under a field that does not resolve is left alone, also when a map of that name is in the input
-        flat().error("FROM flat | EVAL attrs = nope, h = attrs.host", containsString("Unknown column [nope]"));
+        flat().error(
+            "FROM flat | EVAL attrs = nope, h = attrs.host",
+            allOf(containsString("Unknown column [nope]"), containsString("Unknown column [attrs.host]"))
+        );
     }
 
     public void testStatsNamesAGroupingByItsText() {
@@ -188,6 +194,42 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         LogicalPlan plan = flat().query("FROM flat | STATS c = COUNT(*), m = MAX(attrs.host) BY attrs.host");
         assertThat(Expressions.names(plan.output()), contains("c", "m", "attrs.host"));
         assertThat(reads(plan), hasSize(1));
+    }
+
+    /**
+     * Where a name is a grouping more than once, the last one is what the name means, as for groupings by other names.
+     */
+    public void testStatsTheLastGroupingOfANameAnswers() {
+        assertAggregatesReferToTheLastGrouping("FROM flat | STATS m = MAX(attrs.env) BY attrs.env, attrs.env = attrs.host", "host");
+        assertAggregatesReferToTheLastGrouping("FROM flat | STATS m = MAX(attrs.env) BY attrs.env = attrs.host, attrs.env", "env");
+    }
+
+    private static void assertAggregatesReferToTheLastGrouping(String query, String pathOfTheLastGrouping) {
+        LogicalPlan plan = flat().query(query);
+        List<Aggregate> found = new ArrayList<>();
+        plan.forEachDown(Aggregate.class, found::add);
+        assertThat(found, hasSize(1));
+        Aggregate aggregate = found.getFirst();
+        assertThat(aggregate.groupings(), hasSize(2));
+        Alias first = (Alias) aggregate.groupings().get(0);
+        Alias last = (Alias) aggregate.groupings().get(1);
+        assertThat(((MapValueRead) last.child()).path(), equalTo(pathOfTheLastGrouping));
+        // Both the MAX and the two outputs for the groupings name attrs.env, and all of them mean the last grouping
+        assertThat(aggregate.aggregates(), hasSize(3));
+        for (NamedExpression agg : aggregate.aggregates()) {
+            assertThat(agg.toString(), agg.references().contains(last.toAttribute()), equalTo(true));
+            assertThat(agg.toString(), agg.references().contains(first.toAttribute()), equalTo(false));
+        }
+    }
+
+    /**
+     * A grouping hides the column of its name from the aggregates, so a name under it has no map to be read from.
+     */
+    public void testStatsGroupingHidesAMapOfItsName() {
+        flat().error("FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id", containsString("Unknown column [a.host]"));
+        // A grouping by a child of the map does not hide the map
+        LogicalPlan plan = flat().query("FROM flat | STATS v = VALUES(attrs.host.name) BY attrs.host, TO_UPPER(attrs.zone)");
+        assertThat(reads(plan).stream().map(MapValueRead::path).toList(), containsInAnyOrder("host.name", "host", "zone"));
     }
 
     public void testTheMostSpecificMapAnswers() {
@@ -281,6 +323,19 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         analyzer().addIndex(flatIndex())
             .minimumTransportVersion(TransportVersion.current())
             .error("FROM flat | WHERE attrs.host == \"x\"", containsString("Unknown column [attrs.host]"));
+    }
+
+    /**
+     * Without the setting a name under a map is unmapped like any other name.
+     */
+    public void testANameUnderAMapIsUnmappedWithoutTheSetting() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = analyzer().addIndex(flatIndex())
+                .minimumTransportVersion(TransportVersion.current())
+                .statement("SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME attrs AS a | KEEP a.host");
+            assertThat(mode, Expressions.names(plan.output()), contains("a.host"));
+            assertThat(mode, reads(plan), empty());
+        }
     }
 
     private static TestAnalyzer flat() {

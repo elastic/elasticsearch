@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169464
+summary: "ESQL:DS: range the text schema-sample GET"
+type: enhancement

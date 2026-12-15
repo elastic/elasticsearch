@@ -51,8 +51,9 @@ final class DefinitionLevelDecoder {
     }
 
     /**
-     * As above, but takes for null the levels below {@code threshold}, from 1 to {@code maxDefLevel}, instead of all below the
-     * maximum. Repetition levels have the same encoding: below 1 are the values that start a row.
+     * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
+     *
+     * @param threshold from 1 to {@code maxDefLevel}
      */
     void init(ByteBuffer defLevelBytes, int maxDefLevel, int threshold, boolean hasLengthPrefix) {
         this.threshold = threshold;

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
+import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
 import java.io.IOException;
@@ -72,6 +73,15 @@ public class UnresolvedMetadataAttributeExpression extends UnresolvedNamedExpres
     @Override
     public String unresolvedMessage() {
         return "Unresolved metadata pattern [" + pattern + "]";
+    }
+
+    /**
+     * Prints the name as written: {@link #name()} throws on an unresolved expression, and the parser hands every {@code METADATA}
+     * name over as one, so the default would break printing a parsed plan, as text or as JSON.
+     */
+    @Override
+    public void nodeString(StringBuilder sb, NodeStringFormat format, NodeStringMapper mapper) {
+        sb.append(mapper.column(pattern));
     }
 
     @Override

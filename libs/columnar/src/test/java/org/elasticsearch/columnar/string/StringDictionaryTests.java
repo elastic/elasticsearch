@@ -10,12 +10,11 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.store.ByteArrayDataInput;
-import org.apache.lucene.store.ByteArrayDataOutput;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
@@ -391,11 +390,12 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
     }
 
     private static StringColumnMetadata roundTrip(final StringColumnMetadata metadata, final int maxDoc) throws IOException {
+        final FormatVersion version = ColumnarTestUtils.writeVersionFor(metadata.hasNullSlots());
         final byte[] buffer = new byte[1 << 16];
         final org.apache.lucene.store.ByteArrayDataOutput out = new org.apache.lucene.store.ByteArrayDataOutput(buffer);
-        metadata.writeTo(out, FormatVersion.CURRENT);
+        metadata.writeTo(out, version);
         final org.apache.lucene.store.ByteArrayDataInput in = new org.apache.lucene.store.ByteArrayDataInput(buffer, 0, out.getPosition());
-        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), org.elasticsearch.columnar.FormatVersion.CURRENT);
+        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), version);
     }
 
     /** A dictionary column's summary terms are its dictionary, so only the counts are stored beside it. */
@@ -786,11 +786,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             assertEquals("no rank block is recorded when nothing escaped", 0, dictionary.escapeRankBlockSize());
             assertEverySlotReadsBack(docSlots, reader);
 
-            final byte[] buffer = new byte[1 << 16];
-            final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-            metadata.writeTo(out, FormatVersion.CURRENT);
-            final ByteArrayDataInput in = new ByteArrayDataInput(buffer, 0, out.getPosition());
-            final StringColumnMetadata read = StringColumnMetadata.readFrom(in, docSlots.length, FormatVersion.CURRENT);
+            final StringColumnMetadata read = roundTrip(metadata, docSlots.length);
             assertEquals("everything after the rank block has to line up", metadata.numValues(), read.numValues());
             assertEquals("layout", metadata.layout(), read.layout());
             assertEquals("dictionary size", dictionary.dictionarySize(), dictionaryOf(read).dictionarySize());

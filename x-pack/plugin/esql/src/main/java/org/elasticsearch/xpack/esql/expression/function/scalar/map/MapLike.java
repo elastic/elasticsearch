@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 /**
@@ -61,10 +62,21 @@ public interface MapLike {
     }
 
     /**
-     * The map-like type that {@code type} is, or {@code null}.
+     * Whether {@code type} is map-like, so that {@link #of} knows it.
      */
-    @Nullable
+    static boolean isMapLike(DataType type) {
+        return type == DataType.FLATTENED;
+    }
+
+    /**
+     * The map-like type that {@code type} is.
+     *
+     * @throws EsqlIllegalArgumentException when {@code type} is not map-like, see {@link #isMapLike}
+     */
     static MapLike of(DataType type) {
-        return type == DataType.FLATTENED ? FlattenedMapLike.INSTANCE : null;
+        return switch (type) {
+            case FLATTENED -> FlattenedMapLike.INSTANCE;
+            default -> throw new EsqlIllegalArgumentException("type [" + type.typeName() + "] is not map-like");
+        };
     }
 }

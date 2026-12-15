@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168591
+summary: Speed up bitmap_terms queries on long fields by skipping bitmap values outside the segment's range
+type: enhancement

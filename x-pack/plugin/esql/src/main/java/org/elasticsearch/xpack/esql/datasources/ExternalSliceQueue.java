@@ -13,6 +13,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
@@ -115,6 +116,12 @@ public final class ExternalSliceQueue {
     private volatile Exception failure;
     /** Set by {@link #close()} and {@link #failRefill}; {@link #finishAppend} must not append. */
     private volatile boolean closed;
+    /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, or queue close. */
+    @Nullable
+    private final Releasable fanOut;
+    private boolean fanOutClosed;
+    @Nullable
+    private final ExternalPlanningIo planningIo;
 
     /**
      * One LIST+filter page that has not been planned yet. {@code resume} is the token
@@ -169,6 +176,8 @@ public final class ExternalSliceQueue {
             this.lock = null;
             this.pending = null;
             this.continuation = null;
+            this.fanOut = null;
+            this.planningIo = null;
             this.discovered = this.splits.length;
             this.residentFiles = 0;
         } else {
@@ -178,6 +187,8 @@ public final class ExternalSliceQueue {
             this.pending = new ArrayDeque<>(splits.size());
             Releasable firstPage = continuation.planningReservation();
             this.continuation = firstPage == null ? continuation : continuation.withoutPlanningReservation();
+            this.fanOut = continuation.resume().fanOut();
+            this.planningIo = continuation.planningIo();
             this.cancelSignal = continuation.seed().isCancelled();
             this.discovered = splits.size();
             int files = fileCount(splits);
@@ -415,6 +426,10 @@ public final class ExternalSliceQueue {
         }
     }
 
+    boolean holdsLockForTest() {
+        return lock != null && Thread.holdsLock(lock);
+    }
+
     public boolean hasContinuation() {
         return continuation != null;
     }
@@ -527,9 +542,23 @@ public final class ExternalSliceQueue {
             prefetchInFlight = null;
         }
         closeListing(dropped);
+        closeFanOut();
         if (inflight != null && inflight.isDone() == false) {
             inflight.onResponse(null);
         }
+    }
+
+    private void closeFanOut() {
+        if (fanOut == null || lock == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (fanOutClosed) {
+                return;
+            }
+            fanOutClosed = true;
+        }
+        Releasables.close(fanOut);
     }
 
     /**
@@ -711,12 +740,14 @@ public final class ExternalSliceQueue {
         final Releasable leftover;
         final boolean drop;
         final Exception storedFailure;
+        final boolean exhausted;
         boolean owned = false;
         try {
             SplitThresholdSkip.SplitOrder order = this.splitOrder;
             SplitThresholdSkip.RankedSplit[] sortedPage = order != null && result.splits().isEmpty() == false
                 ? order.rankAndSort(result.splits())
                 : null;
+            long[] preCoalesce = planningIo != null ? sumPreCoalesceSplits(result.splits()) : null;
             synchronized (lock) {
                 if (inFlight == listener) {
                     inFlight = null;
@@ -725,14 +756,16 @@ public final class ExternalSliceQueue {
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
+                    exhausted = false;
                     storedFailure = failure;
                     started = null;
                     prefetchCont = null;
                     loader = null;
                 } else {
-                    leftover = appendPage(result, sortedPage, order);
+                    leftover = appendPage(result, sortedPage, order, preCoalesce);
                     owned = true;
                     drop = false;
+                    exhausted = continuation == null;
                     storedFailure = null;
                     if (canStartPrefetchLocked()) {
                         started = new SubscribableListener<>();
@@ -753,6 +786,9 @@ public final class ExternalSliceQueue {
             throw e;
         }
         Releasables.close(leftover);
+        if (exhausted) {
+            closeFanOut();
+        }
         if (drop) {
             if (listener.isDone() == false) {
                 if (storedFailure != null) {
@@ -846,6 +882,7 @@ public final class ExternalSliceQueue {
         }
         closeListing(dropped);
         Releasables.close(refunds);
+        closeFanOut();
         if (inflight != null && inflight.isDone() == false) {
             inflight.onFailure(e);
         }
@@ -916,9 +953,10 @@ public final class ExternalSliceQueue {
         SplitThresholdSkip.RankedSplit[] sortedPage = order != null && result.splits().isEmpty() == false
             ? order.rankAndSort(result.splits())
             : null;
+        long[] preCoalesce = planningIo != null ? sumPreCoalesceSplits(result.splits()) : null;
         Releasable leftover;
         synchronized (lock) {
-            leftover = appendPage(result, sortedPage, order);
+            leftover = appendPage(result, sortedPage, order, preCoalesce);
         }
         Releasables.close(leftover);
     }
@@ -926,12 +964,16 @@ public final class ExternalSliceQueue {
     private Releasable appendPage(
         SplitDiscoveryResult result,
         @Nullable SplitThresholdSkip.RankedSplit[] sortedPage,
-        @Nullable SplitThresholdSkip.SplitOrder sortedOrder
+        @Nullable SplitThresholdSkip.SplitOrder sortedOrder,
+        @Nullable long[] preCoalesce
     ) {
         List<ExternalSplit> page = result.splits();
         pageWarnings.addAll(result.warnings());
         int files = result.filesScanned() > 0 ? result.filesScanned() : fileCount(page);
         residentFiles += files;
+        if (planningIo != null && preCoalesce != null) {
+            planningIo.addRefillScanStats(result.filesScanned(), preCoalesce[0], preCoalesce[1]);
+        }
         PageLease lease = new PageLease(page.size(), files, result.planningReservation());
         Releasable emptyRefund = null;
         if (page.isEmpty()) {
@@ -1288,6 +1330,28 @@ public final class ExternalSliceQueue {
     private record QueuedSplit(ExternalSplit split, @Nullable PageLease lease) {}
 
     private record RankedEntry(SplitThresholdSkip.RankedSplit ranked, @Nullable PageLease lease) {}
+
+    private static long[] sumPreCoalesceSplits(List<ExternalSplit> splits) {
+        long[] totals = new long[2];
+        for (ExternalSplit split : splits) {
+            accumulatePreCoalesceSplit(split, totals);
+        }
+        return totals;
+    }
+
+    private static void accumulatePreCoalesceSplit(ExternalSplit split, long[] totals) {
+        if (split instanceof CoalescedSplit coalesced) {
+            for (ExternalSplit child : coalesced.children()) {
+                accumulatePreCoalesceSplit(child, totals);
+            }
+        } else {
+            totals[0]++;
+            long sizeInBytes = split.estimatedSizeInBytes();
+            if (sizeInBytes > 0) {
+                totals[1] = totals[1] > Long.MAX_VALUE - sizeInBytes ? Long.MAX_VALUE : totals[1] + sizeInBytes;
+            }
+        }
+    }
 
     private static final class PageLease {
         int remaining;

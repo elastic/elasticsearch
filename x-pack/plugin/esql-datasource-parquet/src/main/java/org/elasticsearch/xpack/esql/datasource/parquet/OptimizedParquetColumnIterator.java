@@ -148,6 +148,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /** See {@link #coercionWarnings()}. */
     private SkipWarnings coercionWarnings;
     private final ParquetColumnDecoding.ListCorruptionHandler listCorruptionHandler;
+    /** Strict whatever the error policy: a leaf that recovered on its own would fall out of step with the others. */
+    private final ParquetColumnDecoding.ListCorruptionHandler elementCorruptionHandler;
     /** See {@link #nullListElementWarnings()}. */
     private SkipWarnings nullListElementWarnings;
     /**
@@ -570,6 +572,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     ) {
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
+        this.elementCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(ErrorPolicy.STRICT, fileLocation, warningSink);
         this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
             errorPolicy,
             fileLocation,
@@ -3998,7 +4001,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return ParquetColumnDecoding.ListColumnReader.bind(
             reader,
             info,
-            listCorruptionHandler,
+            elementCorruptionHandler,
             name,
             fileLocation,
             rowGroupOrdinal,
@@ -5282,14 +5285,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private Block readElements(int col, int rows) {
         // Rows of this group already read; with row ranges they count only the selected rows.
         long readRows = currentGroupRowsForBudget - rowsRemainingInGroup;
-        long firstRow = elementRowGroupFirstRow[rowGroupOrdinal] + rowInGroup(readRows);
+        long groupStart = elementRowGroupFirstRow[rowGroupOrdinal];
         try {
             return ElementDecoder.read(
                 elementPlans[col],
                 elementFieldReaders[col],
                 elementCountReaders[col],
                 rows,
-                firstRow,
+                row -> groupStart + rowInGroup(readRows + row),
                 blockFactory,
                 fileLocation,
                 warningSink

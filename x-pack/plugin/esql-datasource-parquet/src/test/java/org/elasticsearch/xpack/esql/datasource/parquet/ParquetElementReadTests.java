@@ -442,6 +442,74 @@ public class ParquetElementReadTests extends ESTestCase {
         }
     }
 
+    /** A batch can span selected pages with skipped rows between them; the failure still names the row in the file. */
+    public void testMalformedListAfterSkippedPagesNamesTheFileRow() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 400; i++) {
+            rows.add(List.of(new Elem((long) i, "s" + i)));
+        }
+        List<List<Elem>> other = new ArrayList<>(rows);
+        other.set(330, List.of(new Elem(1L, "a"), new Elem(2L, "b")));
+        byte[] file = spliceLeaf(write("standard", rows, 20_000, 400, i -> "c"), write("standard", other, 20_000, 400, i -> "c"), "s");
+        FilterCompat.Filter filter = FilterCompat.get(
+            FilterApi.or(FilterApi.eq(FilterApi.intColumn("id"), 100), FilterApi.eq(FilterApi.intColumn("id"), 330))
+        );
+        Exception e = expectThrows(
+            Exception.class,
+            () -> read(reader(List.of(X, S)).withPushedFilter(filter), storage(file), List.of("id", "items"), 400, List.of(X, S), 0)
+        );
+        assertThat(causes(e), containsString("elements in row [331] where"));
+    }
+
+    /**
+     * A leaf whose first row starts inside a list fails the read under every policy. Recovering, as a list column does
+     * under a lenient one, would move that leaf alone to the next row and pair its values with another row's.
+     */
+    public void testLeafStartingInsideAListFailsTheRead() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            rows.add(List.of(new Elem(i * 10L, "a" + i), new Elem(i * 10L + 1, "b" + i)));
+        }
+        byte[] file = write("standard", rows, 20_000, 100, i -> "c");
+        startInsideAList(file, "x");
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            FormatReadContext ctx = FormatReadContext.builder()
+                .projectedColumns(List.of("id", "items"))
+                .batchSize(2)
+                .rowLimit(2)
+                .errorPolicy(policy)
+                .build();
+            Exception e = expectThrows(Exception.class, () -> {
+                try (CloseableIterator<Page> it = reader(List.of(X, S)).read(storage(file), ctx)) {
+                    while (it.hasNext()) {
+                        it.next().releaseBlocks();
+                    }
+                }
+            });
+            assertThat(policy.toString(), causes(e), containsString("starts at repetition level [1] instead of [0]"));
+        }
+    }
+
+    /** Sets the first repetition level of {@code leaf}, in a file of one row group of four rows of two elements, to 1. */
+    private static void startInsideAList(byte[] file, String leaf) throws IOException {
+        // Length, then one bit-packed group of eight levels, lowest bit first: 0, 1, 0, 1, 0, 1, 0, 1.
+        byte[] levels = { 2, 0, 0, 0, 3, (byte) 0xAA };
+        try (ParquetFileReader fileReader = openFile(file)) {
+            for (ColumnChunkMetaData chunk : fileReader.getRowGroups().get(0).getColumns()) {
+                if (chunk.getPath().toDotString().endsWith("." + leaf)) {
+                    int end = Math.toIntExact(chunk.getStartingPos() + chunk.getTotalSize());
+                    for (int i = Math.toIntExact(chunk.getFirstDataPageOffset()); i + levels.length <= end; i++) {
+                        if (Arrays.equals(file, i, i + levels.length, levels, 0, levels.length)) {
+                            file[i + levels.length - 1] |= 1;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        throw new AssertionError("no repetition levels of [" + leaf + "] found");
+    }
+
     /**
      * A breaker trip at any allocation of an element read surfaces as itself and leaves nothing charged. The rising limits
      * trip where the read's peak charge is, in the footer parse or the column chunk fetch rather than the element decode,
@@ -892,7 +960,15 @@ public class ParquetElementReadTests extends ESTestCase {
                         ColumnDescriptor desc = schema.getColumnDescription(chunk.getPath().toArray());
                         boolean donated = chunk.getPath().toDotString().endsWith("." + leaf);
                         ColumnChunkMetaData from = donated ? donorBlocks.get(g).getColumns().get(c) : chunk;
-                        writer.appendColumnChunk(desc, donated ? donorIn : baseIn, from, null, null, null);
+                        ParquetFileReader source = donated ? donorReader : baseReader;
+                        writer.appendColumnChunk(
+                            desc,
+                            donated ? donorIn : baseIn,
+                            from,
+                            null,
+                            source.readColumnIndex(from),
+                            source.readOffsetIndex(from)
+                        );
                     }
                     writer.endBlock();
                 }

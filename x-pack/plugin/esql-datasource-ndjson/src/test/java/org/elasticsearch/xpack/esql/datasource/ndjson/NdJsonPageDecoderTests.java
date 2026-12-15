@@ -1421,8 +1421,22 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         String clean = wide + "}";
         String repeat = wide + ",\"k" + (names - 7) + "\":0}";
         String ndjson = clean + "\n" + repeat + "\n" + clean + "\n" + repeat + "\n" + clean + "\n";
-        try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.PERMISSIVE,
+                "test://overflow",
+                new NdJsonReaderCounters()
+            );
+            Page page = decoder.decodePage()
+        ) {
             assertEquals("only the records repeating an overflow name drop", 3, page.getPositionCount());
+            assertEquals("the repeated name is past the slots", NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP, decoder.rootSlotCount());
         }
         assertDroppedOnlyForARepeatedName();
     }

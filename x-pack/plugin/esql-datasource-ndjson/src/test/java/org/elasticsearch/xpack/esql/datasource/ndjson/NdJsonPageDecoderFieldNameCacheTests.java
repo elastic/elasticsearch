@@ -16,6 +16,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.hamcrest.Matchers;
 import org.junit.Before;
 
@@ -352,6 +353,128 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
         }
     }
 
+    /**
+     * The bound stops following the records at the ceiling: records wider than half of it, keyed by names that
+     * never recur, fill exactly the ceiling and no more.
+     */
+    public void testRecordWidthBoundStopsAtTheCeiling() throws IOException {
+        int extras = NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP;
+        int rows = 4;
+        List<DatasetField> schema = List.of(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(dynamicKeyFixture(rows, extras)),
+                null,
+                schema,
+                List.of("id"),
+                rows + 1,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(rows, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP, decoder.rootSlotCount());
+            assertThat(decoder.rootIdentityCacheSize(), Matchers.lessThanOrEqualTo(NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP));
+        }
+    }
+
+    /**
+     * Records that each carry part of the file's names: two shapes of 600 names sharing 300, so the file has 900
+     * names and no record more than 600. The bound is twice the widest record, so every name gets a slot.
+     */
+    public void testRecordsCarryingPartOfTheNamesGetASlotPerName() throws IOException {
+        var even = new StringBuilder("{\"id\":0");
+        var odd = new StringBuilder("{\"id\":1");
+        for (int f = 0; f < 600; f++) {
+            even.append(",\"f").append(f).append("\":").append(f);
+            odd.append(",\"f").append(f + 300).append("\":").append(f);
+        }
+        var sw = new StringWriter();
+        try (PrintWriter w = new PrintWriter(sw)) {
+            for (int r = 0; r < 3; r++) {
+                w.println(even + "}");
+                w.println(odd + "}");
+            }
+        }
+        List<DatasetField> schema = List.of(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(sw.toString().getBytes(StandardCharsets.UTF_8)),
+                null,
+                schema,
+                List.of("id"),
+                1,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            for (int r = 0; r < 4; r++) {
+                decodeOneRecord(decoder);
+            }
+            assertEquals("id and the 900 names of the two shapes", 901, decoder.rootSlotCount());
+            long fallbacks = decoder.hashMapFallbacks();
+            decodeOneRecord(decoder);
+            decodeOneRecord(decoder);
+            assertEquals("later records resolve every name from the cache", fallbacks, decoder.hashMapFallbacks());
+        }
+    }
+
+    /**
+     * A name longer than the decoder keeps a slot for is still read and still checked for a repeat, and the maps
+     * do not hold on to it.
+     */
+    public void testLongNameGetsNoSlot() throws IOException {
+        String longName = "n".repeat(NdJsonPageDecoder.IDENTITY_CACHE_MAX_NAME_CHARS + 1);
+        List<DatasetField> schema = List.of(
+            NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
+            NdJsonSchemaInferrer.attribute(longName, DataType.INTEGER, false)
+        );
+        String ndjson = "{\"id\":1,\"" + longName + "\":5}\n{\"id\":2}\n{\"id\":3,\"" + longName + "\":7}\n";
+        try (NdJsonPageDecoder decoder = longNameDecoder(ndjson, schema, longName)) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(3, page.getPositionCount());
+                IntBlock value = page.getBlock(1);
+                assertEquals(5, value.getInt(value.getFirstValueIndex(0)));
+                assertTrue(value.isNull(1));
+                assertEquals(7, value.getInt(value.getFirstValueIndex(2)));
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals("only id has a slot", 1, decoder.rootSlotCount());
+        }
+        String repeat = "{\"id\":1,\"" + longName + "\":5,\"" + longName + "\":6}\n";
+        try (NdJsonPageDecoder decoder = longNameDecoder(repeat, schema, longName)) {
+            ParsingException e = expectThrows(ParsingException.class, decoder::decodePage);
+            assertThat(e.getMessage(), Matchers.containsString("duplicate field name"));
+        }
+    }
+
+    private NdJsonPageDecoder longNameDecoder(String ndjson, List<DatasetField> schema, String longName) throws IOException {
+        return new NdJsonPageDecoder(
+            new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+            null,
+            schema,
+            List.of("id", longName),
+            8,
+            blockFactory,
+            ErrorPolicy.STRICT,
+            "test",
+            new NdJsonReaderCounters()
+        );
+    }
+
     private static void decodeOneRecord(NdJsonPageDecoder decoder) throws IOException {
         Page page = decoder.decodePage();
         assertNotNull(page);
@@ -413,7 +536,8 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             } finally {
                 page.releaseBlocks();
             }
-            assertThat(decoder.rootIdentityCacheSize(), Matchers.lessThanOrEqualTo(2 * (extras + 2)));
+            // The first record's names filled the floor; of the later records' two names only a.b was new.
+            assertEquals(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 1, decoder.rootSlotCount());
         }
     }
 

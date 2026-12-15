@@ -92,15 +92,24 @@ public class NdJsonPageDecoder implements Closeable {
 
     /**
      * Ceiling on the part of the bound that follows the width of the objects a node has decoded, so a file of
-     * very wide objects keyed by names that never recur cannot grow a node's maps without limit. A slot costs
-     * on the order of a hundred bytes across the two maps, so a node at the ceiling holds on the order of a megabyte.
+     * very wide objects keyed by names that never recur cannot grow a node's maps without limit. A slot keeps its
+     * name alive, and with {@link #IDENTITY_CACHE_MAX_NAME_CHARS} bounding the name a node at the ceiling holds a
+     * few megabytes at most.
      */
     static final int IDENTITY_CACHE_MAX_CAP = 8192;
 
     /**
+     * A name longer than this gets no slot. The slot maps are what keeps a name's {@code String} past its record,
+     * and Jackson accepts names of tens of thousands of characters, so without this the maps' size in bytes would
+     * be bounded by the parser's limit on a name rather than by anything chosen here.
+     */
+    static final int IDENTITY_CACHE_MAX_NAME_CHARS = 256;
+
+    /**
      * Multiplier on the number of projected nodes below a node when sizing the identity-cache
-     * bound. The fixed floor gives narrow projections room for common unprojected field names;
-     * this multiplier gives wider projections extra space without scaling with dynamic JSON keys.
+     * bound, and on a node's own children when sizing its first table. The fixed floor gives narrow
+     * projections room for common unprojected field names; this term gives wider projections extra
+     * space whatever names the file carries.
      */
     static final int IDENTITY_CACHE_FANOUT_MULT = 4;
 
@@ -1714,6 +1723,12 @@ public class NdJsonPageDecoder implements Closeable {
         return cache == null ? 0 : cache.size();
     }
 
+    /** How many names the root {@code BlockDecoder} holds a slot for. Package-private for the same tests. */
+    int rootSlotCount() {
+        var slots = decoder.slotsByName;
+        return slots == null ? 0 : slots.size();
+    }
+
     /**
      * Sentinel returned by {@link BlockDecoder#resolveChild} for canonicalised field-name
      * {@code String} instances that have been resolved to "no matching projection". One per
@@ -1762,13 +1777,13 @@ public class NdJsonPageDecoder implements Closeable {
          * {@link BlockDecoder} it resolves to or {@link #unprojected}. Lazily allocated on the first field
          * probe so leaf decoders (which never call {@link #decodeObject}) pay nothing.
          * <p>
-         * Correctness rests on Jackson's {@link com.fasterxml.jackson.core.sym.ByteQuadsCanonicalizer}
+         * Speed, not correctness, rests on Jackson's {@link com.fasterxml.jackson.core.sym.ByteQuadsCanonicalizer}
          * (enabled by default; {@code JsonFactory.Feature#CANONICALIZE_FIELD_NAMES}) returning the
-         * <em>same</em> {@code String} instance for repeat occurrences of a name across pages — and
-         * on the {@link NdJsonUtils#DECODE_JSON_FACTORY} root canonicalizer being shared so subsequent
-         * parsers from the same factory inherit those instances. A name that hash-collides with a
-         * different identity falls through to the slow HashMap lookup and re-primes the cache; the
-         * code is therefore safe even when an instance does turn over (e.g. canonicaliser rehash).
+         * <em>same</em> {@code String} instance for repeat occurrences of a name, and on parsers from
+         * {@link NdJsonUtils#DECODE_JSON_FACTORY} inheriting those instances from its shared root table. A new
+         * instance of a known name misses here, finds its slot in {@link #slotsByName}, and is added only while
+         * this map has room, so a node whose names have all turned over more often than the bound leaves room
+         * for resolves every name through {@link #slotsByName} from then on.
          */
         @Nullable
         IdentityHashMap<String, FieldNameSlot> identityCache;
@@ -1916,7 +1931,8 @@ public class NdJsonPageDecoder implements Closeable {
 
         /**
          * The slot for {@code fieldName} on this node, created on first sight, or {@code null} once the node holds
-         * {@link #identityCacheMaxEntries()} slots and this name is not among them.
+         * {@link #identityCacheMaxEntries()} slots and this name is not among them, or for a name longer than
+         * {@value #IDENTITY_CACHE_MAX_NAME_CHARS} characters.
          * <p>
          * The identity cache in front avoids the {@link String#hashCode}/{@link HashMap#get} pair on repeat
          * occurrences of the same canonicalised {@code String} instance; a miss is counted in
@@ -1932,8 +1948,7 @@ public class NdJsonPageDecoder implements Closeable {
         private FieldNameSlot lookupSlot(String fieldName) {
             if (identityCache == null) {
                 slotsByName = new HashMap<>();
-                // Seed to the floor-sized working set so narrow projections over wide objects avoid rehashing
-                // during warm-up as unprojected names fill it.
+                // Seeded for the floor; a node whose objects are wider grows the table as it learns their width.
                 identityCache = new IdentityHashMap<>(identityCacheInitialSize());
             }
             FieldNameSlot cached = identityCache.get(fieldName);
@@ -1944,7 +1959,7 @@ public class NdJsonPageDecoder implements Closeable {
             int maxEntries = identityCacheMaxEntries();
             FieldNameSlot slot = slotsByName.get(fieldName);
             if (slot == null) {
-                if (slotsByName.size() >= maxEntries) {
+                if (slotsByName.size() >= maxEntries || fieldName.length() > IDENTITY_CACHE_MAX_NAME_CHARS) {
                     return null;
                 }
                 slot = new FieldNameSlot(resolveChild(fieldName));
@@ -2036,7 +2051,7 @@ public class NdJsonPageDecoder implements Closeable {
         }
 
         /**
-         * Upper bound for {@link #identityCache} entries on this decoder. Scaled by the size of this node's
+         * Upper bound for the slots this node keeps, in {@link #slotsByName} and in {@link #identityCache}. Scaled by the size of this node's
          * subtree, not its direct {@code children} fanout, because a flat dotted key resolves to any descendant
          * ({@link #resolveDottedPath}): a schema of a thousand {@code a.b.<n>} columns presents a thousand
          * distinct names at the root while the root has one child. Sizing by fanout there would cap the cache
@@ -2047,9 +2062,9 @@ public class NdJsonPageDecoder implements Closeable {
          * up to {@value #IDENTITY_CACHE_MAX_CAP}. A narrow projection over a wide file still reads every name of
          * every record, and a name without a slot pays for a set lookup each time it is checked for a repeat. The
          * projection and the schema do not say how wide the records are, and a declared schema can name a handful
-         * of a record's fields. Twice, so records that each leave some fields out still fit the names they share.
-         * The width is known when an object closes, so the first wide object read here is checked under the bound
-         * before it and the ones after it under the wider one.
+         * of a record's fields. Twice, so a file whose records each carry at least half of its names has a slot for
+         * every one of them. The width is taken when an object closes, so a wide object is itself read under the
+         * bound that held before it.
          */
         private int identityCacheMaxEntries() {
             int projected = Math.max(IDENTITY_CACHE_MIN_CAP, descendantCount() * IDENTITY_CACHE_FANOUT_MULT);

@@ -103,6 +103,8 @@ public final class StringColumnWriter {
      *                                  and per-chunk tables to its navigation
      * @param skipIndex                 where a dictionary column without escapes writes the ordinal bounds of
      *                                  its intervals, and a plain column the bounds of its chunks
+     * @param blockWindowSize           documents in a block window, a power of two; a plain column ends its
+     *                                  chunks where a window starts
      */
     public static StringColumnMetadata write(
         int maxDoc,
@@ -114,8 +116,10 @@ public final class StringColumnWriter {
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
-        IndexOutput skipIndex
+        IndexOutput skipIndex,
+        int blockWindowSize
     ) throws IOException {
+        assert Integer.bitCount(blockWindowSize) == 1 : "block window size " + blockWindowSize;
         final int numDocsWithField = totals.numDocsWithField();
         final long numValues = totals.numValues();
         final long numNullSlots = totals.numNullSlots();
@@ -231,6 +235,8 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
+        final int windowShift = Integer.numberOfTrailingZeros(blockWindowSize);
+        int window = 0;
         final PlainSkipKind.Writer bounds = plan.capturesBounds()
             ? PlainSkipKind.forWriting().newWriter(directory, context, outputs.data().getName(), numValues)
             : null;
@@ -242,6 +248,10 @@ public final class StringColumnWriter {
                 // piece at a time.
                 sorted = false;
                 for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    if (doc >>> windowShift != window) {
+                        window = doc >>> windowShift;
+                        stream.windowStart();
+                    }
                     slots.startDocument(valueAddress);
                     for (int i = 0, count = values.valueCount(); i < count; i++) {
                         values.nextValue();
@@ -259,6 +269,10 @@ public final class StringColumnWriter {
                 // Kept apart from the loop below: with the repeat check inside that loop, a merge of values that rarely
                 // repeat ran about 4% slower.
                 for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    if (doc >>> windowShift != window) {
+                        window = doc >>> windowShift;
+                        stream.windowStart();
+                    }
                     slots.startDocument(valueAddress);
                     for (int i = 0, count = values.valueCount(); i < count; i++) {
                         values.nextValue();
@@ -289,6 +303,10 @@ public final class StringColumnWriter {
                 final BytesRefBuilder previous = new BytesRefBuilder();
                 boolean hasPrevious = false;
                 for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    if (doc >>> windowShift != window) {
+                        window = doc >>> windowShift;
+                        stream.windowStart();
+                    }
                     slots.startDocument(valueAddress);
                     for (int i = 0, count = values.valueCount(); i < count; i++) {
                         values.nextValue();

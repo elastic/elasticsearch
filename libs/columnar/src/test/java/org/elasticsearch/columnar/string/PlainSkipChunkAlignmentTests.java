@@ -45,7 +45,7 @@ public class PlainSkipChunkAlignmentTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testOnlyTheChunksOfTheKeptEntryAndTheEdgesOfItsBlocksAreDecompressed() throws IOException {
+    public void testOnlyTheChunksHoldingTheValuesOfTheKeptEntryAreDecompressed() throws IOException {
         final int length = 24;
         final int chunkBytes = 4096;
         final int valuesPerBlock = 128;
@@ -57,8 +57,10 @@ public class PlainSkipChunkAlignmentTests extends ColumnarStringTestCase {
         final int ownerChunk = termSlot * length / chunkBytes;
         final int firstOwnedSlot = (ownerChunk * chunkBytes + length - 1) / length;
         final int lastOwnedSlot = ((ownerChunk + 1) * chunkBytes - 1) / length;
-        final int firstChunkRead = firstOwnedSlot / valuesPerBlock * valuesPerBlock * length / chunkBytes;
-        final int lastChunkRead = ((lastOwnedSlot / valuesPerBlock + 1) * valuesPerBlock * length - 1) / chunkBytes;
+        // A block of values lying across two chunks is read a value at a time, so only the chunks holding the bytes of
+        // the owned values are decompressed: the owner, and the next one where its last value runs over.
+        final int firstChunkRead = firstOwnedSlot * length / chunkBytes;
+        final int lastChunkRead = ((lastOwnedSlot + 1) * length - 1) / chunkBytes;
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(valuesPerBlock, chunkBytes, NO_VALUE_CAP);
         final long[] chunksRead = new long[2];
         for (int arm = 0; arm < 2; arm++) {

@@ -299,6 +299,11 @@ final class PlainValues {
             count++;
         }
 
+        /** Marks the start of a block window; see {@link ChunkedBytesWriter#windowStart()}. */
+        void windowStart() throws IOException {
+            chunks.windowStart();
+        }
+
         /**
          * The chunk that owns the slot just written: the one holding its first byte, or the one being filled if it has none.
          * Valid only if the writer was built with {@code tracksOwnerChunk}.
@@ -632,8 +637,8 @@ final class PlainValues {
         }
 
         /**
-         * Loads the block of values {@code valueBlock} as one span, unless it holds more bytes than a chunk, and answers
-         * whether it did.
+         * Loads the block of values {@code valueBlock} as one span, unless it holds more bytes than a chunk or lies across
+         * two, and answers whether it did. A block that is not loaded is read a value at a time.
          */
         private boolean loadBlock(long valueBlock) throws IOException {
             final long first = valueBlock << valuesShift;
@@ -642,7 +647,7 @@ final class PlainValues {
                     final long end = Math.min(first + valuesPerBlock, numValues);
                     final long length = (end - first) * constantLength;
                     blockStart = first * constantLength;
-                    blockWhole = length <= chunkTargetBytes;
+                    blockWhole = length <= chunkTargetBytes && chunks.inOneChunk(blockStart, (int) length);
                     if (blockWhole) {
                         chunks.span(blockStart, (int) length, block);
                     }
@@ -658,7 +663,7 @@ final class PlainValues {
                 final int last = Math.min(at + valuesPerBlock, loadedCount) - 1;
                 blockStart = slotStarts[at];
                 final long length = slotStarts[last] + slotLengths[last] - blockStart;
-                blockWhole = length <= chunkTargetBytes;
+                blockWhole = length <= chunkTargetBytes && chunks.inOneChunk(blockStart, (int) length);
                 if (blockWhole) {
                     chunks.span(blockStart, (int) length, block);
                 }

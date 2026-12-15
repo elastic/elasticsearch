@@ -92,6 +92,16 @@ public final class ChunkedBytesWriter {
     }
 
     /**
+     * Marks the start of a block window: closes the pending chunk if it holds at least half of either bound. A smaller
+     * chunk stays open for the next window, so a sparse column keeps full chunks.
+     */
+    public void windowStart() throws IOException {
+        if (pendingLength > 0 && (pendingLength >= bounds.targetBytes() / 2 || pendingValues >= bounds.maxValues() / 2)) {
+            flushChunk();
+        }
+    }
+
+    /**
      * Appends bytes to the pending chunk, closing it every time it fills. A run of bytes longer than a chunk
      * is spread over as many as it takes, so the bound holds whatever the caller appends in one go.
      */

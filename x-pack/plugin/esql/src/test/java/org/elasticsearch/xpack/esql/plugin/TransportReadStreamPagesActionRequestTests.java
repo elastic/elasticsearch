@@ -67,6 +67,26 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
         assertThat(copy.maxBytes(), equalTo(request.maxBytes()));
     }
 
+    public void testRequestRoundTripWithoutWaitTimeoutSupport() throws IOException {
+        Request request = fromRow(
+            randomAlphaOfLength(8),
+            randomLongBetween(-1, Long.MAX_VALUE),
+            TimeValue.timeValueSeconds(between(1, 60))
+        );
+        Request copy = copyWriteable(
+            request,
+            new NamedWriteableRegistry(List.of()),
+            Request::new,
+            TransportVersionUtils.randomVersionNotSupporting(Request.ESQL_STREAM_READ_WAIT_TIMEOUT)
+        );
+        assertThat(copy.waitTimeout(), equalTo(TimeValue.ZERO));
+        assertThat(copy.streamId(), equalTo(request.streamId()));
+        assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
+        assertThat(copy.fromRow(), equalTo(request.fromRow()));
+        assertThat(copy.maxRows(), equalTo(request.maxRows()));
+        assertThat(copy.maxBytes(), equalTo(request.maxBytes()));
+    }
+
     /**
      * A response read from another node holds its pages as they were written, charged to the breaker of the reading node until it
      * is released.

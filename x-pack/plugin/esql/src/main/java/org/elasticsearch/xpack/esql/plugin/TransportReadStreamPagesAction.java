@@ -563,6 +563,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
          */
         public static final TimeValue MAX_WAIT_TIMEOUT = GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 
+        static final TransportVersion ESQL_STREAM_READ_WAIT_TIMEOUT = TransportVersion.fromName("esql_stream_read_wait_timeout");
+
         private final String streamId;
         private final int fromSeq;
         private final long fromRow;
@@ -595,7 +597,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             this.fromRow = in.readZLong();
             this.maxRows = in.readVInt();
             this.maxBytes = in.readVLong();
-            this.waitTimeout = in.readTimeValue();
+            this.waitTimeout = in.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT) ? in.readTimeValue() : TimeValue.ZERO;
         }
 
         @Override
@@ -606,7 +608,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             out.writeZLong(fromRow);
             out.writeVInt(maxRows);
             out.writeVLong(maxBytes);
-            out.writeTimeValue(waitTimeout);
+            if (out.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT)) {
+                out.writeTimeValue(waitTimeout);
+            }
         }
 
         TimeValue waitTimeout() {

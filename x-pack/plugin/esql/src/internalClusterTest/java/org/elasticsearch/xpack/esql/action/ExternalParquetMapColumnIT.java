@@ -26,7 +26,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -83,6 +85,85 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
         } finally {
             Files.deleteIfExists(parquetFile);
         }
+    }
+
+    /**
+     * A list of structs and a map are columns of type {@code unsupported} that read as null, whatever passes them through.
+     */
+    public void testListAndMapColumnsReadAsNull() throws Exception {
+        registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
+
+        assertColumnsAndRows(
+            "FROM lists | SORT id",
+            List.of("id:LONG", "answers:UNSUPPORTED", "m:UNSUPPORTED"),
+            List.of(Arrays.asList(0L, null, null), Arrays.asList(1L, null, null))
+        );
+        assertColumnsAndRows(
+            "FROM lists | WHERE id > 0 | SORT id | LIMIT 5 | KEEP answers",
+            List.of("answers:UNSUPPORTED"),
+            List.of(Collections.singletonList(null))
+        );
+        assertColumnsAndRows(
+            "FROM lists | RENAME answers AS a | SORT id | KEEP a, id",
+            List.of("a:UNSUPPORTED", "id:LONG"),
+            List.of(Arrays.asList(null, 0L), Arrays.asList(null, 1L))
+        );
+        assertColumnsAndRows(
+            "FROM lists | MV_EXPAND answers | SORT id | KEEP id, answers",
+            List.of("id:LONG", "answers:UNSUPPORTED"),
+            List.of(Arrays.asList(0L, null), Arrays.asList(1L, null))
+        );
+    }
+
+    private void assertColumnsAndRows(String query, List<String> columns, List<List<Object>> rows) {
+        try (var response = run(syncEsqlQueryRequest(query))) {
+            assertThat(response.columns().stream().map(c -> c.name() + ":" + c.type()).toList(), equalTo(columns));
+            assertThat(getValuesList(response), equalTo(rows));
+        }
+    }
+
+    private Path writeListOfStructsParquetFile() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test {
+              required int64 id;
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary type (UTF8);
+                    optional int32 ttl;
+                  }
+                }
+              }
+              optional group m (MAP) {
+                repeated group key_value {
+                  required binary key (UTF8);
+                  optional int64 value;
+                }
+              }
+            }
+            """);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int i = 0; i < 2; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                Group answers = g.addGroup("answers");
+                answers.addGroup("list").addGroup("element").append("type", "A").append("ttl", i);
+                answers.addGroup("list").addGroup("element").append("type", "CNAME").append("ttl", i);
+                g.addGroup("m").addGroup("key_value").append("key", "k" + i).append("value", (long) i);
+                writer.write(g);
+            }
+        }
+        Path file = createTempDir().resolve("list_of_structs.parquet");
+        Files.write(file, baos.toByteArray());
+        return file;
     }
 
     private Path writeMapParquetFile(int rowCount) throws IOException {

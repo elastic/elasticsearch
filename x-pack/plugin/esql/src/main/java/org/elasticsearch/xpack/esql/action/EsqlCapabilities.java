@@ -5238,6 +5238,12 @@ public class EsqlCapabilities {
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
 
         /**
+         * A nested collection is a column: {@code EVAL} and {@code RENAME} can name it, {@code KEEP} carries it, and
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read it by its current name, also after a {@code FORK} or a subquery.
+         */
+        NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
+
+        /**
          * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
          * rejects it.
          */

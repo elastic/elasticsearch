@@ -105,7 +105,7 @@ final class ArrowDocsSupport {
                 GEOTILE, HISTOGRAM, TDIGEST -> "9.7";
             // Types that are not representable in outputs never reach Arrow
             case OBJECT, DATE_PERIOD, TIME_DURATION, BYTE, SHORT, FLOAT, SCALED_FLOAT, HALF_FLOAT, PARTIAL_AGG, DOC_DATA_TYPE,
-                TIME_SERIES_METADATA_DATA_TYPE -> {
+                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> {
                 assert DataType.isRepresentableInOutput(type) == false : "Type [" + type + "] is missing version information";
                 yield null;
             }

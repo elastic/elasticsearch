@@ -13,11 +13,14 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.ArrayList;
 import java.util.List;
+
+import static org.elasticsearch.escf.ColumnReads.at;
 
 public class EscfFloatColumnTests extends ESTestCase {
 
@@ -31,14 +34,16 @@ public class EscfFloatColumnTests extends ESTestCase {
         EscfFloatColumn column = new EscfFloatColumn(values.length, null, payload);
 
         for (int row = 0; row < values.length; row++) {
-            assertEquals(SourceValueType.FLOAT, column.getTypeByte(row));
-            assertEquals(Float.floatToRawIntBits(values[row]), Float.floatToRawIntBits(column.getFloatValue(row)));
-            assertEquals(Float.floatToRawIntBits(values[row]), column.rawBits(row));
-            assertEquals((double) values[row], column.getDoubleValue(row), 0d);
+            assertEquals(SourceValueType.FLOAT, at(column, row).typeByte());
+            assertEquals(Float.floatToRawIntBits(values[row]), Float.floatToRawIntBits(at(column, row).floatValue()));
+            assertEquals(Float.floatToRawIntBits(values[row]), at(column, row).rawBits());
+            assertEquals((double) values[row], at(column, row).doubleValue(), 0d);
         }
         int from = between(0, values.length - 1);
-        float[] read = new float[between(0, values.length - from)];
-        column.readFloats(from, read);
+        float[] read = new float[between(1, values.length - from)];
+        EscfFloatColumn.FloatCursor cursor = at(column, from);
+        cursor.readFloats(read);
+        assertEquals(from + read.length - 1, cursor.row());
         for (int i = 0; i < read.length; i++) {
             assertEquals("element " + (from + i), Float.floatToRawIntBits(values[from + i]), Float.floatToRawIntBits(read[i]));
         }
@@ -61,17 +66,17 @@ public class EscfFloatColumnTests extends ESTestCase {
         EscfFloatColumn column = new EscfFloatColumn(values.length, null, new BytesArray(bytes(values)));
         int from = between(0, values.length - 1);
         int count = between(0, values.length - from);
-        EscfColumn slice = column.sliceInternal(from, count);
+        EscfColumn slice = SliceTestUtils.slice(column, from, from + count);
         assertEquals(count, slice.docCount());
         for (int i = 0; i < count; i++) {
-            assertEquals(values[from + i], slice.getFloatValue(i), 0f);
+            assertEquals(values[from + i], at(slice, i).floatValue(), 0f);
         }
         EscfColumnData data = slice.toColumnData();
         assertEquals(EscfColumnKind.FLOAT, data.kind());
         assertEquals(count * Float.BYTES, data.data().length());
         EscfColumn reparsed = EscfColumn.from(data);
         for (int i = 0; i < count; i++) {
-            assertEquals(values[from + i], reparsed.getFloatValue(i), 0f);
+            assertEquals(values[from + i], at(reparsed, i).floatValue(), 0f);
         }
     }
 

@@ -51,6 +51,7 @@ import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -425,6 +426,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 // The expected blocks from x-content: the nested children of each document, then its root.
                 final IndexVersion indexVersionCreated = indexSettings.getIndexVersionCreated();
                 final List<DocBlock> xcBlocks = new ArrayList<>(docCount);
+                final SourceBatch.RowCursor batchRows = escfBatch.rowCursor();
                 for (int i = 0; i < docCount; i++) {
                     final Doc doc = docs.get(i);
                     // When the doc carries a coordinator-computed tsid (time-series path), pass it to
@@ -434,7 +436,11 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     if (rowPathReference) {
                         sourceToParse = new SourceToParse(
                             doc.id(),
-                            new RowSource(SourceRowXContentParser.buildSchemaTree(escfBatch.schema()), escfBatch.row(i), XContentType.JSON),
+                            new RowSource(
+                                SourceRowXContentParser.buildSchemaTree(escfBatch.schema()),
+                                batchRows.advanceTo(i),
+                                XContentType.JSON
+                            ),
                             doc.routing(),
                             Map.of(),
                             Map.of(),

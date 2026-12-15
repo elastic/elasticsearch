@@ -31,11 +31,11 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
@@ -966,27 +966,19 @@ public class UnsignedLongFieldMapper extends FieldMapper {
     // A field that has more than one JSON value type in one batch, for example 1 and 18446744073709551615, is a UNION column.
     private EscfColumnData shiftedFromUnion(EscfColumn source, Recycler<BytesRef> recycler) {
         try (EscfColumnBuilder builder = newLongColumn(recycler)) {
-            final PresentDocIterator docs = source.presentDocs();
-            for (int doc = docs.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docs.nextDoc()) {
-                final byte type = source.getTypeByte(doc);
+            final EscfColumnCursor docs = source.cursor();
+            while (docs.nextPresent()) {
+                final int doc = docs.row();
+                final byte type = docs.typeByte();
                 switch (type) {
-                    case SourceValueType.LONG -> builder.setLong(
-                        doc,
-                        unsignedToSortableSignedLong(unsignedFromLong(source.getLongValue(doc)))
-                    );
-                    case SourceValueType.INT -> builder.setLong(
-                        doc,
-                        unsignedToSortableSignedLong(unsignedFromLong(source.getIntValue(doc)))
-                    );
+                    case SourceValueType.LONG -> builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromLong(docs.longValue())));
+                    case SourceValueType.INT -> builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromLong(docs.intValue())));
                     case SourceValueType.DOUBLE -> builder.setLong(
                         doc,
-                        unsignedToSortableSignedLong(unsignedFromDouble(source.getDoubleValue(doc)))
+                        unsignedToSortableSignedLong(unsignedFromDouble(docs.doubleValue()))
                     );
-                    case SourceValueType.FLOAT -> builder.setLong(
-                        doc,
-                        unsignedToSortableSignedLong(unsignedFromDouble(source.getFloatValue(doc)))
-                    );
-                    case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
+                    case SourceValueType.FLOAT -> builder.setLong(doc, unsignedToSortableSignedLong(unsignedFromDouble(docs.floatValue())));
+                    case SourceValueType.STRING -> setFromString(builder, doc, docs.binaryValue(), false);
                     // A scalar null records no offsets slot on the row path, so it is absent unless null_value replaces it.
                     case SourceValueType.NULL -> {
                         if (nullValueIndexed != null) {

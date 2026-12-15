@@ -23,6 +23,7 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.sourcebatch.SourceBatch;
 
 import java.util.Arrays;
 import java.util.List;
@@ -74,6 +75,9 @@ class BulkPrimaryExecutionContext {
     // whether an operation of the request required a mapping update
     private boolean hasMappingUpdate;
     private int mappingUpdateLookAheadEnd;
+    // Walks the batch's rows along with the items; null when the request carries no batch.
+    @Nullable
+    private final SourceBatch.RowCursor batchRows;
 
     BulkPrimaryExecutionContext(BulkShardRequest request, IndexShard primary) {
         this(request, primary, IndexingPressure.PrimaryExpansionTracker.noop());
@@ -97,6 +101,7 @@ class BulkPrimaryExecutionContext {
         this.primary = primary;
         this.pressureExpansionTracker = pressureExpansionTracker;
         this.preResolvedUpdates = preResolvedUpdates;
+        this.batchRows = request.getBulkShardBatch() != null ? request.getBulkShardBatch().getBatch().rowCursor() : null;
         assert preResolvedUpdates == PreResolvedUpdates.EMPTY || assertPreResolvedSlotsMatchUpdateItems(request, preResolvedUpdates);
         advance();
     }
@@ -139,6 +144,21 @@ class BulkPrimaryExecutionContext {
 
     public BulkShardRequest getBulkShardRequest() {
         return request;
+    }
+
+    /**
+     * The cursor over the rows of the request's batch that executing the items walks forward, or {@code null} when the request
+     * carries no batch. A row it hands out stays readable while the current item executes, retries included.
+     */
+    @Nullable
+    public SourceBatch.RowCursor batchRows() {
+        return batchRows;
+    }
+
+    /** A copy of {@link #batchRows()}, for reading the rows of the items ahead of the current one without moving it. */
+    @Nullable
+    public SourceBatch.RowCursor copyBatchRows() {
+        return batchRows != null ? batchRows.copy() : null;
     }
 
     /** returns the result of the request that has been executed on the shard */

@@ -15,8 +15,8 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -114,12 +114,9 @@ public final class EscfBatch implements SourceBatch {
     }
 
     @Override
-    public SourceRow row(int docIndex) {
+    public RowCursor rowCursor() {
         assertOpen();
-        if (docIndex < 0 || docIndex >= docCount) {
-            throw new IndexOutOfBoundsException("docIndex " + docIndex + " out of range [0, " + docCount + ")");
-        }
-        return new EscfRow(this, docIndex);
+        return new EscfRow.Cursor(this);
     }
 
     /**
@@ -167,21 +164,47 @@ public final class EscfBatch implements SourceBatch {
         return EscfColumnTransforms.allNullOrEmptyObject(columns[columnIndex]);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>It walks a cursor over every column and cuts each window column by column, from a copy of the column's cursor taken where
+     * the window starts to the cursor.
+     */
     @Override
-    public SourceBatch slice(int from, int to) {
+    public Slicer<SourceBatch> slicer() {
         assertOpen();
-        if (from < 0 || to > docCount || from > to) {
-            throw new IndexOutOfBoundsException("slice [" + from + ", " + to + ") out of [0, " + docCount + ")");
-        }
-        int newDocCount = to - from;
-        EscfColumn[] slicedColumns = new EscfColumn[columns.length];
+        final EscfColumnCursor[] rows = new EscfColumnCursor[columns.length];
         for (int c = 0; c < columns.length; c++) {
-            slicedColumns[c] = columns[c].sliceInternal(from, newDocCount);
+            rows[c] = columns[c].cursor();
         }
-        // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
-        // re-serialized at their new base (slices must not inherit mismatched wire bytes).
-        BytesReference slicedSerialized = (from == 0 && to == docCount) ? serialized : null;
-        return new EscfBatch(schema, newDocCount, slicedColumns, slicedSerialized);
+        return new Slicer<>() {
+            private int at;
+
+            @Override
+            public void skip(int count) {
+                at = Slicer.end(at, count, docCount);
+                for (EscfColumnCursor column : rows) {
+                    column.advanceTo(at);
+                }
+            }
+
+            @Override
+            public SourceBatch slice(int count) {
+                assertOpen();
+                final int from = at;
+                at = Slicer.end(at, count, docCount);
+                final EscfColumn[] slicedColumns = new EscfColumn[columns.length];
+                for (int c = 0; c < columns.length; c++) {
+                    final EscfColumnCursor start = rows[c].copy();
+                    rows[c].advanceTo(at);
+                    slicedColumns[c] = rows[c].slice(start);
+                }
+                // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
+                // re-serialized at their new base (slices must not inherit mismatched wire bytes).
+                final BytesReference slicedSerialized = (from == 0 && at == docCount) ? serialized : null;
+                return new EscfBatch(schema, count, slicedColumns, slicedSerialized);
+            }
+        };
     }
 
     @Override

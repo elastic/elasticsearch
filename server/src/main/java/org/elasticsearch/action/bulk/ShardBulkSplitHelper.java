@@ -20,6 +20,7 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.sourcebatch.SourceBatch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -81,8 +82,9 @@ public final class ShardBulkSplitHelper {
         // items. So give the items their source inline and drop the batch, as ShardBulkInferenceActionFilter does. This converts the
         // original request too, as the requests below share its items: it has to stay consistent if it is used again.
         if (request.getBulkShardBatch() != null) {
+            final SourceBatch.RowCursor rows = request.getBulkShardBatch().getBatch().rowCursor();
             for (BulkItemRequest item : items) {
-                ((IndexRequest) item.request()).indexSource().ensureInlineSource();
+                ((IndexRequest) item.request()).indexSource().ensureInlineSource(rows);
             }
             request.setBulkShardBatch(null);
         }

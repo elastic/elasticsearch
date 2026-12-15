@@ -9,7 +9,6 @@
 
 package org.elasticsearch.escf;
 
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefIterator;
 import org.apache.lucene.util.FixedBitSet;
@@ -34,7 +33,7 @@ import java.util.function.IntConsumer;
  * {@code dense_vector}s (see {@link EscfColumnKind#FLOAT}).
  *
  * <p>A value reads the same as it would from an {@link EscfDoubleColumn} holding the float widened to a double:
- * {@link #getDoubleValue} widens it and {@link #getStringValue} renders the widened double, so readers see no difference
+ * {@link FloatCursor#doubleValue} widens it and {@link FloatCursor#stringValue} renders the widened double, so readers see no difference
  * between the two layouts.
  */
 final class EscfFloatColumn extends EscfColumn {
@@ -57,29 +56,70 @@ final class EscfFloatColumn extends EscfColumn {
     }
 
     @Override
-    byte typeByteForPresent(int row) {
-        return SourceValueType.FLOAT;
+    public FloatCursor cursor() {
+        return new FloatCursor(this);
     }
 
-    /** The raw little-endian 4-byte slot of {@code row}: the value's {@link Float#floatToRawIntBits} bits. */
-    int rawBits(int row) {
-        return data.getIntLE(row * Float.BYTES);
-    }
+    /** The cursor of a FLOAT column, which decodes the raw 4-byte slot of the row it is on. */
+    static final class FloatCursor extends EscfColumnCursor {
 
-    @Override
-    public float getFloatValue(int row) {
-        return Float.intBitsToFloat(rawBits(row));
-    }
+        private final EscfFloatColumn column;
 
-    @Override
-    public double getDoubleValue(int row) {
-        return getFloatValue(row);
-    }
+        FloatCursor(EscfFloatColumn column) {
+            super(column);
+            this.column = column;
+        }
 
-    /** The canonical rendering of the value widened to a double, as an {@link EscfDoubleColumn} holding it would answer. */
-    @Override
-    public Text getStringValue(int row) {
-        return new Text(Double.toString(getDoubleValue(row)));
+        private FloatCursor(FloatCursor other) {
+            super(other);
+            this.column = other.column;
+        }
+
+        @Override
+        public FloatCursor copy() {
+            return new FloatCursor(this);
+        }
+
+        /**
+         * Reads the values of the current row and the rows after it into {@code dst}, which must not be empty, and leaves the cursor
+         * on the last row read. Reads the slots chunk by chunk rather than one row at a time.
+         */
+        void readFloats(float[] dst) {
+            final int from = current();
+            column.readFloats(from, dst);
+            advanceTo(from + dst.length - 1);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return SourceValueType.FLOAT;
+        }
+
+        /** The raw little-endian 4-byte slot of the current row: the value's {@link Float#floatToRawIntBits} bits. */
+        int rawBits() {
+            return column.data.getIntLE(current() * Float.BYTES);
+        }
+
+        @Override
+        public float floatValue() {
+            return Float.intBitsToFloat(rawBits());
+        }
+
+        @Override
+        public double doubleValue() {
+            return floatValue();
+        }
+
+        /** The canonical rendering of the value widened to a double, as an {@link EscfDoubleColumn} holding it would answer. */
+        @Override
+        public Text stringValue() {
+            return new Text(Double.toString(doubleValue()));
+        }
+
+        @Override
+        int sizeOfPresent() {
+            return Float.BYTES;
+        }
     }
 
     /**
@@ -87,7 +127,7 @@ final class EscfFloatColumn extends EscfColumn {
      * per row. A chunk need not hold whole slots, since a column parsed from serialized bytes starts wherever its payload does.
      * This is the shard's per-vector read, so it keeps its own loop rather than going through {@link #forEachRawBits}.
      */
-    void readFloats(int from, float[] dst) {
+    private void readFloats(int from, float[] dst) {
         int i = 0;
         // the bytes of a slot that straddles two chunks, gathered little-endian
         int partialBits = 0;
@@ -168,14 +208,10 @@ final class EscfFloatColumn extends EscfColumn {
     }
 
     @Override
-    public int sizeInBytes(int row) {
-        return isAbsent(row) ? 0 : Float.BYTES;
-    }
-
-    @Override
     public void addSizesInBytes(int[] sizes) {
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
             sizes[d] += Float.BYTES;
         }
     }
@@ -183,14 +219,17 @@ final class EscfFloatColumn extends EscfColumn {
     @Override
     public void addMeteredSizes(long[] sizes, MeteringModel model) {
         final long numberBytes = model.numberBytes();
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
             sizes[d] += numberBytes;
         }
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor.boundary();
+        final int count = toCursor.boundary() - from;
         return new EscfFloatColumn(count, windowValidity(validity, from, count), data.slice(from * Float.BYTES, count * Float.BYTES));
     }
 

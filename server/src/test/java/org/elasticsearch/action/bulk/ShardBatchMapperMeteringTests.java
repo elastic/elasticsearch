@@ -34,6 +34,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.FilterXContentParserWrapper;
@@ -355,7 +356,7 @@ public class ShardBatchMapperMeteringTests extends IndexShardTestCase {
                 }
                 if (numDocs > 1) {
                     final int from = randomIntBetween(1, numDocs - 1);
-                    assertThat(indexBatch.slice(from, numDocs).normalizedSize(0), equalTo(expected[from]));
+                    assertThat(SliceTestUtils.slice(indexBatch, from, numDocs).normalizedSize(0), equalTo(expected[from]));
                 }
             }
         } finally {

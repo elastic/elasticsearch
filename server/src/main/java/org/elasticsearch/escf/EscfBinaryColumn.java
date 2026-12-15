@@ -12,7 +12,6 @@ package org.elasticsearch.escf;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.sourcebatch.SourceValueType;
 
 /**
  * An ESCF column whose values are all raw binary bytes (variable-length layout: offset vector + dense byte
@@ -27,11 +26,6 @@ final class EscfBinaryColumn extends AbstractVarColumn {
     @Override
     public byte kind() {
         return EscfColumnKind.BINARY;
-    }
-
-    @Override
-    byte typeByteForPresent(int row) {
-        return SourceValueType.BINARY;
     }
 
     @Override

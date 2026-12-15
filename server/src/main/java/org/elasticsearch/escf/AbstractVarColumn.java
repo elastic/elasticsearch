@@ -20,6 +20,9 @@ import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.SourceValueType;
+import org.elasticsearch.xcontent.Text;
+import org.elasticsearch.xcontent.XContentString;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -58,7 +61,7 @@ abstract class AbstractVarColumn extends EscfColumn {
      */
     @Override
     public final ObjectTupleCursor<BytesRef> bytesRefCursor(boolean retainValues) {
-        return new BytesRefTupleCursor(presentDocs(), new DenseBytesRefValuesCursor(docCount, this, retainValues));
+        return new BytesRefTupleCursor(cursor(), new DenseBytesRefValuesCursor(docCount, this, retainValues));
     }
 
     /**
@@ -78,13 +81,71 @@ abstract class AbstractVarColumn extends EscfColumn {
     }
 
     @Override
-    public final BytesRef getBinaryValue(int row) {
-        int off = intAt(offsets, row);
-        return data.slice(off, intAt(offsets, row + 1) - off).toBytesRef();
+    public final VarCursor cursor() {
+        return new VarCursor(this);
+    }
+
+    /** The cursor of a STRING or BINARY column, which reads the payload of the row it is on between its offset fence posts. */
+    static final class VarCursor extends EscfColumnCursor {
+
+        private final AbstractVarColumn column;
+        private final byte type;
+
+        VarCursor(AbstractVarColumn column) {
+            super(column);
+            this.column = column;
+            this.type = column.kind() == EscfColumnKind.STRING ? SourceValueType.STRING : SourceValueType.BINARY;
+        }
+
+        private VarCursor(VarCursor other) {
+            super(other);
+            this.column = other.column;
+            this.type = other.type;
+        }
+
+        @Override
+        public VarCursor copy() {
+            return new VarCursor(this);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return type;
+        }
+
+        @Override
+        public BytesRef binaryValue() {
+            final int row = current();
+            final int off = intAt(column.offsets, row);
+            return column.data.slice(off, intAt(column.offsets, row + 1) - off).toBytesRef();
+        }
+
+        @Override
+        public Text stringValue() {
+            if (type != SourceValueType.STRING) {
+                throw notA("string");
+            }
+            final BytesRef ref = binaryValue();
+            return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
+        }
+
+        @Override
+        int valueLength() {
+            return column.valueLength(current());
+        }
+
+        /**
+         * Absent rows need no special casing: the column builder writes no payload for them and repeats the running offset, so
+         * their offset delta is zero.
+         */
+        @Override
+        int sizeOfPresent() {
+            return valueLength();
+        }
     }
 
     /** The payload length of document {@code row}'s value, read from the offset fence posts alone. */
-    final int valueLength(int row) {
+    private int valueLength(int row) {
         int base = offsets.offset + row;
         return offsets.ints[base + 1] - offsets.ints[base];
     }
@@ -98,19 +159,9 @@ abstract class AbstractVarColumn extends EscfColumn {
         return offsets.ints[offsets.offset + to] - offsets.ints[offsets.offset + from];
     }
 
-    /**
-     * Absent rows need no special casing: the column builder writes no payload for them and repeats the
-     * running offset, so their offset delta is zero.
-     */
-    @Override
-    public final int sizeInBytes(int row) {
-        assert row >= 0 && row < docCount : "row [" + row + "] out of range [0, " + docCount + ")";
-        return valueLength(row);
-    }
-
     @Override
     public final void addSizesInBytes(int[] sizes) {
-        // Absent rows have a zero offset delta (see sizeInBytes), so a plain pass over all rows is exact.
+        // Absent rows have a zero offset delta (see VarCursor#sizeOfPresent), so a plain pass over all rows is exact.
         final int[] offs = offsets.ints;
         final int base = offsets.offset;
         for (int d = 0; d < docCount; d++) {
@@ -129,19 +180,17 @@ abstract class AbstractVarColumn extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
             sizes[d] += binary ? model.binaryBytes(valueLength(d)) : model.stringBytes(valueLength(d));
         }
     }
 
     @Override
-    public final int getValueLength(int row) {
-        return valueLength(row);
-    }
-
-    @Override
-    final EscfColumn sliceInternal(int from, int count) {
+    final EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor.boundary();
+        final int count = toCursor.boundary() - from;
         // data is kept full/shared; the slice is expressed by adjusting dataOffsets.offset.
         return newSlice(count, windowValidity(validity, from, count), data, sliceOffsets(offsets, from, count));
     }
@@ -154,19 +203,19 @@ abstract class AbstractVarColumn extends EscfColumn {
     }
 
     static final class BytesRefTupleCursor extends ObjectTupleCursor<BytesRef> {
-        private final PresentDocIterator present;
+        private final EscfColumnCursor present;
         private final DenseBytesRefValuesCursor values;
         private int lastRow = -1;
         private BytesRef currentValue;
 
-        BytesRefTupleCursor(PresentDocIterator present, DenseBytesRefValuesCursor values) {
+        BytesRefTupleCursor(EscfColumnCursor present, DenseBytesRefValuesCursor values) {
             this.present = present;
             this.values = values;
         }
 
         @Override
         public int nextDoc() {
-            int doc = present.nextDoc();
+            int doc = present.nextPresent() ? present.row() : DocIdSetIterator.NO_MORE_DOCS;
             if (doc == DocIdSetIterator.NO_MORE_DOCS) {
                 return doc;
             }

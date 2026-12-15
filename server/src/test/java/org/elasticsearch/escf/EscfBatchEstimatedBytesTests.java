@@ -11,6 +11,7 @@ package org.elasticsearch.escf;
 
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentType;
@@ -48,7 +49,7 @@ public class EscfBatchEstimatedBytesTests extends ESTestCase {
 
     public void testSliceCountsOnlyItsOwnValues() throws IOException {
         try (EscfBatch batch = encode(DOCS)) {
-            SourceBatch second = batch.slice(1, 2);
+            SourceBatch second = SliceTestUtils.slice(batch, 1, 2);
             int longs = Long.BYTES;                           // i
             int strings = "cde".length();                     // s
             int bools = EscfBatchCodec.bitsetBytes(1);        // b

@@ -23,7 +23,7 @@ import java.util.List;
 public interface LuceneColumn extends SliceableColumn {
 
     @Override
-    LuceneColumn slice(int from, int count);
+    Slicer<? extends LuceneColumn> slicer();
 
     /**
      * Returns a copy of this column that emits only documents whose bit is set in {@code filter}.

@@ -14,31 +14,39 @@ import org.elasticsearch.sourcebatch.KeyValueReader;
 import org.elasticsearch.xcontent.Text;
 
 /**
- * An {@link ArrayReader} over an {@link EscfArrayColumn} row: a forward cursor across the
- * child sub-column's elements in {@code [start, end)}. Element values are read directly from the
- * primitive child column. Columnar arrays hold only homogeneous primitives, so {@link #nestedArray()}
- * and {@link #nestedKeyValue()} are unreachable and throw.
+ * An {@link ArrayReader} over an {@link EscfArrayColumn} row: it walks a cursor over the child sub-column across the row's
+ * elements and reads each element from it. Columnar arrays hold only homogeneous primitives, so {@link #nestedArray()} and
+ * {@link #nestedKeyValue()} are unreachable and throw.
  */
 final class ColumnarArrayReader implements ArrayReader {
 
-    private final EscfColumn child;
-    private final int end;
-    private int pos;
+    private final EscfColumnCursor elements;
+    private final int count;
+    private int read;
 
-    ColumnarArrayReader(EscfColumn child, int start, int end) {
-        this.child = child;
-        this.end = end;
-        this.pos = start - 1;
+    /**
+     * @param elements a cursor over the child column standing on the row's first element, which the reader owns and moves
+     * @param count    the number of elements of the row
+     */
+    ColumnarArrayReader(EscfColumnCursor elements, int count) {
+        this.elements = elements;
+        this.count = count;
     }
 
     @Override
     public boolean next() {
-        return ++pos < end;
+        if (read == count) {
+            return false;
+        }
+        if (read++ > 0) {
+            elements.next();
+        }
+        return true;
     }
 
     @Override
     public byte type() {
-        return child.typeByteForPresent(pos);
+        return elements.typeByteForPresent();
     }
 
     @Override
@@ -49,42 +57,42 @@ final class ColumnarArrayReader implements ArrayReader {
 
     @Override
     public boolean booleanValue() {
-        return child.getBooleanValue(pos);
+        return elements.booleanValue();
     }
 
     @Override
     public int intValue() {
-        return child.getIntValue(pos);
+        return elements.intValue();
     }
 
     @Override
     public float floatValue() {
-        return child.getFloatValue(pos);
+        return elements.floatValue();
     }
 
     @Override
     public long longValue() {
-        return child.getLongValue(pos);
+        return elements.longValue();
     }
 
     @Override
     public double doubleValue() {
-        return child.getDoubleValue(pos);
+        return elements.doubleValue();
     }
 
     @Override
     public String stringValue() {
-        return child.getStringValue(pos).string();
+        return elements.stringValue().string();
     }
 
     @Override
     public Text textValue() {
-        return child.getStringValue(pos);
+        return elements.stringValue();
     }
 
     @Override
     public int valueLength() {
-        return child.getValueLength(pos);
+        return elements.valueLength();
     }
 
     @Override

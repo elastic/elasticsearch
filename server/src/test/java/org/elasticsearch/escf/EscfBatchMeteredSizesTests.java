@@ -14,6 +14,7 @@ import org.apache.lucene.util.UnicodeUtil;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
@@ -167,7 +168,7 @@ public class EscfBatchMeteredSizesTests extends ESTestCase {
                 for (int s = 0; s < 5; s++) {
                     final int from = randomIntBetween(0, docCount);
                     final int to = randomIntBetween(from, docCount);
-                    final SourceBatch slice = batch.slice(from, to);
+                    final SourceBatch slice = SliceTestUtils.slice(batch, from, to);
                     assertSizesMatchSequential(slice, sources.subList(from, to), XContentType.JSON, model);
                     assertThat(
                         "slice [" + from + ", " + to + ")",

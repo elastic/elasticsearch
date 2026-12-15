@@ -20,6 +20,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.ArrayList;
@@ -29,7 +30,7 @@ import java.util.Map;
 
 /**
  * Unit tests for {@link LuceneLongColumn}: verifies that the row cursor, Lucene tuple cursor,
- * dense values cursor, and {@link LuceneLongColumn#slice} all produce correct results for dense
+ * dense values cursor, and {@link LuceneLongColumn#slicer} all produce correct results for dense
  * and sparse data — and that the {@link LuceneLongColumn#withFilter} filter bitset correctly
  * restricts which documents are emitted.
  */
@@ -121,7 +122,7 @@ public class LuceneLongColumnTests extends ESTestCase {
 
     public void testDenseColumnSlice() {
         LuceneLongColumn col = buildDenseColumn(10L, 20L, 30L, 40L, 50L);
-        LuceneLongColumn sliced = col.slice(1, 3); // docs 1,2,3 → local 0,1,2
+        LuceneLongColumn sliced = SliceTestUtils.slice(col, 1, 4); // docs 1,2,3 → local 0,1,2
         Map<Integer, Long> result = drainTuples(sliced);
         assertEquals(Map.of(0, 20L, 1, 30L, 2, 40L), result);
     }
@@ -157,7 +158,7 @@ public class LuceneLongColumnTests extends ESTestCase {
         // 6 docs; docs 0, 2, 4 have values
         LuceneLongColumn col = buildSparseColumn(6, new int[] { 0, 2, 4 }, new long[] { 10L, 20L, 40L });
         // Slice docs [1, 5) → original docs 1..4 become local 0..3; doc 2→local 1 and doc 4→local 3
-        LuceneLongColumn sliced = col.slice(1, 4);
+        LuceneLongColumn sliced = SliceTestUtils.slice(col, 1, 5);
         Map<Integer, Long> result = drainTuples(sliced);
         assertEquals(Map.of(1, 20L, 3, 40L), result);
     }
@@ -274,7 +275,7 @@ public class LuceneLongColumnTests extends ESTestCase {
         filter.set(3);
         filter.set(5);
         LuceneLongColumn filtered = col.withFilter(filter);
-        LuceneLongColumn sliced = filtered.slice(2, 4);
+        LuceneLongColumn sliced = SliceTestUtils.slice(filtered, 2, 6);
         Map<Integer, Long> result = drainTuples(sliced);
         assertEquals(Map.of(1, 40L, 3, 60L), result);
     }
@@ -291,7 +292,7 @@ public class LuceneLongColumnTests extends ESTestCase {
         filter.set(4);
         LuceneLongColumn filtered = col.withFilter(filter);
         // slice(1, 2) = docs 1,2 → both set in filter → windowed filter is all-set → null
-        LuceneLongColumn sliced = filtered.slice(1, 2);
+        LuceneLongColumn sliced = SliceTestUtils.slice(filtered, 1, 3);
         assertEquals(Column.Density.DENSE, sliced.density());
         Map<Integer, Long> result = drainTuples(sliced);
         assertEquals(Map.of(0, 20L, 1, 30L), result);
@@ -302,7 +303,7 @@ public class LuceneLongColumnTests extends ESTestCase {
         FixedBitSet filter = new FixedBitSet(6);
         filter.set(1);
         filter.set(4);
-        LuceneLongColumn sliced = col.withFilter(filter).slice(0, 6);
+        LuceneLongColumn sliced = SliceTestUtils.slice(col.withFilter(filter), 0, 6);
         assertEquals(drainTuples(sliced), drainRowCursor(sliced.rowFieldCursor()));
     }
 }

@@ -352,7 +352,7 @@ public class MetadataMapperColumnarCompatibilityTests extends AbstractColumnarMa
                 }
                 for (int d = 0; d < items.length; d++) {
                     final String description = "doc " + d + " " + sources[d].utf8ToString();
-                    final long expected = withRequestSource[d] ? sources[d].length() : escfBatch.row(d).sizeInBytes();
+                    final long expected = withRequestSource[d] ? sources[d].length() : escfBatch.rowCursor().advanceTo(d).sizeInBytes();
                     assertThat(description, sizes[d], equalTo(expected));
                     assertThat(description, sizes[d], greaterThan(0L));
                 }

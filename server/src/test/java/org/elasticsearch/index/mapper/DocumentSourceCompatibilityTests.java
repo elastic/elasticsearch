@@ -71,7 +71,7 @@ public class DocumentSourceCompatibilityTests extends ESTestCase {
                 for (int d = 0; d < docCount; d++) {
                     final String json = sources.get(d).utf8ToString();
                     final BytesSource bytes = new BytesSource(sources.get(d), XContentType.JSON, true);
-                    final RowSource row = new RowSource(schemaTree, batch.row(d), XContentType.JSON);
+                    final RowSource row = new RowSource(schemaTree, batch.rowCursor().advanceTo(d), XContentType.JSON);
 
                     assertThat(json, row.xContentType(), equalTo(bytes.xContentType()));
                     assertThat(json, row.hasContent(), equalTo(bytes.hasContent()));
@@ -79,7 +79,7 @@ public class DocumentSourceCompatibilityTests extends ESTestCase {
                     assertThat("serialized " + json, toMap(row.originalBytes()), equalTo(toMap(bytes.originalBytes())));
 
                     assertThat(json, bytes.estimatedSizeInBytes(), equalTo(sources.get(d).length()));
-                    assertThat(json, row.estimatedSizeInBytes(), equalTo(batch.row(d).sizeInBytes()));
+                    assertThat(json, row.estimatedSizeInBytes(), equalTo(batch.rowCursor().advanceTo(d).sizeInBytes()));
                 }
             }
         }
@@ -96,7 +96,7 @@ public class DocumentSourceCompatibilityTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(sources, XContentType.JSON)) {
             final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(batch.schema());
             final BytesSource bytes = new BytesSource(noFields, XContentType.JSON, true);
-            final RowSource row = new RowSource(schemaTree, batch.row(1), XContentType.JSON);
+            final RowSource row = new RowSource(schemaTree, batch.rowCursor().advanceTo(1), XContentType.JSON);
 
             assertTrue(bytes.hasContent());
             assertTrue(row.hasContent());

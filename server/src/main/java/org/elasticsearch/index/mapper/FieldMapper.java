@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.IndexMode;
@@ -426,8 +427,10 @@ public abstract class FieldMapper extends Mapper {
                 || source.kind() == EscfColumnKind.ARRAY
                 || source.kind() == EscfColumnKind.UNION
                 || (source.kind() == EscfColumnKind.STRING && readsEmptyStringAsNull())) {
-                for (int doc = 0; doc < source.docCount(); doc++) {
-                    if (holdsRequiredValue(source, doc) == false) {
+                final EscfColumnCursor docs = source.cursor();
+                while (docs.next()) {
+                    final int doc = docs.row();
+                    if (holdsRequiredValue(docs) == false) {
                         if (ignore) {
                             ctx.addIgnoredFieldColumnar(doc, fullPath());
                         } else {
@@ -469,18 +472,18 @@ public abstract class FieldMapper extends Mapper {
     }
 
     /**
-     * Whether document {@code doc} holds a value that satisfies {@code nullability=false}, by the row path's rule: it
+     * Whether the document {@code doc} is on holds a value that satisfies {@code nullability=false}, by the row path's rule: it
      * parses an array element by element, at any depth, and only a non-null value counts, bar an empty string per
      * {@link #readsEmptyStringAsNull}.
      */
-    private boolean holdsRequiredValue(EscfColumn source, int doc) {
-        final byte type = source.getTypeByte(doc);
+    private boolean holdsRequiredValue(EscfColumnCursor doc) {
+        final byte type = doc.typeByte();
         if (type == SourceValueType.UNION_ARRAY || type == SourceValueType.FIXED_ARRAY) {
-            return holdsRequiredValue(source.getArrayValue(doc));
+            return holdsRequiredValue(doc.arrayValue());
         }
         return type != SourceValueType.ABSENT
             && type != SourceValueType.NULL
-            && (type != SourceValueType.STRING || readsEmptyStringAsNull() == false || source.getStringValue(doc).bytes().length() > 0);
+            && (type != SourceValueType.STRING || readsEmptyStringAsNull() == false || doc.stringValue().bytes().length() > 0);
     }
 
     private boolean holdsRequiredValue(ArrayReader array) {

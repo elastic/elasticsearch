@@ -225,12 +225,17 @@ final class BatchRouterSet implements Releasable {
      * an item, as the rows that the item was meant to hold are likely among them, which is reported when it is routed; the
      * other batches are.
      *
+     * <p>The rows of a batch must also come in ascending order. Everything that reads the rows of a bulk's items before they
+     * are routed, such as a failure-store redirect of an item that fails to resolve its index, walks each batch forward once.
+     *
      * @param requests the items of the bulk, each an {@link IndexRequest} with a source row
      * @throws IllegalArgumentException if an item holds a row of a batch that was not supplied, if two items hold the
-     *                                  same row of a batch, or if a row of a batch is held by no item
+     *                                  same row of a batch, if the rows of a batch do not come in ascending order, or if a row
+     *                                  of a batch is held by no item
      */
     private static void validateItemRows(List<DocWriteRequest<?>> requests, BatchRouterSet set) {
         Map<BatchModeRouter, BitSet> rowsTaken = new HashMap<>();
+        Map<BatchModeRouter, Integer> lastRows = new HashMap<>();
         Set<BatchModeRouter> routersWithRowOutOfRange = null;
         int itemsThatAlreadyFailed = 0;
         for (DocWriteRequest<?> request : requests) {
@@ -254,6 +259,18 @@ final class BatchRouterSet implements Releasable {
                     );
                 }
                 taken.set(row);
+                final Integer lastRow = lastRows.put(router, row);
+                if (lastRow != null && row < lastRow) {
+                    throw new IllegalArgumentException(
+                        "item holds row "
+                            + row
+                            + " after row "
+                            + lastRow
+                            + " of the pre-built batch for ["
+                            + router.indexAbstractionName
+                            + "]; rows must arrive in ascending order"
+                    );
+                }
             } else {
                 if (routersWithRowOutOfRange == null) {
                     routersWithRowOutOfRange = Collections.newSetFromMap(new IdentityHashMap<>());

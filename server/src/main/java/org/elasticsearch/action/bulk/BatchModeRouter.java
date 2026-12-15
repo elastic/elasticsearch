@@ -27,6 +27,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -304,12 +305,15 @@ final class BatchModeRouter implements Releasable {
         int docCount = source.docCount();
         boolean[] seen = new boolean[docCount];
         ObjectTupleCursor<BytesRef> cursor = col.bytesRefCursor(false);
+        // Trails the payload cursor, to read the type and numeric value of the rows it visits.
+        EscfColumnCursor rows = col.cursor();
         int r;
         while ((r = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-            byte typeByte = col.getTypeByte(r);
+            rows.advanceTo(r);
+            byte typeByte = rows.typeByte();
             Instant ts;
             if (typeByte == SourceValueType.LONG || typeByte == SourceValueType.INT) {
-                ts = DataStream.getTimestampFromRawValue(col.getLongValue(r));
+                ts = DataStream.getTimestampFromRawValue(rows.longValue());
             } else if (typeByte == SourceValueType.STRING) {
                 BytesRef bytes = cursor.value();
                 ts = DataStream.getTimestampFromRawValue(bytes.utf8ToString());

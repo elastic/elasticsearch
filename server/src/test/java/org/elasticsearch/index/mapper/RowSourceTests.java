@@ -46,7 +46,7 @@ public class RowSourceTests extends ESTestCase {
             {"host": "server-1", "metrics": {"cpu": 0.25, "mem": 2048}}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            final RowSource rowSource = new RowSource(schemaTree, batch.row(0), XContentType.JSON);
+            final RowSource rowSource = new RowSource(schemaTree, batch.rowCursor().advanceTo(0), XContentType.JSON);
 
             final int readers = between(4, 16);
             final BytesReference[] seen = new BytesReference[readers];
@@ -64,7 +64,7 @@ public class RowSourceTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(List.of(new BytesArray("""
             {"host": "server-1"}""")), XContentType.JSON)) {
             final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            final SourceRow row = batch.row(0);
+            final SourceRow row = batch.rowCursor().advanceTo(0);
 
             expectThrows(NullPointerException.class, () -> new RowSource(null, row, XContentType.JSON));
             expectThrows(NullPointerException.class, () -> new RowSource(schemaTree, null, XContentType.JSON));
@@ -86,7 +86,7 @@ public class RowSourceTests extends ESTestCase {
             {"host": "server-1"}""");
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             final SourceRowXContentParser.SchemaNode schemaTree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-            final RowSource rowSource = new RowSource(schemaTree, batch.row(0), XContentType.JSON);
+            final RowSource rowSource = new RowSource(schemaTree, batch.rowCursor().advanceTo(0), XContentType.JSON);
 
             try (XContentParser parser = rowSource.parser(configuration)) {
                 assertThat(parser.namedObject(String.class, "greeting", null), equalTo("hello"));

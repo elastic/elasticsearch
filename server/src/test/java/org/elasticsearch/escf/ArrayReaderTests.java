@@ -27,7 +27,7 @@ public class ArrayReaderTests extends ESTestCase {
 
     public void testLongArray() throws IOException {
         try (SourceBatch batch = encode("{\"a\":[1,2,3,4]}")) {
-            ArrayReader reader = batch.row(0).getArrayValue(columnOf(batch, "a"));
+            ArrayReader reader = batch.rowCursor().advanceTo(0).getArrayValue(columnOf(batch, "a"));
             assertLong(reader, 1L);
             assertLong(reader, 2L);
             assertLong(reader, 3L);
@@ -38,7 +38,7 @@ public class ArrayReaderTests extends ESTestCase {
 
     public void testDoubleArray() throws IOException {
         try (SourceBatch batch = encode("{\"a\":[1.5,2.5,-3.25]}")) {
-            ArrayReader reader = batch.row(0).getArrayValue(columnOf(batch, "a"));
+            ArrayReader reader = batch.rowCursor().advanceTo(0).getArrayValue(columnOf(batch, "a"));
             assertDouble(reader, 1.5);
             assertDouble(reader, 2.5);
             assertDouble(reader, -3.25);
@@ -48,7 +48,7 @@ public class ArrayReaderTests extends ESTestCase {
 
     public void testStringArray() throws IOException {
         try (SourceBatch batch = encode("{\"a\":[\"x\",\"yy\",\"zzz\"]}")) {
-            ArrayReader reader = batch.row(0).getArrayValue(columnOf(batch, "a"));
+            ArrayReader reader = batch.rowCursor().advanceTo(0).getArrayValue(columnOf(batch, "a"));
             assertString(reader, "x");
             assertString(reader, "yy");
             assertString(reader, "zzz");

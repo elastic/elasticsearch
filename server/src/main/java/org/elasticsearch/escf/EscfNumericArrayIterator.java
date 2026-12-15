@@ -26,22 +26,22 @@ import java.util.function.Function;
 public abstract sealed class EscfNumericArrayIterator permits EscfLongArrayIterator, EscfDoubleArrayIterator {
 
     private final EscfColumn column;
-    private final PresentDocIterator presentRows;
+    private final EscfColumnCursor rows;
     private final Function<String, ? extends RuntimeException> onUnsupported;
     private int row = -1;
     ArrayReader elements;
 
     EscfNumericArrayIterator(EscfColumn column, Function<String, ? extends RuntimeException> onUnsupported) {
         this.column = column;
-        this.presentRows = column.presentDocs();
+        this.rows = column.cursor();
         this.onUnsupported = onUnsupported;
         switch (column.kind()) {
             case EscfColumnKind.ARRAY, EscfColumnKind.UNION -> {
             }
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.BOOL, EscfColumnKind.STRING, EscfColumnKind.BINARY -> {
-                final int first = column.presentDocs().nextDoc();
-                if (first != DocIdSetIterator.NO_MORE_DOCS) {
-                    throw onUnsupported.apply(notAnArray(first, column.getTypeByte(first)));
+                final EscfColumnCursor first = column.cursor();
+                if (first.nextPresent()) {
+                    throw onUnsupported.apply(notAnArray(first.row(), first.typeByte()));
                 }
             }
             default -> throw new IllegalStateException("unknown ESCF column kind [" + EscfColumnKind.name(column.kind()) + "]");
@@ -55,9 +55,11 @@ public abstract sealed class EscfNumericArrayIterator permits EscfLongArrayItera
      */
     public final int nextRow() {
         if (row != DocIdSetIterator.NO_MORE_DOCS) {
-            row = presentRows.nextDoc();
-            if (row != DocIdSetIterator.NO_MORE_DOCS) {
-                startRow(row);
+            if (rows.nextPresent()) {
+                row = rows.row();
+                startRow();
+            } else {
+                row = DocIdSetIterator.NO_MORE_DOCS;
             }
         }
         return row;
@@ -72,14 +74,14 @@ public abstract sealed class EscfNumericArrayIterator permits EscfLongArrayItera
     /** Advances to and converts the next element of the current row. Returns {@code false} once the row is exhausted. */
     public abstract boolean nextArrayEntry();
 
-    private void startRow(int row) {
+    private void startRow() {
         if (column.kind() == EscfColumnKind.UNION) {
-            final byte type = column.getTypeByte(row);
+            final byte type = rows.typeByte();
             if (type != SourceValueType.FIXED_ARRAY && type != SourceValueType.UNION_ARRAY) {
                 throw unsupported(notAnArray(row, type));
             }
         }
-        elements = column.getArrayValue(row);
+        elements = rows.arrayValue();
     }
 
     final RuntimeException unsupported(String message) {

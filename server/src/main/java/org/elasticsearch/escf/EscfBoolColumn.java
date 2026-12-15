@@ -9,7 +9,6 @@
 
 package org.elasticsearch.escf;
 
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -40,24 +39,40 @@ final class EscfBoolColumn extends EscfColumn {
     }
 
     @Override
-    byte typeByteForPresent(int row) {
-        return bitSet(row) ? SourceValueType.TRUE : SourceValueType.FALSE;
+    public EscfColumnCursor cursor() {
+        return new BoolCursor();
     }
 
-    @Override
-    public boolean getBooleanValue(int row) {
-        return bitSet(row);
-    }
+    private final class BoolCursor extends EscfColumnCursor {
+        BoolCursor() {
+            super(EscfBoolColumn.this);
+        }
 
-    private boolean bitSet(int row) {
-        // values is null or covers [0, docCount), so no length guard is needed.
-        return values != null && values.get(row);
-    }
+        private BoolCursor(BoolCursor other) {
+            super(other);
+        }
 
-    // A boolean is one bit, which rounds to 0 bytes (SourceValueType.elemDataSize(TRUE/FALSE) == 0).
-    @Override
-    public int sizeInBytes(int row) {
-        return 0;
+        @Override
+        public BoolCursor copy() {
+            return new BoolCursor(this);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return booleanValue() ? SourceValueType.TRUE : SourceValueType.FALSE;
+        }
+
+        @Override
+        public boolean booleanValue() {
+            // values is null or covers [0, docCount), so no length guard is needed.
+            return values != null && values.get(current());
+        }
+
+        // A boolean is one bit, which rounds to 0 bytes (SourceValueType.elemDataSize(TRUE/FALSE) == 0).
+        @Override
+        int sizeOfPresent() {
+            return 0;
+        }
     }
 
     @Override
@@ -72,14 +87,17 @@ final class EscfBoolColumn extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
             sizes[d] += booleanBytes;
         }
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor.boundary();
+        final int count = toCursor.boundary() - from;
         return new EscfBoolColumn(count, windowValidity(validity, from, count), windowBitSet(values, from, count));
     }
 

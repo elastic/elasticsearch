@@ -31,6 +31,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.escf.ColumnReads.at;
+
 /**
  * Round-trip tests for {@link EscfEncoder}: encode JSON documents into an {@link EscfBatch}, then
  * reconstruct each row's source via {@link SourceRowToXContent} and assert it matches the original
@@ -96,7 +98,7 @@ public class EscfEncoderTests extends ESTestCase {
             try (EscfBatch batch = encode(List.of(new BytesArray("{\"a\":[1.5,0.1],\"n\":[[1.5,0.1]]}")), allowSimd)) {
                 assertEquals(EscfColumnKind.ARRAY, columnKind(batch, "a"));
                 assertEquals(EscfColumnKind.DOUBLE, column(batch, "a").leafValueKind());
-                ArrayReader outer = column(batch, "n").getArrayValue(0);
+                ArrayReader outer = at(column(batch, "n"), 0).arrayValue();
                 assertTrue(outer.next());
                 assertEquals(SourceValueType.FIXED_ARRAY, outer.type());
                 ArrayReader inner = outer.nestedArray();
@@ -267,16 +269,16 @@ public class EscfEncoderTests extends ESTestCase {
 
             EscfColumn d = column(batch, "d");
             assertEquals(EscfColumnKind.DOUBLE, d.kind());
-            assertEquals(SourceValueType.DOUBLE, d.getTypeByte(0));
-            assertEquals(-1.9, d.getDoubleValue(0), 0.0);
-            assertEquals("-1.90", d.getStringValue(0).string());
-            assertEquals(SourceValueType.DOUBLE, d.getTypeByte(1));
-            assertEquals(3.14, d.getDoubleValue(1), 0.0);
-            assertEquals("3.14", d.getStringValue(1).string());
+            assertEquals(SourceValueType.DOUBLE, at(d, 0).typeByte());
+            assertEquals(-1.9, at(d, 0).doubleValue(), 0.0);
+            assertEquals("-1.90", at(d, 0).stringValue().string());
+            assertEquals(SourceValueType.DOUBLE, at(d, 1).typeByte());
+            assertEquals(3.14, at(d, 1).doubleValue(), 0.0);
+            assertEquals("3.14", at(d, 1).stringValue().string());
 
             EscfColumn arr = column(batch, "arr");
             assertEquals(EscfColumnKind.ARRAY, arr.kind());
-            ArrayReader row0 = arr.getArrayValue(0);
+            ArrayReader row0 = at(arr, 0).arrayValue();
             assertTrue(row0.next());
             assertEquals(SourceValueType.DOUBLE, row0.type());
             assertEquals(12.4, row0.doubleValue(), 0.0);
@@ -284,7 +286,7 @@ public class EscfEncoderTests extends ESTestCase {
             assertTrue(row0.next());
             assertEquals("1.90", row0.textValue().string());
             assertFalse(row0.next());
-            ArrayReader row1 = arr.getArrayValue(1);
+            ArrayReader row1 = at(arr, 1).arrayValue();
             assertTrue(row1.next());
             assertEquals(SourceValueType.DOUBLE, row1.type());
             assertEquals(2.5, row1.doubleValue(), 0.0);
@@ -323,8 +325,8 @@ public class EscfEncoderTests extends ESTestCase {
                 EscfDoubleColumn d = (EscfDoubleColumn) column(batch, "d");
                 for (int i = 0; i < docs; i++) {
                     boolean canonical = tokens[i].equals(Double.toString(Double.parseDouble(tokens[i])));
-                    assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), d.lexicalForm(i));
-                    assertEquals(tokens[i], d.getStringValue(i).string());
+                    assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), at(d, i).lexicalFormBytes());
+                    assertEquals(tokens[i], at(d, i).stringValue().string());
                     assertEquals(sources.get(i).utf8ToString(), rebuildJson(batch, i));
                 }
             }
@@ -343,21 +345,25 @@ public class EscfEncoderTests extends ESTestCase {
             try (EscfBatch batch = encode(List.of(new BytesArray(doc)), allowSimd, Set.of("obj.vec"))) {
                 EscfColumn vec = column(batch, "obj.vec");
                 assertEquals(EscfColumnKind.ARRAY, vec.kind());
-                assertArrayEquals(new float[] { 0.1f, Float.parseFloat(midpointText), 3f, -2.5e-3f }, vec.numericArrayAsFloats(0, 4), 0f);
+                assertArrayEquals(
+                    new float[] { 0.1f, Float.parseFloat(midpointText), 3f, -2.5e-3f },
+                    at(vec, 0).numericArrayAsFloats(4),
+                    0f
+                );
                 // an array of another length is left to the element by element path, which stops at the first extra element
-                assertNull(vec.numericArrayAsFloats(0, 3));
-                assertNull(vec.numericArrayAsFloats(0, 5));
-                ArrayReader elements = vec.getArrayValue(0);
+                assertNull(at(vec, 0).numericArrayAsFloats(3));
+                assertNull(at(vec, 0).numericArrayAsFloats(5));
+                ArrayReader elements = at(vec, 0).arrayValue();
                 assertTrue(elements.next());
                 assertEquals((double) 0.1f, elements.doubleValue(), 0d);
                 assertTrue(elements.next());
                 assertEquals((double) Math.nextUp(1f), elements.doubleValue(), 0d);
 
                 // same leaf name at another path, and another field: parsed as doubles
-                ArrayReader rootVec = column(batch, "vec").getArrayValue(0);
+                ArrayReader rootVec = at(column(batch, "vec"), 0).arrayValue();
                 assertTrue(rootVec.next());
                 assertEquals(0.1d, rootVec.doubleValue(), 0d);
-                ArrayReader other = column(batch, "other").getArrayValue(0);
+                ArrayReader other = at(column(batch, "other"), 0).arrayValue();
                 assertTrue(other.next());
                 assertEquals(0.1d, other.doubleValue(), 0d);
                 assertTrue(other.next());
@@ -393,15 +399,15 @@ public class EscfEncoderTests extends ESTestCase {
                 assertEquals(EscfColumnKind.DOUBLE, doubleVec.leafValueKind());
                 assertEquals(EscfColumnKind.DOUBLE, column(floats, "other").leafValueKind());
 
-                float[] first = vec.numericArrayAsFloats(0, 4);
+                float[] first = at(vec, 0).numericArrayAsFloats(4);
                 assertArrayEquals(new float[] { 0.1f, Float.parseFloat(midpointText), 3f, -2.5e-3f }, first, 0f);
-                float[] last = vec.numericArrayAsFloats(3, 4);
+                float[] last = at(vec, 3).numericArrayAsFloats(4);
                 assertEquals(Float.floatToRawIntBits(-0f), Float.floatToRawIntBits(last[2]));
                 for (int row = 0; row < docs.size(); row++) {
-                    assertEquals("row " + row, doubleVec.getTypeByte(row), vec.getTypeByte(row));
-                    if (vec.isPresent(row)) {
-                        ArrayReader expected = doubleVec.getArrayValue(row);
-                        ArrayReader actual = vec.getArrayValue(row);
+                    assertEquals("row " + row, at(doubleVec, row).typeByte(), at(vec, row).typeByte());
+                    if (at(vec, row).isPresent()) {
+                        ArrayReader expected = at(doubleVec, row).arrayValue();
+                        ArrayReader actual = at(vec, row).arrayValue();
                         while (expected.next()) {
                             assertTrue(actual.next());
                             assertEquals(SourceValueType.FLOAT, actual.type());
@@ -453,8 +459,8 @@ public class EscfEncoderTests extends ESTestCase {
         for (boolean allowSimd : simdModes()) {
             try (EscfBatch batch = encode(List.of(new BytesArray(doc)), allowSimd, Set.of("vec"))) {
                 EscfColumn vec = column(batch, "vec");
-                assertNull(vec.numericArrayAsFloats(0, 4));
-                ArrayReader elements = vec.getArrayValue(0);
+                assertNull(at(vec, 0).numericArrayAsFloats(4));
+                ArrayReader elements = at(vec, 0).arrayValue();
                 assertTrue(elements.next());
                 assertEquals(SourceValueType.FLOAT, elements.type());
                 assertEquals(0.5f, elements.floatValue(), 0f);
@@ -561,7 +567,7 @@ public class EscfEncoderTests extends ESTestCase {
     /** The JSON source that {@code row} is rebuilt as, which keeps the spellings the batch stored. */
     private static String rebuildJson(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return BytesReference.bytes(builder).utf8ToString();
         }
     }

@@ -25,6 +25,7 @@ import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.admin.indices.rollover.RolloverResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexResponse;
+import org.elasticsearch.action.index.IndexSource;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.client.internal.OriginSettingClient;
@@ -68,6 +69,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -364,6 +366,9 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         if (batchRouter != null) {
             batchRouter.preResolveTimestamps(project, bulkRequest.requests());
         }
+        // The items come in ascending row order within each batch (see BatchRouterSet), so the rows of the items redirected to a
+        // failure store are read in one forward walk over each batch.
+        final Map<SourceBatch, SourceBatch.RowCursor> redirectRows = new IdentityHashMap<>();
 
         while (it.hasNext()) {
             BulkItemRequest bulkItemRequest = it.next();
@@ -414,7 +419,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                 }
                 String name = ia != null ? ia.getName() : docWriteRequest.index();
                 BulkItemResponse.Failure failure = new BulkItemResponse.Failure(name, docWriteRequest.id(), timestampError);
-                IndexDocFailureStoreStatus failureStoreStatus = processFailure(bulkItemRequest, project, failure);
+                IndexDocFailureStoreStatus failureStoreStatus = processFailure(bulkItemRequest, project, failure, redirectRows);
                 if (IndexDocFailureStoreStatus.USED.equals(failureStoreStatus) == false) {
                     failure.setFailureStoreStatus(failureStoreStatus);
                     addFailure(BulkItemResponse.failure(bulkItemRequest.id(), docWriteRequest.opType(), failure));
@@ -630,6 +635,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
                 @Override
                 public void onResponse(BulkShardResponse bulkShardResponse) {
+                    // Row i of the shard batch is item i, so the rows of the redirected items are read in one forward walk.
+                    final Map<SourceBatch, SourceBatch.RowCursor> redirectRows = new IdentityHashMap<>();
                     for (int idx = 0; idx < bulkShardResponse.getResponses().length; idx++) {
                         // We zip the requests and responses together so that we can identify failed documents and potentially store them
                         BulkItemResponse bulkItemResponse = bulkShardResponse.getResponses()[idx];
@@ -640,7 +647,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                             IndexDocFailureStoreStatus failureStoreStatus = processFailure(
                                 bulkItemRequest,
                                 getProjectMetadata(),
-                                bulkItemResponse.getFailure()
+                                bulkItemResponse.getFailure(),
+                                redirectRows
                             );
                             bulkItemResponse.getFailure().setFailureStoreStatus(failureStoreStatus);
                             addFailure(bulkItemResponse);
@@ -676,11 +684,13 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     }
 
     private void handleShardFailure(BulkShardRequest bulkShardRequest, ProjectMetadata projectMetadata, Exception e) {
+        // Row i of the shard batch is item i, so the rows of the redirected items are read in one forward walk.
+        final Map<SourceBatch, SourceBatch.RowCursor> redirectRows = new IdentityHashMap<>();
         // create failures for all relevant requests
         for (BulkItemRequest request : bulkShardRequest.items()) {
             DocWriteRequest<?> docWriteRequest = request.request();
             BulkItemResponse.Failure failure = new BulkItemResponse.Failure(request.index(), docWriteRequest.id(), e);
-            IndexDocFailureStoreStatus failureStoreStatus = processFailure(request, projectMetadata, failure);
+            IndexDocFailureStoreStatus failureStoreStatus = processFailure(request, projectMetadata, failure, redirectRows);
             failure.setFailureStoreStatus(failureStoreStatus);
             addFailure(BulkItemResponse.failure(request.id(), docWriteRequest.opType(), failure));
         }
@@ -694,11 +704,15 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
      * - NOT_ENABLED, if the data stream didn't have the data store enabled and
      * - FAILED if something went wrong in the preparation of the failure store request.
      * - USED if the document was successfully redirected to the failure store.
+     *
+     * @param redirectRows the row cursors that the items of the calling loop read their batch rows through, one per batch, which
+     *                     the loop's items visit in ascending row order
      */
     private IndexDocFailureStoreStatus processFailure(
         BulkItemRequest bulkItemRequest,
         ProjectMetadata projectMetadata,
-        BulkItemResponse.Failure failure
+        BulkItemResponse.Failure failure,
+        Map<SourceBatch, SourceBatch.RowCursor> redirectRows
     ) {
         var error = ExceptionsHelper.unwrapCause(failure.getCause());
         var errorType = ElasticsearchException.getExceptionName(error);
@@ -714,7 +728,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                 maybeMarkFailureStoreForRollover(failureStoreCandidate);
 
                 // Enqueue the redirect to failure store.
-                boolean added = addDocumentToRedirectRequests(bulkItemRequest, failure, failureStoreCandidate.getName());
+                boolean added = addDocumentToRedirectRequests(bulkItemRequest, failure, failureStoreCandidate.getName(), redirectRows);
                 if (added) {
                     failureStoreMetrics.incrementFailureStore(bulkItemRequest.index(), errorType, FailureStoreMetrics.ErrorLocation.SHARD);
                     return IndexDocFailureStoreStatus.USED;
@@ -797,9 +811,15 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
      * @param request The bulk item request that failed
      * @param failure The failure that this request experienced
      * @param failureStoreReference The data stream that contains the failure store for this item
+     * @param redirectRows The row cursors to read the item's batch row through, one per batch
      * @return true, if adding the request to the queue was successful, false otherwise.
      */
-    private boolean addDocumentToRedirectRequests(BulkItemRequest request, BulkItemResponse.Failure failure, String failureStoreReference) {
+    private boolean addDocumentToRedirectRequests(
+        BulkItemRequest request,
+        BulkItemResponse.Failure failure,
+        String failureStoreReference,
+        Map<SourceBatch, SourceBatch.RowCursor> redirectRows
+    ) {
         // Convert the document into a failure document
         IndexRequest failureStoreRequest;
         try {
@@ -807,7 +827,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             // the source now so that transformFailedRequest can read the document content.
             IndexRequest writeRequest = TransportBulkAction.getIndexWriteRequest(request.request());
             if (writeRequest != null && writeRequest.indexSource().hasSourceRow()) {
-                writeRequest.indexSource().ensureInlineSource();
+                final IndexSource source = writeRequest.indexSource();
+                source.ensureInlineSource(redirectRows.computeIfAbsent(source.sourceBatch(), SourceBatch::rowCursor));
             }
             failureStoreRequest = failureStoreDocumentConverter.transformFailedRequest(
                 writeRequest,

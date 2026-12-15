@@ -21,12 +21,16 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+
+import static org.elasticsearch.escf.ColumnReads.at;
 
 public class EscfCursorsTests extends ESTestCase {
 
@@ -576,8 +580,8 @@ public class EscfCursorsTests extends ESTestCase {
         EscfArrayColumn strArray = new EscfArrayColumn(4, null, strChild, intsRef(rowOffsets));
 
         // Slice rows 1..3 (i.e. from=1, count=3): expects [[3], [], [4,5,6]] for long; [["C"], [], ["D","E","F"]] for str
-        EscfArrayColumn longSlice = (EscfArrayColumn) longArray.sliceInternal(1, 3);
-        EscfArrayColumn strSlice = (EscfArrayColumn) strArray.sliceInternal(1, 3);
+        EscfArrayColumn longSlice = (EscfArrayColumn) SliceTestUtils.slice(longArray, 1, 4);
+        EscfArrayColumn strSlice = (EscfArrayColumn) SliceTestUtils.slice(strArray, 1, 4);
 
         // Long cursor on slice: row 0→3, row 1→(empty/skipped), row 2→4,5,6
         List<long[]> longTuples = drainLongTuples(longSlice.longCursor());
@@ -594,6 +598,31 @@ public class EscfCursorsTests extends ESTestCase {
         assertBytesRefTuple(2, "D", strTuples.get(1));
         assertBytesRefTuple(2, "E", strTuples.get(2));
         assertBytesRefTuple(2, "F", strTuples.get(3));
+
+        // the slices hold only their own elements
+        assertEquals(4, longSlice.child().docCount());
+        assertEquals(4, strSlice.child().docCount());
+    }
+
+    /** A row's array reads the same any number of times, and a copy of the cursor reads it again without moving the cursor. */
+    public void testArrayRowReadsAgainThroughCopies() {
+        // 3 rows: [[1, 2], [3], [4, 5]]
+        EscfLongColumn longCol = (EscfLongColumn) EscfColumn.from(longArrayChild(new long[] { 1L, 2L, 3L, 4L, 5L }));
+        EscfArrayColumn array = new EscfArrayColumn(3, null, longCol, intsRef(new int[] { 0, 2, 3, 5 }));
+        EscfColumnCursor rows = array.cursor();
+        rows.advanceTo(2);
+        EscfColumnCursor copy = rows.copy();
+        for (EscfColumnCursor cursor : List.of(rows, rows, copy)) {
+            ArrayReader elements = cursor.arrayValue();
+            assertTrue(elements.next());
+            assertEquals(4L, elements.longValue());
+            assertTrue(elements.next());
+            assertEquals(5L, elements.longValue());
+            assertFalse(elements.next());
+        }
+        assertEquals(2, rows.row());
+        assertFalse(copy.next());
+        assertEquals(2, rows.row());
     }
 
     public void testArrayCursorsSpanChunkBoundary() {
@@ -809,9 +838,9 @@ public class EscfCursorsTests extends ESTestCase {
         EscfLongColumn col = (EscfLongColumn) EscfColumn.from(b.finish(3));
 
         assertNull("dense column has no validity bitset", col.toColumnData().validity());
-        assertEquals(10L, col.getLongValue(0));
-        assertEquals(20L, col.getLongValue(1));
-        assertEquals(30L, col.getLongValue(2));
+        assertEquals(10L, at(col, 0).longValue());
+        assertEquals(20L, at(col, 1).longValue());
+        assertEquals(30L, at(col, 2).longValue());
     }
 
     public void testGetLongValueSparse() {
@@ -822,11 +851,11 @@ public class EscfCursorsTests extends ESTestCase {
         b.addLong(30);
         EscfLongColumn col = (EscfLongColumn) EscfColumn.from(b.finish(3));
 
-        assertTrue(col.isPresent(0));
-        assertFalse(col.isPresent(1));
-        assertTrue(col.isPresent(2));
-        assertEquals(10L, col.getLongValue(0));
-        assertEquals(30L, col.getLongValue(2));
+        assertTrue(at(col, 0).isPresent());
+        assertFalse(at(col, 1).isPresent());
+        assertTrue(at(col, 2).isPresent());
+        assertEquals(10L, at(col, 0).longValue());
+        assertEquals(30L, at(col, 2).longValue());
     }
 
     public void testGetLongValueBoundaryValues() {
@@ -838,11 +867,11 @@ public class EscfCursorsTests extends ESTestCase {
         b.addLong(Long.MAX_VALUE);
         EscfLongColumn col = (EscfLongColumn) EscfColumn.from(b.finish(5));
 
-        assertEquals(Long.MIN_VALUE, col.getLongValue(0));
-        assertEquals(-1L, col.getLongValue(1));
-        assertEquals(0L, col.getLongValue(2));
-        assertEquals(1L, col.getLongValue(3));
-        assertEquals(Long.MAX_VALUE, col.getLongValue(4));
+        assertEquals(Long.MIN_VALUE, at(col, 0).longValue());
+        assertEquals(-1L, at(col, 1).longValue());
+        assertEquals(0L, at(col, 2).longValue());
+        assertEquals(1L, at(col, 3).longValue());
+        assertEquals(Long.MAX_VALUE, at(col, 4).longValue());
     }
 
     /** Packs a long array into little-endian bytes suitable for {@link EscfColumnData#ofFixed64}. */

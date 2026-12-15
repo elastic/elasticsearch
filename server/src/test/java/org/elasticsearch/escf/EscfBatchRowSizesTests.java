@@ -12,6 +12,7 @@ package org.elasticsearch.escf;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRow;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -28,10 +29,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.escf.ColumnReads.at;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * Holds the column-major row sizes ({@link EscfBatch#rowSizesInBytes()} and {@link EscfColumn#sizeInBytes(int)}) to the
+ * Holds the column-major row sizes ({@link EscfBatch#rowSizesInBytes()} and {@link EscfColumnCursor#sizeInBytes()}) to the
  * row-by-row formula they replaced, kept here as {@link #oracleRowSize} so the new code is not checked against itself. The
  * documents are encoded through {@link EscfEncoder} with every value kind it produces, so every column kind (including unions
  * and columnar arrays of each child kind) is sized, both on whole batches and on random slices.
@@ -42,7 +44,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
 
     /** The sizing formula of the former {@code EscfRow#sizeInBytes()}, applied through the unchanged {@link SourceRow} getters. */
     private static int oracleRowSize(EscfBatch batch, int doc) {
-        final SourceRow row = batch.row(doc);
+        final SourceRow row = batch.rowCursor().advanceTo(doc);
         int size = 0;
         for (int col = 0; col < batch.columnCount(); col++) {
             size += oracleCellSize(batch, row, col);
@@ -103,7 +105,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(List.of(new BytesArray(json)), XContentType.JSON)) {
             assertThat(json, oracleRowSize(batch, 0), equalTo(expected));
             assertThat(json, batch.rowSizesInBytes(), equalTo(new int[] { expected }));
-            assertThat(json, batch.row(0).sizeInBytes(), equalTo(expected));
+            assertThat(json, batch.rowCursor().advanceTo(0).sizeInBytes(), equalTo(expected));
         }
     }
 
@@ -119,7 +121,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                 for (int s = 0; s < 5; s++) {
                     final int from = randomIntBetween(0, docCount);
                     final int to = randomIntBetween(from, docCount);
-                    final SourceBatch slice = batch.slice(from, to);
+                    final SourceBatch slice = SliceTestUtils.slice(batch, from, to);
                     assertSizesMatchOracle((EscfBatch) slice, sources.subList(from, to));
                     assertThat(
                         "slice [" + from + ", " + to + ")",
@@ -175,7 +177,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
             assertSizesMatchOracle(batch, sources);
             final int from = randomIntBetween(0, docCount / 2);
             final int to = randomIntBetween(from, docCount);
-            assertSizesMatchOracle((EscfBatch) batch.slice(from, to), sources.subList(from, to));
+            assertSizesMatchOracle((EscfBatch) SliceTestUtils.slice(batch, from, to), sources.subList(from, to));
         }
     }
 
@@ -184,12 +186,12 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         assertThat(sizes.length, equalTo(batch.docCount()));
         for (int d = 0; d < batch.docCount(); d++) {
             final String json = sources.get(d).utf8ToString();
-            final SourceRow row = batch.row(d);
+            final SourceRow row = batch.rowCursor().advanceTo(d);
             for (int col = 0; col < batch.columnCount(); col++) {
                 final EscfColumn column = batch.column(col);
                 assertThat(
                     "column [" + batch.schema().getFullPath(col) + "] kind [" + EscfColumnKind.name(column.kind()) + "] of " + json,
-                    column.sizeInBytes(d),
+                    at(column, d).sizeInBytes(),
                     equalTo(oracleCellSize(batch, row, col))
                 );
             }

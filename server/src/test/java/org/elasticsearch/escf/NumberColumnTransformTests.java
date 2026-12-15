@@ -38,6 +38,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static org.elasticsearch.escf.ColumnReads.at;
+
 public class NumberColumnTransformTests extends ESTestCase {
 
     private static EscfBatch encode(String... jsonDocs) throws IOException {
@@ -1403,7 +1405,7 @@ public class NumberColumnTransformTests extends ESTestCase {
     public void testUnion_floatRows() {
         final float value = 0.1f;
         final EscfColumn source = longAndFloatUnion(value);
-        assertEquals(SourceValueType.FLOAT, source.getTypeByte(1));
+        assertEquals(SourceValueType.FLOAT, at(source, 1).typeByte());
         final BytesRefRecycler recycler = BytesRefRecycler.NON_RECYCLING_INSTANCE;
 
         long[] floats = readValues(NumberColumnTransform.toSortableLongColumn(source, NumberType.FLOAT, false, recycler), 2);

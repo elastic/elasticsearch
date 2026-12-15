@@ -60,6 +60,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -1631,6 +1632,7 @@ public class WildcardFieldMapper extends FieldMapper {
             : null;
 
         final ObjectTupleCursor<BytesRef> cursor = EscfColumnTransforms.utf8Cursor(source, false);
+        final EscfColumnCursor sourceDocs = source.cursor();
 
         final BytesRefBuilder ngramScratch = new BytesRefBuilder();
 
@@ -1657,7 +1659,8 @@ public class WildcardFieldMapper extends FieldMapper {
                     if (docSlotCount > 0) {
                         // A bare null is the field being absent, matching the row path: the document keeps no slot for it. Only a
                         // null written inside the field's own array keeps its place. See keepsNullSlot.
-                        final boolean bareNull = strictColumnar && hasNonNull == false && source.isNull(currentDoc);
+                        sourceDocs.advanceTo(currentDoc);
+                        final boolean bareNull = strictColumnar && hasNonNull == false && sourceDocs.isNull();
                         if (bareNull == false) {
                             dvCounts.setLong(currentDoc, docSlotCount);
                             if (hasNonNull) {

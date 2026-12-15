@@ -13,6 +13,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.mapper.NestedBatchShredder.Children;
 import org.elasticsearch.index.mapper.NestedBatchShredder.Fallback;
@@ -95,13 +96,13 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
                 assertArrayEquals(new int[] { 0, 0, 2 }, children.childToRow());
                 assertEquals(3, elements.docCount());
                 final EscfColumn k = column(children, "k");
-                assertEquals("a", k.getStringValue(0).string());
-                assertEquals("b", k.getStringValue(1).string());
-                assertEquals("c", k.getStringValue(2).string());
+                assertEquals("a", at(k, 0).stringValue().string());
+                assertEquals("b", at(k, 1).stringValue().string());
+                assertEquals("c", at(k, 2).stringValue().string());
                 final EscfColumn v = column(children, "v");
-                assertEquals(1L, v.getLongValue(0));
-                assertEquals(2L, v.getLongValue(1));
-                assertEquals("the third element has no v", SourceValueType.ABSENT, v.getTypeByte(2));
+                assertEquals(1L, at(v, 0).longValue());
+                assertEquals(2L, at(v, 1).longValue());
+                assertEquals("the third element has no v", SourceValueType.ABSENT, at(v, 2).typeByte());
                 assertThat(children.floatingKeys(), empty());
             }
         }
@@ -114,9 +115,9 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
                 assertArrayEquals(new int[] { 0, 1, 1, 2 }, children.parentOffsets());
                 assertArrayEquals(new int[] { 0, 2 }, children.childToRow());
                 assertEquals(2, elements.docCount());
-                assertEquals("x", column(children, "k").getStringValue(0).string());
-                assertEquals("y", column(children, "k").getStringValue(1).string());
-                assertEquals(1L, column(children, "v").getLongValue(0));
+                assertEquals("x", at(column(children, "k"), 0).stringValue().string());
+                assertEquals("y", at(column(children, "k"), 1).stringValue().string());
+                assertEquals(1L, at(column(children, "v"), 0).longValue());
             }
         }
     }
@@ -129,9 +130,9 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
                 assertEquals(
                     List.of("a", "b", "c"),
                     List.of(
-                        column(children, "k").getStringValue(0).string(),
-                        column(children, "k").getStringValue(1).string(),
-                        column(children, "k").getStringValue(2).string()
+                        at(column(children, "k"), 0).stringValue().string(),
+                        at(column(children, "k"), 1).stringValue().string(),
+                        at(column(children, "k"), 2).stringValue().string()
                     )
                 );
             }
@@ -168,12 +169,12 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
             final Children children = shred(batch);
             try (EscfBatch elements = children.batch()) {
                 final EscfColumn tags = column(children, "tags");
-                assertEquals(List.of("a", "b"), strings(tags.getArrayValue(0)));
-                assertEquals(List.of("c"), strings(tags.getArrayValue(1)));
+                assertEquals(List.of("a", "b"), strings(at(tags, 0).arrayValue()));
+                assertEquals(List.of("c"), strings(at(tags, 1).arrayValue()));
                 assertEquals(
                     "an array of the object spelling is packed like the one of a blob",
                     List.of("d", "e"),
-                    strings(tags.getArrayValue(2))
+                    strings(at(tags, 2).arrayValue())
                 );
             }
         }
@@ -201,7 +202,7 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
             final Children children = shred(batch);
             try (EscfBatch elements = children.batch()) {
                 assertThat(children.floatingKeys(), empty());
-                assertEquals("1.50", column(children, "k").getStringValue(0).string());
+                assertEquals("1.50", at(column(children, "k"), 0).stringValue().string());
             }
         }
     }
@@ -266,4 +267,12 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
             expectThrows(Fallback.class, () -> shred(batch, "n", again, 2));
         }
     }
+
+    /** A cursor over {@code column}, on row {@code row}. */
+    private static EscfColumnCursor at(EscfColumn column, int row) {
+        final EscfColumnCursor cursor = column.cursor();
+        cursor.advanceTo(row);
+        return cursor;
+    }
+
 }

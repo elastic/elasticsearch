@@ -42,6 +42,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentType;
@@ -62,6 +63,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -134,9 +136,12 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     private static List<Map<String, Object>> sources(BulkRequest bulk) throws IOException {
         List<Map<String, Object>> sources = new ArrayList<>();
+        Map<SourceBatch, SourceBatch.RowCursor> rows = new IdentityHashMap<>();
         for (DocWriteRequest<?> request : bulk.requests()) {
             IndexRequest index = (IndexRequest) request;
-            index.indexSource().ensureInlineSource();
+            if (index.indexSource().hasSourceRow()) {
+                index.indexSource().ensureInlineSource(rows.computeIfAbsent(index.indexSource().sourceBatch(), SourceBatch::rowCursor));
+            }
             sources.add(XContentHelper.convertToMap(index.indexSource().bytes(), false, XContentType.JSON).v2());
         }
         return sources;

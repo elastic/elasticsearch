@@ -51,6 +51,7 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
@@ -3127,16 +3128,19 @@ public class NumberFieldMapper extends FieldMapper {
     /**
      * Reports each malformed document in {@code _ignored} and stores its value for synthetic source as the fallback row path does,
      * which keeps the type of the value in the row: a floating point number is a double for every number type, even where the
-     * mapper reads it as a float, so that the value stays exact.
+     * mapper reads it as a float, so that the value stays exact. {@code malformedDocs} are in row order, as the converter found
+     * them, so one cursor walks forward to each.
      */
     private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs) {
+        final EscfColumnCursor rows = source.cursor();
         for (int i = 0; i < malformedDocs.size(); i++) {
             final int doc = malformedDocs.get(i);
+            rows.advanceTo(doc);
             final BytesRef encoded = switch (source.kind()) {
-                case EscfColumnKind.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
-                case EscfColumnKind.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
-                case EscfColumnKind.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
-                case EscfColumnKind.UNION -> encodeMalformedUnionRow(source, doc);
+                case EscfColumnKind.LONG -> XContentDataHelper.encodeIntegral(rows.longValue());
+                case EscfColumnKind.STRING -> XContentDataHelper.encodeString(rows.binaryValue());
+                case EscfColumnKind.DOUBLE -> XContentDataHelper.encodeDouble(rows.doubleValue());
+                case EscfColumnKind.UNION -> encodeMalformedUnionRow(rows);
                 default -> throw new UnsupportedOperationException(
                     "mapColumnBatch: malformed value in a column of unsupported kind [" + EscfColumnKind.name(source.kind()) + "]"
                 );
@@ -3146,15 +3150,16 @@ public class NumberFieldMapper extends FieldMapper {
         malformed.emit();
     }
 
-    private static BytesRef encodeMalformedUnionRow(EscfColumn source, int doc) {
-        final byte rowType = source.getTypeByte(doc);
+    /** Encodes the value of the union row {@code row} is on. */
+    private static BytesRef encodeMalformedUnionRow(EscfColumnCursor row) {
+        final byte rowType = row.typeByte();
         return switch (rowType) {
-            case SourceValueType.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
-            case SourceValueType.INT -> XContentDataHelper.encodeIntegral(source.getIntValue(doc));
-            case SourceValueType.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
+            case SourceValueType.STRING -> XContentDataHelper.encodeString(row.binaryValue());
+            case SourceValueType.INT -> XContentDataHelper.encodeIntegral(row.intValue());
+            case SourceValueType.LONG -> XContentDataHelper.encodeIntegral(row.longValue());
             // A FLOAT is a lossless compaction of a double, so store it as the double, as BatchMalformedValues does.
-            case SourceValueType.FLOAT -> XContentDataHelper.encodeDouble(source.getFloatValue(doc));
-            case SourceValueType.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
+            case SourceValueType.FLOAT -> XContentDataHelper.encodeDouble(row.floatValue());
+            case SourceValueType.DOUBLE -> XContentDataHelper.encodeDouble(row.doubleValue());
             // The converter only reports the rows above as malformed; any other type falls back to the row path.
             case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
                 SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT -> throw new UnsupportedOperationException(

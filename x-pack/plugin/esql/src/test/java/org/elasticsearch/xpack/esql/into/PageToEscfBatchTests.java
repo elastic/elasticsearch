@@ -28,6 +28,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -353,10 +354,11 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     private static List<Map<String, Object>> toMaps(EscfBatchBuilder builder) throws IOException {
         try (EscfBatch batch = builder.buildPartition(0)) {
             List<Map<String, Object>> result = new ArrayList<>();
+            SourceBatch.RowCursor rows = batch.rowCursor();
             for (int row = 0; row < batch.docCount(); row++) {
                 IndexSource src = new IndexSource();
                 src.setSourceRow(batch, row, XContentType.JSON);
-                src.ensureInlineSource();
+                src.ensureInlineSource(rows);
                 result.add(XContentHelper.convertToMap(src.bytes(), false, XContentType.JSON).v2());
             }
             return result;

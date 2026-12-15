@@ -35,8 +35,8 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.sourcebatch.LeafSink;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -50,6 +50,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -517,12 +518,12 @@ public class BatchModeRouterTests extends ESTestCase {
         }
 
         @Override
-        public SourceRow row(int docIndex) {
+        public RowCursor rowCursor() {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public SourceBatch slice(int from, int to) {
+        public Slicer<SourceBatch> slicer() {
             throw new UnsupportedOperationException();
         }
 
@@ -837,7 +838,7 @@ public class BatchModeRouterTests extends ESTestCase {
                     equalTo(expectedShard)
                 );
                 // The row of the item is the document of the item, not that of another item that its shard's batch has
-                indexRequest.indexSource().ensureInlineSource();
+                indexRequest.indexSource().ensureInlineSource(indexRequest.indexSource().sourceBatch().rowCursor());
                 assertThat(asMap(indexRequest.source()), equalTo(Map.of("id", indexRequest.id())));
             }
         }
@@ -1214,9 +1215,10 @@ public class BatchModeRouterTests extends ESTestCase {
         routed.sort(java.util.Comparator.comparingInt(BulkItemRequest::id));
         assertThat(routed.stream().map(BulkItemRequest::id).toList(), equalTo(List.of(0, 2, 3)));
         int[] expectedRows = { 0, 2, 3 };
+        Map<SourceBatch, SourceBatch.RowCursor> rows = new IdentityHashMap<>();
         for (int i = 0; i < routed.size(); i++) {
             IndexRequest request = (IndexRequest) routed.get(i).request();
-            request.indexSource().ensureInlineSource();
+            request.indexSource().ensureInlineSource(rows.computeIfAbsent(request.indexSource().sourceBatch(), SourceBatch::rowCursor));
             assertThat(asMap(request.indexSource().bytes()), equalTo(asMap(docs.sources().get(expectedRows[i]))));
         }
         router.close();
@@ -1267,17 +1269,14 @@ public class BatchModeRouterTests extends ESTestCase {
     public void testRejectsNonMonotonicRowIndex() throws IOException {
         EscfBatch batch = buildBatch(3);
         BulkRequest bulkRequest = new BulkRequest();
-        // Items in reverse row order — should fail on the second item.
+        // Items in reverse row order are rejected before any item is routed.
         for (int i = 2; i >= 0; i--) {
             bulkRequest.add(rowRequest("myindex", batch, i));
         }
         bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
 
-        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
-        ProjectMetadata project = project(plainMetadata("myindex", 1));
-        var e = expectThrows(IllegalArgumentException.class, () -> routeAll(router, bulkRequest, project));
-        assertThat(e.getMessage(), containsString("not strictly greater"));
-        router.close();
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("rows must arrive in ascending order"));
     }
 
     /**
@@ -1348,10 +1347,11 @@ public class BatchModeRouterTests extends ESTestCase {
         assertShardsAligned(requestsByShard, result);
 
         // Each item now points at its row in the scattered batch and still materializes the document it was built from.
+        SourceBatch.RowCursor rows = result.get(new ShardId(md.getIndex(), 0)).rowCursor();
         for (int i = 0; i < numDocs; i++) {
             IndexRequest request = (IndexRequest) bulkRequest.requests.get(i);
             assertThat(request.indexSource().rowIndex(), equalTo(i));
-            request.indexSource().ensureInlineSource();
+            request.indexSource().ensureInlineSource(rows);
             assertThat("row " + i + " content", asMap(request.indexSource().bytes()), equalTo(asMap(docs.sources().get(i))));
         }
         router.close();

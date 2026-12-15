@@ -55,7 +55,7 @@ abstract class AbstractFixed64Column extends EscfColumn {
      * Narrows the values of rows {@code [from, from + dst.length)} to floats into {@code dst}, reading the slots chunk by chunk
      * rather than one random access per row.
      */
-    final void readFloats(int from, float[] dst) {
+    private void readFloats(int from, float[] dst) {
         int i = 0;
         try {
             BytesRefIterator chunks = data.slice(from * 8, dst.length * 8).iterator();
@@ -77,14 +77,46 @@ abstract class AbstractFixed64Column extends EscfColumn {
         }
     }
 
-    /** The raw little-endian 8-byte slot for document {@code d}. */
-    final long rawLong(int row) {
-        return data.getLongLE(row * 8);
-    }
-
     @Override
-    public final int sizeInBytes(int row) {
-        return isAbsent(row) ? 0 : Long.BYTES;
+    public abstract Fixed64Cursor cursor();
+
+    /** The cursor of a fixed-64 column, which decodes the raw 8-byte slot of the row it is on. */
+    abstract static class Fixed64Cursor extends EscfColumnCursor {
+
+        private final AbstractFixed64Column column;
+
+        Fixed64Cursor(AbstractFixed64Column column) {
+            super(column);
+            this.column = column;
+        }
+
+        Fixed64Cursor(Fixed64Cursor other) {
+            super(other);
+            this.column = other.column;
+        }
+
+        @Override
+        public abstract Fixed64Cursor copy();
+
+        /** The raw little-endian 8-byte slot of the current row. */
+        final long rawLong() {
+            return column.data.getLongLE(current() * 8);
+        }
+
+        /**
+         * Narrows the values of the current row and the rows after it to floats into {@code dst}, which must not be empty, and
+         * leaves the cursor on the last row read. Reads the slots chunk by chunk rather than one row at a time.
+         */
+        final void readFloats(float[] dst) {
+            final int from = current();
+            column.readFloats(from, dst);
+            advanceTo(from + dst.length - 1);
+        }
+
+        @Override
+        final int sizeOfPresent() {
+            return Long.BYTES;
+        }
     }
 
     @Override
@@ -95,8 +127,9 @@ abstract class AbstractFixed64Column extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
             sizes[d] += Long.BYTES;
         }
     }
@@ -110,8 +143,9 @@ abstract class AbstractFixed64Column extends EscfColumn {
             }
             return;
         }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
             sizes[d] += numberBytes;
         }
     }
@@ -146,19 +180,19 @@ abstract class AbstractFixed64Column extends EscfColumn {
     }
 
     private static final class LongCursor extends LongTupleCursor {
-        private final PresentDocIterator present;
+        private final EscfColumnCursor present;
         private final DenseLongValuesCursor values;
         private int lastRow = -1;
         private long currentValue;
 
         LongCursor(AbstractFixed64Column column) {
-            this.present = column.presentDocs();
+            this.present = column.cursor();
             this.values = new DenseLongValuesCursor(column.docCount, column);
         }
 
         @Override
         public int nextDoc() {
-            int doc = present.nextDoc();
+            int doc = present.nextPresent() ? present.row() : DocIdSetIterator.NO_MORE_DOCS;
             if (doc == DocIdSetIterator.NO_MORE_DOCS) {
                 return doc;
             }

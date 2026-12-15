@@ -18,8 +18,8 @@ import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnKind;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceSchema;
@@ -218,10 +218,9 @@ public final class ColumnarTsidCalculator {
     }
 
     private static void scanBoolColumn(EscfColumn col, DimColumn dc, int pathGroup, ColumnarTsidAccumulator accumulator) {
-        PresentDocIterator it = col.presentDocs();
-        int r;
-        while ((r = it.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-            add(accumulator, r, dc, pathGroup, TsidBuilder.BOOLEAN_VALUE_TAG, col.getBooleanValue(r) ? 1L : 0L);
+        EscfColumnCursor rows = col.cursor();
+        while (rows.nextPresent()) {
+            add(accumulator, rows.row(), dc, pathGroup, TsidBuilder.BOOLEAN_VALUE_TAG, rows.booleanValue() ? 1L : 0L);
         }
     }
 
@@ -233,11 +232,14 @@ public final class ColumnarTsidCalculator {
         MurmurHash3.Hash128 valueHash
     ) {
         ObjectTupleCursor<BytesRef> cursor = col.bytesRefCursor(false);
+        // Trails the payload cursor, to read the type and non-string values of the rows it visits.
+        EscfColumnCursor rows = col.cursor();
         int r;
         while ((r = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
             // addUnionRow rejects values that cannot be dimensions, which must not fail the rows that are being routed.
             if (accumulator.includes(r)) {
-                addUnionRow(col, r, cursor.value(), dc, pathGroup, accumulator, valueHash);
+                rows.advanceTo(r);
+                addUnionRow(rows, cursor.value(), dc, pathGroup, accumulator, valueHash);
             }
         }
     }
@@ -288,37 +290,37 @@ public final class ColumnarTsidCalculator {
     }
 
     private static void addUnionRow(
-        EscfColumn col,
-        int row,
+        EscfColumnCursor rows,
         BytesRef payload,
         DimColumn dc,
         int pathGroup,
         ColumnarTsidAccumulator accumulator,
         MurmurHash3.Hash128 valueHash
     ) {
-        byte typeByte = col.getTypeByte(row);
+        final int row = rows.row();
+        byte typeByte = rows.typeByte();
         if (typeByte == SourceValueType.NULL) {
             // Explicit null: the funnel skips VALUE_NULL, so do we.
             return;
         }
         if (typeByte == SourceValueType.FIXED_ARRAY || typeByte == SourceValueType.UNION_ARRAY) {
-            addArrayElements(col.getArrayValue(row), row, dc, pathGroup, accumulator, valueHash);
+            addArrayElements(rows.arrayValue(), row, dc, pathGroup, accumulator, valueHash);
             return;
         }
         long h1;
         long h2;
         if (typeByte == SourceValueType.INT) {
             h1 = TsidBuilder.LONG_VALUE_TAG;
-            h2 = col.getIntValue(row);
+            h2 = rows.intValue();
         } else if (typeByte == SourceValueType.LONG) {
             h1 = TsidBuilder.LONG_VALUE_TAG;
-            h2 = col.getLongValue(row);
+            h2 = rows.longValue();
         } else if (typeByte == SourceValueType.FLOAT) {
             h1 = TsidBuilder.DOUBLE_VALUE_TAG;
-            h2 = Double.doubleToLongBits(col.getFloatValue(row));
+            h2 = Double.doubleToLongBits(rows.floatValue());
         } else if (typeByte == SourceValueType.DOUBLE) {
             h1 = TsidBuilder.DOUBLE_VALUE_TAG;
-            h2 = Double.doubleToLongBits(col.getDoubleValue(row));
+            h2 = Double.doubleToLongBits(rows.doubleValue());
         } else if (typeByte == SourceValueType.TRUE) {
             h1 = TsidBuilder.BOOLEAN_VALUE_TAG;
             h2 = 1L;

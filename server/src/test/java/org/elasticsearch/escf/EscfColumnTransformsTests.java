@@ -153,8 +153,8 @@ public class EscfColumnTransformsTests extends ESTestCase {
     public void testEmptyArray_emitsNoTuples() {
         // A single row whose element range is empty [0, 0).
         EscfColumnBuilder childBuilder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE);
-        childBuilder.addLong(99L);
-        EscfColumn child = EscfColumn.from(childBuilder.finish(1));
+        childBuilder.lockScalar(EscfColumnKind.LONG);
+        EscfColumn child = EscfColumn.from(childBuilder.finish(0));
         EscfArrayColumn array = new EscfArrayColumn(1, null, child, intsRef(new int[] { 0, 0 }));
 
         assertEquals(DocIdSetIterator.NO_MORE_DOCS, EscfColumnTransforms.utf8Cursor(array, randomBoolean()).nextDoc());

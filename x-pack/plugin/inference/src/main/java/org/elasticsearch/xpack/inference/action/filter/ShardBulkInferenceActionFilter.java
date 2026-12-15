@@ -62,6 +62,7 @@ import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xcontent.XContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -211,8 +212,9 @@ public class ShardBulkInferenceActionFilter implements MappedActionFilter {
                 try {
                     BulkShardBatch shardBatch = bulkShardRequest.getBulkShardBatch();
                     if (shardBatch != null) {
+                        final SourceBatch.RowCursor rows = shardBatch.getBatch().rowCursor();
                         for (BulkItemRequest item : bulkShardRequest.items()) {
-                            ((IndexRequest) item.request()).indexSource().ensureInlineSource();
+                            ((IndexRequest) item.request()).indexSource().ensureInlineSource(rows);
                         }
                         bulkShardRequest.setBulkShardBatch(null);
                     }

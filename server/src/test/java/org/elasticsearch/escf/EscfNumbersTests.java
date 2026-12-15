@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.escf.ColumnReads.at;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -54,7 +55,7 @@ public class EscfNumbersTests extends ESTestCase {
         @Override
         public Long escf(EscfColumn column, int row) {
             try {
-                return EscfNumbers.longValue(column, row, Unsupported::new);
+                return EscfNumbers.longValue(at(column, row), Unsupported::new);
             } catch (Unsupported e) {
                 return null;
             }
@@ -70,7 +71,7 @@ public class EscfNumbersTests extends ESTestCase {
         @Override
         public Long escf(EscfColumn column, int row) {
             try {
-                return Double.doubleToLongBits(EscfNumbers.doubleValue(column, row, Unsupported::new));
+                return Double.doubleToLongBits(EscfNumbers.doubleValue(at(column, row), Unsupported::new));
             } catch (Unsupported e) {
                 return null;
             }
@@ -93,22 +94,22 @@ public class EscfNumbersTests extends ESTestCase {
     public void testLongValueTruncatesFractions() throws IOException {
         try (EscfBatch batch = encode(List.of("{\"f\":2.9}", "{\"f\":-0.5}", "{\"f\":5000000000}"))) {
             final EscfColumn column = column(batch);
-            assertThat(EscfNumbers.longValue(column, 0, Unsupported::new), equalTo(2L));
-            assertThat(EscfNumbers.longValue(column, 1, Unsupported::new), equalTo(0L));
-            assertThat(EscfNumbers.longValue(column, 2, Unsupported::new), equalTo(5_000_000_000L));
+            assertThat(EscfNumbers.longValue(at(column, 0), Unsupported::new), equalTo(2L));
+            assertThat(EscfNumbers.longValue(at(column, 1), Unsupported::new), equalTo(0L));
+            assertThat(EscfNumbers.longValue(at(column, 2), Unsupported::new), equalTo(5_000_000_000L));
         }
     }
 
     public void testLongValueOutOfRange() throws IOException {
         try (EscfBatch batch = encode(List.of("{\"f\":1}", "{\"f\":1e30}"))) {
-            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.longValue(column(batch), 1, Unsupported::new));
+            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.longValue(at(column(batch), 1), Unsupported::new));
             assertThat(e.getMessage(), equalTo("value [1.0E30] in document [1] is out of range for a long"));
         }
     }
 
     public void testNotANumber() throws IOException {
         try (EscfBatch batch = encode(List.of("{\"f\":1}", "{\"f\":\"1\"}"))) {
-            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.doubleValue(column(batch), 1, Unsupported::new));
+            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.doubleValue(at(column(batch), 1), Unsupported::new));
             assertThat(e.getMessage(), equalTo("value in document [1] is [STRING], not a number"));
         }
     }
@@ -163,7 +164,7 @@ public class EscfNumbersTests extends ESTestCase {
                 }
                 for (int row = 0; row < sources.size(); row++) {
                     final Long expected = xContent(reader, XContentType.JSON, new BytesArray(sources.get(row)));
-                    if (column.isPresent(row) == false) {
+                    if (at(column, row).isPresent() == false) {
                         assertThat(sources.get(row), equalTo("{}"));
                         continue;
                     }
@@ -231,6 +232,12 @@ public class EscfNumbersTests extends ESTestCase {
             bytes.add(new BytesArray(source));
         }
         return EscfEncoder.encode(bytes, XContentType.JSON);
+    }
+
+    private static EscfColumnCursor at(EscfColumn column, int row) {
+        final EscfColumnCursor cursor = column.cursor();
+        cursor.advanceTo(row);
+        return cursor;
     }
 
     @Nullable

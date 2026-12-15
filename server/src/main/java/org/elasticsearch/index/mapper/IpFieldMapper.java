@@ -40,6 +40,7 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -1010,6 +1011,7 @@ public class IpFieldMapper extends FieldMapper {
         // retainValues=false: each value is encoded and appended to the document blob before the cursor
         // advances, so no value has to outlive the nextDoc() that moves past it.
         final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
+        final EscfColumnCursor sourceDocs = source.cursor();
         // A columnar field's payload carries its own count, so it needs no companion column.
         final boolean columnar = fieldType().binaryFormat() == BinaryDocValuesFormat.COLUMNAR_PAYLOAD;
         try (
@@ -1068,11 +1070,12 @@ public class IpFieldMapper extends FieldMapper {
                 // null is the field being absent and records nothing, as on the row path (see ColumnarNullPolicy). A columnar payload
                 // records no null slot at all.
                 if (utf8Value == null) {
+                    sourceDocs.advanceTo(currentDoc);
                     if (nullValueEncoded != null) {
                         pos = appendSlot(payload, docBlob, pos, nullValueEncoded);
                         docSlotCount++;
                         hasNonNull = true;
-                    } else if (columnar == false && dropsNulls == false && source.isNull(currentDoc) == false) {
+                    } else if (columnar == false && dropsNulls == false && sourceDocs.isNull() == false) {
                         pos = appendSlot(payload, docBlob, pos, null);
                         docSlotCount++;
                         // hasNonNull stays false: null slots do not produce a binary dv blob.

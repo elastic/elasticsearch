@@ -20,7 +20,6 @@ import org.apache.lucene.geo.LatLonGeometry;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
@@ -39,9 +38,9 @@ import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneLongColumn;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.index.IndexMode;
@@ -447,9 +446,13 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         final byte[] values = new byte[docCount * 8];
         FixedBitSet validity = null;
 
+        final EscfColumnCursor lats = latCol.cursor();
+        final EscfColumnCursor lons = lonCol.cursor();
         for (int row = 0; row < docCount; row++) {
-            boolean latPresent = latCol.isPresent(row);
-            boolean lonPresent = lonCol.isPresent(row);
+            lats.next();
+            lons.next();
+            boolean latPresent = lats.isPresent();
+            boolean lonPresent = lons.isPresent();
             if (latPresent != lonPresent) {
                 // The two coordinate columns disagree on presence — asymmetric document; fall back.
                 throw new UnsupportedOperationException(
@@ -467,12 +470,12 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
                 validity = initValidity(validity, docCount, row);
                 continue;
             }
-            if (latCol.isNull(row) || lonCol.isNull(row)) {
+            if (lats.isNull() || lons.isNull()) {
                 validity = initValidity(validity, docCount, row);
                 continue;
             }
-            double lat = readCoordinate(latCol, row);
-            double lon = readCoordinate(lonCol, row);
+            double lat = readCoordinate(latCol.kind(), lats);
+            double lon = readCoordinate(lonCol.kind(), lons);
             if (Double.isFinite(lat) == false || lat < -90.0 || lat > 90.0) {
                 throw new UnsupportedOperationException(
                     "geo_point latitude [" + lat + "] is out of range or non-finite for [" + fullPath() + "]"
@@ -538,8 +541,8 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         return kind == EscfColumnKind.LONG || kind == EscfColumnKind.DOUBLE;
     }
 
-    private static double readCoordinate(EscfColumn col, int row) {
-        return col.kind() == EscfColumnKind.LONG ? col.getLongValue(row) : col.getDoubleValue(row);
+    private static double readCoordinate(byte kind, EscfColumnCursor row) {
+        return kind == EscfColumnKind.LONG ? row.longValue() : row.doubleValue();
     }
 
     /**
@@ -558,10 +561,9 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
     }
 
     private static boolean allPresentRowsAreNull(EscfColumn column) {
-        PresentDocIterator it = column.presentDocs();
-        int row;
-        while ((row = it.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-            if (column.isNull(row) == false) {
+        final EscfColumnCursor rows = column.cursor();
+        while (rows.nextPresent()) {
+            if (rows.isNull() == false) {
                 return false;
             }
         }

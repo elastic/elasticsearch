@@ -17,6 +17,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -29,6 +30,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import static org.elasticsearch.escf.ColumnReads.at;
 
 public class EscfBatchScattererTests extends ESTestCase {
 
@@ -213,9 +216,9 @@ public class EscfBatchScattererTests extends ESTestCase {
                 for (EscfBatch part : parts) {
                     assertEquals(EscfColumnKind.FLOAT, column(part, "vec").leafValueKind());
                 }
-                assertArrayEquals(new float[] { 0.1f, -2.5f }, column(parts[0], "vec").numericArrayAsFloats(0, 2), 0f);
-                assertArrayEquals(new float[] { 1e-3f, 7f }, column(parts[0], "vec").numericArrayAsFloats(1, 2), 0f);
-                assertArrayEquals(new float[] { 3.25f, 0f }, column(parts[1], "vec").numericArrayAsFloats(0, 2), 0f);
+                assertArrayEquals(new float[] { 0.1f, -2.5f }, at(column(parts[0], "vec"), 0).numericArrayAsFloats(2), 0f);
+                assertArrayEquals(new float[] { 1e-3f, 7f }, at(column(parts[0], "vec"), 1).numericArrayAsFloats(2), 0f);
+                assertArrayEquals(new float[] { 3.25f, 0f }, at(column(parts[1], "vec"), 0).numericArrayAsFloats(2), 0f);
             } finally {
                 closeAll(parts);
             }
@@ -247,7 +250,7 @@ public class EscfBatchScattererTests extends ESTestCase {
             }
 
             // A slice that starts at the second document: its first array element is the third element of the child.
-            EscfBatch slice = (EscfBatch) source.slice(1, 4);
+            EscfBatch slice = (EscfBatch) SliceTestUtils.slice(source, 1, 4);
             int[] sliceSelectors = { 1, 0, 1 };
             EscfBatch[] sliceParts = scatter(slice, sliceSelectors, 2);
             try {
@@ -720,7 +723,7 @@ public class EscfBatchScattererTests extends ESTestCase {
 
     private static Map<String, Object> reconstruct(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
         }
     }

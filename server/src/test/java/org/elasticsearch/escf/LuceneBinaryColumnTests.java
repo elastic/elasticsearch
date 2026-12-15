@@ -20,6 +20,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
 
@@ -30,7 +31,7 @@ import java.util.Map;
 
 /**
  * Unit tests for {@link LuceneBinaryColumn}: verifies that the row cursor, Lucene tuple cursor,
- * dense values cursor, and {@link LuceneBinaryColumn#slice} all produce correct results for both
+ * dense values cursor, and {@link LuceneBinaryColumn#slicer} all produce correct results for both
  * the sparse array shape (multi-value docs, absent rows) and the dense string shape.
  */
 public class LuceneBinaryColumnTests extends ESTestCase {
@@ -168,13 +169,13 @@ public class LuceneBinaryColumnTests extends ESTestCase {
     }
 
     /**
-     * {@link LuceneBinaryColumn#slice} returns a view over the requested document sub-range;
+     * {@link LuceneBinaryColumn#slicer} returns a view over the requested document sub-range;
      * doc-ids are re-indexed relative to the slice start.
      */
     public void testArraySliceBasic() {
         // Full column: 5 docs. Slice docs [1, 3) → 2 docs.
         LuceneBinaryColumn col = buildArrayColumn(5, new int[] { 0, 1, 2, 3, 4 }, new String[] { "doc0", "doc1", "doc2", "doc3", "doc4" });
-        LuceneBinaryColumn sliced = col.slice(1, 2);
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col, 1, 3);
         // Docs 1..2 (original) → docs 0..1 (slice-local).
         Map<Integer, List<String>> result = drainRowCursor(sliced.rowFieldCursor());
         assertEquals(2, result.size());
@@ -186,7 +187,7 @@ public class LuceneBinaryColumnTests extends ESTestCase {
     public void testArraySliceAllAbsent() {
         LuceneBinaryColumn col = buildArrayColumn(5, new int[] { 0, 4 }, new String[] { "first", "last" });
         // Slice docs [1, 4) — all absent in the full column.
-        LuceneBinaryColumn sliced = col.slice(1, 3);
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col, 1, 4);
         Map<Integer, List<String>> result = drainRowCursor(sliced.rowFieldCursor());
         assertTrue("absent slice yields no entries", result.isEmpty());
     }
@@ -194,8 +195,8 @@ public class LuceneBinaryColumnTests extends ESTestCase {
     /** Slice containing only a multi-value doc preserves all its elements. */
     public void testArraySliceMultiValueDoc() {
         LuceneBinaryColumn col = buildArrayColumn(4, new int[] { 0, 1, 1, 2 }, new String[] { "a", "b1", "b2", "c" });
-        // slice(1, 1) → exactly the multi-value doc 1 from the full column.
-        LuceneBinaryColumn sliced = col.slice(1, 1);
+        // [1, 2) → exactly the multi-value doc 1 from the full column.
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col, 1, 2);
         Map<Integer, List<String>> result = drainRowCursor(sliced.rowFieldCursor());
         assertEquals(1, result.size());
         assertEquals(List.of("b1", "b2"), result.get(0));
@@ -205,7 +206,7 @@ public class LuceneBinaryColumnTests extends ESTestCase {
     public void testArraySliceTupleCursorMatchesRowCursor() {
         LuceneBinaryColumn col = buildArrayColumn(6, new int[] { 0, 0, 2, 3, 3, 5 }, new String[] { "a0", "a1", "b", "c0", "c1", "d" });
         // Slice docs [2, 6) → original docs 2..5 become docs 0..3 in slice.
-        LuceneBinaryColumn sliced = col.slice(2, 4);
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col, 2, 6);
         Map<Integer, List<String>> fromRow = drainRowCursor(sliced.rowFieldCursor());
         Map<Integer, List<String>> fromTuple = drainTupleCursor(sliced);
         assertEquals(fromRow, fromTuple);
@@ -243,7 +244,7 @@ public class LuceneBinaryColumnTests extends ESTestCase {
     public void testStringSliceRowCursor() {
         LuceneBinaryColumn col = buildStringColumn("a", "b", "c", "d", "e");
         // Slice docs [2, 5) → docs 2..4 (original) become 0..2 in slice.
-        LuceneBinaryColumn sliced = col.slice(2, 3);
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col, 2, 5);
         Map<Integer, List<String>> result = drainRowCursor(sliced.rowFieldCursor());
         assertEquals(3, result.size());
         assertEquals(List.of("c"), result.get(0));
@@ -357,7 +358,7 @@ public class LuceneBinaryColumnTests extends ESTestCase {
         filter.set(1);
         filter.set(3);
         filter.set(5);
-        LuceneBinaryColumn sliced = col.withFilter(filter).slice(2, 4);
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col.withFilter(filter), 2, 6);
         Map<Integer, List<String>> result = drainTupleCursor(sliced);
         assertEquals(Map.of(1, List.of("d"), 3, List.of("f")), result);
     }
@@ -372,7 +373,7 @@ public class LuceneBinaryColumnTests extends ESTestCase {
         filter.set(3);
         filter.set(4);
         // slice(1, 2) = docs 1,2; both set → windowed filter is all-set → null → DENSE
-        LuceneBinaryColumn sliced = col.withFilter(filter).slice(1, 2);
+        LuceneBinaryColumn sliced = SliceTestUtils.slice(col.withFilter(filter), 1, 3);
         assertEquals(Column.Density.DENSE, sliced.density());
         Map<Integer, List<String>> result = drainTupleCursor(sliced);
         assertEquals(Map.of(0, List.of("b"), 1, List.of("c")), result);

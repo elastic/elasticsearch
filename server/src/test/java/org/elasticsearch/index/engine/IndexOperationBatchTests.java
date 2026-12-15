@@ -29,6 +29,7 @@ import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -318,7 +319,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final IndexOperationBatch parent = primaryBatch(n);
         final int from = randomIntBetween(0, n - 2);
         final int to = randomIntBetween(from + 1, n);
-        final IndexOperationBatch slice = parent.slice(from, to);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, to);
 
         assertThat(slice.offset(), equalTo(from));
         assertThat(slice.docCount(), equalTo(to - from));
@@ -341,7 +342,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final IndexOperationBatch parent = primaryBatch(items, 0, n);
         final int from = randomIntBetween(0, n - 2);
         final int to = randomIntBetween(from + 1, n);
-        final IndexOperationBatch slice = parent.slice(from, to);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, to);
 
         // Write known seqNos into the shared buffer so seqNo() returns something meaningful
         for (int d = 0; d < n; d++) {
@@ -369,7 +370,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final int n = randomIntBetween(3, 10);
         final IndexOperationBatch parent = primaryBatch(n);
         final int from = randomIntBetween(1, n - 1);
-        final IndexOperationBatch slice = parent.slice(from, n);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, n);
 
         // The three byte buffers must be the same object in both parent and slice
         assertThat(slice.seqNoBytes(), sameInstance(parent.seqNoBytes()));
@@ -396,11 +397,11 @@ public class IndexOperationBatchTests extends ESTestCase {
         final IndexOperationBatch root = primaryBatch(n);
         final int from1 = randomIntBetween(0, n - 3);
         final int to1 = randomIntBetween(from1 + 2, n);
-        final IndexOperationBatch mid = root.slice(from1, to1);
+        final IndexOperationBatch mid = SliceTestUtils.slice(root, from1, to1);
 
         final int from2 = randomIntBetween(0, mid.docCount() - 2);
         final int to2 = randomIntBetween(from2 + 1, mid.docCount());
-        final IndexOperationBatch inner = mid.slice(from2, to2);
+        final IndexOperationBatch inner = SliceTestUtils.slice(mid, from2, to2);
 
         assertThat(inner.offset(), equalTo(from1 + from2));
         assertThat(inner.docCount(), equalTo(to2 - from2));
@@ -412,7 +413,7 @@ public class IndexOperationBatchTests extends ESTestCase {
     public void testFullRangeSliceMatchesParent() {
         final int n = randomIntBetween(2, 8);
         final IndexOperationBatch parent = primaryBatch(n);
-        final IndexOperationBatch full = parent.slice(0, n);
+        final IndexOperationBatch full = SliceTestUtils.slice(parent, 0, n);
 
         assertThat(full.offset(), equalTo(0));
         assertThat(full.docCount(), equalTo(n));
@@ -426,12 +427,12 @@ public class IndexOperationBatchTests extends ESTestCase {
         final int n = randomIntBetween(3, 10);
         final IndexOperationBatch parent = primaryBatch(n);
 
-        final IndexOperationBatch first = parent.slice(0, 1);
+        final IndexOperationBatch first = SliceTestUtils.slice(parent, 0, 1);
         assertThat(first.offset(), equalTo(0));
         assertThat(first.docCount(), equalTo(1));
         assertThat(first.id(0), equalTo(parent.id(0)));
 
-        final IndexOperationBatch last = parent.slice(n - 1, n);
+        final IndexOperationBatch last = SliceTestUtils.slice(parent, n - 1, n);
         assertThat(last.offset(), equalTo(n - 1));
         assertThat(last.docCount(), equalTo(1));
         assertThat(last.id(0), equalTo(parent.id(n - 1)));
@@ -440,22 +441,25 @@ public class IndexOperationBatchTests extends ESTestCase {
     public void testSliceOutOfRangeThrows() {
         final int n = randomIntBetween(2, 8);
         final IndexOperationBatch batch = primaryBatch(n);
-        // from < 0
-        expectThrows(IndexOutOfBoundsException.class, () -> batch.slice(-1, 1));
-        // to > docCount
-        expectThrows(IndexOutOfBoundsException.class, () -> batch.slice(0, n + 1));
-        // to < from
-        expectThrows(IndexOutOfBoundsException.class, () -> batch.slice(2, 1));
-        // from and to both beyond docCount
-        expectThrows(IndexOutOfBoundsException.class, () -> batch.slice(n + 1, n + 2));
-        expectThrows(IndexOutOfBoundsException.class, () -> batch.slice(-1, -1));
+        final IndexOperationBatch.BatchSlicer slicer = batch.slicer();
+        // past docCount
+        expectThrows(IndexOutOfBoundsException.class, () -> slicer.skip(n + 1));
+        expectThrows(IndexOutOfBoundsException.class, () -> slicer.slice(n + 1));
+        // backwards
+        expectThrows(IllegalArgumentException.class, () -> slicer.skip(-1));
+        expectThrows(IllegalArgumentException.class, () -> slicer.slice(-1));
+        // past the rows that remain
+        slicer.skip(2);
+        expectThrows(IndexOutOfBoundsException.class, () -> slicer.slice(n - 1));
+        // a failed move leaves the slicer where it stood
+        assertThat(slicer.slice(n - 2).docCount(), equalTo(n - 2));
     }
 
     public void testEmptySliceRejected() {
         final int n = randomIntBetween(1, 8);
         final IndexOperationBatch batch = primaryBatch(n);
         final int x = randomIntBetween(0, n - 1);
-        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> batch.slice(x, x));
+        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SliceTestUtils.slice(batch, x, x));
         assertTrue(e.getMessage().contains("empty slice"));
     }
 
@@ -475,14 +479,14 @@ public class IndexOperationBatchTests extends ESTestCase {
             );
             final int from = randomIntBetween(0, n - 2);
             final int to = randomIntBetween(from + 1, n);
-            final IndexOperationBatch slice = parent.slice(from, to);
+            final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, to);
 
             assertNotNull(slice.sourceBatch());
             assertThat(slice.sourceBatch().docCount(), equalTo(to - from));
             // Slice with null source → null sourceBatch on the slice
         }
         final IndexOperationBatch noSource = primaryBatch(n);
-        assertThat(noSource.slice(0, 1).sourceBatch(), nullValue());
+        assertThat(SliceTestUtils.slice(noSource, 0, 1).sourceBatch(), nullValue());
     }
 
     public void testOutOfBoundsAccessorsThrow() {
@@ -504,7 +508,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         }
 
         // Strict interior slice: [3, 7) — parent indices 3–6, neighbours 2 and 7 exist in the parent
-        final IndexOperationBatch slice = parent.slice(3, 7);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, 3, 7);
         // The parent holds real, different data just outside the slice window
         assertNotEquals(parent.id(2), slice.id(0));
         assertNotEquals(parent.id(7), slice.id(slice.docCount() - 1));
@@ -545,7 +549,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         // Produce a zero-docCount batch by calling the package-private ctor via slice — but
         // slice now rejects from == to, so we verify that the rejection is an IllegalArgumentException
         // with the right message (the assert in the ctor is the backstop; slice is the first gate).
-        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> parent.slice(2, 2));
+        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SliceTestUtils.slice(parent, 2, 2));
         assertTrue(e.getMessage().contains("empty slice"));
     }
 
@@ -553,7 +557,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final int n = randomIntBetween(3, 10);
         final IndexOperationBatch parent = primaryBatch(n);
         final int from = randomIntBetween(1, n - 1);
-        final IndexOperationBatch slice = parent.slice(from, n);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, n);
 
         // Raw arrays are shared — same reference
         assertThat(slice.uids(), sameInstance(parent.uids()));
@@ -572,7 +576,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final int n = randomIntBetween(2, 8);
         final IndexOperationBatch parent = primaryBatch(n);
         final int from = randomIntBetween(0, n - 1);
-        final IndexOperationBatch slice = parent.slice(from, n);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, n);
 
         // Stamp random seqNos after construction — toIndexOp must reflect them
         final long[] expected = new long[slice.docCount()];
@@ -590,7 +594,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final IndexOperationBatch parent = primaryBatch(n);
         final int from = randomIntBetween(0, n - 2);
         final int to = randomIntBetween(from + 1, n);
-        final IndexOperationBatch slice = parent.slice(from, to);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, to);
 
         final List<Engine.Index> ops = slice.materializeIndexOps();
         assertThat(ops.size(), equalTo(to - from));
@@ -604,7 +608,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         final int n = randomIntBetween(2, 8);
         final IndexOperationBatch parent = primaryBatch(n);
         final int from = randomIntBetween(0, n - 1);
-        final IndexOperationBatch slice = parent.slice(from, n);
+        final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, n);
 
         final long[] expected = new long[slice.docCount()];
         for (int i = 0; i < slice.docCount(); i++) {
@@ -724,7 +728,7 @@ public class IndexOperationBatchTests extends ESTestCase {
                 null
             );
             final int from = randomIntBetween(1, n - 1);
-            final IndexOperationBatch slice = parent.slice(from, n);
+            final IndexOperationBatch slice = SliceTestUtils.slice(parent, from, n);
             for (int d = 0; d < n; d++) {
                 ByteUtils.writeLongLE(100L + d, parent.seqNoBytes().bytes, d * 8);
                 ByteUtils.writeLongLE(1L, parent.versionBytes().bytes, d * 8);
@@ -803,7 +807,7 @@ public class IndexOperationBatchTests extends ESTestCase {
                 null
             );
             final int from = randomIntBetween(0, n - 1);
-            final IndexOperationBatch slice = batch.slice(from, n);
+            final IndexOperationBatch slice = SliceTestUtils.slice(batch, from, n);
             for (int i = 0; i < slice.docCount(); i++) {
                 assertThat(slice.routings()[slice.offset() + i], equalTo(new BytesRef(routingHashes[from + i])));
                 assertThat(slice.routingString(i), nullValue());
@@ -858,7 +862,7 @@ public class IndexOperationBatchTests extends ESTestCase {
         );
         final int from = randomIntBetween(0, n - 1);
         final int to = randomIntBetween(from + 1, n);
-        final IndexOperationBatch slice = batch.slice(from, to);
+        final IndexOperationBatch slice = SliceTestUtils.slice(batch, from, to);
         for (int i = 0; i < to - from; i++) {
             assertThat(slice.normalizedSize(i), equalTo(sizes[from + i]));
             assertThat(slice.toIndexOp(i).parsedDoc().getNormalizedSize(), equalTo(sizes[from + i]));

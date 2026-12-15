@@ -63,6 +63,7 @@ import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -1860,6 +1861,8 @@ public final class KeywordFieldMapper extends FieldMapper {
         // retainValues=false: each value is appended to the document blob before the cursor advances, so no
         // value has to outlive the nextDoc() that moves past it.
         final ObjectTupleCursor<BytesRef> cursor = EscfColumnTransforms.utf8Cursor(source, false);
+        // Trails the value cursor, to read the raw source value of a document once its values are all read.
+        final EscfColumnCursor sourceDocs = source.cursor();
         // A columnar field's payload carries its own count, so it needs no companion column.
         final boolean columnar = fieldType().diskFormat() == KeywordFieldType.DocValuesDiskFormat.BINARY_COLUMNAR_PAYLOAD;
         final BytesRef nullValueBytes = fieldType().nullUtf8Value;
@@ -1905,9 +1908,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                         // document keeps no slot for it. Only a null written inside the field's own array keeps its place. A
                         // null_value substitution turns the null into a value, which is why this also asks that nothing was
                         // produced.
-                        final boolean bareNull = strictColumnar
-                            && hasNonNull == false
-                            && (source.isNull(currentDoc) || readsAsBareNull(source, currentDoc));
+                        final boolean bareNull = strictColumnar && hasNonNull == false && isBareNull(sourceDocs, currentDoc);
                         if (columnar) {
                             if (bareNull == false) {
                                 // An all-null document is a payload like any other, which is why no companion count
@@ -2235,8 +2236,14 @@ public final class KeywordFieldMapper extends FieldMapper {
      * reads as a null. Only a value given on its own is a bare null; one written inside the field's array keeps
      * its place, as an explicit null there does.
      */
-    private boolean readsAsBareNull(EscfColumn source, int doc) {
-        return emptyStringAsNull && source.getTypeByte(doc) == SourceValueType.STRING && source.getStringValue(doc).bytes().length() == 0;
+    private boolean readsAsBareNull(EscfColumnCursor doc) {
+        return emptyStringAsNull && doc.typeByte() == SourceValueType.STRING && doc.stringValue().bytes().length() == 0;
+    }
+
+    /** Whether the source value of {@code doc}, which {@code docs} moves forward to, is a bare null. */
+    private boolean isBareNull(EscfColumnCursor docs, int doc) {
+        docs.advanceTo(doc);
+        return docs.isNull() || readsAsBareNull(docs);
     }
 
     @Override

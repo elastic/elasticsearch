@@ -78,7 +78,7 @@ public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
                 for (OTLPMetricBatchWriter.MetricRow row : batchWriter.rows()) {
                     EscfBatch batch = batches.get(row.targetIndex());
                     XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
-                    SourceRowToXContent.writeRow(batch.row(row.rowIndex()), batch.schema(), builder);
+                    SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row.rowIndex()), batch.schema(), builder);
                     ObjectPath doc = ObjectPath.createFromXContent(JsonXContent.jsonXContent, BytesReference.bytes(builder));
                     documents.add(new Document(doc, row.dynamicTemplates(), row.dynamicTemplateParams(), null));
                 }
@@ -420,7 +420,7 @@ public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
         List<String> cores = new ArrayList<>();
         for (int row = 0; row < batch.docCount(); row++) {
             XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             ObjectPath doc = ObjectPath.createFromXContent(JsonXContent.jsonXContent, BytesReference.bytes(builder));
             String scopeName = doc.evaluate("scope.name");
             assertEquals(scopeNames.get(row), scopeName);
@@ -457,7 +457,7 @@ public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
         assertEquals(1, batch.docCount());
         assertEquals(List.of("s"), readStringColumn(batch, "scope.name"));
         XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
-        SourceRowToXContent.writeRow(batch.row(0), batch.schema(), builder);
+        SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(0), batch.schema(), builder);
         ObjectPath doc = ObjectPath.createFromXContent(JsonXContent.jsonXContent, BytesReference.bytes(builder));
         assertNull(doc.evaluate("scope.attributes.only_empty"));
     }
@@ -605,7 +605,7 @@ public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
         List<ObjectPath> docs = new ArrayList<>();
         for (int row = 0; row < batch.docCount(); row++) {
             XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             docs.add(ObjectPath.createFromXContent(JsonXContent.jsonXContent, BytesReference.bytes(builder)));
         }
         return docs;

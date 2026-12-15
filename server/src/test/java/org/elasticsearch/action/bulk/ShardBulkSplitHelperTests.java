@@ -264,7 +264,9 @@ public class ShardBulkSplitHelperTests extends ESTestCase {
             Map<Integer, Map<String, Object>> documents = new HashMap<>();
             for (BulkItemRequest item : splitRequest.items()) {
                 IndexRequest indexRequest = (IndexRequest) item.request();
-                indexRequest.indexSource().ensureInlineSource();
+                if (indexRequest.indexSource().hasSourceRow()) {
+                    indexRequest.indexSource().ensureInlineSource(indexRequest.indexSource().sourceBatch().rowCursor());
+                }
                 assertThat("item [" + item.id() + "] reached its shard without a source", indexRequest.source().length(), greaterThan(0));
                 documents.put(item.id(), XContentHelper.convertToMap(indexRequest.source(), false, indexRequest.getContentType()).v2());
             }

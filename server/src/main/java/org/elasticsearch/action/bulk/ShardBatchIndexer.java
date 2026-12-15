@@ -26,6 +26,7 @@ import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
 
 import java.io.IOException;
@@ -127,12 +128,14 @@ public final class ShardBatchIndexer {
             return;
         }
 
+        final Slicer<SourceBatch> chunks = batch.slicer();
         for (int chunkStart = 0; chunkStart < items.length; chunkStart += BATCH_CHUNK_SIZE) {
             final int chunkEnd = Math.min(chunkStart + BATCH_CHUNK_SIZE, items.length);
+            final SourceBatch chunk = chunks.slice(chunkEnd - chunkStart);
             try (
                 EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                     items,
-                    batch,
+                    chunk,
                     primary,
                     chunkStart,
                     chunkEnd,
@@ -192,6 +195,8 @@ public final class ShardBatchIndexer {
 
         Translog.Location location = null;
         int processedItems = 0;
+        // Every chunk but the last is cut in full: a chunk whose valid run ends early ends the batch.
+        final Slicer<SourceBatch> runs = batch.slicer();
 
         for (int chunkStart = 0; chunkStart < items.length; chunkStart += BATCH_CHUNK_SIZE) {
             final int chunkEnd = Math.min(chunkStart + BATCH_CHUNK_SIZE, items.length);
@@ -215,10 +220,11 @@ public final class ShardBatchIndexer {
             }
 
             if (validEnd > chunkStart) {
+                final SourceBatch run = runs.slice(validEnd - chunkStart);
                 try (
                     EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                         items,
-                        batch,
+                        run,
                         replica,
                         chunkStart,
                         validEnd,

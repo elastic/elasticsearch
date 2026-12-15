@@ -85,17 +85,14 @@ public final class EscfColumnTransforms {
             return column.validity.cardinality() == 0; // sparse: no present rows
         }
         // Union column: visit only present rows; each carries its own type byte.
-        for (PresentDocIterator it = column.presentDocs();;) {
-            int row = it.nextDoc();
-            if (row == DocIdSetIterator.NO_MORE_DOCS) {
-                break;
-            }
-            byte type = column.typeByteForPresent(row);
+        final EscfColumnCursor rows = column.cursor();
+        while (rows.nextPresent()) {
+            byte type = rows.typeByteForPresent();
             if (type == SourceValueType.NULL) {
                 continue;
             }
             // next() returning true means the object has at least one entry.
-            if (type != SourceValueType.KEY_VALUE || column.getKeyValue(row).next()) {
+            if (type != SourceValueType.KEY_VALUE || rows.keyValue().next()) {
                 return false;
             }
         }
@@ -171,7 +168,7 @@ public final class EscfColumnTransforms {
     private static final class StringifyingCursor extends TypedUtf8Cursor {
 
         private final EscfColumn column;
-        private final PresentDocIterator present;
+        private final EscfColumnCursor rows;
         private int currentDoc = -1;
         private BytesRef currentValue = null;
         // Stack of active array readers; grows on nested arrays, shrinks on exhaustion.
@@ -185,7 +182,7 @@ public final class EscfColumnTransforms {
 
         StringifyingCursor(EscfColumn column) {
             this.column = column;
-            this.present = column.presentDocs();
+            this.rows = column.cursor();
         }
 
         @Override
@@ -210,10 +207,10 @@ public final class EscfColumnTransforms {
             if (arDepth > 0 && advanceArray()) {
                 return currentDoc;
             }
-            int doc;
-            while ((doc = present.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+            while (rows.nextPresent()) {
+                final int doc = rows.row();
                 currentDoc = doc;
-                byte t = column.typeByteForPresent(doc);
+                byte t = rows.typeByteForPresent();
                 valueType = t;
                 switch (t) {
                     case SourceValueType.NULL -> {
@@ -229,26 +226,26 @@ public final class EscfColumnTransforms {
                         return doc;
                     }
                     case SourceValueType.LONG -> {
-                        currentLong = column.getLongValue(doc);
+                        currentLong = rows.longValue();
                         currentValue = new BytesRef(Long.toString(currentLong));
                         return doc;
                     }
                     case SourceValueType.DOUBLE -> {
-                        currentDouble = column.getDoubleValue(doc);
+                        currentDouble = rows.doubleValue();
                         // A dense DOUBLE column renders the double, or returns its stored spelling when it has
                         // one.
                         // TODO: a union row has no spelling and renders canonically.
                         currentValue = column.kind() == EscfColumnKind.DOUBLE
-                            ? utf8(column.getStringValue(doc))
+                            ? utf8(rows.stringValue())
                             : new BytesRef(Double.toString(currentDouble));
                         return doc;
                     }
                     case SourceValueType.STRING -> {
-                        currentValue = column.getBinaryValue(doc);
+                        currentValue = rows.binaryValue();
                         return doc;
                     }
                     case SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY -> {
-                        pushArray(column.getArrayValue(doc));
+                        pushArray(rows.arrayValue());
                         if (advanceArray()) {
                             return doc;
                         }

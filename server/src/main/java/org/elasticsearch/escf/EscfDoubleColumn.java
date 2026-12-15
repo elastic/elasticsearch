@@ -18,9 +18,9 @@ import org.elasticsearch.xcontent.Text;
 
 /**
  * An ESCF column whose values are all {@code double}s (JSON floats and doubles upcast to 64-bit raw bits). A value
- * whose spelling is not its canonical rendering carries that spelling in {@link #lexicalForms}; {@link #getStringValue}
+ * whose spelling is not its canonical rendering carries that spelling in {@link #lexicalForms}; {@link DoubleCursor#stringValue}
  * answers with that spelling, and with the canonical {@code Double.toString} rendering for every other row, while
- * {@link #getDoubleValue} is unaffected (see {@link EscfColumnData#lexicalForms()}).
+ * {@link DoubleCursor#doubleValue} is unaffected (see {@link EscfColumnData#lexicalForms()}).
  */
 final class EscfDoubleColumn extends AbstractFixed64Column {
 
@@ -45,46 +45,83 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     }
 
     @Override
-    byte typeByteForPresent(int row) {
-        return SourceValueType.DOUBLE;
-    }
-
-    @Override
     float toFloat(long raw) {
         return (float) Double.longBitsToDouble(raw);
     }
 
     @Override
-    public double getDoubleValue(int row) {
-        return Double.longBitsToDouble(rawLong(row));
+    public DoubleCursor cursor() {
+        return new DoubleCursor(this);
     }
 
-    @Override
-    public Text getStringValue(int row) {
-        if (hasLexicalForm(row) == false) {
-            return new Text(Double.toString(getDoubleValue(row)));
+    /** The cursor of a DOUBLE column, which walks the lexical forms, when there are any, in step with the values. */
+    static final class DoubleCursor extends Fixed64Cursor {
+
+        @Nullable
+        private final EscfColumnCursor lexicalForms;
+
+        DoubleCursor(EscfDoubleColumn column) {
+            super(column);
+            this.lexicalForms = column.lexicalForms == null ? null : column.lexicalForms.cursor();
         }
-        return lexicalForms.getStringValue(row);
-    }
 
-    /** The stored spelling of the value at {@code row}, or {@code null} when its canonical rendering is its spelling. */
-    @Nullable
-    BytesRef lexicalForm(int row) {
-        return hasLexicalForm(row) ? lexicalForms.getBinaryValue(row) : null;
-    }
+        private DoubleCursor(DoubleCursor other) {
+            super(other);
+            this.lexicalForms = other.lexicalForms == null ? null : other.lexicalForms.copy();
+        }
 
-    private boolean hasLexicalForm(int row) {
-        return lexicalForms != null && lexicalForms.valueLength(row) > 0;
+        @Override
+        public DoubleCursor copy() {
+            return new DoubleCursor(this);
+        }
+
+        /** The lexical forms cursor moved to the boundary this cursor stands at. */
+        private EscfColumnCursor lexicalFormsAtBoundary() {
+            lexicalForms.advanceTo(boundary());
+            return lexicalForms;
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return SourceValueType.DOUBLE;
+        }
+
+        @Override
+        public double doubleValue() {
+            return Double.longBitsToDouble(rawLong());
+        }
+
+        @Override
+        public Text stringValue() {
+            final EscfColumnCursor spelling = lexicalForm();
+            return spelling == null ? new Text(Double.toString(doubleValue())) : spelling.stringValue();
+        }
+
+        /** The stored spelling of the current value, or {@code null} when its canonical rendering is its spelling. */
+        @Nullable
+        BytesRef lexicalFormBytes() {
+            final EscfColumnCursor spelling = lexicalForm();
+            return spelling == null ? null : spelling.binaryValue();
+        }
+
+        @Nullable
+        private EscfColumnCursor lexicalForm() {
+            if (lexicalForms == null) {
+                return null;
+            }
+            lexicalForms.advanceTo(current());
+            return lexicalForms.valueLength() > 0 ? lexicalForms : null;
+        }
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
-        return new EscfDoubleColumn(
-            count,
-            windowValidity(validity, from, count),
-            data.slice(from * 8, count * 8),
-            lexicalForms == null ? null : (EscfStringColumn) lexicalForms.sliceInternal(from, count)
-        );
+    EscfColumn sliceInternal(EscfColumnCursor from, EscfColumnCursor to) {
+        final int start = from.boundary();
+        final int count = to.boundary() - start;
+        final EscfStringColumn slicedLexicalForms = lexicalForms == null
+            ? null
+            : (EscfStringColumn) ((DoubleCursor) to).lexicalFormsAtBoundary().slice(((DoubleCursor) from).lexicalFormsAtBoundary());
+        return new EscfDoubleColumn(count, windowValidity(validity, start, count), data.slice(start * 8, count * 8), slicedLexicalForms);
     }
 
     @Override

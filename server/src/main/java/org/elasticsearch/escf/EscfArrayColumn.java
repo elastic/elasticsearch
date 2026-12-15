@@ -23,7 +23,8 @@ import org.elasticsearch.sourcebatch.SourceValueType;
  * An ESCF column whose values are all arrays of a single fixed primitive element kind, stored in a
  * columnar list layout: a per-row element-range offset vector ({@code offsets}) over a single dense
  * primitive {@code child} sub-column. Row {@code d}'s elements are the child elements in
- * {@code [offsets[d], offsets[d + 1])}. There are no inline arrays.
+ * {@code [offsets[d], offsets[d + 1])}, counted from {@code offsets[0]}: a slice shares the offsets of the column it was cut from
+ * but holds only its own elements. There are no inline arrays.
  */
 final class EscfArrayColumn extends EscfColumn {
 
@@ -34,6 +35,12 @@ final class EscfArrayColumn extends EscfColumn {
         super(docCount, validity);
         this.child = child;
         this.rowOffsets = rowOffsets;
+        assert child.docCount() == intAt(rowOffsets, docCount) - intAt(rowOffsets, 0) : "child holds other elements than the rows";
+    }
+
+    /** The index into {@link #child} of the first element of row {@code row}, or of the end for {@code row == docCount}. */
+    private int elementStart(int row) {
+        return intAt(rowOffsets, row) - intAt(rowOffsets, 0);
     }
 
     EscfColumn child() {
@@ -72,72 +79,104 @@ final class EscfArrayColumn extends EscfColumn {
     }
 
     @Override
-    byte typeByteForPresent(int row) {
-        return SourceValueType.FIXED_ARRAY;
+    public EscfColumnCursor cursor() {
+        return new ArrayCursor();
     }
 
-    @Override
-    public ArrayReader getArrayValue(int row) {
-        int elemFrom = intAt(rowOffsets, row);
-        int elemTo = intAt(rowOffsets, row + 1);
-        return new ColumnarArrayReader(child, elemFrom, elemTo);
-    }
+    /**
+     * The cursor of an ARRAY column. Rows hold consecutive runs of the child's elements, so one cursor over the child walks along
+     * with the rows, kept on the first element of the current row. Each {@link ArrayReader} reads a copy of it, which lets a row be
+     * read again.
+     */
+    private final class ArrayCursor extends EscfColumnCursor {
 
-    @Override
-    public float[] numericArrayAsFloats(int row, int length) {
-        int elemFrom = intAt(rowOffsets, row);
-        if (intAt(rowOffsets, row + 1) - elemFrom != length) {
+        private final EscfColumnCursor elements;
+
+        ArrayCursor() {
+            super(EscfArrayColumn.this);
+            this.elements = child.cursor();
+        }
+
+        private ArrayCursor(ArrayCursor other) {
+            super(other);
+            this.elements = other.elements.copy();
+        }
+
+        @Override
+        public ArrayCursor copy() {
+            return new ArrayCursor(this);
+        }
+
+        /** The element cursor, moved to the first element at the boundary this cursor stands at. */
+        EscfColumnCursor elements() {
+            elements.advanceTo(elementStart(boundary()));
+            return elements;
+        }
+
+        private int elementCount() {
+            final int row = current();
+            return elementStart(row + 1) - elementStart(row);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return SourceValueType.FIXED_ARRAY;
+        }
+
+        @Override
+        public ArrayReader arrayValue() {
+            final int count = elementCount();
+            return new ColumnarArrayReader(elements().copy(), count);
+        }
+
+        @Override
+        public float[] numericArrayAsFloats(int length) {
+            if (elementCount() != length) {
+                return null;
+            }
+            if (length == 0) {
+                return new float[0];
+            }
+            final EscfColumnCursor values = elements().copy();
+            if (values instanceof EscfFloatColumn.FloatCursor floats) {
+                final float[] dst = new float[length];
+                floats.readFloats(dst);
+                return dst;
+            }
+            if (values instanceof AbstractFixed64Column.Fixed64Cursor numbers) {
+                final float[] dst = new float[length];
+                numbers.readFloats(dst);
+                return dst;
+            }
             return null;
         }
-        if (child instanceof EscfFloatColumn floats) {
-            float[] values = new float[length];
-            floats.readFloats(elemFrom, values);
-            return values;
-        }
-        if (child instanceof AbstractFixed64Column numbers) {
-            float[] values = new float[length];
-            numbers.readFloats(elemFrom, values);
-            return values;
-        }
-        return null;
-    }
 
-    @Override
-    public int sizeInBytes(int row) {
-        return isAbsent(row) ? 0 : elementsSizeInBytes(child.kind(), intAt(rowOffsets, row), intAt(rowOffsets, row + 1));
+        @Override
+        int sizeOfPresent() {
+            final int row = current();
+            return elementsSizeInBytes(child.kind(), elementStart(row), elementStart(row + 1), elements);
+        }
     }
 
     @Override
     public void addSizesInBytes(int[] sizes) {
         final byte childKind = child.kind();
-        final int[] offs = rowOffsets.ints;
-        final int base = rowOffsets.offset;
-        if (validity == null) {
-            for (int d = 0; d < docCount; d++) {
-                sizes[d] += elementsSizeInBytes(childKind, offs[base + d], offs[base + d + 1]);
-            }
-            return;
-        }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
-            sizes[d] += elementsSizeInBytes(childKind, offs[base + d], offs[base + d + 1]);
+        final EscfColumnCursor elements = child.cursor();
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
+            sizes[d] += elementsSizeInBytes(childKind, elementStart(d), elementStart(d + 1), elements);
         }
     }
 
     @Override
     public void addMeteredSizes(long[] sizes, MeteringModel model) {
         final byte childKind = child.kind();
-        final int[] offs = rowOffsets.ints;
-        final int base = rowOffsets.offset;
-        if (validity == null) {
-            for (int d = 0; d < docCount; d++) {
-                sizes[d] += meteredElements(childKind, offs[base + d], offs[base + d + 1], model);
-            }
-            return;
-        }
-        PresentDocIterator present = presentDocs();
-        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
-            sizes[d] += meteredElements(childKind, offs[base + d], offs[base + d + 1], model);
+        final EscfColumnCursor elements = child.cursor();
+        final EscfColumnCursor present = cursor();
+        while (present.nextPresent()) {
+            final int d = present.row();
+            sizes[d] += meteredElements(childKind, elementStart(d), elementStart(d + 1), elements, model);
         }
     }
 
@@ -145,15 +184,17 @@ final class EscfArrayColumn extends EscfColumn {
      * The size {@code model} meters the child elements in {@code [elemFrom, elemTo)}: a string or binary child per element
      * from its offsets, as a model need not be additive over elements, a fixed-64 child from the element count.
      * Any other kind is promoted to {@link EscfColumnKind#UNION} in {@link EscfColumnBuilder#addArray}.
+     *
+     * @param elements a cursor over the child that is not past {@code elemFrom}, which this walks forward over the elements
      */
-    private long meteredElements(byte childKind, int elemFrom, int elemTo, MeteringModel model) {
+    private static long meteredElements(byte childKind, int elemFrom, int elemTo, EscfColumnCursor elements, MeteringModel model) {
         return switch (childKind) {
             case EscfColumnKind.STRING, EscfColumnKind.BINARY -> {
-                final AbstractVarColumn values = (AbstractVarColumn) child;
                 final boolean binary = childKind == EscfColumnKind.BINARY;
                 long size = 0;
                 for (int e = elemFrom; e < elemTo; e++) {
-                    size += binary ? model.binaryBytes(values.valueLength(e)) : model.stringBytes(values.valueLength(e));
+                    elements.advanceTo(e);
+                    size += binary ? model.binaryBytes(elements.valueLength()) : model.stringBytes(elements.valueLength());
                 }
                 yield size;
             }
@@ -170,9 +211,11 @@ final class EscfArrayColumn extends EscfColumn {
      * column of one kind, so {@code childKind} settles the per-element size for the whole range: a string
      * child is sized from its cumulative offsets and a fixed-64 child from the element count, without a
      * per-element type lookup. Other child kinds, which the encoder does not produce, fall back to
-     * walking the elements.
+     * walking a copy of {@code elements}.
+     *
+     * @param elements a cursor over the child that is not past {@code elemFrom}, which this moves to {@code elemFrom}
      */
-    private int elementsSizeInBytes(byte childKind, int elemFrom, int elemTo) {
+    private int elementsSizeInBytes(byte childKind, int elemFrom, int elemTo, EscfColumnCursor elements) {
         return switch (childKind) {
             case EscfColumnKind.STRING -> ((AbstractVarColumn) child).valueLength(elemFrom, elemTo);
             // A FLOAT child counts 8 bytes per element as well, as these elements did when they were stored as DOUBLEs, so
@@ -181,7 +224,8 @@ final class EscfArrayColumn extends EscfColumn {
             case EscfColumnKind.BINARY -> 0;
             default -> {
                 int size = 0;
-                ArrayReader array = new ColumnarArrayReader(child, elemFrom, elemTo);
+                elements.advanceTo(elemFrom);
+                ArrayReader array = new ColumnarArrayReader(elements.copy(), elemTo - elemFrom);
                 while (array.next()) {
                     byte type = array.type();
                     size += type == SourceValueType.STRING
@@ -219,9 +263,6 @@ final class EscfArrayColumn extends EscfColumn {
         final int base = rowOffsets.offset;
         final AbstractFixed64Column.DenseLongValuesCursor values = fixedChild.longValuesCursor();
         final int startElem = offs[base];
-        if (numRows > 0 && startElem > 0) {
-            values.skip(startElem); // this window starts mid-child because sliceInternal keeps the child unsliced
-        }
         return new LongTupleCursor() {
             private int currentDoc = -1;
             private int rowEnd = startElem;  // element index one past the last element of the current row
@@ -280,9 +321,6 @@ final class EscfArrayColumn extends EscfColumn {
         final int base = rowOffsets.offset;
         final AbstractVarColumn.DenseBytesRefValuesCursor values = varChild.bytesRefValuesCursor(retainValues);
         final int startElem = offs[base];
-        if (numRows > 0 && startElem > 0) {
-            values.skip(startElem); // this window starts mid-child because sliceInternal keeps the child unsliced
-        }
         return new ObjectTupleCursor<>() {
             private int currentDoc = -1;
             private int rowEnd = startElem;  // element index one past the last element of the current row
@@ -314,19 +352,18 @@ final class EscfArrayColumn extends EscfColumn {
         };
     }
 
+    /** Cuts the child between the element cursors of {@code from} and {@code to}, so the slice holds only its own elements. */
     @Override
-    EscfColumn sliceInternal(int from, int count) {
-        // Child stays full/unsliced — ColumnarArrayReader uses absolute element indices.
-        return new EscfArrayColumn(count, windowValidity(validity, from, count), child, sliceOffsets(rowOffsets, from, count));
+    EscfColumn sliceInternal(EscfColumnCursor from, EscfColumnCursor to) {
+        final int start = from.boundary();
+        final int count = to.boundary() - start;
+        final EscfColumnCursor fromElements = ((ArrayCursor) from).elements();
+        final EscfColumn slicedChild = ((ArrayCursor) to).elements().slice(fromElements);
+        return new EscfArrayColumn(count, windowValidity(validity, start, count), slicedChild, sliceOffsets(rowOffsets, start, count));
     }
 
     @Override
     EscfColumnData toColumnData() {
-        int[] newRowOffsets = rebasedOffsets(rowOffsets, docCount);
-        int elemFrom = intAt(rowOffsets, 0);
-        int elemTo = intAt(rowOffsets, docCount);
-        // Slice the child to the element range referenced by this window, then materialize it.
-        EscfColumnData childData = child.sliceInternal(elemFrom, elemTo - elemFrom).toColumnData();
-        return EscfColumnData.ofArray(docCount, validity, newRowOffsets, childData);
+        return EscfColumnData.ofArray(docCount, validity, rebasedOffsets(rowOffsets, docCount), child.toColumnData());
     }
 }

@@ -9,13 +9,9 @@
 
 package org.elasticsearch.escf;
 
-import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.sourcebatch.SourceValueType;
-import org.elasticsearch.xcontent.Text;
-import org.elasticsearch.xcontent.XContentString;
 
 /** An ESCF column whose values are all UTF-8 strings (variable-length layout: offset vector + dense byte payload). */
 final class EscfStringColumn extends AbstractVarColumn {
@@ -27,17 +23,6 @@ final class EscfStringColumn extends AbstractVarColumn {
     @Override
     public byte kind() {
         return EscfColumnKind.STRING;
-    }
-
-    @Override
-    byte typeByteForPresent(int row) {
-        return SourceValueType.STRING;
-    }
-
-    @Override
-    public Text getStringValue(int row) {
-        BytesRef ref = getBinaryValue(row);
-        return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
     }
 
     @Override

@@ -21,6 +21,7 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.sourcebatch.SourceBatch;
+import org.elasticsearch.sourcebatch.SourceRow;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -138,17 +139,22 @@ public class IndexSource implements Writeable, Releasable {
     }
 
     /**
-     * Materializes the row referenced by {@link #rowIndex} from the currently attached batch, writes the row back
-     * out as inline source bytes in {@link #contentType}, and clears the batch row state.
+     * Materializes the row referenced by {@link #rowIndex} from the currently attached batch, writes the row back out as inline
+     * source bytes in {@link #contentType}, and clears the batch row state. The row is read through {@code rows}, a cursor over the
+     * attached batch that the caller walks forward through its items, so that materializing the rows of many items shares one walk
+     * over the batch.
      */
-    public void ensureInlineSource() throws IOException {
+    public void ensureInlineSource(SourceBatch.RowCursor rows) throws IOException {
         assert isClosed == false;
         if (rowIndex < 0) {
             return;
         }
-        assert sourceBatch != null : "batch row set but no batch attached";
+        inlineSource(rows.advanceTo(rowIndex));
+    }
+
+    private void inlineSource(SourceRow row) throws IOException {
         try (XContentBuilder xcb = XContentFactory.contentBuilder(contentType)) {
-            SourceRowToXContent.writeRow(sourceBatch.row(rowIndex), sourceBatch.schema(), xcb);
+            SourceRowToXContent.writeRow(row, sourceBatch.schema(), xcb);
             this.source = BytesReference.bytes(xcb);
         }
         this.rowIndex = -1;

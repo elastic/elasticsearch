@@ -17,8 +17,11 @@ import org.elasticsearch.plugins.internal.MeteringModel;
 /**
  * An immutable, format-agnostic batch of source documents carrying a shared {@link SourceSchema}.
  *
+ * <p>Rows are read front to back through a {@link #rowCursor()}, and consecutive windows are cut off the front with a
+ * {@link #slicer()}.
+ *
  * <p>Batches are {@link Releasable}; callers that own the batch must close it exactly once when done.
- * Slices produced by {@link #slice(int, int)} do not own the underlying buffers and their
+ * Slices produced by {@link #slicer()} do not own the underlying buffers and their
  * {@link #close()} is a no-op.
  */
 public interface SourceBatch extends Releasable, Accountable {
@@ -38,23 +41,44 @@ public interface SourceBatch extends Releasable, Accountable {
      */
     BytesReference data();
 
+    /** Returns a forward-only {@link RowCursor} over the rows of this batch, standing at its start. */
+    RowCursor rowCursor();
+
     /**
-     * Returns a reader for row {@code docIndex}.
-     *
-     * @throws IndexOutOfBoundsException if {@code docIndex} is out of {@code [0, docCount())}.
+     * A forward-only cursor over the rows of a {@link SourceBatch}. Reading rows in ascending order lets a column-major batch
+     * walk each column once instead of addressing every value by row. A caller that needs to read ahead and come back walks a
+     * {@link #copy()} ahead.
      */
-    SourceRow row(int docIndex);
+    interface RowCursor {
+
+        /**
+         * Moves to row {@code docIndex} and returns a reader for it. The row must not be before where the cursor stands, though it
+         * can be the row it is on, so a caller can read a row again. The reader is only valid until the cursor moves to another
+         * row; reading it after that throws.
+         *
+         * @throws IndexOutOfBoundsException if {@code docIndex} is out of {@code [0, docCount())}
+         * @throws IllegalArgumentException  if {@code docIndex} is before where the cursor stands
+         */
+        SourceRow advanceTo(int docIndex);
+
+        /**
+         * An independent cursor standing where this one stands, which takes constant time whatever the batch's encoding. The copy
+         * is not on a row; a row the original handed out stays tied to the original.
+         */
+        RowCursor copy();
+    }
 
     /**
      * Returns {@link SourceRow#sizeInBytes()} of every row, indexed by row, computed for the whole batch at
-     * once. The default sizes the rows one at a time through {@link #row(int)}, which touches every column
+     * once. The default sizes the rows one at a time through a {@link #rowCursor()}, which touches every column
      * for every document; a column-major implementation overrides it to touch each column once, which is
      * what the batch indexing path needs when it sizes every document of a batch.
      */
     default int[] rowSizesInBytes() {
         final int[] sizes = new int[docCount()];
+        final RowCursor rows = rowCursor();
         for (int d = 0; d < sizes.length; d++) {
-            sizes[d] = row(d).sizeInBytes();
+            sizes[d] = rows.advanceTo(d).sizeInBytes();
         }
         return sizes;
     }
@@ -69,13 +93,10 @@ public interface SourceBatch extends Releasable, Accountable {
     }
 
     /**
-     * Returns a view of this batch covering rows {@code [from, to)}.
-     *
-     * <p>The returned batch does not own the underlying buffers; closing it is a no-op.
-     *
-     * @throws IndexOutOfBoundsException if the range is invalid.
+     * Returns a {@link Slicer} that cuts consecutive windows off this batch, front to back. A window does not own the underlying
+     * buffers; closing it is a no-op.
      */
-    SourceBatch slice(int from, int to);
+    Slicer<SourceBatch> slicer();
 
     /**
      * Estimates the bytes this batch contributes to the Lucene indexing buffer.

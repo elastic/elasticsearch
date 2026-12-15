@@ -71,6 +71,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
@@ -549,6 +550,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             final SourceToParse sourceToParse = sourceToParse(
                 request,
                 context.getBulkShardRequest().getBulkShardBatch(),
+                context.batchRows(),
                 request.getDynamicTemplates(),
                 request.getDynamicTemplateParams(),
                 request.getIncludeSourceOnError(),
@@ -680,13 +682,15 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         try {
             final DynamicMappingUpdateMerger merger = mapperService.dynamicMappingUpdateMerger(mappingUpdate);
             final List<IndexRequest> combined = new ArrayList<>();
+            // The look-ahead and the re-check below each walk their own copy of the rows, leaving the current item's row in place.
+            final SourceBatch.RowCursor lookAheadRows = context.copyBatchRows();
             context.lookAheadForMappingUpdates(request -> {
                 if (merger.hasCapacity() == false) {
                     return false;
                 }
                 final CompressedXContent followingUpdate;
                 try {
-                    followingUpdate = parseForMappingUpdate(context, documentMapper, request);
+                    followingUpdate = parseForMappingUpdate(context, lookAheadRows, documentMapper, request);
                 } catch (Exception e) {
                     return false;
                 }
@@ -704,8 +708,9 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             }
             final CompressedXContent combinedUpdate = merger.merged();
             final DocumentMapper updatedDocumentMapper = mapperService.previewDynamicMappingUpdate(combinedUpdate);
+            final SourceBatch.RowCursor recheckRows = context.copyBatchRows();
             for (IndexRequest request : combined) {
-                if (parseForMappingUpdate(context, updatedDocumentMapper, request) != null) {
+                if (parseForMappingUpdate(context, recheckRows, updatedDocumentMapper, request) != null) {
                     return mappingUpdate;
                 }
             }
@@ -721,6 +726,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
      */
     private static CompressedXContent parseForMappingUpdate(
         BulkPrimaryExecutionContext context,
+        @Nullable SourceBatch.RowCursor rows,
         DocumentMapper documentMapper,
         IndexRequest request
     ) {
@@ -728,6 +734,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             sourceToParse(
                 request,
                 context.getBulkShardRequest().getBulkShardBatch(),
+                rows,
                 request.getDynamicTemplates(),
                 request.getDynamicTemplateParams(),
                 request.getIncludeSourceOnError(),
@@ -945,6 +952,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         @Nullable Translog.Location existingLocation
     ) throws Exception {
         Translog.Location location = existingLocation;
+        final BulkShardBatch shardBatch = request.getBulkShardBatch();
+        final SourceBatch.RowCursor rows = shardBatch != null ? shardBatch.getBatch().rowCursor() : null;
         for (int i = startIndex; i < request.items().length; i++) {
             final BulkItemRequest item = request.items()[i];
             final BulkItemResponse response = item.getPrimaryResponse();
@@ -971,7 +980,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     continue; // ignore replication as it's a noop
                 }
                 assert response.getResponse().getSeqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO;
-                operationResult = performOpOnReplica(response.getResponse(), item.request(), request.getBulkShardBatch(), replica);
+                operationResult = performOpOnReplica(response.getResponse(), item.request(), shardBatch, rows, replica);
             }
             assert operationResult != null : "operation result must never be null when primary response has no failure";
             location = syncOperationResultOrThrow(operationResult, location);
@@ -983,13 +992,14 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         DocWriteResponse primaryResponse,
         DocWriteRequest<?> docWriteRequest,
         @Nullable BulkShardBatch shardBatch,
+        @Nullable SourceBatch.RowCursor rows,
         IndexShard replica
     ) throws Exception {
         final Engine.Result result;
         switch (docWriteRequest.opType()) {
             case CREATE, INDEX -> {
                 final IndexRequest indexRequest = (IndexRequest) docWriteRequest;
-                final SourceToParse sourceToParse = replicaSourceToParse(indexRequest, shardBatch);
+                final SourceToParse sourceToParse = replicaSourceToParse(indexRequest, shardBatch, rows);
                 result = replica.applyIndexOperationOnReplica(
                     primaryResponse.getSeqNo(),
                     primaryResponse.getPrimaryTerm(),
@@ -1031,17 +1041,23 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         return result;
     }
 
-    static SourceToParse replicaSourceToParse(IndexRequest indexRequest, @Nullable BulkShardBatch shardBatch) {
-        return sourceToParse(indexRequest, shardBatch, Map.of(), Map.of(), true, XContentMeteringParserDecorator.NOOP);
+    static SourceToParse replicaSourceToParse(
+        IndexRequest indexRequest,
+        @Nullable BulkShardBatch shardBatch,
+        @Nullable SourceBatch.RowCursor rows
+    ) {
+        return sourceToParse(indexRequest, shardBatch, rows, Map.of(), Map.of(), true, XContentMeteringParserDecorator.NOOP);
     }
 
     /**
      * Builds the {@link SourceToParse} for an index request on the sequential (per-document) path.
-     * Rows are parsed in place instead of being re-serialized to x-content first.
+     * Rows are parsed in place instead of being re-serialized to x-content first, read through {@code rows}, a cursor over the
+     * batch's rows that the caller walks forward through its items.
      */
     static SourceToParse sourceToParse(
         IndexRequest request,
         @Nullable BulkShardBatch shardBatch,
+        @Nullable SourceBatch.RowCursor rows,
         Map<String, String> dynamicTemplates,
         Map<String, Map<String, String>> dynamicTemplateParams,
         boolean includeSourceOnError,
@@ -1049,10 +1065,11 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     ) {
         final IndexSource indexSource = request.indexSource();
         if (indexSource.hasSourceRow()) {
-            assert shardBatch != null : "item refers to batch row [" + indexSource.rowIndex() + "] but the request has no batch";
+            assert shardBatch != null && rows != null
+                : "item refers to batch row [" + indexSource.rowIndex() + "] but the request has no batch";
             return new SourceToParse(
                 request.id(),
-                new RowSource(shardBatch.schemaTree(), shardBatch.getBatch().row(indexSource.rowIndex()), request.getContentType()),
+                new RowSource(shardBatch.schemaTree(), rows.advanceTo(indexSource.rowIndex()), request.getContentType()),
                 request.routing(),
                 dynamicTemplates,
                 dynamicTemplateParams,

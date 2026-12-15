@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
 import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
@@ -29,6 +30,7 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.escf.ColumnReads.at;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
@@ -50,10 +52,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.LONG, data.kind());
         assertNull("dense column has no validity bitset", data.validity());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(1L, col.getLongValue(0));
-        assertEquals(2L, col.getLongValue(1));
-        assertEquals(3L, col.getLongValue(2));
-        assertEquals(SourceValueType.LONG, col.getTypeByte(0));
+        assertEquals(1L, at(col, 0).longValue());
+        assertEquals(2L, at(col, 1).longValue());
+        assertEquals(3L, at(col, 2).longValue());
+        assertEquals(SourceValueType.LONG, at(col, 0).typeByte());
     }
 
     public void testValidityBitsetOnlyWhenAbsent() {
@@ -65,11 +67,11 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.LONG, data.kind());
         assertNotNull("a column with an absent row carries a validity bitset", data.validity());
         EscfColumn col = EscfColumn.from(data);
-        assertFalse(col.isAbsent(0));
-        assertTrue(col.isAbsent(1));
-        assertFalse(col.isAbsent(2));
-        assertEquals(10L, col.getLongValue(0));
-        assertEquals(30L, col.getLongValue(2));
+        assertFalse((at(col, 0).isPresent() == false));
+        assertTrue((at(col, 1).isPresent() == false));
+        assertFalse((at(col, 2).isPresent() == false));
+        assertEquals(10L, at(col, 0).longValue());
+        assertEquals(30L, at(col, 2).longValue());
     }
 
     public void testStringKind() {
@@ -79,8 +81,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.STRING, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals("alpha", col.getStringValue(0).string());
-        assertEquals("gamma", col.getStringValue(1).string());
+        assertEquals("alpha", at(col, 0).stringValue().string());
+        assertEquals("gamma", at(col, 1).stringValue().string());
     }
 
     public void testUtf8ValueStringKind() {
@@ -92,10 +94,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(4);
         assertEquals(EscfColumnKind.STRING, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals("alpha", col.getStringValue(0).string());
-        assertTrue(col.isAbsent(1));
-        assertEquals("", col.getStringValue(2).string());
-        assertEquals("gamma", col.getStringValue(3).string());
+        assertEquals("alpha", at(col, 0).stringValue().string());
+        assertTrue((at(col, 1).isPresent() == false));
+        assertEquals("", at(col, 2).stringValue().string());
+        assertEquals("gamma", at(col, 3).stringValue().string());
     }
 
     /** Enough strings to fill several stream pages, so that some of them do not fit in the page they start in. */
@@ -113,7 +115,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.STRING, data.kind());
         EscfColumn col = EscfColumn.from(data);
         for (int i = 0; i < expected.size(); i++) {
-            assertEquals("row " + i, expected.get(i), col.getStringValue(i).string());
+            assertEquals("row " + i, expected.get(i), at(col, i).stringValue().string());
         }
     }
 
@@ -149,12 +151,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(4);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(7L, col.getLongValue(0));
-        assertEquals(SourceValueType.STRING, col.getTypeByte(1));
-        assertEquals("text", col.getStringValue(1).string());
-        assertEquals(2.5, col.getDoubleValue(2), 0.0);
-        assertEquals(SourceValueType.STRING, col.getTypeByte(3));
-        assertEquals("more", col.getStringValue(3).string());
+        assertEquals(7L, at(col, 0).longValue());
+        assertEquals(SourceValueType.STRING, at(col, 1).typeByte());
+        assertEquals("text", at(col, 1).stringValue().string());
+        assertEquals(2.5, at(col, 2).doubleValue(), 0.0);
+        assertEquals(SourceValueType.STRING, at(col, 3).typeByte());
+        assertEquals("more", at(col, 3).stringValue().string());
     }
 
     /** A string row discarded with {@link EscfColumnBuilder#discardRow} leaves the column as if it had never been written. */
@@ -382,11 +384,11 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(3);
         assertEquals(EscfColumnKind.BOOL, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertTrue(col.getBooleanValue(0));
-        assertFalse(col.getBooleanValue(1));
-        assertTrue(col.getBooleanValue(2));
-        assertEquals(SourceValueType.TRUE, col.getTypeByte(0));
-        assertEquals(SourceValueType.FALSE, col.getTypeByte(1));
+        assertTrue(at(col, 0).booleanValue());
+        assertFalse(at(col, 1).booleanValue());
+        assertTrue(at(col, 2).booleanValue());
+        assertEquals(SourceValueType.TRUE, at(col, 0).typeByte());
+        assertEquals(SourceValueType.FALSE, at(col, 1).typeByte());
     }
 
     public void testPromoteOnTypeConflictPreservesValues() {
@@ -397,12 +399,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(3);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.LONG, col.getTypeByte(0));
-        assertEquals(7L, col.getLongValue(0));
-        assertEquals(SourceValueType.STRING, col.getTypeByte(1));
-        assertEquals("text", col.getStringValue(1).string());
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(2));
-        assertEquals(2.5, col.getDoubleValue(2), 0.0);
+        assertEquals(SourceValueType.LONG, at(col, 0).typeByte());
+        assertEquals(7L, at(col, 0).longValue());
+        assertEquals(SourceValueType.STRING, at(col, 1).typeByte());
+        assertEquals("text", at(col, 1).stringValue().string());
+        assertEquals(SourceValueType.DOUBLE, at(col, 2).typeByte());
+        assertEquals(2.5, at(col, 2).doubleValue(), 0.0);
     }
 
     public void testExplicitNullPromotesToUnion() {
@@ -412,9 +414,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(1L, col.getLongValue(0));
-        assertTrue(col.isNull(1));
-        assertEquals(SourceValueType.NULL, col.getTypeByte(1));
+        assertEquals(1L, at(col, 0).longValue());
+        assertTrue(at(col, 1).isNull());
+        assertEquals(SourceValueType.NULL, at(col, 1).typeByte());
     }
 
     public void testAllAbsentFinishesAsLong() {
@@ -424,9 +426,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.LONG, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertTrue(col.isAbsent(0));
-        assertTrue(col.isAbsent(1));
-        assertEquals(SourceValueType.ABSENT, col.getTypeByte(0));
+        assertTrue((at(col, 0).isPresent() == false));
+        assertTrue((at(col, 1).isPresent() == false));
+        assertEquals(SourceValueType.ABSENT, at(col, 0).typeByte());
         assertFalse(col.hasPresentDoc());
     }
 
@@ -451,7 +453,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(sparseColumn.hasPresentDoc());
         // a window that does not contain the present document
         if (presentDoc > 0) {
-            assertFalse(sparseColumn.sliceInternal(0, presentDoc).hasPresentDoc());
+            assertFalse(SliceTestUtils.slice(sparseColumn, 0, presentDoc).hasPresentDoc());
         }
 
         assertFalse(EscfColumn.from(builder().finish(0)).hasPresentDoc());
@@ -469,7 +471,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertNull("after from(), dense column still has null validity", col.validity);
 
         // Slice a dense column: the window must also be null.
-        EscfColumn slice = col.sliceInternal(1, 2);
+        EscfColumn slice = SliceTestUtils.slice(col, 1, 3);
         assertNull("slicing a dense column produces a null validity", slice.validity);
 
         // Round-trip through codec; the validity stays null.
@@ -499,11 +501,11 @@ public class EscfColumnBuilderTests extends ESTestCase {
 
         // The column view must agree with the validity bitset.
         EscfColumn col = EscfColumn.from(data);
-        assertFalse(col.isAbsent(0));
-        assertFalse(col.isAbsent(1));
-        assertFalse(col.isAbsent(2));
-        assertTrue(col.isAbsent(3));
-        assertFalse(col.isAbsent(4));
+        assertFalse((at(col, 0).isPresent() == false));
+        assertFalse((at(col, 1).isPresent() == false));
+        assertFalse((at(col, 2).isPresent() == false));
+        assertTrue((at(col, 3).isPresent() == false));
+        assertFalse((at(col, 4).isPresent() == false));
     }
 
     public void testTrailingAbsentRoundTrip() {
@@ -520,16 +522,16 @@ public class EscfColumnBuilderTests extends ESTestCase {
 
         // Round-trip via EscfColumn.from (which calls windowValidity) and back to EscfColumnData.
         EscfColumn col = EscfColumn.from(data);
-        assertFalse(col.isAbsent(0));
-        assertFalse(col.isAbsent(1));
-        assertTrue(col.isAbsent(2));
+        assertFalse((at(col, 0).isPresent() == false));
+        assertFalse((at(col, 1).isPresent() == false));
+        assertTrue((at(col, 2).isPresent() == false));
 
         EscfColumnData roundTripped = col.toColumnData();
         assertNotNull("trailing-absent column must keep a validity bitset", roundTripped.validity());
         EscfColumn reparsed = EscfColumn.from(roundTripped);
-        assertFalse(reparsed.isAbsent(0));
-        assertFalse(reparsed.isAbsent(1));
-        assertTrue(reparsed.isAbsent(2));
+        assertFalse((at(reparsed, 0).isPresent() == false));
+        assertFalse((at(reparsed, 1).isPresent() == false));
+        assertTrue((at(reparsed, 2).isPresent() == false));
     }
 
     public void testLongThenBooleanPromotesToUnion() {
@@ -540,10 +542,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
             EscfColumnData data = b.finish(2);
             assertEquals("policy " + policy, EscfColumnKind.UNION, data.kind());
             EscfColumn col = EscfColumn.from(data);
-            assertEquals(SourceValueType.LONG, col.getTypeByte(0));
-            assertEquals(9L, col.getLongValue(0));
-            assertEquals(SourceValueType.TRUE, col.getTypeByte(1));
-            assertTrue(col.getBooleanValue(1));
+            assertEquals(SourceValueType.LONG, at(col, 0).typeByte());
+            assertEquals(9L, at(col, 0).longValue());
+            assertEquals(SourceValueType.TRUE, at(col, 1).typeByte());
+            assertTrue(at(col, 1).booleanValue());
         }
     }
 
@@ -555,10 +557,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
             EscfColumnData data = b.finish(2);
             assertEquals("policy " + policy, EscfColumnKind.UNION, data.kind());
             EscfColumn col = EscfColumn.from(data);
-            assertEquals(SourceValueType.FALSE, col.getTypeByte(0));
-            assertFalse(col.getBooleanValue(0));
-            assertEquals(SourceValueType.LONG, col.getTypeByte(1));
-            assertEquals(9L, col.getLongValue(1));
+            assertEquals(SourceValueType.FALSE, at(col, 0).typeByte());
+            assertFalse(at(col, 0).booleanValue());
+            assertEquals(SourceValueType.LONG, at(col, 1).typeByte());
+            assertEquals(9L, at(col, 1).longValue());
         }
     }
 
@@ -582,9 +584,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         b.setString(2, bytesRef("last"));
         EscfColumnData data = b.finish(3);
         assertEquals(EscfColumnKind.STRING, data.kind());
-        assertTrue(EscfColumn.from(data).isAbsent(0));
-        assertTrue(EscfColumn.from(data).isAbsent(1));
-        assertFalse(EscfColumn.from(data).isAbsent(2));
+        assertTrue((at(EscfColumn.from(data), 0).isPresent() == false));
+        assertTrue((at(EscfColumn.from(data), 1).isPresent() == false));
+        assertFalse((at(EscfColumn.from(data), 2).isPresent() == false));
         assertEquals("last", readScalarString(data, 2));
     }
 
@@ -594,12 +596,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         b.setString(2, bytesRef("bar"));
         EscfColumnData data = b.finish(5);
         assertEquals(EscfColumnKind.STRING, data.kind());
-        assertFalse(EscfColumn.from(data).isAbsent(0));
+        assertFalse((at(EscfColumn.from(data), 0).isPresent() == false));
         assertEquals("foo", readScalarString(data, 0));
-        assertTrue(EscfColumn.from(data).isAbsent(1));
+        assertTrue((at(EscfColumn.from(data), 1).isPresent() == false));
         assertEquals("bar", readScalarString(data, 2));
-        assertTrue(EscfColumn.from(data).isAbsent(3));
-        assertTrue(EscfColumn.from(data).isAbsent(4));
+        assertTrue((at(EscfColumn.from(data), 3).isPresent() == false));
+        assertTrue((at(EscfColumn.from(data), 4).isPresent() == false));
     }
 
     public void testMergeStringsMultiValuePromotesToArray() {
@@ -652,10 +654,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(3);
         assertEquals(EscfColumnKind.LONG, data.kind());
         assertNotNull("should have validity for absent docs", data.validity());
-        assertTrue(EscfColumn.from(data).isAbsent(0));
-        assertFalse(EscfColumn.from(data).isAbsent(1));
+        assertTrue((at(EscfColumn.from(data), 0).isPresent() == false));
+        assertFalse((at(EscfColumn.from(data), 1).isPresent() == false));
         assertEquals(99L, readScalarLong(data, 1));
-        assertTrue(EscfColumn.from(data).isAbsent(2));
+        assertTrue((at(EscfColumn.from(data), 2).isPresent() == false));
     }
 
     public void testMergeLongMultiValuePromotesToArray() {
@@ -791,10 +793,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
         assertEquals(List.of(1L, 2L), unionArrayLongs(col, 0));
-        assertEquals(SourceValueType.LONG, col.getTypeByte(1));
-        assertEquals(9L, col.getLongValue(1));
+        assertEquals(SourceValueType.LONG, at(col, 1).typeByte());
+        assertEquals(9L, at(col, 1).longValue());
     }
 
     /** SPLIT: a scalar row then an array row → UNION, the scalar preserved as a scalar slot. */
@@ -808,9 +810,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.LONG, col.getTypeByte(0));
-        assertEquals(9L, col.getLongValue(0));
-        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
+        assertEquals(SourceValueType.LONG, at(col, 0).typeByte());
+        assertEquals(9L, at(col, 0).longValue());
+        assertEquals(SourceValueType.UNION_ARRAY, at(col, 1).typeByte());
         assertEquals(List.of(1L, 2L), unionArrayLongs(col, 1));
     }
 
@@ -828,9 +830,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
             EscfColumnData data = b.finish(2);
             assertEquals("policy " + policy, EscfColumnKind.UNION, data.kind());
             EscfColumn col = EscfColumn.from(data);
-            assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+            assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
             assertEquals(List.of(1L, 2L), unionArrayLongs(col, 0));
-            ArrayReader r = col.getArrayValue(1);
+            ArrayReader r = at(col, 1).arrayValue();
             assertTrue(r.next());
             assertEquals(1.5, r.doubleValue(), 0.0);
             assertFalse(r.next());
@@ -847,9 +849,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
         assertEquals(List.of(1L), unionArrayLongs(col, 0));
-        assertTrue(col.isNull(1));
+        assertTrue(at(col, 1).isNull());
     }
 
     /** An array row then a key-value → UNION. */
@@ -862,8 +864,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
-        assertEquals(SourceValueType.KEY_VALUE, col.getTypeByte(1));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
+        assertEquals(SourceValueType.KEY_VALUE, at(col, 1).typeByte());
     }
 
     /** A string array is rewritten with per-element length framing. */
@@ -877,8 +879,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
-        ArrayReader r = col.getArrayValue(0);
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
+        ArrayReader r = at(col, 0).arrayValue();
         assertTrue(r.next());
         assertEquals("alpha", r.textValue().string());
         assertTrue(r.next());
@@ -896,8 +898,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(1);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(0));
-        ArrayReader r = col.getArrayValue(0);
+        assertEquals(SourceValueType.UNION_ARRAY, at(col, 0).typeByte());
+        ArrayReader r = at(col, 0).arrayValue();
         assertTrue(r.next());
         assertEquals(SourceValueType.LONG, r.type());
         assertEquals(1L, r.longValue());
@@ -921,10 +923,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
         assertEquals(List.of(10L, 20L), unionArrayLongs(col, 0));
-        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
-        ArrayReader r = col.getArrayValue(1);
+        assertEquals(SourceValueType.UNION_ARRAY, at(col, 1).typeByte());
+        ArrayReader r = at(col, 1).arrayValue();
         assertTrue(r.next());
         assertEquals(1L, r.longValue());
         assertTrue(r.next());
@@ -958,10 +960,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(3);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(0));
-        assertFalse(col.getArrayValue(0).next()); // empty
-        assertTrue(col.isAbsent(1));
-        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(2));
+        assertEquals(SourceValueType.UNION_ARRAY, at(col, 0).typeByte());
+        assertFalse(at(col, 0).arrayValue().next()); // empty
+        assertTrue((at(col, 1).isPresent() == false));
+        assertEquals(SourceValueType.UNION_ARRAY, at(col, 2).typeByte());
     }
 
     /** An empty array followed by a non-empty array resolves the child kind → typed ARRAY. */
@@ -992,7 +994,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertFalse(b.isEmpty());
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.LONG, data.kind());
-        assertEquals(5L, EscfColumn.from(data).getLongValue(0));
+        assertEquals(5L, at(EscfColumn.from(data), 0).longValue());
     }
 
     public void testHintScalarWrongKindFallsBackToUnion() {
@@ -1003,8 +1005,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(5L, col.getLongValue(0));
-        assertEquals("x", col.getStringValue(1).string());
+        assertEquals(5L, at(col, 0).longValue());
+        assertEquals("x", at(col, 1).stringValue().string());
     }
 
     public void testHintArrayForcesArrayColumn() {
@@ -1026,8 +1028,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(5L, col.getLongValue(0));
-        assertEquals(6L, col.getLongValue(1));
+        assertEquals(5L, at(col, 0).longValue());
+        assertEquals(6L, at(col, 1).longValue());
     }
 
     public void testUnusedHintIsEmpty() {
@@ -1036,11 +1038,11 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(b.isEmpty());
         EscfColumnData data = b.finish(3); // all absent
         assertEquals(3, data.docCount());
-        assertTrue(EscfColumn.from(data).isAbsent(0));
+        assertTrue((at(EscfColumn.from(data), 0).isPresent() == false));
         // finish() moved ownership into `data`, so closing the builder afterwards must be a no-op.
         b.close();
         assertEquals(3, data.docCount());
-        assertTrue(EscfColumn.from(data).isAbsent(0));
+        assertTrue((at(EscfColumn.from(data), 0).isPresent() == false));
     }
 
     /**
@@ -1060,15 +1062,15 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 assertEquals(EscfColumnKind.LONG, data.kind());
                 EscfColumn col = EscfColumn.from(data);
                 for (int r = 0; r < 100; r++) {
-                    assertTrue("row " + r + " should be absent [" + policy + "]", col.isAbsent(r));
+                    assertTrue("row " + r + " should be absent [" + policy + "]", (at(col, r).isPresent() == false));
                 }
-                assertFalse("row 100 should be present [" + policy + "]", col.isAbsent(100));
-                assertEquals(42L, col.getLongValue(100));
+                assertFalse("row 100 should be present [" + policy + "]", (at(col, 100).isPresent() == false));
+                assertEquals(42L, at(col, 100).longValue());
                 for (int r = 101; r < 151; r++) {
-                    assertTrue("row " + r + " should be absent [" + policy + "]", col.isAbsent(r));
+                    assertTrue("row " + r + " should be absent [" + policy + "]", (at(col, r).isPresent() == false));
                 }
-                assertFalse("row 151 should be present [" + policy + "]", col.isAbsent(151));
-                assertEquals(99L, col.getLongValue(151));
+                assertFalse("row 151 should be present [" + policy + "]", (at(col, 151).isPresent() == false));
+                assertEquals(99L, at(col, 151).longValue());
             }
             // STRING builder: same gap structure.
             {
@@ -1079,12 +1081,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 assertEquals(EscfColumnKind.STRING, data.kind());
                 EscfColumn col = EscfColumn.from(data);
                 for (int r = 0; r < 100; r++) {
-                    assertTrue("string row " + r + " should be absent [" + policy + "]", col.isAbsent(r));
+                    assertTrue("string row " + r + " should be absent [" + policy + "]", (at(col, r).isPresent() == false));
                 }
-                assertFalse(col.isAbsent(100));
-                assertEquals("hello", col.getBinaryValue(100).utf8ToString());
-                assertFalse(col.isAbsent(151));
-                assertEquals("world", col.getBinaryValue(151).utf8ToString());
+                assertFalse((at(col, 100).isPresent() == false));
+                assertEquals("hello", at(col, 100).binaryValue().utf8ToString());
+                assertFalse((at(col, 151).isPresent() == false));
+                assertEquals("world", at(col, 151).binaryValue().utf8ToString());
             }
             // BOOL builder: gap of 50 absent rows then a true value.
             {
@@ -1094,10 +1096,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 assertEquals(EscfColumnKind.BOOL, data.kind());
                 EscfColumn col = EscfColumn.from(data);
                 for (int r = 0; r < 50; r++) {
-                    assertTrue("bool row " + r + " should be absent [" + policy + "]", col.isAbsent(r));
+                    assertTrue("bool row " + r + " should be absent [" + policy + "]", (at(col, r).isPresent() == false));
                 }
-                assertFalse(col.isAbsent(50));
-                assertTrue(col.getBooleanValue(50));
+                assertFalse((at(col, 50).isPresent() == false));
+                assertTrue(at(col, 50).booleanValue());
             }
         }
     }
@@ -1149,9 +1151,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.LONG, col.getTypeByte(0));
-        assertEquals(42L, col.getLongValue(0));
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(1));
+        assertEquals(SourceValueType.LONG, at(col, 0).typeByte());
+        assertEquals(42L, at(col, 0).longValue());
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 1).typeByte());
         assertEquals(List.of(1L, 2L, 3L), unionArrayLongs(col, 1));
     }
 
@@ -1168,12 +1170,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.UNION, data.kind());
         assertNull("a union has no spellings sidecar", data.lexicalForms());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(0));
-        assertEquals(1.9, col.getDoubleValue(0), 0.0);
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
-        assertEquals(2.5, col.getDoubleValue(1), 0.0);
-        assertTrue(col.isAbsent(2));
-        assertEquals("x", col.getStringValue(3).string());
+        assertEquals(SourceValueType.DOUBLE, at(col, 0).typeByte());
+        assertEquals(1.9, at(col, 0).doubleValue(), 0.0);
+        assertEquals(SourceValueType.DOUBLE, at(col, 1).typeByte());
+        assertEquals(2.5, at(col, 1).doubleValue(), 0.0);
+        assertTrue((at(col, 2).isPresent() == false));
+        assertEquals("x", at(col, 3).stringValue().string());
     }
 
     public void testDoubleColumnWithSpellingStaysDouble() {
@@ -1186,13 +1188,13 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.DOUBLE, data.kind());
         assertNotNull(data.lexicalForms());
         EscfColumn col = EscfColumn.from(data);
-        assertTrue(col.isAbsent(0));
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
-        assertEquals("2.5", col.getStringValue(1).string());
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(2));
-        assertEquals("1.90", col.getStringValue(2).string());
-        assertEquals(1.9, col.getDoubleValue(2), 0.0);
-        assertTrue(col.isAbsent(3));
+        assertTrue((at(col, 0).isPresent() == false));
+        assertEquals(SourceValueType.DOUBLE, at(col, 1).typeByte());
+        assertEquals("2.5", at(col, 1).stringValue().string());
+        assertEquals(SourceValueType.DOUBLE, at(col, 2).typeByte());
+        assertEquals("1.90", at(col, 2).stringValue().string());
+        assertEquals(1.9, at(col, 2).doubleValue(), 0.0);
+        assertTrue((at(col, 3).isPresent() == false));
     }
 
     public void testRawFixed64CarriesTheSpelling() {
@@ -1201,12 +1203,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         b.setRawFixed64(1, EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(2.5), null);
         EscfColumn col = EscfColumn.from(b.finish(2));
         assertEquals(EscfColumnKind.DOUBLE, col.kind());
-        assertEquals("1.90", col.getStringValue(0).string());
-        assertEquals(SourceValueType.DOUBLE, col.getTypeByte(1));
+        assertEquals("1.90", at(col, 0).stringValue().string());
+        assertEquals(SourceValueType.DOUBLE, at(col, 1).typeByte());
     }
 
     private static List<Long> unionArrayLongs(EscfColumn col, int row) {
-        ArrayReader r = col.getArrayValue(row);
+        ArrayReader r = at(col, row).arrayValue();
         List<Long> out = new ArrayList<>();
         while (r.next()) {
             out.add(r.type() == SourceValueType.INT ? (long) r.intValue() : r.longValue());
@@ -1224,12 +1226,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.DOUBLE, data.kind());
         EscfColumn col = EscfColumn.from(data);
         for (int r = 0; r < 3; r++) {
-            assertEquals("row " + r, "1.90", col.getStringValue(r).string());
-            assertEquals("row " + r, 1.9, col.getDoubleValue(r), 0.0);
+            assertEquals("row " + r, "1.90", at(col, r).stringValue().string());
+            assertEquals("row " + r, 1.9, at(col, r).doubleValue(), 0.0);
         }
         for (int r = 3; r < 5; r++) {
-            assertEquals("row " + r, "2.5", col.getStringValue(r).string());
-            assertEquals("row " + r, 2.5, col.getDoubleValue(r), 0.0);
+            assertEquals("row " + r, "2.5", at(col, r).stringValue().string());
+            assertEquals("row " + r, 2.5, at(col, r).doubleValue(), 0.0);
         }
     }
 
@@ -1246,7 +1248,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.DOUBLE, data.child().kind());
         assertNotNull(data.child().lexicalForms());
         EscfColumn col = EscfColumn.from(data);
-        ArrayReader row0 = col.getArrayValue(0);
+        ArrayReader row0 = at(col, 0).arrayValue();
         assertTrue(row0.next());
         assertEquals(SourceValueType.DOUBLE, row0.type());
         assertEquals("12.40", row0.textValue().string());
@@ -1254,7 +1256,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(row0.next());
         assertEquals("1.9", row0.textValue().string());
         assertFalse(row0.next());
-        ArrayReader row1 = col.getArrayValue(1);
+        ArrayReader row1 = at(col, 1).arrayValue();
         assertTrue(row1.next());
         assertEquals("2.5", row1.textValue().string());
         assertEquals(2.5, row1.doubleValue(), 0.0);
@@ -1284,7 +1286,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     private static List<String> arrayTexts(EscfColumn col, int row) {
-        ArrayReader r = col.getArrayValue(row);
+        ArrayReader r = at(col, row).arrayValue();
         List<String> out = new ArrayList<>();
         while (r.next()) {
             out.add(r.textValue().string());
@@ -1301,9 +1303,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.LONG, data.kind());
         assertNull("repeating a present row keeps the column dense", data.validity());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(7L, col.getLongValue(0));
+        assertEquals(7L, at(col, 0).longValue());
         for (int r = 1; r < 100; r++) {
-            assertEquals("row " + r, 42L, col.getLongValue(r));
+            assertEquals("row " + r, 42L, at(col, r).longValue());
         }
     }
 
@@ -1315,10 +1317,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(5);
         assertEquals(EscfColumnKind.STRING, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertTrue(col.isAbsent(0));
+        assertTrue((at(col, 0).isPresent() == false));
         for (int r = 1; r < 5; r++) {
-            assertFalse("row " + r, col.isAbsent(r));
-            assertEquals("row " + r, "alpha", col.getStringValue(r).string());
+            assertFalse("row " + r, (at(col, r).isPresent() == false));
+            assertEquals("row " + r, "alpha", at(col, r).stringValue().string());
         }
     }
 
@@ -1334,7 +1336,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumn col = EscfColumn.from(data);
         boolean[] expected = { false, true, true, true, false, false, false, false };
         for (int r = 0; r < expected.length; r++) {
-            assertEquals("row " + r, expected[r], col.getBooleanValue(r));
+            assertEquals("row " + r, expected[r], at(col, r).booleanValue());
         }
     }
 
@@ -1351,9 +1353,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         b.repeatLastRow(50);
         EscfColumnData data = b.finish(150);
         EscfColumn col = EscfColumn.from(data);
-        assertTrue(col.getBooleanValue(0));
+        assertTrue(at(col, 0).booleanValue());
         for (int r = 1; r < 150; r++) {
-            assertFalse("row " + r, col.getBooleanValue(r));
+            assertFalse("row " + r, at(col, r).booleanValue());
         }
     }
 
@@ -1375,7 +1377,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 EscfColumn kept = EscfColumn.from(addBools(trueRow, rows).finish(rows));
                 assertEquals(shape + "kind", EscfColumnKind.BOOL, kept.kind());
                 for (int r = 0; r < rows; r++) {
-                    assertEquals(shape + "row " + r, r == trueRow, kept.getBooleanValue(r));
+                    assertEquals(shape + "row " + r, r == trueRow, at(kept, r).booleanValue());
                 }
 
                 // promote: a trailing null makes the column a union, walking every row to build the type vector
@@ -1385,9 +1387,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 assertEquals(shape + "kind", EscfColumnKind.UNION, promoted.kind());
                 for (int r = 0; r < rows; r++) {
                     byte expected = r == trueRow ? SourceValueType.TRUE : SourceValueType.FALSE;
-                    assertEquals(shape + "row " + r, expected, promoted.getTypeByte(r));
+                    assertEquals(shape + "row " + r, expected, at(promoted, r).typeByte());
                 }
-                assertEquals(shape + "trailing null", SourceValueType.NULL, promoted.getTypeByte(rows));
+                assertEquals(shape + "trailing null", SourceValueType.NULL, at(promoted, rows).typeByte());
 
                 // repeatLastRow: copies the last row, which is in the tail unless the true happens to be last
                 EscfColumnBuilder repeating = addBools(trueRow, rows);
@@ -1395,7 +1397,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 EscfColumn repeated = EscfColumn.from(repeating.finish(rows + 3));
                 for (int r = 0; r < rows + 3; r++) {
                     boolean expected = r < rows ? r == trueRow : trueRow == rows - 1;
-                    assertEquals(shape + "row " + r, expected, repeated.getBooleanValue(r));
+                    assertEquals(shape + "row " + r, expected, at(repeated, r).booleanValue());
                 }
             }
         }
@@ -1442,14 +1444,14 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(6);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(SourceValueType.LONG, col.getTypeByte(0));
-        assertEquals(1L, col.getLongValue(0));
+        assertEquals(SourceValueType.LONG, at(col, 0).typeByte());
+        assertEquals(1L, at(col, 0).longValue());
         for (int r = 1; r < 4; r++) {
-            assertEquals("row " + r, SourceValueType.NULL, col.getTypeByte(r));
+            assertEquals("row " + r, SourceValueType.NULL, at(col, r).typeByte());
         }
         for (int r = 4; r < 6; r++) {
-            assertEquals("row " + r, SourceValueType.STRING, col.getTypeByte(r));
-            assertEquals("row " + r, "tail", col.getStringValue(r).string());
+            assertEquals("row " + r, SourceValueType.STRING, at(col, r).typeByte());
+            assertEquals("row " + r, "tail", at(col, r).stringValue().string());
         }
     }
 
@@ -1462,7 +1464,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(50);
         EscfColumn col = EscfColumn.from(data);
         for (int r = 0; r < 50; r++) {
-            assertEquals("row " + r, value, col.getStringValue(r).string());
+            assertEquals("row " + r, value, at(col, r).stringValue().string());
         }
     }
 
@@ -1505,12 +1507,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         b.addLong(9);
         EscfColumnData data = b.finish(6);
         EscfColumn col = EscfColumn.from(data);
-        assertEquals(7L, col.getLongValue(0));
+        assertEquals(7L, at(col, 0).longValue());
         for (int r = 1; r < 5; r++) {
-            assertTrue("row " + r, col.isAbsent(r));
+            assertTrue("row " + r, (at(col, r).isPresent() == false));
         }
-        assertFalse(col.isAbsent(5));
-        assertEquals(9L, col.getLongValue(5));
+        assertFalse((at(col, 5).isPresent() == false));
+        assertEquals(9L, at(col, 5).longValue());
     }
 
     /** The same, before any value has been written, where the absent rows are still only a leading count. */
@@ -1522,9 +1524,9 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(4);
         EscfColumn col = EscfColumn.from(data);
         for (int r = 0; r < 3; r++) {
-            assertTrue("row " + r, col.isAbsent(r));
+            assertTrue("row " + r, (at(col, r).isPresent() == false));
         }
-        assertEquals(5L, col.getLongValue(3));
+        assertEquals(5L, at(col, 3).longValue());
     }
 
     public void testRepeatLastRowZeroTimesIsNoop() {
@@ -1533,7 +1535,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         b.repeatLastRow(0);
         EscfColumnData data = b.finish(1);
         assertEquals(1, data.docCount());
-        assertEquals(5L, EscfColumn.from(data).getLongValue(0));
+        assertEquals(5L, at(EscfColumn.from(data), 0).longValue());
     }
 
     /**
@@ -1845,13 +1847,13 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals("4 bytes per element", 4 * Float.BYTES, data.child().data().length());
         EscfColumn col = EscfColumn.from(data);
         assertEquals(EscfColumnKind.FLOAT, col.leafValueKind());
-        assertFloatBits(new float[] { 0.1f, -0f, Float.MIN_VALUE }, col.numericArrayAsFloats(0, 3));
+        assertFloatBits(new float[] { 0.1f, -0f, Float.MIN_VALUE }, at(col, 0).numericArrayAsFloats(3));
         assertEquals(List.of(0.1f, -0f, Float.MIN_VALUE), arrayFloats(col, 0));
-        assertTrue(col.isAbsent(1));
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(2));
+        assertTrue((at(col, 1).isPresent() == false));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 2).typeByte());
         assertEquals(List.of(), arrayFloats(col, 2));
         assertEquals(List.of(Float.MAX_VALUE), arrayFloats(col, 3));
-        ArrayReader r = col.getArrayValue(0);
+        ArrayReader r = at(col, 0).arrayValue();
         assertTrue(r.next());
         assertEquals(SourceValueType.FLOAT, r.type());
         // read as a DOUBLE child holding the widened float reads
@@ -1897,12 +1899,12 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumn col = EscfColumn.from(floatData);
         EscfColumn doubleCol = EscfColumn.from(doubleData);
         for (int r = 0; r < 3; r++) {
-            assertEquals("row " + r, doubleCol.sizeInBytes(r), col.sizeInBytes(r));
+            assertEquals("row " + r, at(doubleCol, r).sizeInBytes(), at(col, r).sizeInBytes());
         }
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
         assertEquals(List.of(1.5d, (double) 0.1f), arrayDoubles(col, 0));
         assertEquals(List.of(-2d), arrayDoubles(col, 1));
-        assertTrue(col.isNull(2));
+        assertTrue(at(col, 2).isNull());
     }
 
     /**
@@ -1964,10 +1966,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
         // the union keeps the floats widened to DOUBLEs, as it did before FLOAT children existed
-        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(SourceValueType.FIXED_ARRAY, at(col, 0).typeByte());
         assertEquals(List.of(0.5d, -0.75d), arrayDoubles(col, 0));
-        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
-        ArrayReader r = col.getArrayValue(1);
+        assertEquals(SourceValueType.UNION_ARRAY, at(col, 1).typeByte());
+        ArrayReader r = at(col, 1).arrayValue();
         assertTrue(r.next());
         assertEquals(SourceValueType.DOUBLE, r.type());
         assertEquals(3d, r.doubleValue(), 0d);
@@ -1994,7 +1996,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     private static List<Float> arrayFloats(EscfColumn col, int row) {
-        ArrayReader r = col.getArrayValue(row);
+        ArrayReader r = at(col, row).arrayValue();
         List<Float> out = new ArrayList<>();
         while (r.next()) {
             assertEquals(SourceValueType.FLOAT, r.type());
@@ -2004,7 +2006,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     private static List<Double> arrayDoubles(EscfColumn col, int row) {
-        ArrayReader r = col.getArrayValue(row);
+        ArrayReader r = at(col, row).arrayValue();
         List<Double> out = new ArrayList<>();
         while (r.next()) {
             assertEquals(SourceValueType.DOUBLE, r.type());
@@ -2040,25 +2042,25 @@ public class EscfColumnBuilderTests extends ESTestCase {
 
     private static String readArrayElem(EscfColumnData data, int row, int elemPos) {
         int elemIdx = data.offsets()[row] + elemPos;
-        return EscfColumn.from(data.child()).getBinaryValue(elemIdx).utf8ToString();
+        return at(EscfColumn.from(data.child()), elemIdx).binaryValue().utf8ToString();
     }
 
     private static long readArrayLong(EscfColumnData data, int row, int elemPos) {
         int elemIdx = data.offsets()[row] + elemPos;
-        return EscfColumn.from(data.child()).getLongValue(elemIdx);
+        return at(EscfColumn.from(data.child()), elemIdx).longValue();
     }
 
     private static double readArrayDouble(EscfColumnData data, int row, int elemPos) {
         int elemIdx = data.offsets()[row] + elemPos;
-        return EscfColumn.from(data.child()).getDoubleValue(elemIdx);
+        return at(EscfColumn.from(data.child()), elemIdx).doubleValue();
     }
 
     private static String readScalarString(EscfColumnData data, int row) {
-        return EscfColumn.from(data).getBinaryValue(row).utf8ToString();
+        return at(EscfColumn.from(data), row).binaryValue().utf8ToString();
     }
 
     private static long readScalarLong(EscfColumnData data, int row) {
-        return EscfColumn.from(data).getLongValue(row);
+        return at(EscfColumn.from(data), row).longValue();
     }
 
     private static XContentString.UTF8Bytes utf8(String s) {

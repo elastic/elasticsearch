@@ -41,6 +41,8 @@ import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -499,11 +501,13 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                 assertNotNull("resolution must succeed for a plain flattened field", resolution);
                 assertEquals("should have one group", 1, resolution.columnGroups().length);
 
+                final Slicer<SourceBatch> chunks = fullBatch.slicer();
+
                 // First chunk [0, 2).
                 EngineBatch chunk1 = releaseAfterTest(
                     ShardBatchMapper.mapColumnBatch(
                         items,
-                        fullBatch,
+                        chunks.slice(2),
                         shard,
                         0,
                         2,
@@ -529,7 +533,7 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                 EngineBatch chunk2 = releaseAfterTest(
                     ShardBatchMapper.mapColumnBatch(
                         items,
-                        fullBatch,
+                        chunks.slice(2),
                         shard,
                         2,
                         4,
@@ -1508,7 +1512,7 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
         return releaseAfterTest(
             ShardBatchMapper.mapColumnBatch(
                 items,
-                batch,
+                SliceTestUtils.slice(batch, from, to),
                 shard,
                 from,
                 to,

@@ -26,22 +26,38 @@ public final class EscfLongColumn extends AbstractFixed64Column {
     }
 
     @Override
-    byte typeByteForPresent(int row) {
-        return SourceValueType.LONG;
-    }
-
-    @Override
     float toFloat(long raw) {
         return (float) raw;
     }
 
     @Override
-    public long getLongValue(int row) {
-        return rawLong(row);
+    public Fixed64Cursor cursor() {
+        return new LongCursor(this);
     }
 
-    public long longValueAt(int row) {
-        return rawLong(row);
+    private static final class LongCursor extends Fixed64Cursor {
+        LongCursor(EscfLongColumn column) {
+            super(column);
+        }
+
+        private LongCursor(LongCursor other) {
+            super(other);
+        }
+
+        @Override
+        public LongCursor copy() {
+            return new LongCursor(this);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return SourceValueType.LONG;
+        }
+
+        @Override
+        public long longValue() {
+            return rawLong();
+        }
     }
 
     @Override
@@ -50,7 +66,9 @@ public final class EscfLongColumn extends AbstractFixed64Column {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor.boundary();
+        final int count = toCursor.boundary() - from;
         return new EscfLongColumn(count, windowValidity(validity, from, count), data.slice(from * 8, count * 8));
     }
 

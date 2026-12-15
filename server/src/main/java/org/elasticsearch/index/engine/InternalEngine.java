@@ -118,6 +118,7 @@ import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.Closeable;
@@ -1488,6 +1489,8 @@ public class InternalEngine extends Engine {
             final boolean isRecovery = indexBatch.origin().isRecovery();
             final int batchSize = indexBatch.docCount();
             final IndexResult[] allResults = new IndexResult[batchSize];
+            final IndexOperationBatch.BatchSlicer subBatches = indexBatch.slicer();
+            final Slicer<MappedColumns> subBatchColumns = engineBatch.columns().slicer();
 
             int idx = 0;
             while (idx < batchSize) {
@@ -1511,7 +1514,7 @@ public class InternalEngine extends Engine {
                     }
 
                     assert assertNoDuplicateUidsInSubBatch(indexBatch, idx, subBatchCount);
-                    processSubBatch(idx, subBatchCount, engineBatch, allResults);
+                    processSubBatch(idx, subBatchCount, engineBatch, subBatches, subBatchColumns, allResults);
                 } catch (RuntimeException | IOException e) {
                     if (engineSurvived(e) == false) {
                         throw e;
@@ -1731,13 +1734,19 @@ public class InternalEngine extends Engine {
         }
     }
 
-    private void processSubBatch(int subBatchIdx, int subBatchSize, EngineBatch engineBatch, IndexResult[] allResults) throws IOException {
-        final IndexOperationBatch indexBatch = engineBatch.batch();
-        final IndexOperationBatch subBatch = indexBatch.slice(
-            subBatchIdx,
-            subBatchIdx + subBatchSize,
-            relativeTimeInNanosSupplier.getAsLong()
-        );
+    /**
+     * {@code subBatches} and {@code subBatchColumns} slice the batch and its columns: every sub-batch cuts its operations and its
+     * columns off their fronts, so sub-batches must be processed in order and each must cut both.
+     */
+    private void processSubBatch(
+        int subBatchIdx,
+        int subBatchSize,
+        EngineBatch engineBatch,
+        IndexOperationBatch.BatchSlicer subBatches,
+        Slicer<MappedColumns> subBatchColumns,
+        IndexResult[] allResults
+    ) throws IOException {
+        final IndexOperationBatch subBatch = subBatches.slice(subBatchSize, relativeTimeInNanosSupplier.getAsLong());
         final boolean fromTranslog = subBatch.origin().isFromTranslog();
         final Operation.Origin origin = subBatch.origin();
         final long primaryTerm = subBatch.primaryTerm();
@@ -1823,7 +1832,7 @@ public class InternalEngine extends Engine {
             }
 
             // Lucene
-            final MappedColumns colSlice = engineBatch.columns().slice(subBatchIdx, subBatchIdx + subBatchSize);
+            final MappedColumns colSlice = subBatchColumns.slice(subBatchSize);
             colSlice.fillPrimaryTerm(primaryTerm);
             for (int i = 0; i < subBatchSize; i++) {
                 if (allResults[subBatchIdx + i] == null) {

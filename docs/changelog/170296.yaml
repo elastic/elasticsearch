@@ -1,0 +1,6 @@
+area: Reindex
+issues:
+ - 164307
+pr: 170296
+summary: Retry reindex relocation when the target node starts shutting down
+type: bug

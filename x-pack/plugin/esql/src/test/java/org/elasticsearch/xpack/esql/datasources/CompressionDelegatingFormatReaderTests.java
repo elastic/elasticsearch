@@ -697,34 +697,28 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
-    public void testWithElementReadsReachesTheInnerReader() {
-        ElementReadsRecordingFormatReader inner = new ElementReadsRecordingFormatReader();
+    public void testWithExpansionReachesTheInnerReader() {
+        ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
         FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
-        List<DatasetField> reads = List.of(
-            DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true))))
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true)))
         );
 
-        FormatReader configured = delegating.withElementReads(reads);
+        FormatReader configured = delegating.withExpansion(items);
 
         assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
         FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
-        assertThat(unwrapped, instanceOf(ElementReadsRecordingFormatReader.class));
-        assertEquals(reads, ((ElementReadsRecordingFormatReader) unwrapped).reads);
+        assertThat(unwrapped, instanceOf(ExpansionRecordingFormatReader.class));
+        assertEquals(items, ((ExpansionRecordingFormatReader) unwrapped).expansion);
     }
 
-    /**
-     * A reader that cannot read elements must refuse a request for them: ignoring it would put the column's own block in
-     * the channel, which reads as "no elements" and silently changes the answer. An empty request is not a request.
-     */
-    public void testWithElementReadsIsRefusedByAReaderThatCannotReadElements() {
-        CsvFormatReader csv = new CsvFormatReader(blockFactory);
-        FormatReader gz = new CompressionDelegatingFormatReader(csv, new GzipDecompressionCodec());
-        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
-        for (FormatReader reader : List.of(csv, gz)) {
-            assertSame(reader, reader.withElementReads(List.of()));
-            UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> reader.withElementReads(reads));
-            assertThat(e.getMessage(), Matchers.containsString("[items]"));
-        }
+    public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
+        FormatReader gz = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> gz.withExpansion(items));
+        assertThat(e.getMessage(), Matchers.containsString("[items]"));
     }
 
     public void testSchemaSampleSizeIsForwardedByTheWrapper() {
@@ -841,9 +835,9 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         public void close() {}
     }
 
-    /** Records the element reads the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
-    private static class ElementReadsRecordingFormatReader implements NoConfigFormatReader {
-        List<DatasetField> reads;
+    /** Records the expansion the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
+    private static class ExpansionRecordingFormatReader implements NoConfigFormatReader {
+        DatasetField expansion;
 
         @Override
         public RowPositionStrategy rowPositionStrategy() {
@@ -851,9 +845,9 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withElementReads(List<DatasetField> elementReads) {
-            ElementReadsRecordingFormatReader configured = new ElementReadsRecordingFormatReader();
-            configured.reads = elementReads;
+        public FormatReader withExpansion(DatasetField column) {
+            ExpansionRecordingFormatReader configured = new ExpansionRecordingFormatReader();
+            configured.expansion = column;
             return configured;
         }
 

@@ -339,25 +339,17 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a reader that reads the elements of each given column into that column's channel, packed as
-     * {@link NestedElements} describes, instead of the column's own values. Each column is a list or a map from the
-     * source's schema, {@link DatasetField#prune pruned} to the children to read.
+     * Returns a reader that expands a list column: one row per element, with the other columns repeated, and one row with
+     * null children where the list is empty or null. The projection names a child {@code <column>.<path>}, where the path is
+     * a key of the element's {@link DatasetField#leaves()}.
      * <p>
-     * A reader that ignored the request and put an all-null block in the channel would read as "no elements" and change
-     * the answer without an error. So the default refuses any non-empty request, and only a reader that packs element
-     * blocks overrides it.
+     * A reader that ignored this would return the wrong number of rows without an error, so the default refuses.
      *
-     * @param columns the columns to read the elements of; empty for none
-     * @return a new reader reading the given elements, or {@code this} when {@code columns} is empty
-     * @throws UnsupportedOperationException when {@code columns} is not empty and this reader cannot read elements
+     * @param column the list from the source's schema, {@link DatasetField#prune pruned} to the children to read
+     * @throws UnsupportedOperationException when this reader cannot expand {@code column}
      */
-    default FormatReader withElementReads(List<DatasetField> columns) {
-        if (columns.isEmpty()) {
-            return this;
-        }
-        throw new UnsupportedOperationException(
-            "format [" + formatName() + "] cannot read the elements of [" + columns.getFirst().name() + "]"
-        );
+    default FormatReader withExpansion(DatasetField column) {
+        throw new UnsupportedOperationException("format [" + formatName() + "] cannot expand [" + column.name() + "]");
     }
 
     /**

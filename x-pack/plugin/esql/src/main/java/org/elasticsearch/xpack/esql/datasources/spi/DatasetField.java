@@ -125,8 +125,15 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
      * field: {@code _element.sku} for a child of a list's element, {@code _key} for a map's key. A child a path names is
      * kept with everything below it; a child on the way to one is kept with only what the paths name. A list keeps its
      * element even when no path reaches into it.
+     *
+     * @throws IllegalArgumentException when a path names nothing
      */
     public DatasetField prune(Collection<String> paths) {
+        for (String path : paths) {
+            if (has(path) == false) {
+                throw new IllegalArgumentException("field [" + name + "] has nothing at [" + path + "]");
+            }
+        }
         Map<String, DatasetField> kept = new HashMap<>();
         for (DatasetField child : children.values()) {
             if (paths.contains(child.name())) {
@@ -137,6 +144,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
             List<String> below = paths.stream()
                 .filter(path -> path.startsWith(prefix))
                 .map(path -> path.substring(prefix.length()))
+                .filter(child::has)
                 .toList();
             if (below.isEmpty() == false || kind == Kind.LIST) {
                 kept.put(child.name(), child.prune(below));
@@ -145,7 +153,21 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         return new DatasetField(name, kind, dataType, nullable, kept);
     }
 
-    /** The values below this field, each under its path from this field, in path order. */
+    private boolean has(String path) {
+        for (DatasetField child : children.values()) {
+            if (path.equals(child.name()) || path.startsWith(child.name() + ".") && child.has(path.substring(child.name().length() + 1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The values, lists and maps below this field, each under its path from this field, in path order. What is inside such a
+     * list or map is not included.
+     *
+     * @throws IllegalArgumentException when two of them have the same path, as {@code a.b} and {@code b} inside {@code a} do
+     */
     public SortedMap<String, DatasetField> leaves() {
         SortedMap<String, DatasetField> leaves = new TreeMap<>();
         collectLeaves("", leaves);
@@ -155,10 +177,10 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     private void collectLeaves(String prefix, SortedMap<String, DatasetField> leaves) {
         for (DatasetField child : children.values()) {
             String path = prefix + child.name();
-            if (child.kind == Kind.VALUE) {
-                leaves.put(path, child);
-            } else {
+            if (child.kind == Kind.STRUCT) {
                 child.collectLeaves(path + ".", leaves);
+            } else if (leaves.put(path, child) != null) {
+                throw new IllegalArgumentException("more than one field has the path [" + path + "]");
             }
         }
     }

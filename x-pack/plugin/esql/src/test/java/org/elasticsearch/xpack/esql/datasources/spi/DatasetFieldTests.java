@@ -310,4 +310,48 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField items = DatasetField.list("items", true, element);
         assertThat(items.prune(List.of("_element.a.b")).leaves().keySet(), contains("_element.a.b"));
     }
+
+    public void testPruneAListOfValues() {
+        DatasetField tags = DatasetField.list("tags", true, DatasetField.value("e", DataType.KEYWORD, true));
+        assertThat(tags.prune(List.of("_element")), equalTo(tags));
+        assertThat(tags.prune(List.of()), equalTo(tags));
+        assertThat(tags.leaves().keySet(), contains("_element"));
+    }
+
+    public void testPruneRefusesAnUnknownPath() {
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("meta", meta)));
+        for (String unknown : List.of("_element.sku", "_element.meta.sku", "_element.meta.code.x", "meta", "_element.met")) {
+            Exception e = expectThrows(IllegalArgumentException.class, () -> items.prune(List.of("_element.meta.code", unknown)));
+            assertThat(e.getMessage(), equalTo("field [items] has nothing at [" + unknown + "]"));
+        }
+    }
+
+    /** {@code a.b} names the child with the dot in its name, and {@code a.c} the one inside {@code a}. */
+    public void testPruneWhenADottedNameStartsLikeAStruct() {
+        DatasetField a = DatasetField.struct("a", true, Map.of("c", DatasetField.value("c", DataType.LONG, true)));
+        DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
+        assertThat(element.prune(List.of("a.b")).leaves().keySet(), contains("a.b"));
+        assertThat(element.prune(List.of("a.c")).leaves().keySet(), contains("a.c"));
+        assertThat(element.prune(List.of("a.b", "a.c")), equalTo(element));
+    }
+
+    public void testLeavesWithOnePathAreRefused() {
+        DatasetField a = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
+        DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
+        Exception e = expectThrows(IllegalArgumentException.class, element::leaves);
+        assertThat(e.getMessage(), equalTo("more than one field has the path [a.b]"));
+    }
+
+    public void testLeavesStopAtAnInnerList() {
+        DatasetField tags = DatasetField.list("tags", true, DatasetField.struct("t", true, Map.of("x", LONG_VALUE.withName("x"))));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("tags", tags)));
+        assertThat(items.leaves(), equalTo(Map.of("_element.tags", tags)));
+    }
+
+    public void testLeavesStopAtAnInnerMap() {
+        DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
+        assertThat(items.leaves(), equalTo(Map.of("_element.attrs", attrs)));
+    }
 }

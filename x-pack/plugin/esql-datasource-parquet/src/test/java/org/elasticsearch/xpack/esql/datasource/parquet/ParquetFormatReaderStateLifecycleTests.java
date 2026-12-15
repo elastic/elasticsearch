@@ -84,7 +84,9 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
          */
         CREATES_COPY,
         /** SPI default that returns {@code this}: no copy, so no state decision needed. */
-        IDENTITY_NO_COPY
+        IDENTITY_NO_COPY,
+        /** This reader cannot do what is asked and throws. */
+        REFUSES
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -101,7 +103,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withReadConfig", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withBlockFactory", WitherLifecycle.CREATES_COPY),
         Map.entry("withSchemaSampleShare", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withElementReads", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withExpansion", WitherLifecycle.REFUSES)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -168,6 +170,9 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
+            if (lifecycle == WitherLifecycle.REFUSES) {
+                continue;
+            }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -228,16 +233,10 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         }
     }
 
-    /**
-     * {@code withElementReads} is declared IDENTITY_NO_COPY above, and that check passes an empty request only. This
-     * pins the other half of the inherited SPI default: a non-empty request is refused, because a reader that ignored it
-     * would fill the column's channel with nulls that read as "no elements".
-     */
-    public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
+    public void testExpansionIsRefused() {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
-        assertSame(receiver, receiver.withElementReads(List.of()));
-        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
         assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }
 
@@ -295,7 +294,6 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
             case "withBlockFactory" -> new Object[] {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
-            case "withElementReads" -> new Object[] { List.of() };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

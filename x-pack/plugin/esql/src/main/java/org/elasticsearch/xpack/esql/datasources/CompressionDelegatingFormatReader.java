@@ -139,9 +139,8 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
-    public FormatReader withElementReads(List<DatasetField> columns) {
-        FormatReader configured = inner.withElementReads(columns);
-        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    public FormatReader withExpansion(DatasetField column) {
+        return new CompressionDelegatingFormatReader(inner.withExpansion(column), codec, maxDecompressionRatio);
     }
 
     @Override

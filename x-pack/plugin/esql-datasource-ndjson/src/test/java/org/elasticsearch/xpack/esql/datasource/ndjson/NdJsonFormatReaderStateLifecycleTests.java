@@ -77,7 +77,9 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
          */
         SHARES_COUNTERS,
         /** SPI default that returns {@code this}: no copy, so no counter decision needed. */
-        IDENTITY_NO_COPY
+        IDENTITY_NO_COPY,
+        /** This reader cannot do what is asked and throws. */
+        REFUSES
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -94,7 +96,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredProvenanceBinding", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withElementReads", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withExpansion", WitherLifecycle.REFUSES)
     );
 
     /** Every declared instance field must be classified: immutable/config, or shared-mutable. */
@@ -172,6 +174,9 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
+            if (lifecycle == WitherLifecycle.REFUSES) {
+                continue;
+            }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -217,16 +222,10 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         assertSame(receiver, receiver.withConfigTrackingConsumedKeys(Map.of()).value());
     }
 
-    /**
-     * {@code withElementReads} is declared IDENTITY_NO_COPY above, and that check passes an empty request only. This
-     * pins the other half of the inherited SPI default: a non-empty request is refused, because a reader that ignored it
-     * would fill the column's channel with nulls that read as "no elements".
-     */
-    public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
+    public void testExpansionIsRefused() {
         NdJsonFormatReader receiver = new NdJsonFormatReader(null, BLOCK_FACTORY);
-        assertSame(receiver, receiver.withElementReads(List.of()));
-        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
         assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }
 
@@ -274,7 +273,6 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
             case "withDeclaredTypeColumns" -> new Object[] { Set.of("a") };
             case "withDeclaredProvenanceBinding" -> new Object[] { true };
             case "withHeaderBindingByProvenance" -> new Object[] { true };
-            case "withElementReads" -> new Object[] { List.of() };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

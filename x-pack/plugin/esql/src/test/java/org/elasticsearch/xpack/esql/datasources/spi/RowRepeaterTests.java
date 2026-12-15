@@ -1,0 +1,239 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasources.spi;
+
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
+import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockStreamInput;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayBlock;
+import org.elasticsearch.compute.data.IntBigArrayBlock;
+import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.test.BlockTestUtils;
+import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.compute.test.RandomBlock;
+
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.IntStream;
+
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.sameInstance;
+
+public class RowRepeaterTests extends ComputeTestCase {
+
+    private static final List<ElementType> TYPES = List.of(
+        ElementType.BOOLEAN,
+        ElementType.INT,
+        ElementType.LONG,
+        ElementType.FLOAT,
+        ElementType.DOUBLE,
+        ElementType.BYTES_REF,
+        ElementType.NULL
+    );
+
+    public void testMatchesFilterForEveryType() {
+        testMatchesFilterForEveryType(blockFactory());
+    }
+
+    public void testBreakerTripReleasesEverything() {
+        testWithCrankyBlockFactory(this::testMatchesFilterForEveryType);
+    }
+
+    private void testMatchesFilterForEveryType(BlockFactory factory) {
+        int rowCount = between(1, 200);
+        for (ElementType type : TYPES) {
+            for (boolean nulls : type == ElementType.NULL ? new boolean[] { true } : new boolean[] { false, true }) {
+                for (int maxValues : new int[] { 1, 3 }) {
+                    int[] rows = randomRows(rowCount);
+                    Block random = RandomBlock.randomBlock(factory, type, rowCount, nulls, 1, maxValues, 0, 0).block();
+                    try (random; RowRepeater repeater = new RowRepeater(factory, rows, rows.length, rowCount)) {
+                        assertMatchesFilter(repeater, random, rows);
+                    }
+                }
+            }
+        }
+    }
+
+    public void testDictionaryIsShared() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 1, 2, 2, 2 };
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "b");
+            IntVector ordinals = factory.newIntArrayVector(new int[] { 1, 0, 1 }, 3);
+            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 3)
+        ) {
+            ordinals.incRef();
+            dictionary.asVector().incRef();
+            try (
+                Block block = new OrdinalBytesRefBlock(ordinals.asBlock(), dictionary.asVector());
+                Block repeated = repeater.repeat(block)
+            ) {
+                assertThat(((OrdinalBytesRefBlock) repeated).getDictionaryVector(), sameInstance(dictionary.asVector()));
+                assertMatchesFilter(repeater, block, rows);
+            }
+        }
+    }
+
+    public void testPlainStringsAreNotCopied() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 1, 2, 2, 2 };
+        try (
+            BytesRefBlock first = strings(factory, "a", "b", "c");
+            BytesRefBlock second = strings(factory, "x", "y", "x");
+            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 3);
+            Block repeatedFirst = repeater.repeat(first);
+            Block repeatedSecond = repeater.repeat(second)
+        ) {
+            assertThat(((OrdinalBytesRefBlock) repeatedFirst).getDictionaryVector(), sameInstance(first.asVector()));
+            assertThat(((OrdinalBytesRefBlock) repeatedSecond).getDictionaryVector(), sameInstance(second.asVector()));
+            assertMatchesFilter(repeater, first, rows);
+            assertMatchesFilter(repeater, second, rows);
+        }
+    }
+
+    public void testRepeatedBlockOutlivesItsSource() {
+        BlockFactory factory = blockFactory();
+        Block repeated;
+        try (
+            BytesRefBlock source = strings(factory, "a", "b");
+            RowRepeater repeater = new RowRepeater(factory, new int[] { 0, 1, 1 }, 3, 2)
+        ) {
+            repeated = repeater.repeat(source);
+        }
+        try (repeated) {
+            assertThat(BlockTestUtils.valuesAtPositions(repeated, 0, 3), equalTo(List.of(ref("a"), ref("b"), ref("b"))));
+        }
+    }
+
+    public void testOneEntryPerRowReturnsTheSameBlock() {
+        BlockFactory factory = blockFactory();
+        int rowCount = between(1, 50);
+        int[] rows = IntStream.range(0, rowCount).toArray();
+        for (ElementType type : TYPES) {
+            try (
+                Block block = RandomBlock.randomBlock(factory, type, rowCount, true, 1, 3, 0, 0).block();
+                RowRepeater repeater = new RowRepeater(factory, rows, rowCount, rowCount);
+                Block repeated = repeater.repeat(block)
+            ) {
+                assertThat(repeated, sameInstance(block));
+            }
+        }
+    }
+
+    /** As many output rows as input rows, but not the same ones. */
+    public void testSameLengthWithOtherRowsIsNotPassedThrough() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 2 };
+        try (BytesRefBlock block = strings(factory, "a", "b", "c"); RowRepeater repeater = new RowRepeater(factory, rows, 3, 3)) {
+            assertMatchesFilter(repeater, block, rows);
+        }
+    }
+
+    public void testOnlyTheUsedPartOfRowsCounts() {
+        BlockFactory factory = blockFactory();
+        try (
+            BytesRefBlock block = strings(factory, "a", "b", "c");
+            RowRepeater repeater = new RowRepeater(factory, new int[] { 0, 0, 2, 7, 9 }, 3, 3)
+        ) {
+            assertMatchesFilter(repeater, block, new int[] { 0, 0, 2 });
+        }
+    }
+
+    /** Equal strings in different rows are different dictionary entries, and must still be one group. */
+    public void testRepeatedStringsGroupOnce() {
+        BlockFactory factory = blockFactory();
+        int[] rows = IntStream.range(0, 40).map(i -> i / 10).toArray();
+        try (
+            BytesRefBlock block = strings(factory, "a", "b", "a", "b", "unused");
+            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 5);
+            Block repeated = repeater.repeat(block);
+            BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF)), factory, 1000, false)
+        ) {
+            assertTrue(((OrdinalBytesRefBlock) repeated).isDense());
+            hash.add(new Page(repeated), new GroupingAggregatorFunction.AddInput() {
+                @Override
+                public void add(int positionOffset, IntArrayBlock groupIds) {
+                    throw new AssertionError("expected a vector");
+                }
+
+                @Override
+                public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                    throw new AssertionError("expected a vector");
+                }
+
+                @Override
+                public void add(int positionOffset, IntVector groupIds) {
+                    for (int p = 0; p < groupIds.getPositionCount(); p++) {
+                        int row = rows[positionOffset + p];
+                        assertThat(groupIds.getInt(p), equalTo(groupIds.getInt(row % 2 * 10)));
+                    }
+                    assertNotEquals(groupIds.getInt(0), groupIds.getInt(10));
+                }
+
+                @Override
+                public void close() {}
+            });
+            assertThat(hash.numKeys(), equalTo(2));
+        }
+    }
+
+    public void testSurvivesSerialization() throws IOException {
+        BlockFactory factory = blockFactory();
+        for (int perRow : new int[] { 1, 10 }) {
+            // Row 4 is left out, so that one entry per row is still a change.
+            int[] rows = IntStream.range(0, 4 * perRow).map(i -> i / perRow).toArray();
+            try (
+                BytesRefBlock block = strings(factory, "a", "b", "a", "d", "e");
+                RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 5);
+                Block repeated = repeater.repeat(block);
+                BytesStreamOutput out = new BytesStreamOutput()
+            ) {
+                assertThat(((OrdinalBytesRefBlock) repeated).isDense(), equalTo(perRow == 10));
+                Block.writeTypedBlock(repeated, out);
+                try (
+                    BlockStreamInput in = new BlockStreamInput(out.bytes().streamInput(), factory);
+                    Block read = Block.readTypedBlock(in)
+                ) {
+                    assertThat(read, equalTo(repeated));
+                }
+            }
+        }
+    }
+
+    private static void assertMatchesFilter(RowRepeater repeater, Block block, int[] rows) {
+        try (Block repeated = repeater.repeat(block); Block expected = block.filter(true, rows)) {
+            assertThat(repeated, equalTo(expected));
+            assertThat(repeated.elementType(), equalTo(expected.elementType()));
+        }
+    }
+
+    /** Rows in order, each taken zero to four times. */
+    private int[] randomRows(int rowCount) {
+        return IntStream.range(0, rowCount).flatMap(row -> IntStream.generate(() -> row).limit(between(0, 4))).toArray();
+    }
+
+    private static BytesRefBlock strings(BlockFactory factory, String... values) {
+        try (BytesRefBlock.Builder builder = factory.newBytesRefBlockBuilder(values.length)) {
+            Arrays.stream(values).forEach(value -> builder.appendBytesRef(new BytesRef(value)));
+            return builder.build();
+        }
+    }
+
+    private static List<Object> ref(String value) {
+        return List.of(new BytesRef(value));
+    }
+}

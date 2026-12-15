@@ -77,7 +77,9 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
          */
         SHARES_COUNTERS,
         /** SPI default that returns {@code this}: no copy, so no counter decision needed. */
-        IDENTITY_NO_COPY
+        IDENTITY_NO_COPY,
+        /** This reader cannot do what is asked and throws. */
+        REFUSES
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -97,7 +99,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withElementReads", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withExpansion", WitherLifecycle.REFUSES)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -164,6 +166,9 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
+            if (lifecycle == WitherLifecycle.REFUSES) {
+                continue;
+            }
             Object product = invokeForcingACopy(m, receiver, lifecycle);
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -210,16 +215,10 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         assertSame(receiver, receiver.withConfigTrackingConsumedKeys(Map.of()).value());
     }
 
-    /**
-     * {@code withElementReads} is declared IDENTITY_NO_COPY above, and that check passes an empty request only. This
-     * pins the other half of the inherited SPI default: a non-empty request is refused, because a reader that ignored it
-     * would fill the column's channel with nulls that read as "no elements".
-     */
-    public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
+    public void testExpansionIsRefused() {
         CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
-        assertSame(receiver, receiver.withElementReads(List.of()));
-        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
         assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }
 
@@ -296,7 +295,6 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
             case "withPruningConditions" -> List.<Object[]>of(new Object[] { List.of() });
             case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
-            case "withElementReads" -> List.<Object[]>of(new Object[] { List.of() });
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

@@ -94,6 +94,12 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
 
         /** Called when the key could not be wrapped for this node's persisted cluster state. */
         default void onWrapForGatewayFailed(Exception e) {}
+
+        /** Returns why this node cannot wrap the key for its persisted cluster state, or {@code null} if it can. */
+        @Nullable
+        default String wrapForGatewayFailure() {
+            return null;
+        }
     }
 
     /** Plaintext AES-256 key bytes and generation timestamp */

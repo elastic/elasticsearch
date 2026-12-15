@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -122,7 +121,7 @@ public record FormatReadContext(
     boolean firstSplit,
     boolean lastSplit,
     boolean recordAligned,
-    @Nullable List<Attribute> readSchema,
+    @Nullable List<DatasetField> readSchema,
     long splitStartByte,
     int maxRecordBytes,
     long statsBaseOffset,
@@ -272,7 +271,7 @@ public record FormatReadContext(
         private boolean lastSplit = true;
         private boolean recordAligned = false;
         @Nullable
-        private List<Attribute> readSchema = null;
+        private List<DatasetField> readSchema = null;
         private long splitStartByte = 0L;
         private int maxRecordBytes = SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES;
         private long statsBaseOffset = 0L;
@@ -335,7 +334,7 @@ public record FormatReadContext(
         }
 
         /** See {@link FormatReadContext#readSchema()}; pass {@code null} to fall back to per-file inference. */
-        public Builder readSchema(@Nullable List<Attribute> readSchema) {
+        public Builder readSchema(@Nullable List<DatasetField> readSchema) {
             this.readSchema = readSchema;
             return this;
         }

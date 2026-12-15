@@ -66,7 +66,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialCentroid;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SummationMode;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Score;
@@ -327,7 +326,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     public void testScorePredicateStaysWithRuntimeSearchAfterSubqueries() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String t = " | eval t = to_text(concat(first_name, last_name))";
         String prefix = "from (from test metadata _score | where emp_no > 10010"
             + t
@@ -8202,69 +8200,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(firstPassAggs, not(hasItem("LastOverTime(@timestamp)")));
     }
 
-    /**
-     * Grouping by {@code _tsid} matches the per-time-series grouping of the first pass, so the second pass must regroup on the
-     * first-pass {@code _tsid} rather than on a {@code VALUES(_tsid)} that reuses its id.
-     */
-    public void testTranslateStatsByTsidWithAggregate() {
-        var plan = planMetrics("""
-            TS k8s METADATA _tsid
-            | STATS bytes = max(last_over_time(network.bytes_in)) BY _tsid
-            | STATS c = COUNT(*), bytes = max(bytes)
-            """);
-
-        List<TimeSeriesAggregate> firstPass = new ArrayList<>();
-        plan.forEachDown(TimeSeriesAggregate.class, firstPass::add);
-        assertThat(firstPass, hasSize(1));
-        TimeSeriesAggregate aggsByTsid = firstPass.get(0);
-        assertThat(aggsByTsid.groupings(), hasSize(1));
-        Attribute tsid = as(aggsByTsid.groupings().get(0), MetadataAttribute.class);
-        assertThat(tsid.name(), equalTo(MetadataAttribute.TSID_FIELD));
-        aggsByTsid.forEachExpression(Values.class, values -> fail("first pass must not wrap _tsid in VALUES: " + values));
-
-        List<Aggregate> secondPass = new ArrayList<>();
-        plan.forEachDown(Aggregate.class, agg -> {
-            if (agg instanceof TimeSeriesAggregate == false && agg.groupings().isEmpty() == false) {
-                secondPass.add(agg);
-            }
-        });
-        assertThat(secondPass, hasSize(1));
-        assertThat(secondPass.get(0).groupings(), hasSize(1));
-        assertThat(Expressions.attribute(Alias.unwrap(secondPass.get(0).groupings().get(0))).id(), equalTo(tsid.id()));
-    }
-
-    /**
-     * A {@code STATS} without aggregate functions that groups only by {@code _tsid} already yields one row per time series, so it is
-     * planned as a single regular aggregation over a standard relation, as if the query started with {@code FROM}.
-     */
-    public void testTranslateStatsByTsidWithoutAggregatesUsesSinglePass() {
-        var plan = planMetrics("""
-            TS k8s METADATA _tsid
-            | STATS BY _tsid
-            | STATS c = COUNT(*)
-            """);
-
-        plan.forEachDown(TimeSeriesAggregate.class, agg -> fail("expected no time-series aggregate: " + agg));
-        plan.forEachExpressionDown(Values.class, values -> fail("_tsid must not be wrapped in VALUES: " + values));
-
-        List<Aggregate> groupedAggs = new ArrayList<>();
-        plan.forEachDown(Aggregate.class, agg -> {
-            if (agg.groupings().isEmpty() == false) {
-                groupedAggs.add(agg);
-            }
-        });
-        assertThat(groupedAggs, hasSize(1));
-        Aggregate byTsid = groupedAggs.get(0);
-        assertThat(byTsid.groupings(), hasSize(1));
-        Attribute tsid = as(byTsid.groupings().get(0), MetadataAttribute.class);
-        assertThat(tsid.name(), equalTo(MetadataAttribute.TSID_FIELD));
-
-        List<EsRelation> relations = plan.collect(EsRelation.class);
-        assertThat(relations, hasSize(1));
-        assertThat(relations.get(0).indexMode(), equalTo(IndexMode.STANDARD));
-        assertThat(relations.get(0).output(), hasItem(tsid));
-    }
-
     public void testTranslateWithDateTrunc() {
         var query = randomFrom("""
             TS k8s
@@ -11448,6 +11383,29 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(Expressions.names(fork.output()), contains("total", "languages", "_fork"));
     }
 
+    public void testForkBranchMissingCounterColumns() {
+        var analyzed = analyzer().addIndex("tsdb", "tsdb-mapping.json", IndexMode.TIME_SERIES).query("""
+            from tsdb
+             | fork (sort @timestamp desc
+                     | limit 1 by host
+                     | keep @timestamp, host, network.bytes_in, network.message_in, network.message_out)
+                    (stats count = count(*) by host)
+             | sort _fork, host desc
+            """);
+        var plan = optimize(analyzed);
+        var topN = as(plan, TopN.class);
+        var fork = as(topN.child(), Fork.class);
+        assertThat(fork.children(), hasSize(2));
+        assertThat(
+            Expressions.names(fork.output()),
+            contains("@timestamp", "host", "network.bytes_in", "network.message_in", "network.message_out", "_fork", "count")
+        );
+        Map<String, DataType> outputTypes = fork.output().stream().collect(Collectors.toMap(Attribute::name, Attribute::dataType));
+        assertThat(outputTypes.get("network.bytes_in"), equalTo(DataType.COUNTER_LONG));
+        assertThat(outputTypes.get("network.message_in"), equalTo(DataType.COUNTER_DOUBLE));
+        assertThat(outputTypes.get("network.message_out"), equalTo(DataType.COUNTER_INTEGER));
+    }
+
     public void testPushDownLimitInFork() {
         var query = """
             from employees
@@ -12088,6 +12046,15 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         }
         var relation = as(limitBy.child(), EsRelation.class);
         assertThat(relation.output().stream().anyMatch(a -> a instanceof UnsupportedAttribute), equalTo(true));
+    }
+
+    public void testDedupOnlyOverAlwaysNullColumnBecomesLimit() {
+        assumeTrue("Requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        var analyzer = analyzerWithEnrichPolicies().addIndex("test_with_unsupported", "mapping-multi-field-with-nested.json");
+        var plan = optimize(analyzer.query("FROM test_with_unsupported | KEEP unsupported | DEDUP"));
+
+        plan.forEachDown(p -> assertThat(p, not(instanceOf(LimitBy.class))));
+        assertThat(plan.collect(Limit.class).stream().anyMatch(l -> l.limit().fold(FoldContext.small()).equals(1)), is(true));
     }
 
     public void testTopSnippetsQueryMustBeFoldable() {

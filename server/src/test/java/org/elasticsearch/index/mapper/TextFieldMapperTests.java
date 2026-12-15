@@ -89,6 +89,8 @@ import org.elasticsearch.index.fielddata.LeafFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.TextFieldMapper.TextFieldType;
+import org.elasticsearch.index.query.IntervalQueryBuilder;
+import org.elasticsearch.index.query.IntervalsSourceProvider;
 import org.elasticsearch.index.query.MatchPhrasePrefixQueryBuilder;
 import org.elasticsearch.index.query.MatchPhraseQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -565,41 +567,60 @@ public class TextFieldMapperTests extends MapperTestCase {
         assertTrue(textMapper.fieldType().usesBinaryDocValues());
     }
 
-    public void testColumnarArrayOrderRoundTrip() throws IOException {
+    /**
+     * Whether a null element keeps its place, by index version: the newest version that still keeps it does, and the current one drops
+     * it.
+     */
+    private static Map<IndexVersion, Boolean> columnarNullKeptByVersion() {
+        return Map.of(
+            IndexVersion.current(),
+            false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            true
+        );
+    }
+
+    private DocumentMapper columnarTextMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
+        return createMapperService(
+            version,
             settings,
             mapping(b -> b.startObject("field").field("type", "text").field("doc_values", true).endObject())
         ).documentMapper();
+    }
 
+    public void testColumnarArrayOrderRoundTrip() throws IOException {
         String v1 = randomAlphanumericOfLength(4);
         String v2 = randomAlphanumericOfLength(4);
         String v3 = randomAlphanumericOfLength(4);
-        // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them and drop the null; the in-order
-        // binary doc values must restore arrival order, the duplicate, and the null position.
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
-            containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\",null,\"" + v3 + "\",\"" + v2 + "\"]")
-        );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : columnarNullKeptByVersion().entrySet()) {
+            DocumentMapper mapper = columnarTextMapper(nullKept.getKey());
+            // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
+            // values must restore arrival order and the duplicate.
+            String nullElement = nullKept.getValue() ? "null," : "";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
+                containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")
+            );
+        }
     }
 
     /**
      * A value longer than Lucene's max term length is stored directly in the binary doc values in columnar mode rather than spilling to the
-     * fallback field, so it keeps its position in the array (alongside a null) instead of being reordered relative to the shorter values.
+     * fallback field, so it keeps its position in the array (alongside a null that an older index keeps) instead of being reordered
+     * relative to the shorter values.
      */
     public void testColumnarArrayOrderWithValueExceedMaxTermLength() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
-            settings,
-            mapping(b -> b.startObject("field").field("type", "text").field("doc_values", true).endObject())
-        ).documentMapper();
-
         String shortValue = randomAlphanumericOfLength(4);
         String longValue = randomAlphanumericOfLength(40000); // exceeds IndexWriter.MAX_TERM_LENGTH (32766)
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
-            containsString("\"field\":[\"" + longValue + "\",null,\"" + shortValue + "\"]")
-        );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : columnarNullKeptByVersion().entrySet()) {
+            DocumentMapper mapper = columnarTextMapper(nullKept.getKey());
+            String nullElement = nullKept.getValue() ? "null," : "";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
+                containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")
+            );
+        }
     }
 
     public void testDocValuesEnabledWithoutIndexing() throws IOException {
@@ -2126,6 +2147,48 @@ public class TextFieldMapperTests extends MapperTestCase {
             })));
             assertThat(e.getMessage(), containsString("Cannot set index_prefixes on unindexed field [field]"));
         }
+    }
+
+    /**
+     * An intervals prefix shorter than min_chars must find tokens of every length, including those shorter than
+     * min_chars, must not expand to every token on the parent field, and must match the prefix literally.
+     */
+    public void testPrefixIntervalsWithIndexPrefixes() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
+            b.field("type", "text");
+            b.field("analyzer", "keyword");
+            b.startObject("index_prefixes").field("min_chars", 3).field("max_chars", 3).endObject();
+        }));
+        // more tokens starting with "abc" than a single prefix may expand to
+        int numAbc = IndexSearcher.getMaxClauseCount() + 1;
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numAbc; i++) {
+                String value = "abc" + i;
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
+            }
+            iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", "ab"))).rootDoc());
+            for (String value : List.of("a?c", "a*c", "a\\c")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            IndexSearcher searcher = newSearcher(reader);
+            SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
+            assertEquals(
+                numAbc + 4,
+                searcher.count(new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix("a", null, null)).toQuery(context))
+            );
+            // literal ?, * and \ are not wildcard syntax
+            for (String prefix : List.of("a?", "a*", "a\\")) {
+                assertEquals(
+                    prefix,
+                    1,
+                    searcher.count(
+                        new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix(prefix, null, null)).toQuery(context)
+                    )
+                );
+            }
+        });
     }
 
     public void testFastPhrasePrefixes() throws IOException {

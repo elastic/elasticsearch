@@ -23,13 +23,13 @@ public class EntitlementsAlwaysDeniedIT extends AbstractEntitlementsIT {
     @ClassRule
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(true, ALLOWED_TEST_ENTITLEMENTS);
 
-    public EntitlementsAlwaysDeniedIT(@Name("actionName") String actionName) {
-        super(actionName, false);
+    public EntitlementsAlwaysDeniedIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, false);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getAlwaysDeniedCheckActions().stream().map(action -> new Object[] { action }).toList();
+        return parameters(RestEntitlementsCheckAction.ALWAYS_DENIED_ACTIONS);
     }
 
     @Override

@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.compute.lucene.read.FetchSliceQueue.SLICE_DOCS;
 import static org.hamcrest.Matchers.equalTo;
@@ -145,11 +146,38 @@ public class FetchSliceQueueTests extends ESTestCase {
         assertThat(all, equalTo(expected));
     }
 
+    /**
+     * A shard has unfinished slices until the driver of its last slice asks for the next one or finishes it. A slice that
+     * no driver took yet is unfinished too.
+     */
+    public void testAShardHasWorkUntilItsSlicesAreFinished() {
+        // shard 0 in slices 0 and 1, shard 1 in slice 2
+        FetchSliceQueue queue = queue(shard(0, run(0, 0, SLICE_DOCS + 1, 1)), shard(1, run(0, 0, 1, 1)));
+        BooleanSupplier first = queue.hasUnfinishedSlices(0);
+        BooleanSupplier second = queue.hasUnfinishedSlices(1);
+        assertTrue(first.getAsBoolean());
+        assertTrue(second.getAsBoolean());
+        assertFalse("a shard without slices has no work", queue.hasUnfinishedSlices(7).getAsBoolean());
+
+        FetchSliceQueue.Slice slice = queue.nextSlice(null);
+        assertThat(slice.position(), equalTo(0));
+        slice = queue.nextSlice(slice);
+        assertThat(slice.position(), equalTo(1));
+        assertTrue("the driver still loads slice 1", first.getAsBoolean());
+        slice = queue.nextSlice(slice);
+        assertThat(slice.position(), equalTo(2));
+        assertFalse(first.getAsBoolean());
+        assertTrue(second.getAsBoolean());
+        queue.finished(slice);
+        assertFalse(second.getAsBoolean());
+    }
+
     public void testNoDocumentsMakeNoSlices() {
         FetchSliceQueue queue = queue(new FetchDocsSourceOperator.ShardDocs(0, new int[0], new int[0]));
         assertThat(queue.sliceCount(), equalTo(0));
         assertThat(queue.docCount(), equalTo(0));
         assertThat(queue.nextSlice(null), nullValue());
+        assertFalse(queue.hasUnfinishedSlices(0).getAsBoolean());
     }
 
     private static FetchSliceQueue queue(FetchDocsSourceOperator.ShardDocs... shards) {

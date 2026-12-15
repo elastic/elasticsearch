@@ -25,7 +25,9 @@ import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.columnar.ColumnarFormat;
+import org.elasticsearch.columnar.numeric.MultiLevelSkipIndexCodec;
 import org.elasticsearch.columnar.numeric.NumericBinaryValues;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.settings.Settings;
@@ -42,8 +44,14 @@ import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.fielddata.plain.ColumnarLongIndexFieldData;
 import org.elasticsearch.index.fielddata.plain.ColumnarNumericSortField;
+import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.FieldArrayContext;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference;
+import org.elasticsearch.index.mapper.TestBlock;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.docvalues.ColumnarLongsBlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.RoundToLongsFromDocValuesBlockLoader;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -206,6 +214,71 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
             if (found != null) {
                 assertEquals(expectedMin, found.minValue());
                 assertEquals(expectedMax, found.maxValue());
+            }
+        });
+    }
+
+    /**
+     * {@code ROUND_TO} is fused into the block loader of a ColumNAR long column. A page whose values all round to one point, as the
+     * skip index shows, is a constant block.
+     */
+    public void testRoundTo() throws IOException {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        createIndex(WITH_CODEC, settings(mode, true), "@timestamp", "type=date", FIELD, "type=long,index=false");
+        final long[] points = { -1_000_000, 0, 1_000, 1_000_000 };
+        // Either every value rounds to the same point or values spread over all the points.
+        final boolean onePoint = randomBoolean();
+        final boolean sparse = onePoint == false && randomBoolean();
+        final int docs = between(1, 20_000);
+        final BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < docs; i++) {
+            final String value = sparse && randomInt(9) == 0
+                ? ""
+                : ",\"l\":" + (onePoint ? randomLongBetween(1_000, 999_999) : randomLongBetween(-2_000_000, 2_000_000));
+            bulk.add(prepareIndex(WITH_CODEC).setSource("{\"@timestamp\":\"2024-01-01T00:00:00Z\"" + value + "}", XContentType.JSON));
+        }
+        assertNoFailures(bulk.get());
+        indicesAdmin().prepareForceMerge(WITH_CODEC).setMaxNumSegments(1).get();
+        indicesAdmin().prepareRefresh(WITH_CODEC).get();
+
+        final MappedFieldType fieldType = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(WITH_CODEC))
+            .mapperService()
+            .fieldType(FIELD);
+        assertTrue(fieldType.supportsBlockLoaderConfig(new BlockLoaderFunctionConfig.RoundToLongs(points), FieldExtractPreference.NONE));
+        assertFalse(
+            fieldType.supportsBlockLoaderConfig(
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.MV_MAX),
+                FieldExtractPreference.NONE
+            )
+        );
+
+        forEachLeaf(WITH_CODEC, leaf -> {
+            try (
+                BlockLoader.ColumnAtATimeReader values = new ColumnarLongsBlockLoader(FIELD).reader(NoopCircuitBreaker.INSTANCE, leaf);
+                BlockLoader.ColumnAtATimeReader rounded = new ColumnarLongsBlockLoader(FIELD, points).reader(
+                    NoopCircuitBreaker.INSTANCE,
+                    leaf
+                )
+            ) {
+                int doc = 0;
+                while (doc < leaf.reader().maxDoc()) {
+                    final int[] page = new int[Math.min(between(1, 500), leaf.reader().maxDoc() - doc)];
+                    for (int i = 0; i < page.length; i++) {
+                        page[i] = doc++;
+                    }
+                    final TestBlock expected = (TestBlock) values.read(TestBlock.factory(), TestBlock.docs(page), 0, false);
+                    final TestBlock actual = (TestBlock) rounded.read(TestBlock.factory(), TestBlock.docs(page), 0, false);
+                    assertEquals(expected.size(), actual.size());
+                    for (int i = 0; i < expected.size(); i++) {
+                        final Long value = (Long) expected.get(i);
+                        assertEquals(value == null ? null : RoundToLongsFromDocValuesBlockLoader.roundTo(value, points), actual.get(i));
+                    }
+                    // The skip index covers a dense column in intervals of INTERVAL_SIZE documents.
+                    final int interval = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
+                    if (onePoint && page[0] / interval == page[page.length - 1] / interval) {
+                        assertTrue("every value of a page within an interval rounds to the same point", actual.isConstant());
+                    }
+                }
             }
         });
     }

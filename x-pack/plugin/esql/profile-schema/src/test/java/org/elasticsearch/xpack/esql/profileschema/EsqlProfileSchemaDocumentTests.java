@@ -22,6 +22,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.orc.OrcDataSourcePlugin;
@@ -118,7 +119,8 @@ public class EsqlProfileSchemaDocumentTests {
         PlanProfile plan = new PlanProfile("data", "cluster", "node", "Limit[10]", "Limit[10]", new PlanTimeProfile(1, 2, 3));
         var value = new EsqlQueryResponse.ProfileValue(
             new EsqlQueryResponse.Profile(List.of(driver), List.of(plan), null),
-            new EsqlQueryProfile()
+            new EsqlQueryProfile(),
+            new QueryCost(1, 2, 3, 4)
         );
 
         assertValid(validator, value, false);

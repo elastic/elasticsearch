@@ -9,12 +9,16 @@ package org.elasticsearch.xpack.encryption;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.common.settings.ClusterSecrets;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 
 import java.lang.ref.WeakReference;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -30,7 +34,7 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
     private static final Logger logger = LogManager.getLogger(PasswordPekEncryption.class);
 
     private final Supplier<Settings> settingsSupplier;
-    private final AtomicReference<WrapFailure> wrapFailure = new AtomicReference<>();
+    private final AtomicReference<WrapFailure> persistFailure = new AtomicReference<>();
 
     /** Weakly references the settings, since only their identity matters and they may hold passwords. */
     private record WrapFailure(WeakReference<Settings> settings, String reason) {
@@ -39,14 +43,57 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
         }
     }
 
+    private Settings checkedSettings;
+    private String wrapFailure;
+
     PasswordPekEncryption(Supplier<Settings> settingsSupplier) {
         this.settingsSupplier = settingsSupplier;
+    }
+
+    /**
+     * Returns whether a node with {@code roles} persists cluster state, and so must be able to wrap the key. Mirrors
+     * {@link org.elasticsearch.gateway.GatewayMetaState}, which gives master-eligible and data nodes an on-disk persisted state. On
+     * stateless only the elected master persists it, to the object store, so every master-eligible node must be able to.
+     */
+    static boolean persistsClusterState(Set<DiscoveryNodeRole> roles, boolean stateless) {
+        return roles.contains(DiscoveryNodeRole.MASTER_ROLE)
+            || (stateless == false && roles.stream().anyMatch(DiscoveryNodeRole::canContainData));
+    }
+
+    /**
+     * Returns whether nodes needn't be checked for the password: on stateless with the active password id in {@link ClusterSecrets},
+     * every node gets the same password from cluster state. Passwords from keystores are always checked, and so are stateful nodes: a
+     * node persists a cluster state before applying it, so it writes the key with the password it had before the cluster secrets in
+     * that state reach it.
+     */
+    static boolean passwordsFromClusterSecrets(ClusterState state, boolean stateless) {
+        ClusterSecrets secrets = state.custom(ClusterSecrets.TYPE);
+        return stateless
+            && secrets != null
+            && secrets.getSettings().getSettingNames().contains(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY);
+    }
+
+    /** Returns whether this node can wrap the key for its persisted cluster state. */
+    boolean canWrapForGateway() {
+        return wrapForGatewayFailure() == null;
+    }
+
+    /** Computed once per secure settings snapshot, since it derives a key. */
+    @Override
+    @Nullable
+    public synchronized String wrapForGatewayFailure() {
+        Settings settings = settingsSupplier.get();
+        if (settings != checkedSettings) {
+            wrapFailure = ProjectEncryptionKeyPasswordSettings.wrapForGatewayFailure(settings);
+            checkedSettings = settings;
+        }
+        return wrapFailure;
     }
 
     @Override
     public void onWrapForGatewayFailed(Exception e) {
         Settings settings = settingsSupplier.get();
-        WrapFailure previous = wrapFailure.get();
+        WrapFailure previous = persistFailure.get();
         if (previous != null && previous.isFor(settings)) {
             return;
         }
@@ -58,7 +105,7 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
         } catch (RuntimeException failure) {
             reason = failure.getMessage();
         }
-        wrapFailure.set(new WrapFailure(new WeakReference<>(settings), reason));
+        persistFailure.set(new WrapFailure(new WeakReference<>(settings), reason));
         logger.warn(
             "this node cannot persist the cluster state encryption key ({}). {}",
             reason,
@@ -71,7 +118,7 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
      */
     @Nullable
     String keyPersistFailure() {
-        WrapFailure failure = wrapFailure.get();
+        WrapFailure failure = persistFailure.get();
         if (failure == null || failure.isFor(settingsSupplier.get()) == false) {
             return null;
         }

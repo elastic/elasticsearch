@@ -78,6 +78,8 @@ How a value is stored depends on the version the index was created in:
 * {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` Each value stores its vertices once, in a table that is shared by a tree of the triangles in its triangular mesh and by a description of how the vertices connect into points, lines, and polygons. The geometry can therefore be rebuilt from the doc values, at the precision of the index, as it was indexed, which is also how {{esql}} returns it from the `_source`. Geometries that are changed for indexing are rebuilt changed: a line or polygon that crosses the dateline is rebuilt split at the dateline, longitudes beyond ±180° are wrapped into range, and a collection reduced to a single geometry is rebuilt as that geometry. Other geometries are rebuilt as they were written. Values made only of points store just the table of points.
 * In indices created in earlier versions, each value is stored as a tree of the triangles in its triangular mesh, with the coordinates inline. These indices keep this layout until they are reindexed.
 
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` [{{esql}} spatial functions](/reference/query-languages/esql/functions-operators/spatial-functions.md) use the rebuilt geometry to read geoshapes from doc values instead of the `_source` when the original field is not returned by the query. In indices created in earlier versions, they read geoshapes from the `_source`. Refer to [Spatial precision](/reference/query-languages/esql/limitations.md#esql-limitations-spatial-precision-shapes).
+
 ### Input Structure [input-structure]
 
 Shapes can be represented using either the [GeoJSON](http://geojson.org) or [Well-Known Text](https://docs.opengeospatial.org/is/12-063r5/12-063r5.html) (WKT) format. The following table provides a mapping of GeoJSON and WKT to Elasticsearch types:
@@ -377,3 +379,5 @@ Neither GeoJSON nor WKT supports a point-radius circle type. Instead, use a [cir
 ### Sorting and Retrieving index Shapes [_sorting_and_retrieving_index_shapes]
 
 Due to the complex input structure and index representation of shapes, it is not currently possible to sort shapes or retrieve their fields directly. The `geo_shape` value is only retrievable through the `_source` field.
+
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` {{esql}} spatial functions can process a geoshape reconstructed from [doc values](#geoshape-doc-values) at index precision.

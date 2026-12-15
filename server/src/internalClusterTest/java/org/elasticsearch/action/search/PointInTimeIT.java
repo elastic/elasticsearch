@@ -12,6 +12,7 @@ package org.elasticsearch.action.search;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.admin.indices.alias.Alias;
@@ -47,14 +48,17 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.ActionNotFoundTransportException;
 
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.bytes.BytesReferenceTestUtils.equalBytes;
@@ -592,6 +596,87 @@ public class PointInTimeIT extends ESIntegTestCase {
         );
         List<TaskInfo> tasks = clusterAdmin().prepareListTasks().setActions(TransportClosePointInTimeAction.TYPE.name()).get().getTasks();
         assertThat(tasks, empty());
+    }
+
+    /**
+     * A renewal sends one request to each node, for all its readers.
+     */
+    public void testRenew() {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        createIndex("test", between(3, 10), 0);
+        ensureGreen("test");
+        BytesReference pit = openPointInTime(new String[] { "test" }, TimeValue.timeValueMinutes(1)).getPointInTimeId();
+        Map<ShardId, SearchContextIdForNode> readers = SearchContextId.decode(writableRegistry(), pit).shards();
+        Map<String, AtomicInteger> requests = new ConcurrentHashMap<>();
+        try {
+            for (DiscoveryNode node : clusterService().state().nodes().getDataNodes().values()) {
+                MockTransportService.getInstance(node.getName())
+                    .addRequestHandlingBehavior(SearchTransportService.RENEW_CONTEXTS_ACTION_NAME, (handler, request, channel, task) -> {
+                        requests.computeIfAbsent(node.getId(), n -> new AtomicInteger()).incrementAndGet();
+                        handler.messageReceived(request, channel, task);
+                    });
+            }
+            assertRenewed(renew(pit, TimeValue.timeValueMinutes(5)), readers.size(), readers.size());
+            assertThat(
+                requests.keySet(),
+                equalTo(readers.values().stream().map(SearchContextIdForNode::getNode).collect(Collectors.toSet()))
+            );
+            requests.forEach((node, count) -> assertThat(node, count.get(), equalTo(1)));
+        } finally {
+            clearMockRules();
+            closePointInTime(pit);
+        }
+        assertRenewed(renew(pit, TimeValue.timeValueMinutes(5)), readers.size(), 0);
+    }
+
+    /**
+     * A node that can't renew its readers doesn't prevent renewing the others.
+     */
+    public void testRenewWhenANodeFails() {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        List<String> nodes = List.copyOf(clusterService().state().nodes().getDataNodes().values())
+            .stream()
+            .map(DiscoveryNode::getName)
+            .toList();
+        String failing = nodes.get(0);
+        String working = nodes.get(1);
+        assertAcked(prepareCreate("failing").setSettings(indexSettings(2, 0).put("index.routing.allocation.require._name", failing)));
+        assertAcked(prepareCreate("working").setSettings(indexSettings(3, 0).put("index.routing.allocation.require._name", working)));
+        ensureGreen("failing", "working");
+        BytesReference pit = openPointInTime(new String[] { "failing", "working" }, TimeValue.timeValueMinutes(1)).getPointInTimeId();
+        try {
+            MockTransportService.getInstance(failing)
+                .addRequestHandlingBehavior(
+                    SearchTransportService.RENEW_CONTEXTS_ACTION_NAME,
+                    (handler, request, channel, task) -> channel.sendResponse(
+                        new ActionNotFoundTransportException(SearchTransportService.RENEW_CONTEXTS_ACTION_NAME)
+                    )
+                );
+            assertRenewed(renew(pit, TimeValue.timeValueMinutes(5)), 5, 3);
+        } finally {
+            clearMockRules();
+            closePointInTime(pit);
+        }
+    }
+
+    public void testRenewInvalidRequest() {
+        expectThrows(ActionRequestValidationException.class, () -> renew(BytesArray.EMPTY, TimeValue.timeValueMinutes(1)));
+        expectThrows(ActionRequestValidationException.class, () -> renew(new BytesArray("id"), TimeValue.ZERO));
+    }
+
+    private static void clearMockRules() {
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node).clearAllRules();
+        }
+    }
+
+    private static void assertRenewed(RenewPointInTimeResponse response, int total, int renewed) {
+        assertThat(response.total(), equalTo(total));
+        assertThat(response.renewed(), equalTo(renewed));
+    }
+
+    private static RenewPointInTimeResponse renew(BytesReference pit, TimeValue keepAlive) {
+        return client().execute(TransportRenewPointInTimeAction.TYPE, new RenewPointInTimeRequest(pit, keepAlive)).actionGet();
     }
 
     public void testOpenPITConcurrentShardRequests() throws Exception {

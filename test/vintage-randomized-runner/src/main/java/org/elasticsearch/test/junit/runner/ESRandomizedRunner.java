@@ -69,11 +69,10 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     // The runner the filters were applied to, {@code null} if no one applied.
     private RandomizedRunner filtered;
-    // The tests of filtered that the Vintage filters accepted, {@code null} if none was applied since filtered last changed.
+    // The tests of filtered that the Vintage filters accepted, while filtered has not been filtered to them yet: {@code null} once it
+    // has been, or if no Vintage filter was applied. When no tests remain filtered already threw, and this stays empty.
     private AcceptedTests accepted;
-    // Whether accepted has tests removed that filtered still has.
-    private boolean acceptedChanged;
-    // How many times filtered was filtered with what accepted holds, visible for testing
+    // How many times filtered was filtered with what accepted holds
     private int acceptedApplications;
 
     @SuppressWarnings("unused") // main Runner constructor
@@ -125,8 +124,10 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         notifier.addListener(new ReproduceInfoPrinter());
         if (filtered != null) {
             applyAcceptedIfAnyRemain();
+            filtered.run(notifier);
+        } else {
+            newRunner().run(notifier);
         }
-        (filtered == null ? newRunner() : filtered).run(notifier);
     }
 
     /**
@@ -239,19 +240,17 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         if (filter.getClass().getName().startsWith(vintageFilterClassNamePrefix) == false) {
             applyAccepted();
             filtered.filter(filter);
-            accepted = null;
             return;
         }
         if (accepted == null) {
             accepted = new AcceptedTests(filtered.getDescription());
         }
-        accepted.recordFilter(filter);
+        accepted.recordFilterDescription(filter);
         if (filter.getClass().getSimpleName().equals(EXCLUDE_DESCRIPTION_FILTER_NAME)) {
             accepted.removeTheOneRejectedBy(filter);
         } else {
             accepted.removeAllRejectedBy(filter);
         }
-        acceptedChanged = true;
         if (accepted.isEmpty()) {
             applyAccepted();
         }
@@ -262,12 +261,11 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
      * so it is done once for all the filters applied since the last time, when the runner is next used, rather than once per filter.
      */
     private void applyAccepted() throws NoTestsRemainException {
-        if (acceptedChanged == false) {
+        if (accepted == null) {
             return;
         }
-        acceptedChanged = false;
         acceptedApplications++;
-        Set<Description> acceptedTests = accepted.tests();
+        Set<Description> acceptedTests = accepted.originalTests();
         String describe = accepted.describeFilters();
         Filter vintageFilter = new Filter() {
             @Override
@@ -282,7 +280,9 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
                 return describe;
             }
         };
+        // When it throws, no tests remain and accepted stays as it is: empty, and what getDescription() gives
         filtered.filter(vintageFilter);
+        accepted = null;
     }
 
     /**
@@ -290,7 +290,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
      * already applied them, and threw.
      */
     private void applyAcceptedIfAnyRemain() {
-        if (accepted != null && accepted.isEmpty()) {
+        if (accepted == null || accepted.isEmpty()) {
             return;
         }
         try {
@@ -319,7 +319,9 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
      * has for them and as the Vintage engine sees them.
      */
     private static final class AcceptedTests {
-        private final List<Description> tests = new ArrayList<>();
+        // RandomizedRunner is filtered with its own descriptions of the tests; the Vintage engine, the notifier and its listeners see
+        // the exposed ones. Index i of both lists is the same test.
+        private final List<Description> originalTests = new ArrayList<>();
         private final List<Description> exposed = new ArrayList<>();
         private final Map<Description, List<Integer>> indicesByExposed = new HashMap<>();
         private final BitSet remaining = new BitSet();
@@ -332,15 +334,15 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         AcceptedTests(Description description) {
             suite = description.childlessCopy();
             collect(description);
-            remaining.set(0, tests.size());
+            remaining.set(0, originalTests.size());
         }
 
         private void collect(Description description) {
             if (description.isTest()) {
                 if (description.getMethodName() != null) {
                     Description exposedTest = expose(description);
-                    indicesByExposed.computeIfAbsent(exposedTest, k -> new ArrayList<>()).add(tests.size());
-                    tests.add(description);
+                    indicesByExposed.computeIfAbsent(exposedTest, k -> new ArrayList<>()).add(originalTests.size());
+                    originalTests.add(description);
                     exposed.add(exposedTest);
                 }
             } else {
@@ -364,7 +366,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
          * previous search stopped usually finds it right away.
          */
         void removeTheOneRejectedBy(Filter filter) {
-            int size = tests.size();
+            int size = originalTests.size();
             for (int searched = 0; searched < size; searched++) {
                 int i = (next + searched) % size;
                 if (remaining.get(i) && filter.shouldRun(exposed.get(i)) == false) {
@@ -381,7 +383,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             return remaining.isEmpty();
         }
 
-        void recordFilter(Filter filter) {
+        void recordFilterDescription(Filter filter) {
             filters++;
             lastFilter = filter.describe();
         }
@@ -400,10 +402,10 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             return flat;
         }
 
-        Set<Description> tests() {
+        Set<Description> originalTests() {
             Set<Description> result = new HashSet<>();
             for (int i = remaining.nextSetBit(0); i >= 0; i = remaining.nextSetBit(i + 1)) {
-                result.add(tests.get(i));
+                result.add(originalTests.get(i));
             }
             return result;
         }

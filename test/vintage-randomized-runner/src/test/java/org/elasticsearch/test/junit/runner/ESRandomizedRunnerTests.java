@@ -52,6 +52,7 @@ import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTMETHOD;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertFalse;
@@ -431,7 +432,25 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
             Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
         } catch (NoTestsRemainException ignored) {}
 
-        assertThat(leafNames(runner.getDescription()), containsInAnyOrder());
+        assertThat(leafNames(runner.getDescription()), empty());
+    }
+
+    /** A filter that comes after the Vintage filters removed every test must not bring back the tests they removed. */
+    public void testFilterAfterNoTestsRemainKeepsNoTests() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(PlainFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne"));
+        assertTrue(exclude(runner, "testTwo"));
+        try {
+            exclude(runner, "testThree");
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+
+        try {
+            runner.filter(new OtherFilter("testOne"));
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+
+        assertThat(leafNames(runner.getDescription()), empty());
     }
 
     /**

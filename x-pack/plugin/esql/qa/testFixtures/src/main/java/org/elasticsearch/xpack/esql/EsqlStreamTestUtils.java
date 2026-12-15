@@ -263,7 +263,9 @@ public final class EsqlStreamTestUtils {
                 fail("In-body 'status' " + statusInBody + " does not match HTTP status " + outcome.httpStatus());
             }
             assertThat("a pre-stream error is never complete", errorLine.get("complete"), equalTo(false));
-            assertThat("a pre-stream error has sent no rows", ((Number) errorLine.get("next_offset")).longValue(), equalTo(0L));
+            if (errorLine.containsKey("next_offset")) {
+                assertThat("a pre-stream error has sent no rows", ((Number) errorLine.get("next_offset")).longValue(), equalTo(0L));
+            }
             assertFalse("Body must not be truncated for a non-200 (pre-stream) error response", outcome.truncated());
             assertNoDisallowedErrorType(outcome);
             return;
@@ -302,15 +304,19 @@ public final class EsqlStreamTestUtils {
             assertFalse("Body must not be truncated after the terminal line", outcome.truncated());
             Map<String, Object> terminalLine = asObject(lines.get(terminalIdx));
             assertThat(
-                "'next_offset' must be the number of rows that arrived before the terminal line",
-                ((Number) terminalLine.get("next_offset")).longValue(),
-                equalTo(outcome.rowCount())
-            );
-            assertThat(
                 "'complete' must be true exactly when the response ended without an error",
                 terminalLine.get("complete"),
                 equalTo(terminalLine.containsKey("error") == false)
             );
+            if (Boolean.TRUE.equals(terminalLine.get("complete"))) {
+                assertThat("a complete response has no rows left to read", terminalLine, not(hasKey("next_offset")));
+            } else if (terminalLine.containsKey("next_offset")) {
+                assertThat(
+                    "'next_offset' must be the number of rows that arrived before the terminal line",
+                    ((Number) terminalLine.get("next_offset")).longValue(),
+                    equalTo(outcome.rowCount())
+                );
+            }
         }
 
         if (outcome.terminal() == Terminal.NONE) {

@@ -72,21 +72,22 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *   <li>First line: {@code {"columns":[...]}}</li>
  *   <li>One line per row: a JSON array with the row's values in column order, {@code null} where there is no value</li>
  *   <li>Last line (success): {@code {"status":200,"took":N,"is_partial":false,"warnings":[...],"complete":true,
- *       "next_offset":N,"documents_found":N,...,"_clusters":{...}}}
+ *       "documents_found":N,...,"_clusters":{...}}}
  *       ({@code _clusters} is present only when {@link EsqlExecutionInfo#hasMetadataToReport()} is true: with
  *       {@code include_execution_metadata: true} (local-only queries included), on cross-cluster queries with
  *       {@code include_ccs_metadata: true}, or when a partial result carries cluster failures), optionally
  *       followed by a {@code "profile"} object when {@code profile: true} was set.</li>
  *   <li>Last line (failure after the first row line): {@code {"status":N,"took":N,"is_partial":<bool>,"warnings":[...],
- *       "complete":false,"next_offset":N,"error":{<standard ES error shape with root_cause, type, reason, caused_by>}}}</li>
+ *       "complete":false,"next_offset":N,"error":{<standard ES error shape with root_cause, type, reason, caused_by>}}}.
+ *       {@code next_offset} is there only when the result is stored.</li>
  *   <li>Failure before the first row line: the terminal record is the only line, and the response carries
  *       the error HTTP status code.</li>
  *   <li>Last line (a limit was reached): {@code {"status":200,"took":N,"is_partial":<bool>,"warnings":[...],
- *       "complete":false,"next_offset":N}}. The query did not finish, so there are no statistics, {@code _clusters}
- *       or profile. {@code is_partial} reflects the failures recorded up to the point the response ended (for example a
- *       skipped remote cluster), and {@code warnings} are the ones reported up to that point, including those of the
- *       phases that had already completed; {@code complete: false} is what signals the truncation. The query is cancelled
- *       when the response is released.</li>
+ *       "complete":false,"next_offset":N}}. {@code next_offset} is there only when the result is stored. The query did not
+ *       finish, so there are no statistics, {@code _clusters} or profile. {@code is_partial} reflects the failures recorded
+ *       up to the point the response ended (for example a skipped remote cluster), and {@code warnings} are the ones
+ *       reported up to that point, including those of the phases that had already completed; {@code complete: false} is
+ *       what signals the truncation. The query is cancelled when the response is released.</li>
  * </ul>
  *
  * <p>{@code complete} is true only when the stream ended with a normal completion signal and, for a stream that is read back from
@@ -94,7 +95,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * one raised after the success footer was published, makes it false, and so does ending at a limit.
  * {@code next_offset} is the position in the whole result of the first row that was not sent: the row the response started at,
  * see {@link EsqlStreamQueryAction.ResultStream#firstRow()}, plus the number of rows written to it. For a running query, which
- * starts at 0, that is the number of rows written. It counts rows written, not rows the client received.</p>
+ * starts at 0, that is the number of rows written. It counts rows written, not rows the client received. It is written only when
+ * {@code complete} is false and the result is stored, as only then can the client read the rows that follow.</p>
  *
  * <p>{@code max_rows} and {@code max_bytes} (see {@link StreamOptions}) end the response early. Bytes are counted
  * for the columns line and every row line, not the last line, and the first row is always written. The limits are
@@ -1008,7 +1010,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                         b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
                         b.array("warnings", footer.warnings().toArray(String[]::new));
                         b.field("complete", complete);
-                        b.field("next_offset", firstRow + rowsWritten.get());
+                        if ((storedRead || streamId != null) && complete == false) {
+                            b.field("next_offset", firstRow + rowsWritten.get());
+                        }
                         if (footer.completionInfo() != null) {
                             DriverCompletionInfo ci = footer.completionInfo();
                             b.field("documents_found", ci.documentsFound());

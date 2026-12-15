@@ -211,7 +211,7 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
-        QueryPermitGuard guard = new QueryPermitGuard(() -> budget.release(lease, countGets));
+        QueryPermitGuard guard = new QueryPermitGuard(() -> budget.releaseAsync(lease, countGets));
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
         SubscribableListener<Void> ticket = budget.acquireAsync(lease, countGets, () -> cancelled.get() || cancel.getAsBoolean(), executor);
         ticket.addListener(new ActionListener<>() {

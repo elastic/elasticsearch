@@ -339,23 +339,24 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a reader that reads the element fields of each requested list-of-structs column into that column's channel,
-     * packed as {@link NestedElements} describes, instead of the column's own values.
+     * Returns a reader that reads the elements of each given column into that column's channel, packed as
+     * {@link NestedElements} describes, instead of the column's own values. Each column is a list or a map from the
+     * source's schema, {@link DatasetField#prune pruned} to the children to read.
      * <p>
      * A reader that ignored the request and put an all-null block in the channel would read as "no elements" and change
      * the answer without an error. So the default refuses any non-empty request, and only a reader that packs element
      * blocks overrides it.
      *
-     * @param reads the columns and element fields to read; empty for none
-     * @return a new reader reading the given elements, or {@code this} when {@code reads} is empty
-     * @throws UnsupportedOperationException when {@code reads} is not empty and this reader cannot read elements
+     * @param columns the columns to read the elements of; empty for none
+     * @return a new reader reading the given elements, or {@code this} when {@code columns} is empty
+     * @throws UnsupportedOperationException when {@code columns} is not empty and this reader cannot read elements
      */
-    default FormatReader withElementReads(List<ElementRead> reads) {
-        if (reads.isEmpty()) {
+    default FormatReader withElementReads(List<DatasetField> columns) {
+        if (columns.isEmpty()) {
             return this;
         }
         throw new UnsupportedOperationException(
-            "format [" + formatName() + "] cannot read the elements of [" + reads.getFirst().column() + "]"
+            "format [" + formatName() + "] cannot read the elements of [" + columns.getFirst().name() + "]"
         );
     }
 

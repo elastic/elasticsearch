@@ -14,7 +14,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
@@ -218,7 +218,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
     public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
         CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
         assertSame(receiver, receiver.withElementReads(List.of()));
-        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
+        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
         UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
         assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }

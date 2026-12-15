@@ -169,7 +169,7 @@ public class NestedElementsTests extends ComputeTestCase {
         }
     }
 
-    /** No element field requested: the block carries counts only, which is all an expand that reads no child needs. */
+    /** No child requested: the block carries counts only, which is all an expand that reads no child needs. */
     public void testZeroFields() {
         List<List<Object[]>> rows = randomRows(new ElementType[0]);
         BlockFactory factory = blockFactory();
@@ -259,7 +259,7 @@ public class NestedElementsTests extends ComputeTestCase {
             IllegalArgumentException.class,
             () -> NestedElements.pack(counts, new Block[] { values }, new Block[] { nullOrdinals })
         );
-        assertThat(e.getMessage(), containsString("null ordinals of field [0] must be [INT], got [LONG]"));
+        assertThat(e.getMessage(), containsString("null ordinals of child [0] must be [INT], got [LONG]"));
         assertTrue(counts.isReleased());
         assertTrue(values.isReleased());
         assertTrue(nullOrdinals.isReleased());
@@ -310,7 +310,7 @@ public class NestedElementsTests extends ComputeTestCase {
                 IllegalArgumentException.class,
                 () -> NestedElements.unpack(block, types, new int[] { 0 }, factory)
             );
-            assertThat(e.getMessage(), containsString("cannot unpack element fields of type [LONG_RANGE]"));
+            assertThat(e.getMessage(), containsString("cannot unpack children of type [LONG_RANGE]"));
         }
     }
 
@@ -322,7 +322,7 @@ public class NestedElementsTests extends ComputeTestCase {
                 IllegalArgumentException.class,
                 () -> NestedElements.unpack(block, types, new int[] { 0 }, factory)
             );
-            assertThat(e.getMessage(), containsString("element field [0] holds [INT], not [LONG]"));
+            assertThat(e.getMessage(), containsString("child [0] holds [INT], not [LONG]"));
         }
     }
 
@@ -334,7 +334,7 @@ public class NestedElementsTests extends ComputeTestCase {
                 IllegalArgumentException.class,
                 () -> NestedElements.unpack(block, types, new int[] { 1 }, factory)
             );
-            assertThat(e.getMessage(), containsString("no element field [1] among [1]"));
+            assertThat(e.getMessage(), containsString("no child [1] among [1]"));
         }
     }
 
@@ -347,7 +347,7 @@ public class NestedElementsTests extends ComputeTestCase {
                 IllegalArgumentException.class,
                 () -> NestedElements.unpack(block, types, new int[] { 0, 1 }, factory)
             );
-            assertThat(e.getMessage(), containsString("element field [1] holds [INT], not [LONG]"));
+            assertThat(e.getMessage(), containsString("child [1] holds [INT], not [LONG]"));
         }
     }
 

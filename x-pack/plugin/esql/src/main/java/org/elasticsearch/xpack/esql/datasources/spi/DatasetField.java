@@ -11,8 +11,12 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -114,6 +118,49 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     @Nullable
     public DatasetField value() {
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
+    }
+
+    /**
+     * This field keeping only the children on the given paths. A path is child names joined by dots, counted from this
+     * field: {@code _element.sku} for a child of a list's element, {@code _key} for a map's key. A child a path names is
+     * kept with everything below it; a child on the way to one is kept with only what the paths name. A list keeps its
+     * element even when no path reaches into it.
+     */
+    public DatasetField prune(Collection<String> paths) {
+        Map<String, DatasetField> kept = new HashMap<>();
+        for (DatasetField child : children.values()) {
+            if (paths.contains(child.name())) {
+                kept.put(child.name(), child);
+                continue;
+            }
+            String prefix = child.name() + ".";
+            List<String> below = paths.stream()
+                .filter(path -> path.startsWith(prefix))
+                .map(path -> path.substring(prefix.length()))
+                .toList();
+            if (below.isEmpty() == false || kind == Kind.LIST) {
+                kept.put(child.name(), child.prune(below));
+            }
+        }
+        return new DatasetField(name, kind, dataType, nullable, kept);
+    }
+
+    /** The values below this field, each under its path from this field, in path order. */
+    public SortedMap<String, DatasetField> leaves() {
+        SortedMap<String, DatasetField> leaves = new TreeMap<>();
+        collectLeaves("", leaves);
+        return leaves;
+    }
+
+    private void collectLeaves(String prefix, SortedMap<String, DatasetField> leaves) {
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.VALUE) {
+                leaves.put(path, child);
+            } else {
+                child.collectLeaves(path + ".", leaves);
+            }
+        }
     }
 
     /** This field under another name, with the same type, nullability and children. */

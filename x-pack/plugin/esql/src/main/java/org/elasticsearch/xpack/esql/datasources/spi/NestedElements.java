@@ -19,16 +19,17 @@ import java.util.EnumSet;
 import java.util.Set;
 
 /**
- * The block a reader puts in a list-of-structs column's channel when it is asked to read element fields
- * ({@link ElementRead}). One position per parent row, packed as a {@link CompositeBlock}:
+ * What a reader puts in a column's channel when it is asked to read the column's elements
+ * ({@link FormatReader#withElementReads}). Child {@code i} is the {@code i}th of the requested column's
+ * {@link DatasetField#leaves()}. One position per parent row, packed as a {@link CompositeBlock}:
  * <ul>
  * <li>sub-block {@code 0}: an {@link IntBlock} with no nulls, the row's element count; {@code 0} for a null or empty list;</li>
- * <li>sub-block {@code 1 + 2i}: the row's non-null values of field {@code i} in element order, null when there are none;</li>
- * <li>sub-block {@code 2 + 2i}: an ascending {@link IntBlock} of the ordinals of the row's elements whose field {@code i}
+ * <li>sub-block {@code 1 + 2i}: the row's non-null values of child {@code i} in element order, null when there are none;</li>
+ * <li>sub-block {@code 2 + 2i}: an ascending {@link IntBlock} of the ordinals of the row's elements whose child {@code i}
  *     is null, null when there are none.</li>
  * </ul>
- * A row with elements but neither values nor null ordinals for a field reads that field as null in every element: that is
- * how a field the file does not have is packed. A plain all-null block in place of the composite means no row has elements.
+ * A row with elements but neither values nor null ordinals for a child reads that child as null in every element: that is
+ * how a child the file does not have is packed. A plain all-null block in place of the composite means no row has elements.
  * <p>
  * Because every sub-block is positioned by parent row, filtering and slicing the page keep each row with its elements. The
  * block is built and consumed on the same node and must not be sent to another.
@@ -51,8 +52,8 @@ public final class NestedElements {
      * block is owned by its slot, the same block instance must not be passed in two slots.
      *
      * @param counts       the element count of each row, never null
-     * @param values       per field, the values block
-     * @param nullOrdinals per field, the null-ordinals block
+     * @param values       per child, the values block
+     * @param nullOrdinals per child, the null-ordinals block
      */
     public static Block pack(IntBlock counts, Block[] values, Block[] nullOrdinals) {
         boolean success = false;
@@ -76,7 +77,7 @@ public final class NestedElements {
             for (int i = 0; i < values.length; i++) {
                 ElementType type = nullOrdinals[i].elementType();
                 if (type != ElementType.INT && type != ElementType.NULL) {
-                    throw new IllegalArgumentException("null ordinals of field [" + i + "] must be [INT], got [" + type + "]");
+                    throw new IllegalArgumentException("null ordinals of child [" + i + "] must be [INT], got [" + type + "]");
                 }
                 blocks[1 + 2 * i] = values[i];
                 blocks[2 + 2 * i] = nullOrdinals[i];
@@ -111,7 +112,7 @@ public final class NestedElements {
         );
     }
 
-    /** The number of element fields packed in {@code block}; {@code 0} for an all-null block. */
+    /** The number of children packed in {@code block}; {@code 0} for an all-null block. */
     public static int fieldCount(Block block) {
         CompositeBlock composite = composite(block);
         return composite == null ? 0 : (composite.getBlockCount() - 1) / 2;
@@ -128,15 +129,15 @@ public final class NestedElements {
     }
 
     /**
-     * Builds one block per requested field with one position per element, null where the element's field is null. The
+     * Builds one block per requested child with one position per element, null where the element's child is null. The
      * elements of row {@code r} are positions {@code firstElement[r]} to {@code firstElement[r + 1]} of each.
      *
-     * @param types      per requested field, the element type of its values
-     * @param fieldSlots per requested field, its index {@code i} among the packed fields
+     * @param types      per requested child, the element type of its values
+     * @param fieldSlots per requested child, its index {@code i} among the packed children
      */
     public static Elements unpack(Block block, ElementType[] types, int[] fieldSlots, BlockFactory factory) {
         if (types.length != fieldSlots.length) {
-            throw new IllegalArgumentException("expected one type per field, got [" + types.length + "] for [" + fieldSlots.length + "]");
+            throw new IllegalArgumentException("expected one type per child, got [" + types.length + "] for [" + fieldSlots.length + "]");
         }
         CompositeBlock composite = composite(block);
         int rows = block.getPositionCount();
@@ -152,11 +153,11 @@ public final class NestedElements {
         try {
             for (int f = 0; f < fieldSlots.length; f++) {
                 if (SUPPORTED_TYPES.contains(types[f]) == false) {
-                    throw new IllegalArgumentException("cannot unpack element fields of type [" + types[f] + "]");
+                    throw new IllegalArgumentException("cannot unpack children of type [" + types[f] + "]");
                 }
                 int slot = fieldSlots[f];
                 if (slot < 0 || (composite != null && slot >= fieldCount(block))) {
-                    throw new IllegalArgumentException("no element field [" + slot + "] among [" + fieldCount(block) + "]");
+                    throw new IllegalArgumentException("no child [" + slot + "] among [" + fieldCount(block) + "]");
                 }
                 fields[f] = composite == null
                     ? emptyField(types[f], factory)
@@ -181,7 +182,7 @@ public final class NestedElements {
         Block values = composite.getBlock(1 + 2 * slot);
         IntBlock nullOrdinals = composite.getBlock(2 + 2 * slot);
         if (values.areAllValuesNull() == false && values.elementType() != type) {
-            throw new IllegalArgumentException("element field [" + slot + "] holds [" + values.elementType() + "], not [" + type + "]");
+            throw new IllegalArgumentException("child [" + slot + "] holds [" + values.elementType() + "], not [" + type + "]");
         }
         int rows = composite.getPositionCount();
         try (Block expanded = values.expand(); Block.Builder builder = type.newBlockBuilder(firstElement[rows], factory)) {
@@ -206,7 +207,7 @@ public final class NestedElements {
                                 + valueCount
                                 + "] values and ["
                                 + nullCount
-                                + "] nulls for field ["
+                                + "] nulls for child ["
                                 + slot
                                 + "]"
                         );
@@ -254,11 +255,11 @@ public final class NestedElements {
     }
 
     /**
-     * Element-positioned fields of a page of parent rows.
+     * Element-positioned children of a page of parent rows.
      *
      * @param firstElement {@code rows + 1} offsets: the elements of row {@code r} are {@code firstElement[r]} up to
      *                     {@code firstElement[r + 1]}
-     * @param fields       per requested field, one position per element
+     * @param fields       per requested child, one position per element
      */
     public record Elements(int[] firstElement, Block[] fields) implements Releasable {
         @Override

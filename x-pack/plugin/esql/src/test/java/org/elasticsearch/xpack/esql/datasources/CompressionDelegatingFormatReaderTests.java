@@ -36,7 +36,6 @@ import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -701,7 +700,9 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     public void testWithElementReadsReachesTheInnerReader() {
         ElementReadsRecordingFormatReader inner = new ElementReadsRecordingFormatReader();
         FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
-        List<ElementRead> reads = List.of(new ElementRead("items", List.of(datasetColumn("sku", DataType.KEYWORD, true))));
+        List<DatasetField> reads = List.of(
+            DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true))))
+        );
 
         FormatReader configured = delegating.withElementReads(reads);
 
@@ -718,7 +719,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     public void testWithElementReadsIsRefusedByAReaderThatCannotReadElements() {
         CsvFormatReader csv = new CsvFormatReader(blockFactory);
         FormatReader gz = new CompressionDelegatingFormatReader(csv, new GzipDecompressionCodec());
-        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
+        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
         for (FormatReader reader : List.of(csv, gz)) {
             assertSame(reader, reader.withElementReads(List.of()));
             UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> reader.withElementReads(reads));
@@ -842,7 +843,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
 
     /** Records the element reads the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
     private static class ElementReadsRecordingFormatReader implements NoConfigFormatReader {
-        List<ElementRead> reads;
+        List<DatasetField> reads;
 
         @Override
         public RowPositionStrategy rowPositionStrategy() {
@@ -850,7 +851,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withElementReads(List<ElementRead> elementReads) {
+        public FormatReader withElementReads(List<DatasetField> elementReads) {
             ElementReadsRecordingFormatReader configured = new ElementReadsRecordingFormatReader();
             configured.reads = elementReads;
             return configured;

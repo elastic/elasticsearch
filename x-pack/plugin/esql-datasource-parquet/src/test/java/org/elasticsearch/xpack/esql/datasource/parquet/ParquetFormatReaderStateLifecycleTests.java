@@ -18,7 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
@@ -236,7 +236,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
     public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
         assertSame(receiver, receiver.withElementReads(List.of()));
-        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
+        List<DatasetField> reads = List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())));
         UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
         assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }

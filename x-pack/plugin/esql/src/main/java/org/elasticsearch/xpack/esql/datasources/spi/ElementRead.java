@@ -14,9 +14,9 @@ import java.util.List;
  * {@link NestedElements} describes. Field {@code i} of {@link #fields} is element field {@code i} of the packed block.
  *
  * @param column the physical name of the list column
- * @param fields the element fields to read: each {@code name} is the name of a field of the list's
- *               {@link DatasetField#element()}, and each {@code dataType} the type to read it as. Empty when only the
- *               element counts are needed.
+ * @param fields the element fields to read: each {@code name} names a value below the list's
+ *               {@link DatasetField#element()}, one inside a struct by its dotted path, and each {@code dataType} is the
+ *               type to read it as. Empty when only the element counts are needed.
  */
 public record ElementRead(String column, List<DatasetField> fields) {
     public ElementRead {

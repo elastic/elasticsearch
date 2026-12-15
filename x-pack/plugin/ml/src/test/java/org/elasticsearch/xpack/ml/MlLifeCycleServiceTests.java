@@ -69,7 +69,6 @@ import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_IN_FLIGHT_TIM
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_RECHECK_INTERVAL;
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.isNodeSafeToShutdown;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -516,7 +515,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         verify(autodetectProcessManager, times(2)).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
-    public void testNoJobsLeftToVacateShouldVacateRemainingDatafeedsWithoutRecheck() {
+    public void testNoJobsLeftToVacateShouldKeepDatafeedsOfOtherJobsRunningWithoutRecheck() {
         MlLifeCycleService service = createService(2);
         when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(0);
@@ -525,7 +524,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
 
         service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
 
-        verify(datafeedRunner).vacateAllDatafeedsOnThisNode(REASON);
+        verify(datafeedRunner, never()).vacateAllDatafeedsOnThisNode(anyString());
         verify(threadPool, never()).schedule(any(), any(), any());
     }
 
@@ -571,12 +570,62 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         assertThat(service.getShutdownStartTime("node-2"), nullValue());
     }
 
-    public void testInFlightTimeoutShouldFreeSlotsBeforeShutdownIsReportedSafe() {
-        // Stuck jobs must free their slots, and the next recheck must vacate more, before the no-progress timeout fires.
-        assertThat(
-            VACATE_IN_FLIGHT_TIMEOUT.plusMillis(VACATE_RECHECK_INTERVAL.millis()).compareTo(MAX_GRACEFUL_SHUTDOWN_TIME),
-            lessThan(0)
-        );
+    public void testFirstRankedNodeHoldingOnlyVacatingJobShouldNotStarveSecondNodeBeyondInFlightTimeout() {
+        // node-2 ranks first but only holds a job that is already vacating, so it cannot use the single free slot.
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-2", "node-2", JobState.CLOSING);
+        addJob(tasks, "job-3", "node-3", JobState.OPENED);
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        MlLifeCycleService service = createService(1);
+        ClusterState state = withMlNode4(stateWithLocalNode(tasks, "node-3"));
+        Instant now = Instant.now();
+
+        service.signalGracefulShutdown(state, List.of("node-2", "node-3"), fixedClock(now));
+        service.signalGracefulShutdown(state, List.of("node-2", "node-3"), fixedClock(now.plus(VACATE_IN_FLIGHT_TIMEOUT).minusSeconds(1)));
+        verify(autodetectProcessManager, never()).vacateOpenJobsOnThisNode(anyInt(), any());
+
+        service.signalGracefulShutdown(state, List.of("node-2", "node-3"), fixedClock(now.plus(VACATE_IN_FLIGHT_TIMEOUT)));
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testStateOlderThanAppliedOneShouldBeSkipped() {
+        MlLifeCycleService service = createService(1);
+        Scheduler.ScheduledCancellable recheck = mock(Scheduler.ScheduledCancellable.class);
+        when(threadPool.schedule(any(), any(), any())).thenReturn(recheck);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        Instant now = Instant.now();
+        ClusterState newer = ClusterState.builder(stateWithLocalNode2(tasks)).version(5).build();
+        service.signalGracefulShutdown(newer, List.of("node-2"), fixedClock(now));
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(eq(1), any());
+
+        // The older state has no shutdown marker, which must not cancel the drain that a newer state started.
+        ClusterState older = ClusterState.builder(stateWithLocalNode2(tasks)).version(4).build();
+        service.signalGracefulShutdown(older, List.of("node-1"), fixedClock(now.plusSeconds(1)));
+
+        verify(recheck, never()).cancel();
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(anyInt(), any());
+    }
+
+    public void testIsNodeSafeToShutdownGivenLimitOffShouldTimeOutFromShutdownStart() {
+        MlLifeCycleService service = createServiceWithoutLimit();
+        Instant start = Instant.now().minus(MAX_GRACEFUL_SHUTDOWN_TIME).minusSeconds(60);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-3", JobState.OPENED);
+        addJob(tasks, "job-2", "node-3", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-3"), fixedClock(start));
+
+        // A job left a minute ago. With the limit on this would restart the timeout.
+        tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-2", "node-3", JobState.OPENED);
+        ClusterState state = stateWithLocalNode2(tasks);
+        service.signalGracefulShutdown(state, List.of("node-3"), fixedClock(Instant.now().minusSeconds(60)));
+        when(clusterService.state()).thenReturn(state);
+
+        assertThat(service.isNodeSafeToShutdown("node-3"), is(true));
     }
 
     public void testIsNodeSafeToShutdownGivenSlowProgressShouldTimeOutFromLastProgress() {

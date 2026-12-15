@@ -131,15 +131,13 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 clusterSize,
                                 ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                                 elementType,
-                                onDiskRescore,
                                 mergingExecutorService,
                                 maxMergingWorkers,
                                 quantizerExecutorService,
                                 flatIndexThreshold,
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
-                                IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge
+                                IvfMergeConfigResolver.useCodecDefault()
                             );
                         }
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()
@@ -150,7 +148,6 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             clusterSize,
                             ES970DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                             elementType,
-                            onDiskRescore,
                             mergingExecutorService,
                             maxMergingWorkers,
                             doPrecondition,
@@ -158,8 +155,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             flatIndexThreshold,
                             sliceField,
                             IvfFlushConfigSource.empty(),
-                            mergeConfigResolver,
-                            onDiskMerge
+                            mergeConfigResolver
                         );
                     } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES950_AUTO_CALIBRATE)) {
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()

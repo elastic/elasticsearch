@@ -12,7 +12,6 @@ package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -49,7 +48,6 @@ public class ES970DiskBBQBFloat16VectorsFormatTests extends BaseBFloat16KnnVecto
                     random().nextInt(2 * MIN_VECTORS_PER_CLUSTER, MAX_VECTORS_PER_CLUSTER),
                     random().nextInt(8, MAX_CENTROIDS_PER_PARENT_CLUSTER),
                     DenseVectorFieldMapper.ElementType.BFLOAT16,
-                    random().nextBoolean(),
                     null,
                     1,
                     false,
@@ -62,7 +60,6 @@ public class ES970DiskBBQBFloat16VectorsFormatTests extends BaseBFloat16KnnVecto
                     random().nextInt(MIN_VECTORS_PER_CLUSTER, MAX_VECTORS_PER_CLUSTER),
                     random().nextInt(MIN_CENTROIDS_PER_PARENT_CLUSTER, MAX_CENTROIDS_PER_PARENT_CLUSTER),
                     DenseVectorFieldMapper.ElementType.BFLOAT16,
-                    false,
                     null,
                     1,
                     true,
@@ -76,7 +73,6 @@ public class ES970DiskBBQBFloat16VectorsFormatTests extends BaseBFloat16KnnVecto
                     random().nextInt(MIN_VECTORS_PER_CLUSTER, 2 * MIN_VECTORS_PER_CLUSTER),
                     random().nextInt(MIN_CENTROIDS_PER_PARENT_CLUSTER, 8),
                     DenseVectorFieldMapper.ElementType.BFLOAT16,
-                    random().nextBoolean(),
                     null,
                     1,
                     false,
@@ -113,9 +109,7 @@ public class ES970DiskBBQBFloat16VectorsFormatTests extends BaseBFloat16KnnVecto
 
         if (r instanceof CodecReader codecReader) {
             KnnVectorsReader knnVectorsReader = codecReader.getVectorReader();
-            if (knnVectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                knnVectorsReader = fieldsReader.getFieldReader(fieldName);
-            }
+            knnVectorsReader = knnVectorsReader.unwrapReaderForField(fieldName);
             var offHeap = knnVectorsReader.getOffHeapByteSize(fieldInfo);
             long totalByteSize = offHeap.values().stream().mapToLong(Long::longValue).sum();
             assertThat(offHeap, aMapWithSize(3));

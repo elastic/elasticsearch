@@ -12,7 +12,6 @@ package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnByteVectorField;
@@ -166,9 +165,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
 
         if (r instanceof CodecReader codecReader) {
             KnnVectorsReader knnVectorsReader = codecReader.getVectorReader();
-            if (knnVectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                knnVectorsReader = fieldsReader.getFieldReader(fieldName);
-            }
+            knnVectorsReader = knnVectorsReader.unwrapReaderForField(fieldName);
             var offHeap = knnVectorsReader.getOffHeapByteSize(fieldInfo);
             long totalByteSize = offHeap.values().stream().mapToLong(Long::longValue).sum();
             assertThat(offHeap, aMapWithSize(3));
@@ -1056,9 +1053,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
 
     static ES970DiskASHVectorsReader ashReader(LeafReader leafReader, String field) {
         KnnVectorsReader vectorReader = ((CodecReader) leafReader).getVectorReader();
-        if (vectorReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-            vectorReader = fieldsReader.getFieldReader(field);
-        }
+        vectorReader = vectorReader.unwrapReaderForField(field);
         assertThat(vectorReader, instanceOf(ES970DiskASHVectorsReader.class));
         return (ES970DiskASHVectorsReader) vectorReader;
     }
@@ -1092,9 +1087,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
                 for (LeafReaderContext context : reader.leaves()) {
                     LeafReader leafReader = context.reader();
                     KnnVectorsReader vectorReader = ((CodecReader) leafReader).getVectorReader();
-                    if (vectorReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                        vectorReader = fieldsReader.getFieldReader(vectorField);
-                    }
+                    vectorReader = vectorReader.unwrapReaderForField(vectorField);
                     assertThat(vectorReader, instanceOf(ES970DiskASHVectorsReader.class));
                     // a flushed sliced segment is written as a single flat posting list
                     try (
@@ -1151,9 +1144,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
                 assertEquals(1, reader.leaves().size());
                 LeafReader leafReader = reader.leaves().get(0).reader();
                 KnnVectorsReader vectorReader = ((CodecReader) leafReader).getVectorReader();
-                if (vectorReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                    vectorReader = fieldsReader.getFieldReader(vectorField);
-                }
+                vectorReader = vectorReader.unwrapReaderForField(vectorField);
                 assertThat(vectorReader, instanceOf(ES970DiskASHVectorsReader.class));
                 try (
                     IVFVectorsReader.CentroidData<?> centroidData = ((ES970DiskASHVectorsReader) vectorReader).readCentroidData(vectorField)
@@ -1183,15 +1174,13 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
             MIN_VECTORS_PER_CLUSTER,
             ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
             DenseVectorFieldMapper.ElementType.FLOAT,
-            false,
             null,
             1,
             null,
             0,
             sliceField,
             IvfFlushConfigSource.empty(),
-            IvfMergeConfigResolver.useCodecDefault(),
-            false
+            IvfMergeConfigResolver.useCodecDefault()
         );
         IndexWriterConfig iwc = segmentPerCommitConfig(localFormat);
         iwc.setIndexSort(new Sort(new SortField(sliceField, SortField.Type.STRING, false, SortField.STRING_LAST)));
@@ -1429,15 +1418,13 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
             MIN_VECTORS_PER_CLUSTER,
             ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
             DenseVectorFieldMapper.ElementType.FLOAT,
-            false,
             null,
             1,
             null,
             -1,
             null,
             IvfFlushConfigSource.empty(),
-            IvfMergeConfigResolver.useCodecDefault(),
-            false
+            IvfMergeConfigResolver.useCodecDefault()
         );
     }
 

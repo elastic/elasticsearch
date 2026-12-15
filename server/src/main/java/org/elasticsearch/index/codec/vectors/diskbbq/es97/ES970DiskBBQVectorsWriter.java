@@ -13,7 +13,6 @@ import org.apache.lucene.codecs.DocValuesConsumer;
 import org.apache.lucene.codecs.DocValuesProducer;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.hnsw.FlatVectorsWriter;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
@@ -27,7 +26,7 @@ import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.TaskExecutor;
-import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
@@ -113,8 +112,7 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
     public ES970DiskBBQVectorsWriter(
         SegmentWriteState state,
         String rawVectorFormatName,
-        boolean useDirectIOReads,
-        boolean onDiskMerge,
+
         FlatVectorsWriter rawVectorDelegate,
         CentroidIndexFormat centroidIndexFormat,
         QuantEncoding encoding,
@@ -132,17 +130,15 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         super(
             state,
             rawVectorFormatName,
-            useDirectIOReads,
             rawVectorDelegate,
             ES970DiskBBQVectorsFormat.VERSION_CURRENT,
             ES970DiskBBQVectorsFormat.NAME,
             ES970DiskBBQVectorsFormat.IVF_META_EXTENSION,
             ES970DiskBBQVectorsFormat.CENTROID_EXTENSION,
             ES970DiskBBQVectorsFormat.CLUSTER_EXTENSION,
-            true,
+            false,
             flatVectorThreshold,
-            onDiskMerge,
-            true
+            false
         );
         this.vectorPerCluster = vectorPerCluster;
         this.centroidIndexFormat = centroidIndexFormat;
@@ -349,7 +345,7 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             IndexOutput quantizedVectorsTemp = mergeState.segmentInfo.dir.createTempOutput(
                 mergeState.segmentInfo.name,
                 "qvec_",
-                IOContext.DEFAULT
+                mergeContext().union(DataAccessHint.SEQUENTIAL)
             )
         ) {
             quantizedVectorsTempName = quantizedVectorsTemp.getName();
@@ -479,7 +475,12 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             }
         }
         // now we can read the quantized vectors from the temporary file
-        try (IndexInput quantizedVectorsInput = mergeState.segmentInfo.dir.openInput(quantizedVectorsTempName, IOContext.DEFAULT)) {
+        try (
+            IndexInput quantizedVectorsInput = mergeState.segmentInfo.dir.openInput(
+                quantizedVectorsTempName,
+                mergeContext().union(DataAccessHint.RANDOM)
+            )
+        ) {
             final PackedLongValues.Builder offsets = PackedLongValues.monotonicBuilder(PackedInts.COMPACT);
             final PackedLongValues.Builder lengths = PackedLongValues.monotonicBuilder(PackedInts.COMPACT);
             OffHeapQuantizedVectors offHeapQuantizedVectors = new OffHeapQuantizedVectors(
@@ -783,8 +784,8 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             try {
                 for (int i = 0; i < numSegments; i++) {
                     KnnVectorsReader reader = mergeState.knnVectorsReaders[i];
-                    if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader perFieldReader) {
-                        reader = perFieldReader.getFieldReader(fieldInfo.name);
+                    if (reader != null) {
+                        reader = reader.unwrapReaderForField(fieldInfo.name);
                     }
                     if (reader instanceof IVFVectorsReader<?> ivfReader && mergeState.fieldInfos[i].fieldInfo(fieldInfo.name) != null) {
                         ByteVectorValues bvv = ivfReader.getByteVectorValues(fieldInfo.name);
@@ -841,8 +842,8 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         try {
             for (int i = 0; i < numSegments; i++) {
                 KnnVectorsReader reader = mergeState.knnVectorsReaders[i];
-                if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader perFieldReader) {
-                    reader = perFieldReader.getFieldReader(fieldInfo.name);
+                if (reader != null) {
+                    reader = reader.unwrapReaderForField(fieldInfo.name);
                 }
                 if (reader instanceof IVFVectorsReader<?> ivfReader && mergeState.fieldInfos[i].fieldInfo(fieldInfo.name) != null) {
                     // Get segment size — use the appropriate vector values accessor based on encoding

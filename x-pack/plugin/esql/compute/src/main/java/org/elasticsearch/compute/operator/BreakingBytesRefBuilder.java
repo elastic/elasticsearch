@@ -77,7 +77,11 @@ public class BreakingBytesRefBuilder implements Accountable, Releasable {
     public void grow(int capacity) {
         if (capacity < 0 || capacity > ArrayUtil.MAX_ARRAY_LENGTH) {
             throw new IllegalArgumentException(
-                "Requested capacity for byte buffer [" + label + "] is outside the supported range [0, " + ArrayUtil.MAX_ARRAY_LENGTH + "] bytes"
+                "Requested capacity for byte buffer ["
+                    + label
+                    + "] is outside the supported range [0, "
+                    + ArrayUtil.MAX_ARRAY_LENGTH
+                    + "] bytes"
             );
         }
         int oldCapacity = bytes.bytes.length;

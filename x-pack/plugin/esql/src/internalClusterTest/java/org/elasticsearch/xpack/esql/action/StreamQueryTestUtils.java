@@ -121,12 +121,24 @@ public final class StreamQueryTestUtils {
             new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener().delegateFailure((delegate, resultStream) -> {
                 onStreamStarted.accept(resultStream);
                 delegate.onResponse(resultStream);
-            }), false, listener::setPreHeaderFailureFooter),
+            }), false, options.store() == StreamOptions.Store.NONE, listener::setPreHeaderFailureFooter),
             listener
         );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             return drain(response);
         }
+    }
+
+    /**
+     * Runs a stream query that is expected to fail, and returns the failure the action ends with. Nobody reads the stream.
+     * Public so that tests of other packages can run a stream query, whose request is not.
+     */
+    public static Exception executeStreamExpectingFailure(Client client, EsqlQueryRequest queryRequest) {
+        ActionFuture<ActionResponse.Empty> future = client.execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(queryRequest, ActionListener.noop(), false)
+        );
+        return ESTestCase.expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
     }
 
     /**

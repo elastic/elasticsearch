@@ -1549,8 +1549,6 @@ public class FileSplitProvider implements SplitProvider {
         private final GlobExpander.Slot[] slots;
         private final SlotState[] slotStates;
         private final Releasable slotTableReservation;
-        private final int maxListedObjects;
-        private final int maxDiscoveredFiles;
         private final AtomicInteger sharedListedCount;
         private final int concurrency;
         private final int firstFolderSlot;
@@ -1586,8 +1584,6 @@ public class FileSplitProvider implements SplitProvider {
             ExclusionConfig.NameFilter nameFilter,
             List<GlobExpander.Slot> slots,
             Releasable slotTableReservation,
-            int maxListedObjects,
-            int maxDiscoveredFiles,
             AtomicInteger sharedListedCount,
             int concurrency
         ) {
@@ -1612,8 +1608,6 @@ public class FileSplitProvider implements SplitProvider {
                 }
             }
             this.firstFolderSlot = foundFirstFolder;
-            this.maxListedObjects = maxListedObjects;
-            this.maxDiscoveredFiles = maxDiscoveredFiles;
             this.sharedListedCount = sharedListedCount;
             this.concurrency = Math.max(1, concurrency);
         }
@@ -1771,7 +1765,7 @@ public class FileSplitProvider implements SplitProvider {
                     pageListing,
                     cancelled,
                     Integer.MAX_VALUE,
-                    maxDiscoveredFiles,
+                    owner.listingService.maxDiscoveredFiles(),
                     0L,
                     0L,
                     0,
@@ -1911,8 +1905,8 @@ public class FileSplitProvider implements SplitProvider {
                     nameFilter,
                     pageListing,
                     cancelled,
-                    maxListedObjects,
-                    maxDiscoveredFiles,
+                    owner.listingService.maxListedObjects(),
+                    owner.listingService.maxDiscoveredFiles(),
                     (pageOneEmitted || token != null) ? Math.max(1L, sharedListedCount.get()) : 0L,
                     0L,
                     0,
@@ -2545,8 +2539,6 @@ public class FileSplitProvider implements SplitProvider {
                 nameFilter,
                 slots,
                 slotTableReservation,
-                listingService.maxListedObjects(),
-                listingService.maxDiscoveredFiles(),
                 sharedListedCount,
                 splitDiscoveryConcurrency()
             );

@@ -1708,6 +1708,82 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    public void testFanOutPagingHonorsCapChangeBetweenPages() throws Exception {
+        Settings startup = Settings.builder()
+            .put("esql.external.max_discovered_files", 10)
+            .put("esql.external.max_listed_objects", 6)
+            .put("esql.external.max_concurrent_requests", 2)
+            .build();
+        AtomicInteger liveDiscovered = new AtomicInteger(10);
+        AtomicInteger liveListed = new AtomicInteger(6);
+        DatasetListingService liveListingService = new DatasetListingService(startup, null, liveDiscovered::get, null, liveListed::get);
+
+        String pattern = "s3://bucket/logs/date=2024-01-0*/*.csv";
+        List<StorageEntry> files = paddedDateFolderFiles(0, 4, 2);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(harness, startup)) {
+            FileSplitProvider provider = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                null,
+                registry,
+                null,
+                startup,
+                io,
+                liveListingService,
+                null
+            );
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
+
+            // 1. Raising max_listed_objects after page 1 allows slot 3 (objects 7..8) to pass despite initial cap 6.
+            List<String> raisedCollected = new ArrayList<>();
+            PlainActionFuture<SplitDiscoveryResult> f1 = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, f1);
+            SplitDiscoveryResult page = f1.actionGet(10, TimeUnit.SECONDS);
+            collectPaths(page, raisedCollected);
+            Releasables.close(page.planningReservation());
+            Releasable fanOut = page.resume().fanOut();
+            try {
+                liveListed.set(100);
+                while (page.resume() != null) {
+                    PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                    provider.discoverSplitsAsync(ctx.withResume(page.resume()), io, next);
+                    page = next.actionGet(10, TimeUnit.SECONDS);
+                    collectPaths(page, raisedCollected);
+                    Releasables.close(page.planningReservation());
+                }
+            } finally {
+                Releasables.close(fanOut);
+            }
+            assertEquals(8, raisedCollected.size());
+
+            // 2. Lowering max_listed_objects after page 1 rejects slot 3 (objects 7..8) under the lowered cap 7.
+            liveListed.set(100);
+            PlainActionFuture<SplitDiscoveryResult> f2 = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, f2);
+            SplitDiscoveryResult pageTwo = f2.actionGet(10, TimeUnit.SECONDS);
+            Releasables.close(pageTwo.planningReservation());
+            Releasable fanOutLower = pageTwo.resume().fanOut();
+            try {
+                liveListed.set(7);
+                Exception lowerEx = expectThrows(Exception.class, () -> {
+                    SplitDiscoveryResult cur = pageTwo;
+                    while (cur.resume() != null) {
+                        PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                        provider.discoverSplitsAsync(ctx.withResume(cur.resume()), io, next);
+                        cur = next.actionGet(10, TimeUnit.SECONDS);
+                        Releasables.close(cur.planningReservation());
+                    }
+                });
+                assertTrue(lowerEx instanceof ListedObjectsLimitException || lowerEx.getCause() instanceof ListedObjectsLimitException);
+            } finally {
+                Releasables.close(fanOutLower);
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
     private static void collectPaths(SplitDiscoveryResult result, List<String> into) {
         for (var split : result.splits()) {
             into.add(((FileSplit) split).path().toString());

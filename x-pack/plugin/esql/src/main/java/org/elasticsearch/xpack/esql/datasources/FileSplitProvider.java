@@ -1498,9 +1498,20 @@ public class FileSplitProvider implements SplitProvider {
      * One LIST+filter page, no {@link #planSurvivor}. Prefetch uses this so a cancelled or
      * already-satisfied LIMIT can drop the page without planning.
      */
-    record ListedPage(FileList files, @Nullable ListingResume nextResume, List<String> warnings, @Nullable Releasable listingReservation) {
-        ListedPage {
-            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+    static final class ListedPage {
+        @Nullable
+        private FileList files;
+        @Nullable
+        private final ListingResume nextResume;
+        private final List<String> warnings;
+        @Nullable
+        private final Releasable listingReservation;
+
+        ListedPage(FileList files, @Nullable ListingResume nextResume, List<String> warnings, @Nullable Releasable listingReservation) {
+            this.files = files;
+            this.nextResume = nextResume;
+            this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+            this.listingReservation = listingReservation;
         }
 
         ListedPage(FileList files, @Nullable String nextToken, long listed, long keptCount, List<String> warnings) {
@@ -1516,6 +1527,28 @@ public class FileSplitProvider implements SplitProvider {
             @Nullable Releasable listingReservation
         ) {
             this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, listingReservation);
+        }
+
+        FileList files() {
+            return files;
+        }
+
+        @Nullable
+        ListingResume nextResume() {
+            return nextResume;
+        }
+
+        List<String> warnings() {
+            return warnings;
+        }
+
+        @Nullable
+        Releasable listingReservation() {
+            return listingReservation;
+        }
+
+        void releaseFiles() {
+            files = null;
         }
 
         ExternalSliceQueue.PrefetchedPage toPrefetch(ListingResume listedFrom) {
@@ -2305,10 +2338,13 @@ public class FileSplitProvider implements SplitProvider {
                     break;
                 } catch (CircuitBreakingException e) {
                     if (warmPager != null && pf.fileCount() > 1) {
+                        int shrinkTo = pf.fileCount() / 2;
+                        pf = null;
+                        listed.releaseFiles();
                         Releasables.close(listingReservation);
                         listingReservation = null;
                         listed = null;
-                        warmPager.shrink(pf.fileCount() / 2);
+                        warmPager.shrink(shrinkTo);
                         try {
                             listed = warmPager.nextListedPage(ctx, isReducingPagedScan(ctx) ? 0 : CUMULATIVE_DISCOVERED_CAP);
                             listingReservation = listed.listingReservation();
@@ -2351,6 +2387,7 @@ public class FileSplitProvider implements SplitProvider {
 
     SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ExternalSliceQueue.PrefetchedPage page) {
         ListedPage listed = new ListedPage(page.files(), page.resume(), page.warnings(), page.listingReservation());
+        page.releaseFiles();
         return planListedPage(handedContext, listed);
     }
 
@@ -2559,6 +2596,7 @@ public class FileSplitProvider implements SplitProvider {
             ExternalPlanningIo planningIo = ExternalPlanningIo.current();
             int capPrior = isReducingPagedScan(handedContext) ? 0 : CUMULATIVE_DISCOVERED_CAP;
             listListingPageAsync(handedContext, capPrior, requestedExecutor, restorable, planningIo, ActionListener.wrap(listed -> {
+                Releasable listingReservation = listed.listingReservation();
                 try {
                     Executor restoring = ExternalIoExecutors.restoring(requestedExecutor, restorable, handedContext.isCancelled());
                     restoring.execute(new AbstractRunnable() {
@@ -2571,12 +2609,12 @@ public class FileSplitProvider implements SplitProvider {
 
                         @Override
                         public void onFailure(Exception e) {
-                            Releasables.close(listed.listingReservation());
+                            Releasables.close(listingReservation);
                             listener.onFailure(e);
                         }
                     });
                 } catch (Exception e) {
-                    Releasables.close(listed.listingReservation());
+                    Releasables.close(listingReservation);
                     listener.onFailure(e);
                 }
             }, listener::onFailure));

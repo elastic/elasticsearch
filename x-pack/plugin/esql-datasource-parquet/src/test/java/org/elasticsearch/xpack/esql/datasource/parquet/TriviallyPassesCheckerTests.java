@@ -371,6 +371,39 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
         );
     }
 
+    public void testFloat16NotEqTriviallyPassesOnlyForFiniteLiteralOutsideRange() {
+        PrimitiveType float16 = Types.required(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(2)
+            .as(LogicalTypeAnnotation.float16Type())
+            .named(COL);
+        Statistics<?> stats = Statistics.createStats(float16);
+        stats.updateStats(Binary.fromConstantByteArray(new byte[] { 0x00, 0x45 }));
+        stats.setNumNulls(0L);
+        ColumnChunkMetaData chunk = ColumnChunkMetaData.get(
+            ColumnPath.get(COL),
+            float16,
+            CompressionCodecName.UNCOMPRESSED,
+            null,
+            EnumSet.of(Encoding.PLAIN),
+            stats,
+            0L,
+            0L,
+            100L,
+            0L,
+            0L
+        );
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100L);
+        block.addColumn(chunk);
+        Binary outside = Binary.fromConstantByteArray(new byte[] { 0x00, 0x3C });
+        Binary nan = Binary.fromConstantByteArray(new byte[] { 0x00, 0x7E });
+        Binary inside = Binary.fromConstantByteArray(new byte[] { 0x00, 0x45 });
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(FilterApi.binaryColumn(COL), outside), block));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notIn(FilterApi.binaryColumn(COL), Set.of(outside)), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notEq(FilterApi.binaryColumn(COL), nan), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notEq(FilterApi.binaryColumn(COL), inside), block));
+    }
+
     public void testDoubleNotInStillTriviallyPassesUnlessSetHoldsNaN() {
         DoubleStatistics stats = new DoubleStatistics();
         stats.setMinMax(5.0, 9.0);

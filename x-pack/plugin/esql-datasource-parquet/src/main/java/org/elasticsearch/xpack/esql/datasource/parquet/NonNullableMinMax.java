@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.Float16;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.elasticsearch.core.Nullable;
@@ -32,10 +34,12 @@ final class NonNullableMinMax {
 
     private final Statistics<?> stats;
     private final boolean mayHideNaN;
+    private final boolean float16;
 
-    private NonNullableMinMax(Statistics<?> stats, boolean mayHideNaN) {
+    private NonNullableMinMax(Statistics<?> stats, boolean mayHideNaN, boolean float16) {
         this.stats = stats;
         this.mayHideNaN = mayHideNaN;
+        this.float16 = float16;
     }
 
     /**
@@ -55,7 +59,7 @@ final class NonNullableMinMax {
         if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
             return null;
         }
-        return new NonNullableMinMax(stats, mayOmitNaN(chunk));
+        return new NonNullableMinMax(stats, mayOmitNaN(chunk), float16(chunk));
     }
 
     /** Float, double, and float16 statistics do not include NaN in min/max. */
@@ -144,7 +148,10 @@ final class NonNullableMinMax {
         return true;
     }
 
-    private static boolean finite(Comparable<?> value) {
+    private boolean finite(Comparable<?> value) {
+        if (float16 && value instanceof Binary binary) {
+            return binary.length() == 2 && Float16.isNaN(binary.get2BytesLittleEndian()) == false;
+        }
         return (value instanceof Double d && d.isNaN() == false) || (value instanceof Float f && f.isNaN() == false);
     }
 

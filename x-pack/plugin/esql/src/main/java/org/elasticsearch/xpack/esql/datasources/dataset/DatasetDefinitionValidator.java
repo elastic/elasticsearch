@@ -89,15 +89,19 @@ public final class DatasetDefinitionValidator {
             }
             return bind(project, request);
         } catch (IllegalArgumentException e) {
-            throw new VerificationException(inQueryTerms(e), e);
+            // Without the cause: a response renders each cause's own message, which would put back what was dropped.
+            throw new VerificationException(inQueryTerms(e));
         }
     }
 
+    /** The {@code [name] } an object parser puts at the head of what it raises. */
+    private static final Pattern PARSER_NAME = Pattern.compile("^\\[[a-z_]+\\] ");
+
     /**
      * A refusal as the query's author can read it. The registration parsers read JSON built from the query rather than
-     * written by its author, so a parse failure's position in that JSON and the name of the parser that raised it mean
-     * nothing to them and are dropped. A parse failure under a field is followed by the reason it carries, whatever kind
-     * of failure that reason is.
+     * written by its author, so the location a parser puts at the head of a parse failure and the name of the parser
+     * mean nothing to them and are dropped. A parse failure under a field is followed by the reason it carries, whatever
+     * kind of failure that reason is, and as that reason words it.
      */
     static String inQueryTerms(IllegalArgumentException refused) {
         StringBuilder message = new StringBuilder();
@@ -121,9 +125,6 @@ public final class DatasetDefinitionValidator {
         }
         return message.toString();
     }
-
-    /** The {@code [name] } an object parser puts at the head of what it raises. */
-    private static final Pattern PARSER_NAME = Pattern.compile("^\\[[a-z_]+\\] ");
 
     /** The data source a definition reads through, as {@code project} has it. */
     public static DataSource requireDataSource(ProjectMetadata project, String name) {

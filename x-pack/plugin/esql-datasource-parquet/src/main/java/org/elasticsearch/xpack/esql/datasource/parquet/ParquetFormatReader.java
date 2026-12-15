@@ -4904,6 +4904,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 boolean required = field.isRepetition(Type.Repetition.REQUIRED);
                 collectAttributes(field, field.getName(), 1, required, describeElements && single(field), flattened, budget);
             }
+            flattened.fitWithin(schemaMaxFields);
             return flattened.columns;
         }
     }
@@ -4912,14 +4913,33 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private static final class FlattenedSchema {
         private final List<DatasetField> columns = new ArrayList<>();
         /**
-         * Element fields described under list columns so far. They never cause a refusal, which counts columns alone; they
-         * only leave a later list less room to describe its element. Columns that follow a described list are still
-         * admitted up to the cap, so columns and element fields together can pass it, by less than the cap.
+         * Element fields described under list columns so far. They count towards the field cap with the columns, but never
+         * cause a refusal, which counts columns alone: a list whose element does not fit describes no element instead.
          */
         private int elementFields;
 
         int width() {
             return columns.size() + elementFields;
+        }
+
+        /**
+         * Brings columns and element fields together within {@code maxFields}. Columns admitted after a list was described
+         * can take the total past the cap; the lists described last then give their element up, until it fits.
+         */
+        void fitWithin(int maxFields) {
+            for (int i = columns.size() - 1; i >= 0 && width() > maxFields; i--) {
+                DatasetField column = columns.get(i);
+                if (column.children().isEmpty() == false) {
+                    logger.debug(
+                        "Parquet list [{}] is left without its element's fields: the columns after it leave the field cap [{}] "
+                            + "no room for them",
+                        column.name(),
+                        maxFields
+                    );
+                    elementFields -= column.children().size();
+                    columns.set(i, DatasetField.value(column.name(), column.dataType(), column.nullable()));
+                }
+            }
         }
     }
 

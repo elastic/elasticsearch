@@ -109,6 +109,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
@@ -6496,8 +6497,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A list column keeps its element's fields only while the columns so far, the element fields described so far, the
-     * list column and this element's fields all fit the cap; otherwise it describes no element. Only columns are refused.
+     * A list column keeps its element's fields only while every column of the file and every element field described
+     * fit the cap together; otherwise it describes no element. Only columns are refused.
      */
     public void testListColumnsKeepTheirElementWhileTheCapAllows() throws Exception {
         byte[] data = createParquetFile(MessageTypeParser.parseMessageType("""
@@ -6541,9 +6542,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """), factory -> List.of(factory.newGroup()));
         assertWidthRefused(twoLists, 2);
-        assertEquals(List.of(2, 0, 0), elementFieldCounts(twoLists, 3));
+        // Three columns and four element fields: the column after the lists counts too, so the list described last gives
+        // its element up first.
+        assertEquals(List.of(0, 0, 0), elementFieldCounts(twoLists, 3));
+        assertEquals(List.of(0, 0, 0), elementFieldCounts(twoLists, 4));
         assertEquals(List.of(2, 0, 0), elementFieldCounts(twoLists, 5));
-        assertEquals(List.of(2, 2, 0), elementFieldCounts(twoLists, 6));
+        assertEquals(List.of(2, 0, 0), elementFieldCounts(twoLists, 6));
+        assertEquals(List.of(2, 2, 0), elementFieldCounts(twoLists, 7));
 
         // With the lists last, the first list too can be left undescribed while both columns are read.
         byte[] twoListsLast = createParquetFile(MessageTypeParser.parseMessageType("""
@@ -6568,7 +6573,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """), factory -> List.of(factory.newGroup()));
         assertWidthRefused(twoListsLast, 1);
         assertEquals(List.of(0, 0), elementFieldCounts(twoListsLast, 2));
-        assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 3));
+        assertEquals(List.of(0, 0), elementFieldCounts(twoListsLast, 3));
+        assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 4));
         assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 5));
         assertEquals(List.of(2, 2), elementFieldCounts(twoListsLast, 6));
     }
@@ -6746,7 +6752,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 }
             }
         };
-        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(tracking, blockFactory.bigArrays()));
+        // A cap wide enough that every walk runs to the collision at the end of its element.
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(tracking, blockFactory.bigArrays())).withSchemaMaxFields(
+            10 * fieldCount
+        );
         reader.clearFooterCachesForTests();
         List<DatasetField> schema = reader.metadata(createStorageObject(data)).schema();
         assertEquals(lists, schema.size());
@@ -6757,6 +6766,45 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertTrue("each walk must pass a charge batch for this to measure anything", oneWalk > 64 * 1024);
         assertTrue("held [" + peak.get() + "] against one walk's [" + oneWalk + "]", peak.get() < 2 * oneWalk);
         assertEquals(0, tracking.getUsed());
+    }
+
+    /**
+     * An element field keeps its name relative to the element, so that is what it is charged for: a long list name is
+     * charged once, for the column, not again with every field of the element.
+     */
+    public void testElementFieldsAreChargedTheirOwnNameNotTheListPath() throws Exception {
+        int fieldCount = 999;
+        String listName = "items_" + "x".repeat(120);
+        Types.GroupBuilder<GroupType> element = Types.optionalGroup();
+        for (int i = 0; i < fieldCount; i++) {
+            element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("f" + i));
+        }
+        Type items = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
+            .named(listName);
+        byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
+
+        AtomicLong schemaBytes = new AtomicLong();
+        LimitedBreaker tracking = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                    schemaBytes.addAndGet(bytes);
+                }
+            }
+        };
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(tracking, blockFactory.bigArrays())).withSchemaMaxFields(
+            fieldCount + 1
+        );
+        reader.clearFooterCachesForTests();
+        List<DatasetField> schema = reader.metadata(createStorageObject(data)).schema();
+        assertEquals(fieldCount, schema.get(0).children().size());
+        long ownNames = fieldCount * HeapEstimates.columnBytes("f998".length()) + HeapEstimates.columnBytes(listName.length());
+        long withListPath = fieldCount * HeapEstimates.columnBytes(listName.length() + 1 + "f0".length());
+        assertTrue("the two ways of charging must differ by more than a charge batch", withListPath - ownNames > 2 * 64 * 1024);
+        assertTrue("charged [" + schemaBytes.get() + "], own names come to [" + ownNames + "]", schemaBytes.get() <= ownNames);
     }
 
     /** A file with more columns than the cap is refused with a message naming the cap and the settings that raise it. */
@@ -6803,10 +6851,16 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 ),
                 id
             ),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(data)).schema()
+        );
+        // The element fits when the list is met, but the column after it takes the total to four: the element is given up.
+        List<DatasetField> undescribed = List.of(DatasetField.value("items", DataType.UNSUPPORTED, true), id);
+        assertEquals(
+            undescribed,
             new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data)).schema()
         );
         assertEquals(
-            List.of(DatasetField.value("items", DataType.UNSUPPORTED, true), id),
+            undescribed,
             new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(data)).schema()
         );
         assertWidthRefused(data, 1);

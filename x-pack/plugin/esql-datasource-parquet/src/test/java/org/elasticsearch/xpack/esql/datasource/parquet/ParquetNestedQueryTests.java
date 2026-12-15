@@ -185,6 +185,19 @@ public class ParquetNestedQueryTests extends ESTestCase {
         assertThat(ParquetNestedQuery.translate(predicate(sameAsQuestion, type), false).pushability(), equalTo(Pushability.NO));
     }
 
+    public void testFieldsKeepTheirPathInsideTheElementAndTheOrderOfTheInputs() {
+        Attribute code = new ReferenceAttribute(Source.EMPTY, "answers.meta.code", DataType.KEYWORD);
+        Expression codeStartsWithC = new StartsWith(Source.EMPTY, code, keyword("C"));
+        NestedPredicate predicate = predicate(and(codeStartsWithC, startsWithC()), type, code);
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(Pushability.YES));
+        assertThat(
+            translation.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(),
+            equalTo(List.of("type", "meta.code"))
+        );
+        assertThat(translation.filter().conjuncts(), equalTo(List.of(codeStartsWithC, startsWithC())));
+    }
+
     public void testInputsWithoutPathsAreNotTranslated() {
         NestedPredicate predicate = new NestedPredicate(Source.EMPTY, "answers", isCname(), List.of(type), List.of(), null, TEST_CFG);
         assertThat(ParquetNestedQuery.translate(predicate, false).pushability(), equalTo(Pushability.NO));

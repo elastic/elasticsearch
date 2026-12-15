@@ -6414,7 +6414,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    public void testListOrMapInsideElementIsAnUnsupportedChildWithoutChildren() throws Exception {
+    public void testListMapOrVariantInsideElementIsAnUnsupportedChildWithoutChildren() throws Exception {
         List<DatasetField> schema = schemaOf("""
             message test_schema {
               optional group items (LIST) {
@@ -6439,13 +6439,20 @@ public class ParquetFormatReaderTests extends ESTestCase {
                         optional int64 value;
                       }
                     }
+                    optional group var (VARIANT(1)) {
+                      required binary metadata;
+                      optional binary value;
+                    }
                   }
                 }
               }
             }
             """);
+        // The variant is one child: the walk does not go into its metadata and value.
         assertEquals(
             Map.of(
+                "var",
+                DatasetField.value("var", DataType.UNSUPPORTED, true),
                 "id",
                 DatasetField.value("id", DataType.LONG, true),
                 "tags",
@@ -6542,8 +6549,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """), factory -> List.of(factory.newGroup()));
         assertWidthRefused(twoLists, 2);
-        // Three columns and four element fields: the column after the lists counts too, so the list described last gives
-        // its element up first.
+        // Three columns and four element fields: the column after the lists counts too, and the lists take what the cap
+        // leaves after all three columns, in file order.
         assertEquals(List.of(0, 0, 0), elementFieldCounts(twoLists, 3));
         assertEquals(List.of(0, 0, 0), elementFieldCounts(twoLists, 4));
         assertEquals(List.of(2, 0, 0), elementFieldCounts(twoLists, 5));
@@ -6577,6 +6584,33 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 4));
         assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 5));
         assertEquals(List.of(2, 2), elementFieldCounts(twoListsLast, 6));
+
+        // A list whose element does not fit takes nothing from the lists after it: b is passed over, c is described.
+        byte[] threeLists = createParquetFile(
+            MessageTypeParser.parseMessageType(
+                "message test_schema { " + listOfLongs("a", 2) + listOfLongs("b", 5) + listOfLongs("c", 1) + "}"
+            ),
+            factory -> List.of(factory.newGroup())
+        );
+        assertEquals(List.of(2, 0, 1), elementFieldCounts(threeLists, 7));
+
+        // Room is counted after every column, so a wide first list does not take what a later narrow one could use.
+        byte[] wideThenNarrow = createParquetFile(
+            MessageTypeParser.parseMessageType(
+                "message test_schema { " + listOfLongs("a", 4) + listOfLongs("b", 1) + "optional int64 c; optional int64 d; }"
+            ),
+            factory -> List.of(factory.newGroup())
+        );
+        assertEquals(List.of(0, 1, 0, 0), elementFieldCounts(wideThenNarrow, 6));
+    }
+
+    /** The schema text of a list column named {@code name} whose struct element has {@code fields} long fields. */
+    private static String listOfLongs(String name, int fields) {
+        StringBuilder element = new StringBuilder();
+        for (int i = 0; i < fields; i++) {
+            element.append("optional int64 f").append(i).append("; ");
+        }
+        return "optional group " + name + " (LIST) { repeated group list { optional group element { " + element + "} } } ";
     }
 
     /**
@@ -6853,7 +6887,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ),
             new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(data)).schema()
         );
-        // The element fits when the list is met, but the column after it takes the total to four: the element is given up.
+        // Two columns leave room for one element field at a cap of three, and the element has two.
         List<DatasetField> undescribed = List.of(DatasetField.value("items", DataType.UNSUPPORTED, true), id);
         assertEquals(
             undescribed,

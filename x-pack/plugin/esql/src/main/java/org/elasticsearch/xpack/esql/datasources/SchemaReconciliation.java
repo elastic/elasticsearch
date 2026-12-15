@@ -195,17 +195,16 @@ public final class SchemaReconciliation {
 
     /**
      * The one read contract every entry of {@code known} was built from, carrying no harvest: statistics and
-     * footer types are the individual file's, and a file nobody listed has neither. Where the entries describe a
-     * list column's element differently, the contract describes none: no listed file's element fields are known to be
-     * those of a file nobody listed.
+     * footer types are the individual file's, and a file nobody listed has neither. A list column whose element the
+     * entries describe differently is pinned without one: no listed file's element fields are known to be those of a
+     * file nobody listed. A column they describe alike keeps its description.
      */
     private static FileSchemaInfo sharedReadContract(Map<StoragePath, FileSchemaInfo> known) {
         Iterator<FileSchemaInfo> entries = known.values().iterator();
         FileSchemaInfo first = entries.next();
-        boolean sameChildren = true;
+        ExternalSchema pinned = first.fileSchema();
         while (entries.hasNext()) {
             FileSchemaInfo other = entries.next();
-            sameChildren = sameChildren && (first.fileSchema() == other.fileSchema() || first.fileSchema().equals(other.fileSchema()));
             if (sameContract(first, other) == false) {
                 throw new IllegalStateException(
                     "["
@@ -214,14 +213,21 @@ public final class SchemaReconciliation {
                         + "read the files resolution did not list under"
                 );
             }
+            pinned = agreedChildren(pinned, other.fileSchema());
         }
-        return new FileSchemaInfo(sameChildren ? first.fileSchema() : withoutChildren(first.fileSchema()), first.mapping(), null, null);
+        return new FileSchemaInfo(pinned, first.mapping(), null, null);
     }
 
-    private static ExternalSchema withoutChildren(ExternalSchema schema) {
-        List<DatasetField> columns = new ArrayList<>(schema.size());
-        for (DatasetField column : schema) {
-            columns.add(column.children().isEmpty() ? column : DatasetField.value(column.name(), column.dataType(), column.nullable()));
+    /** {@code pinned}, with the children dropped from each column that {@code other} describes differently. */
+    private static ExternalSchema agreedChildren(ExternalSchema pinned, ExternalSchema other) {
+        if (pinned == other || pinned.equals(other)) {
+            return pinned;
+        }
+        List<DatasetField> columns = new ArrayList<>(pinned.size());
+        for (int i = 0; i < pinned.size(); i++) {
+            DatasetField column = pinned.get(i);
+            boolean agreed = column.children().equals(other.get(i).children());
+            columns.add(agreed ? column : DatasetField.value(column.name(), column.dataType(), column.nullable()));
         }
         return new ExternalSchema(columns);
     }

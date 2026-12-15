@@ -1804,6 +1804,47 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(listColumnSchema(Map.of()), pinned.get(unlisted).fileSchema());
     }
 
+    /** Only the list column the listed files describe differently loses its element; one they agree on keeps it. */
+    public void testOnlyDisagreedElementFieldsAreLeftOutOfThePin() {
+        StoragePath first = StoragePath.of("s3://b/a.parquet");
+        StoragePath second = StoragePath.of("s3://b/b.parquet");
+        StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
+        DatasetField agreed = new DatasetField(
+            "tags",
+            DataType.UNSUPPORTED,
+            true,
+            Map.of("t", DatasetField.value("t", DataType.KEYWORD, true))
+        );
+        DatasetField itemsA = new DatasetField(
+            "items",
+            DataType.UNSUPPORTED,
+            true,
+            Map.of("a", DatasetField.value("a", DataType.LONG, true))
+        );
+        DatasetField itemsB = new DatasetField(
+            "items",
+            DataType.UNSUPPORTED,
+            true,
+            Map.of("a", DatasetField.value("a", DataType.KEYWORD, true))
+        );
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
+            first,
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(agreed, itemsA)), null, null),
+            second,
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(agreed, itemsB)), null, null)
+        );
+
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(
+            known,
+            threeFiles(first, second, unlisted)
+        );
+
+        assertEquals(
+            new ExternalSchema(List.of(agreed, DatasetField.value("items", DataType.UNSUPPORTED, true))),
+            pinned.get(unlisted).fileSchema()
+        );
+    }
+
     /** Where every listed file describes the element alike, a file resolution did not list reads under that description. */
     public void testAgreedElementFieldsArePinnedOverAnUnlistedFile() {
         StoragePath first = StoragePath.of("s3://b/a.parquet");

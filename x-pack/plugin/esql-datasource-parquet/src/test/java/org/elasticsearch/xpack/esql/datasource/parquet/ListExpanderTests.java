@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 
@@ -304,6 +305,44 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.x] has [2] rows in the row group after row [100], which has [3]", pages, 3);
     }
 
+    public void testReferenceWithFewerEntriesThanDeclaredFails() {
+        // Both columns declare three entries, and the first two agree.
+        PageReader x = new FakePages(3, List.of(page(reps(0, 1), defs(4, 4), 1)));
+        PageReader y = pages(page(reps(0, 1, 1), defs(4, 4, 4), 1));
+        assertMalformed("[items.x] has fewer than the [3] entries declared for the row group after row [100]", Map.of("x", x, "y", y), 1);
+    }
+
+    public void testMoreRowsThanTheMetadataSaysFails() {
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
+        assertMalformed("[items.x] has more than the [1] rows of the row group after row [100]", pages, 1);
+    }
+
+    /** Counts the entries of dropped rows: whole rows, a row that goes on, and none for a row that only now turns out empty. */
+    public void testRemovedRows() {
+        int[] reps = reps(0, 1, 1, 0, 0);
+        int[] defs = defs(VALUE, NULL_ELEMENT, VALUE, VALUE, NULL_ELEMENT);
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(v1(reps, defs, 1), v1(reps(0), defs(VALUE), 9)),
+            "y",
+            pages(v1(reps, defs, 1), v1(reps(0), defs(VALUE), 9))
+        );
+        List<String> batches = new ArrayList<>();
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), 4, 0, blockFactory)) {
+            int firstRow = 0;
+            while (expander.nextBatch(2)) {
+                // Only the third row, which has nothing but a null element, and the last are kept.
+                int from = firstRow;
+                int[] kept = IntStream.range(0, expander.rows()).filter(r -> from + r >= 2).toArray();
+                try (Expanded expanded = expander.read(kept, kept.length, blockFactory)) {
+                    batches.add(expanded.rows().length + " out, " + expander.removedRows() + " removed");
+                }
+                firstRow += expander.rows();
+            }
+        }
+        assertEquals(List.of("0 out, 2 removed", "0 out, 1 removed", "0 out, 1 removed", "1 out, 0 removed", "1 out, 0 removed"), batches);
+    }
+
     public void testNullElementsAreDroppedWithOneWarning() {
         int[] reps = reps(0, 1, 1, 0, 1, 0);
         int[] defs = defs(NULL_ELEMENT, VALUE, NULL_ELEMENT, VALUE, NULL_FIELD, NULL_ELEMENT);
@@ -313,7 +352,7 @@ public class ListExpanderTests extends ListReadTestCase {
             warnings.clear();
             Map<String, PageReader> pages = Map.of("x", pages(page(reps, defs, 1)), "y", pages(page(reps, defs, 10)));
             assertEquals("batch " + batch, expected, expandFake(pages, 3, batch));
-            assertEquals(List.of(ParquetColumnDecoding.NULL_LIST_ELEMENTS_SUMMARY, NULL_ELEMENTS), warnings);
+            assertEquals(List.of(ListExpander.NULL_ELEMENTS_SUMMARY, NULL_ELEMENTS), warnings);
         }
     }
 
@@ -458,7 +497,7 @@ public class ListExpanderTests extends ListReadTestCase {
         long rowsBefore,
         BlockFactory factory
     ) {
-        SkipWarnings nullElements = new SkipWarnings(ParquetColumnDecoding.NULL_LIST_ELEMENTS_SUMMARY, warnings::add);
+        SkipWarnings nullElements = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warnings::add);
         return new ListExpander(plan, pages, true, rows, rowsBefore, FILE, factory.breaker(), null, nullElements, warnings::add);
     }
 

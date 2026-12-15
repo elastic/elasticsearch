@@ -38,6 +38,8 @@ import java.util.function.Function;
  */
 final class ListExpander implements Releasable {
 
+    static final String NULL_ELEMENTS_SUMMARY = "Expanded lists hold null elements; dropping them";
+
     /** A child that is read; {@code slot} is its place in {@link Plan#fields}. */
     private record Child(int slot, String name, ChildPageReader pages, PageColumnReader values) {}
 
@@ -254,7 +256,7 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * How many output rows the last batch lost to rows that were not kept, null elements included. Valid after {@link #read}.
+     * How many entries of the last batch were in rows that were not kept, null elements included. Valid after {@link #read}.
      */
     int removedRows() {
         return removedRows;
@@ -292,7 +294,7 @@ final class ListExpander implements Releasable {
                         blocks[child.slot] = child.values.readSurvivors(entries, blockFactory, kept, keptEntries);
                     }
                 } catch (RuntimeException e) {
-                    throw ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + child.name + "]");
+                    throw ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + child.name + "] in file [" + fileLocation + "]");
                 }
                 checkRowStarts(child);
             }

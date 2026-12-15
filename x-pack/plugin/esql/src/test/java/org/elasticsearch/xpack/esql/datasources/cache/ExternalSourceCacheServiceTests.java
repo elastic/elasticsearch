@@ -1188,6 +1188,28 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     /**
+     * An unexpired prefix entry at an UNBOUNDED key is not servable for a full listing load and
+     * must record a miss (without recording a hit) in {@code listing_cache.misses}.
+     */
+    public void testUnexpiredPrefixEntryRecordsListingCacheMissOnFullLoad() {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/prefix-miss/*.csv", "ep1", "", Map.of(), "unbounded");
+            StorageEntry e1 = new StorageEntry(StoragePath.of("s3://bucket/prefix-miss/a.csv"), 10, Instant.EPOCH);
+            long chain = service.publishPrefixListingIfLonger(key, List.of(e1), "t1", 1, service.captureListingGeneration(key));
+            assertTrue(chain > 0);
+
+            long hitsBefore = (Long) service.usageStats().get("listing_cache.hits");
+            long missesBefore = (Long) service.usageStats().get("listing_cache.misses");
+            expectThrows(
+                RuntimeException.class,
+                () -> service.getOrComputeListing(key, k -> { throw new RuntimeException("full load failed"); })
+            );
+            assertEquals(hitsBefore, service.usageStats().get("listing_cache.hits"));
+            assertEquals(missesBefore + 1L, service.usageStats().get("listing_cache.misses"));
+        }
+    }
+
+    /**
      * Guards for EOF promotion: G6 pre-copy byte bound, G3 discovered/listed caps, G4 empty-total vs
      * non-empty prefix with empty tail, stale token/chain, and expired prefix snapshot.
      */

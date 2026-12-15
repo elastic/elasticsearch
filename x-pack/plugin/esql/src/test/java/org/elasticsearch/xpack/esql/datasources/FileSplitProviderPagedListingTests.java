@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -69,6 +70,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -2121,6 +2123,155 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             );
             assertEquals(snapshotBytes + retryPhase2Bytes, held.get());
             Releasables.close(p2.planningReservation(), p1.resume().fanOut());
+            assertEquals(0L, held.get());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testWarmAsyncPrefetchConsumeDropsIncomingSliceBeforeRetryReservation() throws Exception {
+        List<DatasetField> schema = new ArrayList<>();
+        schema.add(new DatasetField("id", DataType.INTEGER, false, Map.of()));
+        Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
+        StringBuilder prefix = new StringBuilder();
+        for (int k = 0; k < 26; k++) {
+            String c = "p" + k;
+            pTypes.put(c, DataType.INTEGER);
+            schema.add(new DatasetField(c, DataType.INTEGER, true, Map.of()));
+            prefix.append('/').append(c).append("=0");
+        }
+        int totalFiles = FileSplitProvider.SYNTHETIC_PAGE_SIZE + 4;
+        List<StorageEntry> files = IntStream.range(0, totalFiles)
+            .mapToObj(i -> entry("s3://bucket/logs" + prefix + "/part-" + i + ".csv"))
+            .toList();
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING);
+        String pat = "s3://bucket/logs" + "/p*=*".repeat(26) + "/*";
+        ListingWalkHarness harness = new ListingWalkHarness(files, totalFiles);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, pat, "", "", files, pm);
+            long snapshotBytes = cache.getListingIfPresent(key).planningBytes();
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+            SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
+            AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong();
+            AtomicInteger trips = new AtomicInteger();
+            AtomicReference<WeakReference<FileList>> incomingFilesRef = new AtomicReference<>();
+            AtomicBoolean incomingAliveOnRetry = new AtomicBoolean(true);
+            PlanningMemory mem = new PlanningMemory() {
+                private final PlanningMemory inner = cappedPageMemory(cap::get, held, trips);
+
+                @Override
+                public void reserve(long bytes) {
+                    inner.reserve(bytes);
+                }
+
+                @Override
+                public Releasable reservePage(long bytes) {
+                    if (trips.get() > 0) {
+                        WeakReference<FileList> ref = incomingFilesRef.get();
+                        if (ref != null) {
+                            for (int i = 0; i < 10 && ref.get() != null; i++) {
+                                System.gc();
+                            }
+                            incomingAliveOnRetry.set(ref.get() != null);
+                        }
+                    }
+                    return inner.reservePage(bytes);
+                }
+            };
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                meta,
+                FileList.EMPTY,
+                Map.of(),
+                FFW,
+                new PartitionMetadata(pTypes, Map.of()),
+                List.of(),
+                new ExternalSchema(schema)
+            ).withPagedListing(true).withLive(() -> false, mem);
+
+            SplitDiscoveryResult p1 = p.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                p1.splits(),
+                new ListingContinuation(ctx, p1.resume(), null, p1.planningReservation(), false),
+                1,
+                0
+            );
+            CountDownLatch planGate = new CountDownLatch(1);
+            queue.setPrefetch(
+                (cont, cancelled, listener) -> p.listListingPageAsync(
+                    cont.refillContext(cancelled, cont.seed().listingMemory()),
+                    0,
+                    io,
+                    null,
+                    null,
+                    ActionListener.wrap(listed -> {
+                        incomingFilesRef.compareAndSet(null, new WeakReference<>(listed.files()));
+                        listener.onResponse(listed.toPrefetch(cont.resume()));
+                    }, listener::onFailure)
+                )
+            );
+            queue.setPlanPage((page, cont, cancelled, listener) -> io.execute(() -> {
+                try {
+                    planGate.await();
+                    listener.onResponse(p.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page));
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                }
+            }));
+            queue.kickPrefetch();
+            assertBusy(() -> assertTrue(queue.hasPrefetchedPage()));
+
+            for (int i = 0; i < p1.splits().size(); i++) {
+                assertNotNull(queue.nextSplit());
+            }
+            long retryListingBytes = 2L * FileList.LISTING_BYTES_PER_ENTRY;
+            long retryPhase2Bytes = 2L * (Phase2Reservation.perMap(26) + Phase2Reservation.SHELL_BYTES);
+            cap.set(snapshotBytes + retryListingBytes + retryPhase2Bytes);
+            planGate.countDown();
+
+            PlainActionFuture<Void> refillDone = new PlainActionFuture<>();
+            SubscribableListener<Void> refill = queue.refill(() -> false);
+            assertNotNull(refill);
+            refill.addListener(refillDone);
+            refillDone.actionGet(10, TimeUnit.SECONDS);
+
+            assertEquals(1, trips.get());
+            assertFalse("incoming prefetched FileList must be released before retry reservation", incomingAliveOnRetry.get());
+            queue.close();
+            assertEquals(0L, held.get());
+
+            // Also verify async ListedPage refill (wirePagedRefill / discoverSplitsAsync shape): failure
+            // callback retains only listingReservation, and ListedPage clears its FileList before refund.
+            trips.set(0);
+            incomingFilesRef.set(null);
+            incomingAliveOnRetry.set(true);
+            cap.set(Long.MAX_VALUE);
+            SplitDiscoveryResult p1Refill = p.discoverSplits(ctx);
+            assertNotNull(p1Refill.resume());
+            Releasables.close(p1Refill.planningReservation());
+
+            SplitDiscoveryContext refillCtx = ctx.withResume(p1Refill.resume());
+            PlainActionFuture<SplitDiscoveryResult> refillAsync = new PlainActionFuture<>();
+            p.listListingPageAsync(refillCtx, 0, io, null, null, ActionListener.wrap(listed -> {
+                incomingFilesRef.compareAndSet(null, new WeakReference<>(listed.files()));
+                Releasable listedRes = listed.listingReservation();
+                ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(refillAsync::onResponse, e -> {
+                    Releasables.close(listedRes);
+                    refillAsync.onFailure(e);
+                });
+                cap.set(snapshotBytes + retryListingBytes + retryPhase2Bytes);
+                io.execute(() -> ioListener.onResponse(p.planListedPage(refillCtx, listed)));
+            }, refillAsync::onFailure));
+            SplitDiscoveryResult p2Refill = refillAsync.actionGet(10, TimeUnit.SECONDS);
+            assertEquals(1, trips.get());
+            assertFalse("incoming async ListedPage FileList must be released before retry reservation", incomingAliveOnRetry.get());
+            Releasables.close(p2Refill.planningReservation(), p1Refill.resume().fanOut());
             assertEquals(0L, held.get());
         } finally {
             terminate(io);

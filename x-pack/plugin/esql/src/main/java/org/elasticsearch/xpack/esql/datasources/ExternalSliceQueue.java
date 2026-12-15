@@ -141,26 +141,94 @@ public final class ExternalSliceQueue {
     public record EofPromotion(ListingCacheKey key, long listedSoFar, long startGen, @Nullable String listedFromToken, long chainId) {}
 
     /**
-     * One LIST+filter page that has not been planned yet. {@code resume} is the token
-     * for the page after this one; {@code null} means this was the last listing page.
-     * {@code listedFrom} is the continuation token this LIST used; a later refill discards
-     * the page when it does not match, so a raced load cannot append the same page twice.
+     * One prefetched LIST+filter page awaiting consumption on {@link #refill}. {@code resume} is
+     * the token for the page after this one ({@code null} means this was the last listing page);
+     * {@code listedFrom} is the continuation token this LIST used so a raced load cannot append
+     * the same page twice. Clears {@link #files} via {@link #releaseFiles()} once split planning
+     * takes ownership so shrinking retries do not retain the old slice after refunding its lease.
      */
-    public record PrefetchedPage(
-        FileList files,
-        @Nullable ListingResume resume,
-        List<String> warnings,
-        @Nullable ListingResume listedFrom,
-        @Nullable Releasable listingReservation,
-        @Nullable ListingCacheKey prefixKey,
-        @Nullable EofPromotion eof
-    ) {
-        public PrefetchedPage {
-            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+    public static final class PrefetchedPage {
+        @Nullable
+        private FileList files;
+        @Nullable
+        private final ListingResume resume;
+        private final List<String> warnings;
+        @Nullable
+        private final ListingResume listedFrom;
+        @Nullable
+        private final Releasable listingReservation;
+        @Nullable
+        private final ListingCacheKey prefixKey;
+        @Nullable
+        private final EofPromotion eof;
+
+        public PrefetchedPage(
+            FileList files,
+            @Nullable ListingResume resume,
+            List<String> warnings,
+            @Nullable ListingResume listedFrom,
+            @Nullable Releasable listingReservation,
+            @Nullable ListingCacheKey prefixKey,
+            @Nullable EofPromotion eof
+        ) {
+            this.files = files;
+            this.resume = resume;
+            this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+            this.listedFrom = listedFrom;
+            this.listingReservation = listingReservation;
+            this.prefixKey = prefixKey;
+            this.eof = eof;
+        }
+
+        public PrefetchedPage(
+            FileList files,
+            @Nullable ListingResume resume,
+            List<String> warnings,
+            @Nullable ListingResume listedFrom,
+            @Nullable Releasable listingReservation
+        ) {
+            this(files, resume, warnings, listedFrom, listingReservation, null, null);
         }
 
         public PrefetchedPage(FileList files, @Nullable ListingResume resume, List<String> warnings, @Nullable ListingResume listedFrom) {
             this(files, resume, warnings, listedFrom, null, null, null);
+        }
+
+        public FileList files() {
+            return files;
+        }
+
+        @Nullable
+        public ListingResume resume() {
+            return resume;
+        }
+
+        public List<String> warnings() {
+            return warnings;
+        }
+
+        @Nullable
+        public ListingResume listedFrom() {
+            return listedFrom;
+        }
+
+        @Nullable
+        public Releasable listingReservation() {
+            return listingReservation;
+        }
+
+        @Nullable
+        public ListingCacheKey prefixKey() {
+            return prefixKey;
+        }
+
+        @Nullable
+        public EofPromotion eof() {
+            return eof;
+        }
+
+        void releaseFiles() {
+            files = null;
         }
     }
 
@@ -783,6 +851,7 @@ public final class ExternalSliceQueue {
             completeAbandoned(detached, listener);
             return;
         }
+        Releasable listingReservation = page.listingReservation();
         try {
             planner.plan(page, cont, isCancelled, ActionListener.wrap(result -> {
                 try {
@@ -791,11 +860,11 @@ public final class ExternalSliceQueue {
                     failRefill(listener, e);
                 }
             }, e -> {
-                closeListing(page);
+                Releasables.close(listingReservation);
                 failRefill(listener, e);
             }));
         } catch (Exception e) {
-            closeListing(page);
+            Releasables.close(listingReservation);
             failRefill(listener, e);
         }
     }

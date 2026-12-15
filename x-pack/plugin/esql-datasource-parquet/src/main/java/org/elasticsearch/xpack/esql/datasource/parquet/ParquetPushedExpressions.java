@@ -27,10 +27,22 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ConstantDoubleVector;
+import org.elasticsearch.compute.data.ConstantIntVector;
+import org.elasticsearch.compute.data.ConstantLongVector;
+import org.elasticsearch.compute.data.DoubleArrayVector;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.DoubleVectorBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.IntVectorBlock;
+import org.elasticsearch.compute.data.LongArrayVector;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongVector;
+import org.elasticsearch.compute.data.LongVectorBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
@@ -81,6 +93,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
@@ -2269,6 +2282,15 @@ final class ParquetPushedExpressions {
         return names;
     }
 
+    /** The columns of the leaves testing values, not only nullness: those {@link #evaluateOnDictionary} can serve. */
+    Set<String> dictionaryIdColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expr : expressions) {
+            collectColumnNames(expr, names, true);
+        }
+        return names;
+    }
+
     /**
      * Returns the set of column names referenced by a single expression.
      * Used by multi-stage Phase 1 to group expressions into per-column stages.
@@ -2280,24 +2302,32 @@ final class ParquetPushedExpressions {
     }
 
     private static void collectColumnNames(Expression expr, Set<String> names) {
+        collectColumnNames(expr, names, false);
+    }
+
+    private static void collectColumnNames(Expression expr, Set<String> names, boolean valueLeavesOnly) {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof IsNull isNull && isNull.field() instanceof NamedExpression ne) {
-            names.add(ne.name());
+            if (valueLeavesOnly == false) {
+                names.add(ne.name());
+            }
         } else if (expr instanceof IsNotNull isNotNull && isNotNull.field() instanceof NamedExpression ne) {
-            names.add(ne.name());
+            if (valueLeavesOnly == false) {
+                names.add(ne.name());
+            }
         } else if (expr instanceof Range range && range.value() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof And and) {
-            collectColumnNames(and.left(), names);
-            collectColumnNames(and.right(), names);
+            collectColumnNames(and.left(), names, valueLeavesOnly);
+            collectColumnNames(and.right(), names, valueLeavesOnly);
         } else if (expr instanceof Or or) {
-            collectColumnNames(or.left(), names);
-            collectColumnNames(or.right(), names);
+            collectColumnNames(or.left(), names, valueLeavesOnly);
+            collectColumnNames(or.right(), names, valueLeavesOnly);
         } else if (expr instanceof Not not) {
-            collectColumnNames(not.field(), names);
+            collectColumnNames(not.field(), names, valueLeavesOnly);
         } else if (expr instanceof MvContains mvContains && mvContains.left() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof NamedExpression ne) {
@@ -2340,6 +2370,8 @@ final class ParquetPushedExpressions {
      *
      * <p>A {@code null} cache is permitted and preserves the original per-batch behavior;
      * this matters for callers that do not know the row-group lifecycle (e.g. unit tests).
+     * An {@link IntegerDictionaryIds.RowGroupMemo} also lets integer leaves be tested per
+     * dictionary entry.
      */
     WordMask evaluateFilter(
         Map<String, Block> predicateBlocks,
@@ -2483,11 +2515,7 @@ final class ParquetPushedExpressions {
             if (block == null) {
                 return null;
             }
-            // No dictionary cache threaded here: evaluateRange currently only handles numeric
-            // blocks (Int/Long/Double), which are not dictionary-encoded. If ever extended to
-            // BytesRef ranges over OrdinalBytesRefBlock, the cache would need to be wired in
-            // alongside the other dictionary-aware predicate evaluators.
-            return evaluateRange(range, block, rowCount);
+            return evaluateRange(range, range, block, rowCount, dictCache);
         }
         // ---- multivalue comparison functions ----------------------------------------------------
         // Each form is an any-value existential, and each is answered by the arm of its scalar sibling. That is exact
@@ -2540,7 +2568,7 @@ final class ParquetPushedExpressions {
                 return null;
             }
             Range exact = new Range(mv.source(), mv.field(), mv.lower(), mv.includeLower(), mv.upper(), mv.includeUpper(), null);
-            return evaluateRange(exact, block, rowCount);
+            return evaluateRange(mv, exact, block, rowCount, dictCache);
         }
         if (expr instanceof MvGreater mv) {
             Block block = singleValuedBlock(mv.field(), blocks);
@@ -2847,7 +2875,7 @@ final class ParquetPushedExpressions {
         return block.areAllValuesNull();
     }
 
-    private static WordMask evaluateComparison(
+    static WordMask evaluateComparison(
         EsqlBinaryComparison bc,
         Block block,
         Object literal,
@@ -2877,7 +2905,12 @@ final class ParquetPushedExpressions {
         }
         if (block instanceof IntBlock ib) {
             int val = ((Number) literal).intValue();
-            if (block.mayHaveMultivaluedFields()) {
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
+                return mask;
+            }
+            if (ib instanceof IntVectorBlock ivb) {
+                evaluateIntVectorComparison(ivb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Integer.compare(ib.getInt(block.getFirstValueIndex(i)), val), bc)) {
                         mask.set(i);
@@ -2896,7 +2929,12 @@ final class ParquetPushedExpressions {
                 return null;
             }
             long val = boxed;
-            if (block.mayHaveMultivaluedFields()) {
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
+                return mask;
+            }
+            if (lb instanceof LongVectorBlock lvb) {
+                evaluateLongVectorComparison(lvb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Long.compare(lb.getLong(block.getFirstValueIndex(i)), val), bc)) {
                         mask.set(i);
@@ -2911,7 +2949,9 @@ final class ParquetPushedExpressions {
             }
         } else if (block instanceof DoubleBlock db) {
             double val = ((Number) literal).doubleValue();
-            if (block.mayHaveMultivaluedFields()) {
+            if (db instanceof DoubleVectorBlock dvb) {
+                evaluateDoubleVectorComparison(dvb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && ieeeCompare(db.getDouble(block.getFirstValueIndex(i)), val, bc)) {
                         mask.set(i);
@@ -2972,6 +3012,180 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static void evaluateIntVectorComparison(IntVector vec, int val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantIntVector civ) {
+            if (rowCount > 0 && compareResult(Integer.compare(civ.getInt(0), val), bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof IntArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (compareResult(Integer.compare(av.getInt(i), val), bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (compareResult(Integer.compare(vec.getInt(i), val), bc)) {
+                    mask.set(i);
+                }
+            }
+        }
+    }
+
+    private static void evaluateLongVectorComparison(LongVector vec, long val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantLongVector clv) {
+            if (rowCount > 0 && compareResult(Long.compare(clv.getLong(0), val), bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof LongArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (compareResult(Long.compare(av.getLong(i), val), bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (compareResult(Long.compare(vec.getLong(i), val), bc)) {
+                    mask.set(i);
+                }
+            }
+        }
+    }
+
+    private static void evaluateDoubleVectorComparison(DoubleVector vec, double val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantDoubleVector cdv) {
+            if (rowCount > 0 && ieeeCompare(cdv.getDouble(0), val, bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof DoubleArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (ieeeCompare(av.getDouble(i), val, bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (ieeeCompare(vec.getDouble(i), val, bc)) {
+                    mask.set(i);
+                }
+            }
+        }
     }
 
     /**
@@ -3104,6 +3318,9 @@ final class ParquetPushedExpressions {
             for (Object v : values) {
                 intSet.add(((Number) v).intValue());
             }
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> intSet.contains((int) v), false, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && intSet.contains(ib.getInt(block.getFirstValueIndex(i)))) {
@@ -3121,6 +3338,9 @@ final class ParquetPushedExpressions {
             Set<Long> longSet = new HashSet<>();
             for (Object v : values) {
                 longSet.add(((Number) v).longValue());
+            }
+            if (evaluateOnDictionary(dictCache, cacheKey, block, longSet::contains, false, mask, rowCount)) {
+                return mask;
             }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -3203,7 +3423,14 @@ final class ParquetPushedExpressions {
         return mask;
     }
 
-    private static WordMask evaluateRange(Range range, Block block, int rowCount) {
+    /** {@code cacheKey} keys the dictionary matches, as in {@link #evaluateComparison}. */
+    private static WordMask evaluateRange(
+        Expression cacheKey,
+        Range range,
+        Block block,
+        int rowCount,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
         Object lower = literalValueOf(range.lower());
         Object upper = literalValueOf(range.upper());
         if (lower == null && upper == null) {
@@ -3221,6 +3448,9 @@ final class ParquetPushedExpressions {
             boolean hasHi = upper != null;
             int lo = hasLo ? ((Number) lower).intValue() : 0;
             int hi = hasHi ? ((Number) upper).intValue() : 0;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, inRange(hasLo, lo, incLo, hasHi, hi, incHi), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1) {
@@ -3245,6 +3475,9 @@ final class ParquetPushedExpressions {
             boolean hasHi = upper != null;
             long lo = hasLo ? ((Number) lower).longValue() : 0;
             long hi = hasHi ? ((Number) upper).longValue() : 0;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, inRange(hasLo, lo, incLo, hasHi, hi, incHi), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1) {
@@ -3297,6 +3530,10 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static LongPredicate inRange(boolean hasLo, long lo, boolean incLo, boolean hasHi, long hi, boolean incHi) {
+        return v -> (hasLo == false || (incLo ? v >= lo : v > lo)) && (hasHi == false || (incHi ? v <= hi : v < hi));
     }
 
     private static <T extends Comparable<T>> boolean inRange(T val, T lower, T upper, boolean includeLower, boolean includeUpper) {
@@ -3717,6 +3954,53 @@ final class ParquetPushedExpressions {
         synchronized (automatonCache) {
             return automatonCache.size();
         }
+    }
+
+    /**
+     * Tests {@code test} once per dictionary entry of an integer predicate block decoded from dictionary pages and sets
+     * {@code mask} from each row's id; rows read off PLAIN pages are tested on their value. Returns {@code false},
+     * leaving the mask untouched, when the block has no {@link IntegerDictionaryIds} or its dictionary is not worth
+     * testing (see {@link IntegerDictionaryIds.ChunkDictionary#matches}). {@code test} must be exactly the caller's
+     * per-row predicate. A {@code cheapTest} (a comparison) costs about what an id lookup does, so it only takes the
+     * dictionary path when every entry, or none, matches and the rows need not be looked at; it keeps no match table.
+     */
+    private static boolean evaluateOnDictionary(
+        @Nullable Map<Expression, boolean[]> dictCache,
+        Expression cacheKey,
+        Block block,
+        LongPredicate test,
+        boolean cheapTest,
+        WordMask mask,
+        int rowCount
+    ) {
+        IntegerDictionaryIds ids = dictCache instanceof IntegerDictionaryIds.RowGroupMemo memo ? memo.idsOf(block) : null;
+        if (ids == null || (cheapTest && ids.hasPlainRows())) {
+            return false;
+        }
+        IntegerDictionaryIds.Matches matches = ids.dictionary().matches(cacheKey, test, cheapTest, rowCount);
+        if (matches == null) {
+            return false;
+        }
+        assert block.getPositionCount() == rowCount && block.mayHaveMultivaluedFields() == false : "flat batch of " + rowCount;
+        DictionaryMatchShape shape = ids.hasPlainRows() ? DictionaryMatchShape.MIXED : matches.shape();
+        if (shape == DictionaryMatchShape.NONE) {
+            return true;
+        }
+        if (shape == DictionaryMatchShape.ALL) {
+            maskNonNullRowsInto(block, rowCount, mask);
+            return true;
+        }
+        if (cheapTest) {
+            return false;
+        }
+        int[] rowIds = ids.ids();
+        boolean[] byEntry = matches.byEntry();
+        for (int i = 0; i < rowCount; i++) {
+            if (block.isNull(i) == false && (rowIds[i] >= 0 ? byEntry[rowIds[i]] : test.test(ids.value(i)))) {
+                mask.set(i);
+            }
+        }
+        return true;
     }
 
     /**

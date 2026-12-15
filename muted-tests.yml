@@ -435,3 +435,8 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogMasterFailureOnlyStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/165089
+- class: org.elasticsearch.xpack.esql.CsvIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:k8s-timeseries.firstAndLastWithNullSort}
+  issue: https://github.com/elastic/elasticsearch/issues/170303

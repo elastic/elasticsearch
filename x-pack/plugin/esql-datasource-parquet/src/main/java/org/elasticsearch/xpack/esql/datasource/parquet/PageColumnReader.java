@@ -818,26 +818,51 @@ final class PageColumnReader implements Releasable {
         useFallbackReader = false;
     }
 
+    private static final long NO_SKIP_TARGET = -1L;
+
+    private enum PrefetchSkipOutcome {
+        EXHAUSTED,
+        DISCARDED,
+        REACHED_TARGET,
+        READ_PAGE
+    }
+
+    private PrefetchSkipOutcome trySkipNextPrefetchedPage(PrefetchedPageReader prefetched, long skipTarget) {
+        PrefetchedPageReader.PageHeaderMeta meta = prefetched.peekNextPageMeta();
+        if (meta == null) {
+            columnExhausted = true;
+            clearCurrentPage();
+            return PrefetchSkipOutcome.EXHAUSTED;
+        }
+        if (meta.rowCount() > 0) {
+            long pageStart = Math.max(meta.firstRowIndex(), rowPositionInRowGroup);
+            long pageEnd = pageStart + meta.rowCount();
+            if ((rowRanges != null && rowRanges.overlaps(pageStart, pageEnd) == false)
+                || (skipTarget != NO_SKIP_TARGET && pageEnd <= skipTarget)) {
+                rowPositionInRowGroup = pageEnd;
+                prefetched.discardNextPage();
+                clearCurrentPage();
+                return PrefetchSkipOutcome.DISCARDED;
+            }
+            if (skipTarget != NO_SKIP_TARGET && pageStart >= skipTarget) {
+                rowPositionInRowGroup = pageStart;
+                return PrefetchSkipOutcome.REACHED_TARGET;
+            }
+        }
+        return PrefetchSkipOutcome.READ_PAGE;
+    }
+
     private boolean loadNextPage() {
         finishCurrentPageRemainder();
         PrefetchedPageReader prefetched = (rowRanges != null && rowRanges.isAll() == false) ? prefetchedPageReaderOrNull() : null;
         while (true) {
             if (prefetched != null) {
-                PrefetchedPageReader.PageHeaderMeta meta = prefetched.peekNextPageMeta();
-                if (meta == null) {
-                    columnExhausted = true;
-                    clearCurrentPage();
+                PrefetchSkipOutcome outcome = trySkipNextPrefetchedPage(prefetched, NO_SKIP_TARGET);
+                if (outcome == PrefetchSkipOutcome.EXHAUSTED) {
                     return false;
                 }
-                if (meta.rowCount() > 0) {
-                    long pageStart = Math.max(meta.firstRowIndex(), rowPositionInRowGroup);
-                    long pageEnd = pageStart + meta.rowCount();
-                    if (rowRanges != null && rowRanges.overlaps(pageStart, pageEnd) == false) {
-                        rowPositionInRowGroup = pageEnd;
-                        prefetched.discardNextPage();
-                        clearCurrentPage();
-                        continue;
-                    }
+                if (outcome == PrefetchSkipOutcome.DISCARDED) {
+                    continue;
                 }
             }
             DataPage page = pageReader.readPage();
@@ -981,30 +1006,20 @@ final class PageColumnReader implements Releasable {
                     pendingPrejumped += rowPositionInRowGroup - target;
                     break;
                 }
-                PrefetchedPageReader.PageHeaderMeta meta = prefetched.peekNextPageMeta();
-                if (meta == null) {
-                    columnExhausted = true;
-                    clearCurrentPage();
+                PrefetchSkipOutcome outcome = trySkipNextPrefetchedPage(prefetched, target);
+                if (outcome == PrefetchSkipOutcome.EXHAUSTED) {
                     break;
                 }
-                if (meta.rowCount() > 0) {
-                    long pageStart = Math.max(meta.firstRowIndex(), rowPositionInRowGroup);
-                    long pageEnd = pageStart + meta.rowCount();
-                    if ((rowRanges != null && rowRanges.overlaps(pageStart, pageEnd) == false) || pageEnd <= target) {
-                        rowPositionInRowGroup = pageEnd;
-                        prefetched.discardNextPage();
-                        clearCurrentPage();
-                        if (rowPositionInRowGroup >= target) {
-                            pendingPrejumped += rowPositionInRowGroup - target;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (pageStart >= target) {
-                        rowPositionInRowGroup = pageStart;
+                if (outcome == PrefetchSkipOutcome.DISCARDED) {
+                    if (rowPositionInRowGroup >= target) {
                         pendingPrejumped += rowPositionInRowGroup - target;
                         break;
                     }
+                    continue;
+                }
+                if (outcome == PrefetchSkipOutcome.REACHED_TARGET) {
+                    pendingPrejumped += rowPositionInRowGroup - target;
+                    break;
                 }
             }
             boolean hasPage = ensurePage();

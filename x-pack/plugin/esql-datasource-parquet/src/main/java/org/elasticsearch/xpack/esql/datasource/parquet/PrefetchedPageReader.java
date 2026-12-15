@@ -81,6 +81,11 @@ final class PrefetchedPageReader implements PageReader, Releasable {
      */
     record CompressedPage(DataPage page, long firstRowIndex) {}
 
+    /**
+     * Header metadata for the next queued compressed page. {@code rowCount <= 0} or
+     * {@code firstRowIndex == -1} means the count is unknown and the reader falls back to
+     * {@link #readPage()}.
+     */
     record PageHeaderMeta(int rowCount, long firstRowIndex) {}
 
     private static final PageHeaderMeta UNKNOWN_PAGE_INTERVAL = new PageHeaderMeta(-1, -1L);
@@ -215,6 +220,12 @@ final class PrefetchedPageReader implements PageReader, Releasable {
     }
 
     @Nullable
+    /**
+     * Peeks at the next queued page's header metadata without decompressing or consuming it, or
+     * returns {@code null} when the queue is drained. Returns {@code rowCount <= 0} or
+     * {@code firstRowIndex == -1} when the count is unknown so callers fall back to
+     * {@link #readPage()}.
+     */
     PageHeaderMeta peekNextPageMeta() {
         if (closed.get()) {
             throw new ParquetDecodingException("PrefetchedPageReader closed");
@@ -242,6 +253,10 @@ final class PrefetchedPageReader implements PageReader, Releasable {
         return new PageHeaderMeta(rowCount, firstRowIndex);
     }
 
+    /**
+     * Drops the next queued compressed page without decompressing it. The previous page's
+     * circuit-breaker charge stays live until the next {@link #readPage()} or {@link #close()}.
+     */
     void discardNextPage() {
         if (closed.get()) {
             throw new ParquetDecodingException("PrefetchedPageReader closed");

@@ -16,6 +16,7 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.flattened.ExtractFlattenedSubfieldConfig;
 import org.elasticsearch.xcontent.XContentParseException;
@@ -287,38 +288,51 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * null position.
      */
     private static void appendValueAtCurrentToken(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
+        if (parser.currentToken() == XContentParser.Token.START_ARRAY) {
+            appendArrayAsMultiValue(builder, parser, key);
+            return;
+        }
+        BytesRef value = valueAtCurrentToken(parser, key);
+        if (value == null) {
+            builder.appendNull();
+        } else {
+            builder.appendBytesRef(value);
+        }
+    }
+
+    /**
+     * The JSON value at the parser's current token, which is no array: the keyword of a scalar, and {@code null} for a JSON
+     * {@code null} and for a JSON object, which is skipped. See {@link #appendValueAtCurrentToken} for why an object has no
+     * value.
+     */
+    @Nullable
+    private static BytesRef valueAtCurrentToken(XContentParser parser, String key) throws IOException {
         XContentParser.Token token = parser.currentToken();
-        switch (token) {
-            case VALUE_STRING, VALUE_NUMBER -> builder.appendBytesRef(new BytesRef(parser.text()));
-            case VALUE_BOOLEAN -> builder.appendBytesRef(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-            case VALUE_NULL -> builder.appendNull();
+        return switch (token) {
+            case VALUE_STRING, VALUE_NUMBER -> new BytesRef(parser.text());
+            case VALUE_BOOLEAN -> parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES;
+            case VALUE_NULL -> null;
             case START_OBJECT -> {
                 parser.skipChildren();
-                builder.appendNull();
+                yield null;
             }
-            case START_ARRAY -> appendArrayAsMultiValue(builder, parser, key);
             default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
-        }
+        };
     }
 
     /**
      * Adds the values that {@link #appendValueAtCurrentToken} emits for the JSON value at the parser's current token to
      * {@code values} instead, in the order of the document: one for a scalar, the scalar leaves of an array, and none for a
      * JSON {@code null} or a JSON object. For a caller that makes one position of the values of several documents.
-     * <p>
-     * The two are apart so that {@code FIELD_EXTRACT} appends a scalar, the common value, without a list.
      */
     public static void collectValueAtCurrentToken(XContentParser parser, List<BytesRef> values, String key) throws IOException {
-        XContentParser.Token token = parser.currentToken();
-        switch (token) {
-            case VALUE_STRING, VALUE_NUMBER -> values.add(new BytesRef(parser.text()));
-            case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-            case VALUE_NULL -> {
-                // no value
-            }
-            case START_OBJECT -> parser.skipChildren();
-            case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, values, key);
-            default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
+        if (parser.currentToken() == XContentParser.Token.START_ARRAY) {
+            collectScalarLeavesFromCurrentArray(parser, values, key);
+            return;
+        }
+        BytesRef value = valueAtCurrentToken(parser, key);
+        if (value != null) {
+            values.add(value);
         }
     }
 

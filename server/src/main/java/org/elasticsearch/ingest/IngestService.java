@@ -1133,7 +1133,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
      * As {@link #executeBulkRequest(ProjectId, int, Iterable, IntConsumer, Function, TriConsumer, TriConsumer, IngestMemoryAccountant,
      * ActionListener)}, with a say in the form that the source of a document takes once its pipelines have finished.
      *
-     * @param sourceWriter Puts the source that the pipelines left of a document back on its request.
+     * @param sourceWriter Takes the source that the pipelines left of a document, by default to put it back on its request.
      */
     public void executeBulkRequest(
         final ProjectId projectId,
@@ -1600,12 +1600,14 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                      * The original source is already accounted for in the admitted size and retained until the bulk completes. Not
                      * charging for the original size twice (the full expanded copy) is a compromise to not risk rejecting too aggressively.
                      */
+                    assert writtenSourceLength >= 0 : "a source writer returned the size [" + writtenSourceLength + "]";
                     final long growth = writtenSourceLength - originalSourceLength;
                     if (growth > 0) {
                         try {
                             memoryAccountant.add(growth);
                         } catch (EsRejectedExecutionException rejection) {
-                            // revert the updated source to the original one to stop referencing the rejected expanded source
+                            // revert the updated source to the original one to stop referencing the rejected expanded source, if the
+                            // writer put it on the request
                             indexRequest.source(originalSource, originalContentType);
                             exceptionHandler.accept(rejection);
                             return; // document failed!

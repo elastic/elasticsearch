@@ -329,9 +329,8 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
     protected SearchSourceBuilder finalizeSourceBuilder(SearchSourceBuilder sourceBuilder) {
         // Diversification only needs each hit's score and the embeddings from the diversification field. The source builder created by
         // the base class already suppresses _source and stored fields, so nothing else has to be turned off here.
-        // With _score in the sort, the coordinator takes hit scores from the sort values (SearchPhaseController#getHits). Tracking scores
-        // would only make the fetch phase re-run the whole query (FetchScorePhase), and fail the shard if that re-run, e.g. an approximate
-        // kNN, no longer matches a hit collected in the query phase.
+        // With _score in the sort, hits take their scores from the sort values. Tracking scores would only re-run the query in the
+        // fetch phase, which fails the shard if an approximate kNN no longer matches a collected hit.
         if (sortsByScore(sourceBuilder) == false) {
             sourceBuilder.trackScores(true);
         }

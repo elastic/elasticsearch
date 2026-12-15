@@ -422,13 +422,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
             schema,
             null,
             null,
-            Map.of("start", DataType.LONG)
+            List.of(DatasetField.value("start", DataType.LONG, true))
         );
         SchemaReconciliation.FileSchemaInfo boolInfo = new SchemaReconciliation.FileSchemaInfo(
             schema,
             null,
             null,
-            Map.of("start", DataType.BOOLEAN)
+            List.of(DatasetField.value("start", DataType.BOOLEAN, true))
         );
         SchemaReconciliation.FileSchemaInfo unknown = new SchemaReconciliation.FileSchemaInfo(schema, null, null, null);
         assertEquals(
@@ -458,7 +458,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             schema,
             null,
             null,
-            Map.of("start", DataType.LONG, "day", DataType.KEYWORD)
+            List.of(DatasetField.value("start", DataType.LONG, true), DatasetField.value("day", DataType.KEYWORD, true))
         );
         assertEquals(
             Set.of("@timestamp"),
@@ -1870,7 +1870,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             new ExternalSchema(List.of(attr("val", DataType.DOUBLE))),
             null,
             null,
-            Map.of("val", DataType.LONG)
+            List.of(DatasetField.value("val", DataType.LONG, true))
         );
         assertEquals(Map.of("val", DataType.LONG), ExternalSourceResolver.statsFileTypesOf(pinned));
 
@@ -1890,7 +1890,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             anchorPinned,
             null,
             null,
-            Map.of("x", DataType.LONG, "keep", DataType.KEYWORD)
+            List.of(DatasetField.value("x", DataType.LONG, true), DatasetField.value("keep", DataType.KEYWORD, true))
         );
         assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(unrepresentable));
 
@@ -1899,7 +1899,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             new ExternalSchema(List.of(attr("x", DataType.LONG))),
             null,
             null,
-            Map.of("x", DataType.INTEGER)
+            List.of(DatasetField.value("x", DataType.INTEGER, true))
         );
         assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(widening));
 
@@ -1908,7 +1908,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             anchorPinned,
             null,
             null,
-            Map.of("x", DataType.INTEGER, "keep", DataType.KEYWORD)
+            List.of(DatasetField.value("x", DataType.INTEGER, true), DatasetField.value("keep", DataType.KEYWORD, true))
         );
         assertEquals(Set.of(), ExternalSourceResolver.pinnedColumnsOf(agrees));
     }
@@ -1936,12 +1936,16 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
         SchemaReconciliation.FileSchemaInfo anchorInfo = schemaMap.get(StoragePath.of(anchorPath));
         assertNotNull(anchorInfo);
-        assertEquals(Map.of("x", DataType.INTEGER), anchorInfo.inferredTypes());
+        assertEquals(Map.of("x", DataType.INTEGER), ExternalSchema.typesByName(anchorInfo.inferredSchema()));
         assertEquals("the anchor is read at its own type", Set.of(), ExternalSourceResolver.pinnedColumnsOf(anchorInfo));
 
         SchemaReconciliation.FileSchemaInfo driftInfo = schemaMap.get(StoragePath.of(driftPath));
         assertNotNull(driftInfo);
-        assertEquals("the drifting file keeps its own LONG footer type", Map.of("x", DataType.LONG), driftInfo.inferredTypes());
+        assertEquals(
+            "the drifting file keeps its own LONG footer type",
+            Map.of("x", DataType.LONG),
+            ExternalSchema.typesByName(driftInfo.inferredSchema())
+        );
         assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(driftInfo));
     }
 
@@ -2493,7 +2497,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertNotNull(deferred);
             SchemaReconciliation.FileSchemaInfo driftInfo = deferred.schemaMap().get(StoragePath.of(driftPath));
             assertNotNull(driftInfo);
-            assertEquals(Map.of("x", DataType.LONG), driftInfo.inferredTypes());
+            assertEquals(Map.of("x", DataType.LONG), ExternalSchema.typesByName(driftInfo.inferredSchema()));
             assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(driftInfo));
         }
     }
@@ -2520,8 +2524,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         SchemaReconciliation.FileSchemaInfo driftInfo = deferred.schemaMap().get(StoragePath.of(driftPath));
         assertNotNull(anchorInfo);
         assertNotNull(driftInfo);
-        assertEquals(Map.of("x", DataType.INTEGER), anchorInfo.inferredTypes());
-        assertNull(driftInfo.inferredTypes());
+        assertEquals(Map.of("x", DataType.INTEGER), ExternalSchema.typesByName(anchorInfo.inferredSchema()));
+        assertNull(driftInfo.inferredSchema());
         assertEquals(Set.of(), ExternalSourceResolver.pinnedColumnsOf(anchorInfo, true, DeclaredReadSpec.NONE));
         assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(driftInfo, true, DeclaredReadSpec.NONE));
     }
@@ -2538,7 +2542,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(resolveFfw(resolver, Set.of()), GLOB);
         SchemaReconciliation.FileSchemaInfo info = resolved.schemaMap().get(StoragePath.of(anchorPath));
         assertNotNull(info);
-        assertEquals(Map.of("x", DataType.INTEGER), info.inferredTypes());
+        assertEquals(Map.of("x", DataType.INTEGER), ExternalSchema.typesByName(info.inferredSchema()));
         assertEquals(Set.of(), ExternalSourceResolver.pinnedColumnsOf(info, true, DeclaredReadSpec.NONE));
     }
 
@@ -2554,7 +2558,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(resolveFfw(resolver, Set.of()), GLOB);
         SchemaReconciliation.FileSchemaInfo info = resolved.schemaMap().get(StoragePath.of(anchorPath));
         assertNotNull(info);
-        assertEquals(Map.of("x", DataType.INTEGER), info.inferredTypes());
+        assertEquals(Map.of("x", DataType.INTEGER), ExternalSchema.typesByName(info.inferredSchema()));
     }
 
     public void testAnchorPinnedFirstFileWinsRequiresMultiFileInferredRead() {
@@ -2590,7 +2594,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertFalse(ExternalSourceResolver.nativeTypesUnknown(null, false));
         assertFalse(
             ExternalSourceResolver.nativeTypesUnknown(
-                new SchemaReconciliation.FileSchemaInfo(pin, null, null, Map.of("x", DataType.LONG)),
+                new SchemaReconciliation.FileSchemaInfo(pin, null, null, List.of(DatasetField.value("x", DataType.LONG, true))),
                 true
             )
         );
@@ -2610,13 +2614,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
             overlaid,
             null,
             null,
-            Map.of("x", DataType.LONG)
+            List.of(DatasetField.value("x", DataType.LONG, true))
         );
         SchemaReconciliation.FileSchemaInfo sameType = new SchemaReconciliation.FileSchemaInfo(
             overlaid,
             null,
             null,
-            Map.of("x", DataType.INTEGER)
+            List.of(DatasetField.value("x", DataType.INTEGER, true))
         );
         for (boolean anchorPinnedFirstFileWins : List.of(false, true)) {
             assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(pinned, anchorPinnedFirstFileWins, renamed));
@@ -2652,7 +2656,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         SchemaReconciliation.FileSchemaInfo driftInfo = soleResolvedSource(future.actionGet(), GLOB).schemaMap()
             .get(StoragePath.of(driftPath));
         assertNotNull(driftInfo);
-        assertNull(driftInfo.inferredTypes());
+        assertNull(driftInfo.inferredSchema());
     }
 
     /**
@@ -2720,7 +2724,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
         assertEquals(DataType.BOOLEAN, resolved.metadata().schema().get(0).dataType());
         SchemaReconciliation.FileSchemaInfo driftInfo = resolved.schemaMap().get(StoragePath.of(driftPath));
-        assertEquals("the eager gather recorded the drifted file's own type", Map.of("x", DataType.INTEGER), driftInfo.inferredTypes());
+        assertEquals(
+            "the eager gather recorded the drifted file's own type",
+            Map.of("x", DataType.INTEGER),
+            ExternalSchema.typesByName(driftInfo.inferredSchema())
+        );
     }
 
     public void testPartitionedNonStrictRenamePreservesMissingFirstFileWinsNativeTypes() throws Exception {
@@ -2751,8 +2759,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         SchemaReconciliation.FileSchemaInfo driftInfo = resolved.schemaMap().get(StoragePath.of(driftPath));
 
         assertEquals(1, metadataReads.get());
-        assertEquals(Map.of("year", DataType.KEYWORD, "x", DataType.INTEGER), anchorInfo.inferredTypes());
-        assertNull(driftInfo.inferredTypes());
+        assertEquals(Map.of("year", DataType.KEYWORD, "x", DataType.INTEGER), ExternalSchema.typesByName(anchorInfo.inferredSchema()));
+        assertNull(driftInfo.inferredSchema());
         assertEquals(Map.of("y", "x"), resolved.declaredReadSpec().renames());
         assertEquals(Set.of("year", "month"), resolved.fileList().partitionMetadata().partitionColumns().keySet());
         assertEquals(Set.of("year", "y"), driftInfo.fileSchema().names());

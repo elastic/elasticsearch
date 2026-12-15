@@ -252,7 +252,7 @@ final class RunningFileStatsFold {
             }
             return ExternalSourceResolver.rewriteNonAnchorHarvest(
                 flat,
-                ExternalSourceResolver.attributesToTypeMap(meta.schema()),
+                ExternalSchema.typesByName(meta.schema()),
                 anchorTypes,
                 implicitNullsForAbsentColumn,
                 declaredTypeColumns,
@@ -260,7 +260,7 @@ final class RunningFileStatsFold {
                 unsignedForeignDomainColumns
             );
         }
-        Map<String, DataType> fileTypes = ExternalSourceResolver.attributesToTypeMap(meta.schema());
+        Map<String, DataType> fileTypes = ExternalSchema.typesByName(meta.schema());
         Map<String, DataType> widened = widen(runningTypes, fileTypes);
         if (accumulator != null && existingTypeWidened(runningTypes, widened)) {
             Map<String, Object> rescaled = SourceStatisticsSerializer.normalizeStatsToReconciled(

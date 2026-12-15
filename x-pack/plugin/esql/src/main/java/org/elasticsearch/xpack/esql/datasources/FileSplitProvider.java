@@ -2922,7 +2922,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> reconciledTypes,
         int maxRecordBytes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable List<DatasetField> inferredFileSchema,
         @Nullable SourceStatistics statistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean unknownNativeTypes,
@@ -2940,7 +2940,7 @@ public class FileSplitProvider implements SplitProvider {
                 reconciledTypes,
                 maxRecordBytes,
                 declaredReadSpec,
-                inferredFileTypes,
+                inferredFileSchema,
                 statistics,
                 foldedSourceMetadata,
                 unknownNativeTypes,
@@ -2992,7 +2992,9 @@ public class FileSplitProvider implements SplitProvider {
         int survivors = 0;
         // Unified schema is query-wide. One unmodifiable map is shared by every file; the
         // concurrent split path only reads it.
-        Map<String, DataType> reconciledTypes = unifiedSchema == null ? null : Map.copyOf(attributesToTypeMap(unifiedSchema.attributes()));
+        Map<String, DataType> reconciledTypes = unifiedSchema == null
+            ? null
+            : Map.copyOf(ExternalSchema.typesByName(unifiedSchema.attributes()));
         // Hive / _file.* listing values live in the temporary map the filter reads. Copy and strip
         // unbound _file.* (or overlay engine per-file constants) only when a hint names one of those keys.
         boolean overlayPerFileConstants = referencedNames(
@@ -3348,11 +3350,11 @@ public class FileSplitProvider implements SplitProvider {
         SchemaReconciliation.FileSchemaInfo fileSchemaInfo = context.schemaMap().get(filePath);
         ColumnMapping columnMapping = null;
         List<DatasetField> readSchema = null;
-        Map<String, DataType> inferredFileTypes = null;
+        List<DatasetField> inferredFileSchema = null;
         SourceStatistics fileStatistics = null;
         ExternalSchema unifiedSchema = context.unifiedSchema();
         if (fileSchemaInfo != null) {
-            inferredFileTypes = fileSchemaInfo.inferredTypes();
+            inferredFileSchema = fileSchemaInfo.inferredSchema();
             fileStatistics = fileSchemaInfo.statistics();
             ColumnMapping mapping = fileSchemaInfo.mapping();
             if (mapping != null && unifiedSchema != null && batch.fileBackedQuerySchema().isEmpty() == false) {
@@ -3375,7 +3377,7 @@ public class FileSplitProvider implements SplitProvider {
             batch.reconciledTypes(),
             context.maxRecordBytes(),
             context.declaredReadSpec(),
-            inferredFileTypes,
+            inferredFileSchema,
             fileStatistics,
             context.metadata() == null ? null : context.metadata().sourceMetadata(),
             unknownNativeTypes,
@@ -3686,7 +3688,7 @@ public class FileSplitProvider implements SplitProvider {
                             file.readSchema(),
                             file.reconciledTypes(),
                             file.declaredReadSpec(),
-                            file.inferredFileTypes(),
+                            file.inferredFileSchema(),
                             file.statistics(),
                             file.foldedSourceMetadata(),
                             implicitNullsFor(file),
@@ -3720,7 +3722,7 @@ public class FileSplitProvider implements SplitProvider {
             file.readSchema(),
             file.reconciledTypes(),
             file.declaredReadSpec(),
-            file.inferredFileTypes(),
+            file.inferredFileSchema(),
             ranges,
             splits,
             file.foldedSourceMetadata(),
@@ -4377,7 +4379,7 @@ public class FileSplitProvider implements SplitProvider {
         // Native file types, physical-keyed. Null when this file's types were not obtained or when
         // fileSchema itself is native. The stats-type authority for normalizing footer range stats,
         // not the overlaid or pinned readSchema types.
-        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable List<DatasetField> inferredFileSchema,
         // File-level statistics: a live harvest from this query's schema resolution, or the same
         // harvest reconstructed from the schema cache's flat _stats.* map. Null when this file was
         // never harvested (no cache entry). tryRangeAwareSplits emits a whole-file split without
@@ -4541,14 +4543,6 @@ public class FileSplitProvider implements SplitProvider {
     /** One stride offset to probe, tied back to the file whose boundaries it contributes to. */
     private record ProbeTask(DeferredNewlineSplits deferred, long position) {}
 
-    private static Map<String, DataType> attributesToTypeMap(List<DatasetField> attributes) {
-        Map<String, DataType> types = new HashMap<>(attributes.size());
-        for (DatasetField a : attributes) {
-            types.put(a.name(), a.dataType());
-        }
-        return types;
-    }
-
     /**
      * File types for footer-stat normalization when no declaration overlaid the read schema. Prefers the
      * pre-pin inferred map so a text UNION_BY_NAME pin on {@code readSchema} does not make
@@ -4559,7 +4553,7 @@ public class FileSplitProvider implements SplitProvider {
         List<DatasetField> readSchema,
         @Nullable Map<String, DataType> inferredFileTypes
     ) {
-        return inferredFileTypes != null ? inferredFileTypes : attributesToTypeMap(readSchema);
+        return inferredFileTypes != null ? inferredFileTypes : ExternalSchema.typesByName(readSchema);
     }
 
     /**
@@ -4728,7 +4722,7 @@ public class FileSplitProvider implements SplitProvider {
             task.readSchema(),
             task.reconciledTypes(),
             task.declaredReadSpec(),
-            task.inferredFileTypes(),
+            task.inferredFileSchema(),
             task.statistics(),
             task.foldedSourceMetadata(),
             fileSplits,
@@ -5168,7 +5162,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable List<DatasetField> inferredFileSchema,
         @Nullable SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         List<ExternalSplit> splits,
@@ -5212,7 +5206,7 @@ public class FileSplitProvider implements SplitProvider {
                         readSchema,
                         reconciledTypes,
                         declaredReadSpec,
-                        inferredFileTypes,
+                        inferredFileSchema,
                         fileStatistics,
                         foldedSourceMetadata,
                         implicitNullsFor(reader),
@@ -5240,7 +5234,7 @@ public class FileSplitProvider implements SplitProvider {
                     readSchema,
                     reconciledTypes,
                     declaredReadSpec,
-                    inferredFileTypes,
+                    inferredFileSchema,
                     ranges,
                     splits,
                     foldedSourceMetadata,
@@ -5277,7 +5271,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable List<DatasetField> inferredFileSchema,
         SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
@@ -5288,7 +5282,7 @@ public class FileSplitProvider implements SplitProvider {
             readSchema,
             reconciledTypes,
             declaredReadSpec,
-            inferredFileTypes,
+            inferredFileSchema == null ? null : ExternalSchema.typesByName(inferredFileSchema),
             foldedSourceMetadata,
             implicitNulls,
             unknownNativeTypes
@@ -5357,7 +5351,7 @@ public class FileSplitProvider implements SplitProvider {
                         task.readSchema(),
                         task.reconciledTypes(),
                         task.declaredReadSpec(),
-                        task.inferredFileTypes(),
+                        task.inferredFileSchema(),
                         task.statistics(),
                         task.foldedSourceMetadata(),
                         implicitNullsFor(reader),
@@ -5388,7 +5382,7 @@ public class FileSplitProvider implements SplitProvider {
                             task.readSchema(),
                             task.reconciledTypes(),
                             task.declaredReadSpec(),
-                            task.inferredFileTypes(),
+                            task.inferredFileSchema(),
                             ranges,
                             splits,
                             task.foldedSourceMetadata(),
@@ -5424,7 +5418,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable List<DatasetField> inferredFileSchema,
         List<SplitRange> ranges,
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
@@ -5435,6 +5429,8 @@ public class FileSplitProvider implements SplitProvider {
         splitConfig.put(RANGE_SPLIT_KEY, "true");
         splitConfig.put(FILE_LENGTH_KEY, Long.toString(fileLength));
 
+        // One index for the file: every range of it is normalized against the same inferred types.
+        Map<String, DataType> inferredFileTypes = inferredFileSchema == null ? null : ExternalSchema.typesByName(inferredFileSchema);
         for (SplitRange range : ranges) {
             Map<String, Object> rawStats = range.statistics().isEmpty() ? null : range.statistics();
             // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
@@ -5523,7 +5519,7 @@ public class FileSplitProvider implements SplitProvider {
             stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(
                 stats,
                 inferredFileTypes,
-                readSchema != null ? attributesToTypeMap(readSchema) : null,
+                readSchema != null ? ExternalSchema.typesByName(readSchema) : null,
                 implicitNulls,
                 declaredReadSpec.declaredTypeColumns()
             );
@@ -5546,7 +5542,7 @@ public class FileSplitProvider implements SplitProvider {
             Set<String> poison = new HashSet<>(declaredReadSpec.dateFormats().keySet());
             Set<String> unpoisoned = Set.of();
             if (inferredFileTypes != null) {
-                Map<String, DataType> overlaidTypes = attributesToTypeMap(readSchema); // logical, declared types
+                Map<String, DataType> overlaidTypes = ExternalSchema.typesByName(readSchema); // logical, declared types
                 for (String logical : declaredReadSpec.declaredTypeColumns()) {
                     String physical = declaredReadSpec.renames().getOrDefault(logical, logical);
                     DataType inferredType = inferredFileTypes.get(physical);
@@ -5583,13 +5579,13 @@ public class FileSplitProvider implements SplitProvider {
                 // No captured inference: cannot prove INTEGER/LONG, so every declared column stays poisoned.
                 poison.addAll(declaredReadSpec.declaredTypeColumns());
                 stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
-                statsFileTypes = attributesToTypeMap(readSchema);
+                statsFileTypes = ExternalSchema.typesByName(readSchema);
             }
             stats = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, statsFileTypes, reconciledTypes);
             stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(
                 stats,
                 statsFileTypes,
-                attributesToTypeMap(readSchema),
+                ExternalSchema.typesByName(readSchema),
                 implicitNulls,
                 declaredReadSpec.declaredTypeColumns()
             );
@@ -5612,7 +5608,7 @@ public class FileSplitProvider implements SplitProvider {
         stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(
             stats,
             statsFileTypes,
-            attributesToTypeMap(readSchema),
+            ExternalSchema.typesByName(readSchema),
             implicitNulls,
             declaredReadSpec.declaredTypeColumns()
         );

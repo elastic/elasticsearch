@@ -93,6 +93,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
@@ -240,13 +241,20 @@ public class EsqlSessionTests extends ESTestCase {
             ),
             Map.of(
                 StoragePath.of(anchor),
-                new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, Map.of("x", DataType.INTEGER, "z", DataType.INTEGER)),
+                new SchemaReconciliation.FileSchemaInfo(
+                    readSchema,
+                    null,
+                    null,
+                    List.of(DatasetField.value("x", DataType.INTEGER, true), DatasetField.value("z", DataType.INTEGER, true))
+                ),
                 StoragePath.of(drift),
                 new SchemaReconciliation.FileSchemaInfo(
                     readSchema,
                     null,
                     null,
-                    knownNativeTypes ? Map.of("x", DataType.LONG, "z", DataType.INTEGER) : null
+                    knownNativeTypes
+                        ? List.of(DatasetField.value("x", DataType.LONG, true), DatasetField.value("z", DataType.INTEGER, true))
+                        : null
                 )
             ),
             null,
@@ -451,7 +459,10 @@ public class EsqlSessionTests extends ESTestCase {
             new SimpleSourceMetadata(ExternalSchema.fieldsOf(schema), "parquet", path, null, null, Map.of(), config),
             schema,
             GlobExpander.fileListOf(List.of(new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH)), path),
-            Map.of(StoragePath.of(path), new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, Map.of("val", DataType.LONG)))
+            Map.of(
+                StoragePath.of(path),
+                new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, List.of(DatasetField.value("val", DataType.LONG, true)))
+            )
         );
     }
 

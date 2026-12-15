@@ -263,7 +263,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
 
     private void assertFirstFileWinsMatches(List<SourceMetadata> files, boolean implicitNulls, Set<String> declared) {
         Map<String, Object> expected = ExternalSourceResolver.batchAggregateFileStatistics(files, implicitNulls, declared);
-        Map<String, DataType> anchorTypes = ExternalSourceResolver.attributesToTypeMap(files.get(0).schema());
+        Map<String, DataType> anchorTypes = ExternalSchema.typesByName(files.get(0).schema());
         for (int[] order : orders(files.size())) {
             RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(anchorTypes, implicitNulls, declared);
             for (int index : order) {
@@ -296,7 +296,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             StoragePath path = StoragePath.of(meta.location());
             paths[i] = path;
             byPath.put(path, meta);
-            Map<String, DataType> fileTypes = ExternalSourceResolver.attributesToTypeMap(meta.schema());
+            Map<String, DataType> fileTypes = ExternalSchema.typesByName(meta.schema());
             perFileTypes.put(path, fileTypes);
             for (Map.Entry<String, DataType> entry : fileTypes.entrySet()) {
                 DataType prior = reconciled.get(entry.getKey());

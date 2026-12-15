@@ -574,9 +574,9 @@ public class SchemaReconciliationTests extends ESTestCase {
 
         assertThat(result.unifiedSchema().get(0).dataType(), equalTo(DataType.DOUBLE));
         assertThat(result.perFileInfo().get(f1).fileSchema().get(0).dataType(), equalTo(DataType.DOUBLE));
-        assertThat(result.perFileInfo().get(f1).inferredTypes(), equalTo(Map.of("val", DataType.LONG)));
+        assertThat(ExternalSchema.typesByName(result.perFileInfo().get(f1).inferredSchema()), equalTo(Map.of("val", DataType.LONG)));
         assertThat(result.perFileInfo().get(f2).fileSchema().get(0).dataType(), equalTo(DataType.DOUBLE));
-        assertThat(result.perFileInfo().get(f2).inferredTypes(), nullValue());
+        assertThat(result.perFileInfo().get(f2).inferredSchema(), nullValue());
     }
 
     public void testUnionByNameColumnOrdering() {
@@ -1396,8 +1396,8 @@ public class SchemaReconciliationTests extends ESTestCase {
             assertThat(result.perFileInfo().get(f1).mapping().cast(0), nullValue());
             // The pinned file carries its pre-pin (inferred) types so the resolve-side stats boundary can identify the
             // pinned column and safe-miss its read-schema-blind cached stats. The already-LONG file is not pinned.
-            assertThat(result.perFileInfo().get(f1).inferredTypes(), equalTo(Map.of("c", DataType.INTEGER)));
-            assertThat(result.perFileInfo().get(f2).inferredTypes(), nullValue());
+            assertThat(ExternalSchema.typesByName(result.perFileInfo().get(f1).inferredSchema()), equalTo(Map.of("c", DataType.INTEGER)));
+            assertThat(result.perFileInfo().get(f2).inferredSchema(), nullValue());
         }
     }
 
@@ -1434,7 +1434,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.perFileInfo().get(f1).fileSchema().get(0).dataType(), equalTo(DataType.DATETIME));
         assertThat(result.perFileInfo().get(f1).mapping().cast(0), equalTo(DataType.DATE_NANOS));
         // DATE_NANOS is a cast, not a pin, so nothing retyped the read schema: no inferredTypes snapshot.
-        assertThat(result.perFileInfo().get(f1).inferredTypes(), nullValue());
+        assertThat(result.perFileInfo().get(f1).inferredSchema(), nullValue());
     }
 
     public void testUnionByNameColumnarSourceWidenToKeywordKeepsCast() {
@@ -1455,7 +1455,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.perFileInfo().get(f1).mapping().cast(0), equalTo(DataType.KEYWORD));
         // Columnar formats read the physically-typed value and cast afterwards; nothing pins the read schema, so the
         // stats boundary is the split-level read-time normalize, not this resolve-side pin path: no inferredTypes here.
-        assertThat(result.perFileInfo().get(f1).inferredTypes(), nullValue());
+        assertThat(result.perFileInfo().get(f1).inferredSchema(), nullValue());
 
         // these files disagree on a type, so the widening notice is expected
         assertThat(warnings, hasItem(containsString("Columns whose type differs between files are read as [keyword]")));
@@ -1480,7 +1480,10 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.perFileInfo().get(f1).fileSchema().get(0).dataType(), equalTo(DataType.LONG));
         assertThat(result.perFileInfo().get(f1).fileSchema().get(1).dataType(), equalTo(DataType.KEYWORD));
         // The snapshot carries the pre-pin type for every column, so the pinned delta (inferred != fileSchema) is {a}.
-        assertThat(result.perFileInfo().get(f1).inferredTypes(), equalTo(Map.of("a", DataType.INTEGER, "b", DataType.KEYWORD)));
+        assertThat(
+            ExternalSchema.typesByName(result.perFileInfo().get(f1).inferredSchema()),
+            equalTo(Map.of("a", DataType.INTEGER, "b", DataType.KEYWORD))
+        );
     }
 
     /**
@@ -1502,10 +1505,10 @@ public class SchemaReconciliationTests extends ESTestCase {
         // CSV file: pinned to LONG, no cast, carries the pre-pin snapshot.
         assertThat(result.perFileInfo().get(csv).fileSchema().get(0).dataType(), equalTo(DataType.LONG));
         assertThat(result.perFileInfo().get(csv).mapping().cast(0), nullValue());
-        assertThat(result.perFileInfo().get(csv).inferredTypes(), equalTo(Map.of("val", DataType.INTEGER)));
+        assertThat(ExternalSchema.typesByName(result.perFileInfo().get(csv).inferredSchema()), equalTo(Map.of("val", DataType.INTEGER)));
         // Parquet file: already LONG, self-typed read, no pin, no snapshot.
         assertThat(result.perFileInfo().get(parquet).fileSchema().get(0).dataType(), equalTo(DataType.LONG));
-        assertThat(result.perFileInfo().get(parquet).inferredTypes(), nullValue());
+        assertThat(result.perFileInfo().get(parquet).inferredSchema(), nullValue());
     }
 
     // === Warning helpers ===
@@ -1695,7 +1698,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         // The resolved file also carries a harvest, which the unlisted one cannot have.
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
             resolved,
-            new SchemaReconciliation.FileSchemaInfo(anchor, mapping, null, Map.of("v", DataType.INTEGER))
+            new SchemaReconciliation.FileSchemaInfo(anchor, mapping, null, List.of(DatasetField.value("v", DataType.INTEGER, true)))
         );
 
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(
@@ -1712,7 +1715,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertSame("and one it did not reads under the same schema", anchor, filled.fileSchema());
         assertSame(mapping, filled.mapping());
         assertNull("with no harvest, because nobody harvested it", filled.statistics());
-        assertNull(filled.inferredTypes());
+        assertNull(filled.inferredSchema());
     }
 
     /** Every file already keyed: the map is the answer, untouched. */

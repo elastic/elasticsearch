@@ -6,16 +6,19 @@
  */
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -101,6 +104,15 @@ public final class ExternalSchema implements Iterable<DatasetField> {
             fields.add(DatasetField.value(attr.name(), attr.dataType(), attr.nullable() != Nullability.FALSE));
         }
         return fields;
+    }
+
+    /** Each field's type under its name, in a new map the caller owns. */
+    static Map<String, DataType> typesByName(List<DatasetField> fields) {
+        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(fields.size());
+        for (DatasetField field : fields) {
+            types.put(field.name(), field.dataType());
+        }
+        return types;
     }
 
     private final List<DatasetField> attributes;

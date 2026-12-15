@@ -1800,10 +1800,10 @@ public class ExternalSourceResolver {
                 // Filled by the gather below, before this listener runs. The fold drops each file's column
                 // map as it completes; file-level counts are what the schema map keeps.
                 Map<String, String> ffwReadConfigs = new HashMap<>(listing.fileCount());
-                Map<StoragePath, Map<String, DataType>> ffwInferredTypes = new HashMap<>();
+                Map<StoragePath, List<DatasetField>> ffwInferredSchemas = new HashMap<>();
                 Map<StoragePath, SourceStatistics> ffwSlimStats = new HashMap<>();
                 RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
-                    attributesToTypeMap(base.schema()),
+                    ExternalSchema.typesByName(base.schema()),
                     implicitNulls,
                     declaredTypeColumns
                 );
@@ -1824,7 +1824,7 @@ public class ExternalSourceResolver {
                                 storageIdentity,
                                 secretIdentity,
                                 config,
-                                ffwInferredTypes,
+                                ffwInferredSchemas,
                                 ffwSlimStats
                             )
                         );
@@ -1858,7 +1858,7 @@ public class ExternalSourceResolver {
                         config,
                         fold,
                         ffwReadConfigs,
-                        ffwInferredTypes,
+                        ffwInferredSchemas,
                         ffwSlimStats,
                         // Every file on this rail is read at the anchor's schema, so that is the read whose
                         // statistics each per-file lookup wants. Null leaves every lookup on the schema record
@@ -1877,7 +1877,7 @@ public class ExternalSourceResolver {
                         config,
                         fold,
                         ffwReadConfigs,
-                        ffwInferredTypes,
+                        ffwInferredSchemas,
                         ffwSlimStats,
                         everyFileNeededForThePromise,
                         statsListener
@@ -1987,7 +1987,7 @@ public class ExternalSourceResolver {
         String storageIdentity,
         String secretIdentity,
         Map<String, Object> config,
-        Map<StoragePath, Map<String, DataType>> inferredTypesByPath,
+        Map<StoragePath, List<DatasetField>> inferredSchemasByPath,
         Map<StoragePath, SourceStatistics> slimStatsByPath
     ) {
         // The schema's listing answers what the anchor is. The scan's file set answers which files get read, and is
@@ -2026,7 +2026,6 @@ public class ExternalSourceResolver {
                 ? new ColumnMapping(identityMapping(physicalSchema.size()), null)
                 : SchemaReconciliation.computeMapping(dataOnlySchema, physicalSchema);
             StoragePath anchorPath = schemaListing.path(0);
-            Map<String, DataType> anchorNativeTypes = attributesToTypeMap(physicalSchema);
             for (int i = 0; i < listing.fileCount(); i++) {
                 // The dataset-level aggregate on extMetadata is a fold and cannot be assigned to an
                 // individual file. An eager multi-file gather keeps the slim file-level counts captured
@@ -2042,12 +2041,12 @@ public class ExternalSourceResolver {
                     secretIdentity,
                     config
                 );
-                Map<String, DataType> inferred = inferredTypesByPath.get(path);
+                List<DatasetField> inferred = inferredSchemasByPath.get(path);
                 if (inferred == null) {
-                    inferred = inferredTypesFromCache(cached);
+                    inferred = inferredSchemaFromCache(cached);
                 }
                 if (inferred == null && path.equals(anchorPath)) {
-                    inferred = anchorNativeTypes;
+                    inferred = physicalSchema;
                 }
                 perFileInfo.put(
                     path,
@@ -2117,21 +2116,14 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Footer types stored on the same schema-cache entry the harvest is taken from. The
-     * FIRST_FILE_WINS defer path never gathers {@code inferredTypesByPath}, so stamp-time
+     * The file's own schema, from the same schema-cache entry the harvest is taken from. The
+     * FIRST_FILE_WINS defer path never gathers {@code inferredSchemasByPath}, so stamp-time
      * alignment must recover the file's own types here or it will treat the pin as the found type.
      */
     @Nullable
-    private static Map<String, DataType> inferredTypesFromCache(@Nullable CachedFile cached) {
+    private static List<DatasetField> inferredSchemaFromCache(@Nullable CachedFile cached) {
         SchemaCacheEntry entry = cached == null ? null : cached.record();
-        if (entry == null || entry.schema().isEmpty()) {
-            return null;
-        }
-        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(entry.schema().size());
-        for (DatasetField field : entry.schema()) {
-            types.put(field.name(), field.dataType());
-        }
-        return types;
+        return entry == null || entry.schema().isEmpty() ? null : entry.schema();
     }
 
     /**
@@ -3192,13 +3184,13 @@ public class ExternalSourceResolver {
             SchemaReconciliation.FileSchemaInfo info = entry.getValue();
             // Recompute the mapping against the data-only unified schema; the file (physical) schema is
             // unchanged so the reader still parses every column, including the shadowed one. Carry the pin's
-            // inferredTypes forward so a Hive-partitioned glob keeps the pinned-column stats boundary.
+            // inferred schema forward so a Hive-partitioned glob keeps the pinned-column stats boundary.
             ColumnMapping mapping = schemaInterner.intern(
                 SchemaReconciliation.computeMapping(dataOnlyUnified, info.fileSchema().attributes())
             );
             perFileInfo.put(
                 entry.getKey(),
-                new SchemaReconciliation.FileSchemaInfo(info.fileSchema(), mapping, info.statistics(), info.inferredTypes())
+                new SchemaReconciliation.FileSchemaInfo(info.fileSchema(), mapping, info.statistics(), info.inferredSchema())
             );
         }
         return new SchemaReconciliation.Result(new ExternalSchema(dataOnlyUnified), Map.copyOf(perFileInfo));
@@ -3912,7 +3904,7 @@ public class ExternalSourceResolver {
             return null;
         }
         RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
-            attributesToTypeMap(allMetadata.get(0).schema()),
+            ExternalSchema.typesByName(allMetadata.get(0).schema()),
             implicitNullsForAbsentColumn,
             declaredTypeColumns
         );
@@ -3945,7 +3937,7 @@ public class ExternalSourceResolver {
                 LOGGER.debug("multi-file stats aggregate incomplete: [{}] has no statistics", meta.location());
                 return null;
             }
-            Map<String, DataType> fileTypes = attributesToTypeMap(meta.schema());
+            Map<String, DataType> fileTypes = ExternalSchema.typesByName(meta.schema());
             if (anchorTypes == null) {
                 anchorTypes = fileTypes;
             } else {
@@ -4175,14 +4167,6 @@ public class ExternalSourceResolver {
         return null;
     }
 
-    static Map<String, DataType> attributesToTypeMap(List<DatasetField> attributes) {
-        Map<String, DataType> types = new HashMap<>(attributes.size());
-        for (DatasetField a : attributes) {
-            types.put(a.name(), a.dataType());
-        }
-        return types;
-    }
-
     /**
      * The type authority for normalizing this file's cached or footer stats to the reconciled type: the pre-retype
      * inferred types when a pin or overlay populated them, otherwise the file schema itself (nothing retyped this
@@ -4190,8 +4174,8 @@ public class ExternalSourceResolver {
      * type would make {@code file == reconciled} and skip {@code LONG} to {@code DOUBLE} conversion.
      */
     public static Map<String, DataType> statsFileTypesOf(SchemaReconciliation.FileSchemaInfo info) {
-        Map<String, DataType> inferred = info.inferredTypes();
-        return inferred != null ? inferred : attributesToTypeMap(info.fileSchema().attributes());
+        List<DatasetField> inferred = info.inferredSchema();
+        return ExternalSchema.typesByName(inferred != null ? inferred : info.fileSchema().attributes());
     }
 
     /**
@@ -4225,7 +4209,7 @@ public class ExternalSourceResolver {
      * own types are known.
      */
     static boolean nativeTypesUnknown(@Nullable SchemaReconciliation.FileSchemaInfo info, boolean anchorPinnedFirstFileWins) {
-        return anchorPinnedFirstFileWins && (info == null || info.inferredTypes() == null);
+        return anchorPinnedFirstFileWins && (info == null || info.inferredSchema() == null);
     }
 
     /**
@@ -4270,18 +4254,18 @@ public class ExternalSourceResolver {
         if (nativeTypesUnknown(info, anchorPinnedFirstFileWins)) {
             return fileBackedPhysicalColumns(info.fileSchema().attributes(), declaredReadSpec);
         }
-        Map<String, DataType> inferred = info.inferredTypes();
+        List<DatasetField> inferred = info.inferredSchema();
         if (inferred == null) {
             return Set.of();
         }
-        Map<String, DataType> fileTypes = attributesToTypeMap(info.fileSchema().attributes());
+        Map<String, DataType> fileTypes = ExternalSchema.typesByName(info.fileSchema().attributes());
         Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec == null ? Map.of() : declaredReadSpec.renames());
         Set<String> pinned = new HashSet<>();
-        for (Map.Entry<String, DataType> e : inferred.entrySet()) {
-            String logical = physicalToLogical.getOrDefault(e.getKey(), e.getKey());
+        for (DatasetField field : inferred) {
+            String logical = physicalToLogical.getOrDefault(field.name(), field.name());
             DataType fileType = fileTypes.get(logical);
-            if (fileType != null && fileType != e.getValue()) {
-                pinned.add(e.getKey());
+            if (fileType != null && fileType != field.dataType()) {
+                pinned.add(field.name());
             }
         }
         return pinned;
@@ -4335,7 +4319,7 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         RunningFileStatsFold fold,
         Map<String, String> readConfigsOut,
-        Map<StoragePath, Map<String, DataType>> inferredTypesOut,
+        Map<StoragePath, List<DatasetField>> inferredSchemasOut,
         Map<StoragePath, SourceStatistics> slimStatsOut,
         boolean everyFileNeededForThePromise,
         ActionListener<Map<String, Object>> listener
@@ -4350,7 +4334,7 @@ public class ExternalSourceResolver {
             everyFileNeededForThePromise,
             ActionListener.wrap(allMeta -> {
                 collectReadConfigs(listing, allMeta, readConfigsOut);
-                collectInferredTypes(listing, allMeta, inferredTypesOut);
+                collectInferredSchemas(listing, allMeta, inferredSchemasOut);
                 collectSlimStatistics(listing, allMeta, slimStatsOut);
                 listener.onResponse(fold.finish());
             }, e -> failOrDegradeStatsGather(e, listener))
@@ -4375,18 +4359,18 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Each file's footer-inferred types, keyed by listing path. FIRST_FILE_WINS pins every
+     * Each file's footer-inferred schema, keyed by listing path. FIRST_FILE_WINS pins every
      * {@link SchemaReconciliation.FileSchemaInfo#fileSchema} to the anchor, so stamp-time rewrite
      * and unsigned encode need this snapshot to see the file's own type.
      */
-    private static void collectInferredTypes(FileList listing, List<SourceMetadata> allMeta, Map<StoragePath, Map<String, DataType>> into) {
+    private static void collectInferredSchemas(FileList listing, List<SourceMetadata> allMeta, Map<StoragePath, List<DatasetField>> into) {
         int count = Math.min(listing.fileCount(), allMeta.size());
         for (int i = 0; i < count; i++) {
             SourceMetadata meta = allMeta.get(i);
             if (meta == null || meta.schema() == null || meta.schema().isEmpty()) {
                 continue;
             }
-            into.put(listing.path(i), attributesToTypeMap(meta.schema()));
+            into.put(listing.path(i), meta.schema());
         }
     }
 
@@ -4414,7 +4398,7 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         RunningFileStatsFold fold,
         Map<String, String> readConfigsOut,
-        Map<StoragePath, Map<String, DataType>> inferredTypesOut,
+        Map<StoragePath, List<DatasetField>> inferredSchemasOut,
         Map<StoragePath, SourceStatistics> slimStatsOut,
         @Nullable String boundReadConfig,
         boolean everyFileNeededForThePromise,
@@ -4438,7 +4422,7 @@ public class ExternalSourceResolver {
             anchorEstimatedBytes,
             ActionListener.wrap(allMeta -> {
                 collectReadConfigs(listing, allMeta, readConfigsOut);
-                collectInferredTypes(listing, allMeta, inferredTypesOut);
+                collectInferredSchemas(listing, allMeta, inferredSchemasOut);
                 collectSlimStatistics(listing, allMeta, slimStatsOut);
                 listener.onResponse(fold.finish());
             }, e -> failOrDegradeStatsGather(e, listener))
@@ -5798,7 +5782,7 @@ public class ExternalSourceResolver {
         String sourceType,
         DatasetMapping declaredMapping
     ) {
-        rejectUncoercibleFileTypedRetypes(attributesToTypeMap(inferredSchema), sourceType, declaredMapping, null);
+        rejectUncoercibleFileTypedRetypes(ExternalSchema.typesByName(inferredSchema), sourceType, declaredMapping, null);
     }
 
     /**
@@ -5915,16 +5899,16 @@ public class ExternalSourceResolver {
             return Map.of();
         }
         for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
-            if (info.inferredTypes() == null && firstFileWinsMultiFile) {
+            if (info.inferredSchema() == null && firstFileWinsMultiFile) {
                 return Map.of();
             }
         }
         Map<String, SourceStatisticsSerializer.EpochScale> eligible = new HashMap<>(epochScales);
         for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
-            Map<String, DataType> fileTypes = info.inferredTypes();
-            if (fileTypes == null) {
+            if (info.inferredSchema() == null) {
                 continue;
             }
+            Map<String, DataType> fileTypes = ExternalSchema.typesByName(info.inferredSchema());
             for (String logical : epochScales.keySet()) {
                 String physical = declaredReadSpec.renames().getOrDefault(logical, logical);
                 DataType inferred = fileTypes.get(physical);
@@ -6005,8 +5989,8 @@ public class ExternalSourceResolver {
         // no pre-coercion stat matches a scan). Exact epoch_second/epoch_millis on INTEGER/LONG are the exception: extrema
         // are rescaled into the declared unit before overlay and those names are removed from poison. row_count/file_count/
         // size_bytes stay: COUNT(*) stays warm.
-        Map<String, DataType> inferredTypes = attributesToTypeMap(inferred.schema());   // physical names, inferred types
-        Map<String, DataType> overlaidTypes = attributesToTypeMap(unified.output());    // logical names, declared types
+        Map<String, DataType> inferredTypes = ExternalSchema.typesByName(inferred.schema());   // physical names, inferred types
+        Map<String, DataType> overlaidTypes = ExternalSchema.typesByName(unified.output());    // logical names, declared types
         Map<String, String> physicalToLogical = new HashMap<>();
         Set<String> poisonColumns = new HashSet<>();
         if (declaredMapping.mappings() != null) {
@@ -6066,11 +6050,11 @@ public class ExternalSourceResolver {
             if (perFileTypeCheck) {
                 // Under union-by-name this file's inferred type for a declared column can differ from the unified
                 // type checked above. Under first_file_wins every fileSchema is the anchor's, so a later file's drift
-                // is left to the readers: its inferredTypes snapshot exists only for some query shapes or a warm
+                // is left to the readers: its inferred-schema snapshot exists only for some query shapes or a warm
                 // cache, and checking it would make the outcome depend on those rather than on whether the column
                 // is read. Names are physical on both sides here (pre-overlay), matching the declared `path` physicals.
                 rejectUncoercibleFileTypedRetypes(
-                    attributesToTypeMap(info.fileSchema().attributes()),
+                    ExternalSchema.typesByName(info.fileSchema().attributes()),
                     inferred.sourceType(),
                     declaredMapping,
                     e.getKey().objectName()
@@ -6115,21 +6099,21 @@ public class ExternalSourceResolver {
             } else {
                 mapping = null;
             }
-            // PRE-retype file types, physical-keyed, so the stats boundaries recover the file's real inferred types
+            // The file's schema before any retype, physical-named, so the stats boundaries recover the file's real inferred types
             // (the split-level footer normalize and the resolve/commit pinned-column safe-miss), not the overlaid
             // declared ones. A UNION_BY_NAME pin already retyped this file's read schema and snapshotted the pre-pin
-            // inferred types onto info.inferredTypes(); preserve that snapshot so a widened+pinned column stays
-            // identifiable after the overlay. Only when nothing upstream retyped the file (inferredTypes null) does
+            // inferred schema onto info.inferredSchema(); preserve that snapshot so a widened+pinned column stays
+            // identifiable after the overlay. Only when nothing upstream retyped the file (inferredSchema null) does
             // info.fileSchema() still carry the inferred types, so fall back to it for the declared-overlay-only path.
             // An inferred FIRST_FILE_WINS glob is the exception: a missing snapshot means the native types were
             // never obtained, and filling from the pinned fileSchema would treat the pin as the found type.
-            Map<String, DataType> preRetypeInferredTypes;
-            if (info.inferredTypes() != null) {
-                preRetypeInferredTypes = info.inferredTypes();
+            List<DatasetField> preRetypeInferredSchema;
+            if (info.inferredSchema() != null) {
+                preRetypeInferredSchema = info.inferredSchema();
             } else if (anchorPinnedFirstFileWins) {
-                preRetypeInferredTypes = null;
+                preRetypeInferredSchema = null;
             } else {
-                preRetypeInferredTypes = attributesToTypeMap(info.fileSchema().attributes());
+                preRetypeInferredSchema = info.fileSchema().attributes();
             }
             overlaidSchemaMap.put(
                 e.getKey(),
@@ -6137,7 +6121,7 @@ public class ExternalSourceResolver {
                     schemaInterner.intern(canonical),
                     mapping,
                     info.statistics(),
-                    preRetypeInferredTypes
+                    preRetypeInferredSchema
                 )
             );
         }

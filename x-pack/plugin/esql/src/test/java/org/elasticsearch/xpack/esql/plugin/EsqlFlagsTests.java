@@ -22,12 +22,10 @@ import static org.hamcrest.Matchers.hasItem;
 
 public class EsqlFlagsTests extends ESTestCase {
 
-    /** The setting only takes effect on builds that carry the feature, and then plans the fetch only where it pays off. */
-    public void testFetchPhaseModeNeedsFeatureFlag() {
-        assertThat(EsqlFlags.fetchPhaseMode(false, true), equalTo(FetchPhaseMode.UNAVAILABLE));
-        assertThat(EsqlFlags.fetchPhaseMode(false, false), equalTo(FetchPhaseMode.UNAVAILABLE));
-        assertThat(EsqlFlags.fetchPhaseMode(true, true), equalTo(FetchPhaseMode.AUTO));
-        assertThat(EsqlFlags.fetchPhaseMode(true, false), equalTo(FetchPhaseMode.DISABLED));
+    /** The setting plans the fetch phase only where it pays off, or nowhere. */
+    public void testFetchPhaseMode() {
+        assertThat(EsqlFlags.fetchPhaseMode(true), equalTo(FetchPhaseMode.AUTO));
+        assertThat(EsqlFlags.fetchPhaseMode(false), equalTo(FetchPhaseMode.DISABLED));
     }
 
     public void testFetchPhaseFromClusterSettings() {
@@ -36,27 +34,28 @@ public class EsqlFlagsTests extends ESTestCase {
             Settings.builder().put(EsqlFlags.ESQL_FETCH_PHASE.getKey(), enabled).build(),
             new HashSet<>(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS)
         );
-        assertThat(
-            new EsqlFlags(clusterSettings).fetchPhaseMode(),
-            equalTo(EsqlFlags.fetchPhaseMode(EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled(), enabled))
-        );
+        assertThat(new EsqlFlags(clusterSettings).fetchPhaseMode(), equalTo(enabled ? FetchPhaseMode.AUTO : FetchPhaseMode.DISABLED));
     }
 
-    /**
-     * The setting defaults to the feature flag. A build with the fetch phase plans it where it pays off without any
-     * configuration, and a build without it reports the setting off.
-     */
-    public void testFetchPhaseFollowsTheFeatureFlagByDefault() {
-        boolean featureFlag = EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled();
-        FetchPhaseMode byDefault = featureFlag ? FetchPhaseMode.AUTO : FetchPhaseMode.UNAVAILABLE;
-        assertThat(EsqlFlags.ESQL_FETCH_PHASE.getDefault(Settings.EMPTY), equalTo(featureFlag));
-        assertThat(EsqlFlags.DEFAULTS.fetchPhaseMode(), equalTo(byDefault));
+    /** A cluster plans the fetch phase where it pays off without any configuration. */
+    public void testFetchPhaseIsAutoByDefault() {
+        assertThat(EsqlFlags.ESQL_FETCH_PHASE.getDefault(Settings.EMPTY), equalTo(true));
+        assertThat(EsqlFlags.DEFAULTS.fetchPhaseMode(), equalTo(FetchPhaseMode.AUTO));
         ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, new HashSet<>(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS));
-        assertThat(new EsqlFlags(clusterSettings).fetchPhaseMode(), equalTo(byDefault));
+        assertThat(new EsqlFlags(clusterSettings).fetchPhaseMode(), equalTo(FetchPhaseMode.AUTO));
         assertThat(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS, hasItem(EsqlFlags.ESQL_FETCH_PHASE));
     }
 
-    /** Planner tests pin the mode, so they behave the same whether the test JVM carries the feature flag or not. */
+    /** The setting is the way to stop the fetch phase on a running cluster, so a change applies without a restart. */
+    public void testFetchPhaseFollowsDynamicClusterSettings() {
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, new HashSet<>(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS));
+        clusterSettings.applySettings(Settings.builder().put(EsqlFlags.ESQL_FETCH_PHASE.getKey(), false).build());
+        assertThat(new EsqlFlags(clusterSettings).fetchPhaseMode(), equalTo(FetchPhaseMode.DISABLED));
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertThat(new EsqlFlags(clusterSettings).fetchPhaseMode(), equalTo(FetchPhaseMode.AUTO));
+    }
+
+    /** Planner tests pin the mode, whatever the cluster setting says. */
     public void testWithFetchPhase() {
         for (FetchPhaseMode mode : FetchPhaseMode.values()) {
             assertThat(EsqlFlags.withFetchPhase(mode).fetchPhaseMode(), equalTo(mode));

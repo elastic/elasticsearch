@@ -543,7 +543,10 @@ public class ElementLeavesTests extends ESTestCase {
     private static void collectByPath(String prefix, Map<String, DatasetField> fields, Map<String, DatasetField> out) {
         for (DatasetField field : fields.values()) {
             String path = prefix + field.name();
-            if (field.children().isEmpty()) {
+            if (field.repeated()) {
+                // A list inside the element is one field a request cannot read, whatever inference says is in it.
+                out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, field.nullable()));
+            } else if (field.children().isEmpty()) {
                 out.put(path, DatasetField.value(path, field.dataType(), field.nullable()));
             } else {
                 collectByPath(path + ".", field.children(), out);

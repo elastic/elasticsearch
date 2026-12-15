@@ -11,7 +11,6 @@ package org.elasticsearch.columnar.string;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.store.IndexOutput;
 
 import java.io.IOException;
 
@@ -20,17 +19,19 @@ import java.io.IOException;
  * term skips an entry whose filter says that the term is not there, so it does not decompress the chunk.
  *
  * <p>The region is a header holding the bytes of a filter, then the entries, each of the same size: the first slot, the
- * first document, and the filter. The entries stream into the skip index as the column is written, so only one is held.
- * The values are in no order, so the entries say nothing about a range or a prefix. A column whose values ascend takes
- * no region, so its entries wait in a temporary file until the first value out of order, which a column that is not
- * sorted meets at once.
+ * first document, and the filter. The writer stages the entries in a temporary file and appends the region to the skip
+ * index in {@code finish}. The values are in no order, so the entries say nothing about a range or a prefix. A column
+ * whose values ascend takes no region.
  */
 final class BloomSkip implements PlainSkipKind {
 
     static final byte ID = 2;
 
-    /** Reads any region; it has no output, so it cannot write. */
-    static final BloomSkip INSTANCE = new BloomSkip(null, 0, 0);
+    /** The most terms of a set query that are put to the filters of the chunks, whatever the column holds. */
+    static final int ANY_OF_MAX_TERMS = 256;
+
+    /** Reads any region; it has no sizes, so it cannot write. */
+    static final BloomSkip INSTANCE = new BloomSkip(0, 0);
 
     static final int HEADER_BYTES = Integer.BYTES;
 
@@ -39,22 +40,20 @@ final class BloomSkip implements PlainSkipKind {
 
     static final int DOC_FIELD = Long.BYTES;
 
-    private final IndexOutput skipIndex;
     private final int filterBytes;
     private final long entryCapacity;
 
-    private BloomSkip(IndexOutput skipIndex, int filterBytes, long entryCapacity) {
-        this.skipIndex = skipIndex;
+    private BloomSkip(int filterBytes, long entryCapacity) {
         this.filterBytes = filterBytes;
         this.entryCapacity = entryCapacity;
     }
 
     /**
-     * The kind that writes into {@code skipIndex} filters of {@code filterBytes} bytes, each for {@code entryCapacity}
-     * values; an entry that takes more is written as a filter that answers "maybe" to everything.
+     * The kind that writes filters of {@code filterBytes} bytes, each for {@code entryCapacity} values; an entry that
+     * takes more is written as a filter that answers "maybe" to everything.
      */
-    static BloomSkip forWriting(IndexOutput skipIndex, int filterBytes, long entryCapacity) {
-        return new BloomSkip(skipIndex, filterBytes, entryCapacity);
+    static BloomSkip forWriting(int filterBytes, long entryCapacity) {
+        return new BloomSkip(filterBytes, entryCapacity);
     }
 
     static long entryBytes(int filterBytes) {
@@ -68,10 +67,10 @@ final class BloomSkip implements PlainSkipKind {
 
     @Override
     public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) {
-        if (skipIndex == null) {
-            throw new IllegalStateException("a kind made for reading has no output to write to");
+        if (filterBytes == 0) {
+            throw new IllegalStateException("a kind made for reading has no filter size to write with");
         }
-        return new BloomSkipWriter(directory, context, dataName, skipIndex, filterBytes, entryCapacity, numValues);
+        return new BloomSkipWriter(directory, context, dataName, filterBytes, entryCapacity, numValues);
     }
 
     @Override

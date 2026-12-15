@@ -13,7 +13,9 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumnarTestUtils;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeSet;
@@ -115,6 +117,25 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
             );
         }
         assertThat("seeks without the filter " + seeks[1] + ", with " + seeks[0], seeks[1], greaterThan(seeks[0] * 4));
+    }
+
+    public void testTheFiltersAreOfferedOnlyToQueriesWhoseTermsTheyPayFor() throws IOException {
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 2048, 64);
+        final BytesRef[] pool = randomPool(2000, 10);
+        final BytesRef[][] docSlots = randomDocSlotsFrom(pool, 3000, false, false);
+        final long numValues = Arrays.stream(docSlots).mapToLong(slots -> slots.length).sum();
+        withColumnAndSkipIndex(docSlots, membership(sizes, BITS), (metadata, reader, skipIndex) -> {
+            final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+            assertNotNull(skipper);
+            final PlainSkipKind.Reader bounds = PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex);
+            final int limit = Math.min(skipper.entryCount(), BloomSkip.ANY_OF_MAX_TERMS);
+            assertTrue(bounds.mayExclude(PlainSkipQuery.term(pool[0])));
+            assertTrue(bounds.mayExclude(PlainSkipQuery.anyOf(Arrays.asList(pool).subList(0, limit))));
+            assertFalse(bounds.mayExclude(PlainSkipQuery.anyOf(Arrays.asList(pool).subList(0, limit + 1))));
+            assertFalse(bounds.mayExclude(PlainSkipQuery.anyOf(List.of())));
+            assertFalse(bounds.mayExclude(PlainSkipQuery.range(pool[0], true, pool[1], true)));
+            assertFalse(bounds.mayExclude(PlainSkipQuery.prefix(pool[0])));
+        });
     }
 
     public void testARepeatThatOpensAChunkIsStillFound() throws IOException {

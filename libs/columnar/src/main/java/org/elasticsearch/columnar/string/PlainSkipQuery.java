@@ -9,13 +9,14 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.columnar.membership.Hash64;
-import org.elasticsearch.columnar.membership.MembershipProbe;
+
+import java.util.Collection;
+import java.util.List;
 
 /**
  * What a term, range or prefix query asks of a plain column, for a skip region to rule entries out.
  *
- * @param membership the hashes of the values a term query looks for, or null where the query is no term query
+ * @param terms the values a term or any-of query looks for, or null where the query is neither
  */
 record PlainSkipQuery(
     BytesRef lower,
@@ -23,7 +24,7 @@ record PlainSkipQuery(
     BytesRef upper,
     boolean includeUpper,
     BytesRef prefix,
-    MembershipProbe membership
+    Collection<BytesRef> terms
 ) {
 
     static PlainSkipQuery range(BytesRef lower, boolean includeLower, BytesRef upper, boolean includeUpper) {
@@ -34,13 +35,13 @@ record PlainSkipQuery(
         return new PlainSkipQuery(null, false, null, false, prefix, null);
     }
 
-    /** A query for any of {@code terms}, for filters alone: no bounds hold for a set whose terms are in no order. */
-    static PlainSkipQuery anyOf(MembershipProbe probe) {
-        return new PlainSkipQuery(null, false, null, false, null, probe);
+    /** A query for any of {@code terms}, which bounds say nothing of: the terms are in no order a column follows. */
+    static PlainSkipQuery anyOf(Collection<BytesRef> terms) {
+        return new PlainSkipQuery(null, false, null, false, null, terms);
     }
 
-    /** A query for the value {@code term}, which a filter of hashes rules entries out of as well as the bounds. */
+    /** A query for the value {@code term}, which a filter rules entries out of as well as the bounds. */
     static PlainSkipQuery term(BytesRef term) {
-        return new PlainSkipQuery(term, true, term, true, null, MembershipProbe.of(Hash64.ofBytes(term)));
+        return new PlainSkipQuery(term, true, term, true, null, List.of(term));
     }
 }

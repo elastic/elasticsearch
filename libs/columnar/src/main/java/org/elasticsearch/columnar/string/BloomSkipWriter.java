@@ -32,12 +32,10 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final Directory directory;
     private final IOContext context;
     private final String dataName;
-    private final IndexOutput skipIndex;
     private final long numValues;
     private final MembershipFilterBuilder filter;
     private final BytesRefBuilder previous = new BytesRefBuilder();
     private IndexOutput staged;
-    private long regionOffset = -1;
     private long nextAddress;
     private int ownerChunk = -1;
     private int started;
@@ -50,19 +48,10 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private boolean hasPrevious;
     private int direction;
 
-    BloomSkipWriter(
-        Directory directory,
-        IOContext context,
-        String dataName,
-        IndexOutput skipIndex,
-        int filterBytes,
-        long entryCapacity,
-        long numValues
-    ) {
+    BloomSkipWriter(Directory directory, IOContext context, String dataName, int filterBytes, long entryCapacity, long numValues) {
         this.directory = directory;
         this.context = context;
         this.dataName = dataName;
-        this.skipIndex = skipIndex;
         this.numValues = numValues;
         this.filter = new MembershipFilterBuilder(filterBytes, entryCapacity);
     }
@@ -110,10 +99,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     }
 
     @Override
-    public StringColumnMetadata.Plain.Skipper finish(IndexOutput output) throws IOException {
-        if (output != skipIndex) {
-            throw new IllegalStateException("the region is written to the output the writer was made with");
-        }
+    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
         if (nextAddress != numValues) {
             throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
         }
@@ -121,10 +107,18 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             if (started < 2 || ascending()) {
                 return null;
             }
-            // Descending values are in order, so their entries may still be waiting.
-            unorder();
             flush();
-            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, regionOffset, written, (long) written * filter.filterBytes());
+            final String name = staged.getName();
+            IOUtils.close(staged);
+            staged = null;
+            final long offset = skipIndex.getFilePointer();
+            skipIndex.writeInt(filter.filterBytes());
+            try (IndexInput in = directory.openInput(name, IOContext.READONCE)) {
+                skipIndex.copyBytes(in, in.length());
+            } finally {
+                IOUtils.deleteFilesIgnoringExceptions(directory, name);
+            }
+            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, offset, written, (long) written * filter.filterBytes());
         } finally {
             close();
         }
@@ -160,12 +154,8 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         hasPrevious = true;
     }
 
-    /** Settles that the values are not in one order, so the region is wanted and the entries waiting move into it. */
-    private void unorder() throws IOException {
-        if (ordered) {
-            ordered = false;
-            drain();
-        }
+    private void unorder() {
+        ordered = false;
     }
 
     private void startEntry(long slot, int doc) throws IOException {
@@ -179,52 +169,13 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         lastAdded = false;
     }
 
-    /** Copies the entries that waited into the skip index, after the header. */
-    private void drain() throws IOException {
-        if (staged == null) {
-            return;
-        }
-        final String name = staged.getName();
-        IOUtils.close(staged);
-        staged = null;
-        try {
-            beginRegion();
-            try (IndexInput in = directory.openInput(name, IOContext.READONCE)) {
-                skipIndex.copyBytes(in, in.length());
-            }
-        } finally {
-            IOUtils.deleteFilesIgnoringExceptions(directory, name);
-        }
-    }
-
-    private void beginRegion() throws IOException {
-        regionOffset = skipIndex.getFilePointer();
-        skipIndex.writeInt(filter.filterBytes());
-    }
-
     private void flush() throws IOException {
-        final IndexOutput out;
-        if (ordered) {
-            // Waiting, as the values may yet turn out to ascend.
-            if (staged == null) {
-                staged = directory.createTempOutput(dataName, "columnar-plain-membership", context);
-            }
-            out = staged;
-        } else {
-            if (written == 0) {
-                beginRegion();
-            }
-            final long expected = regionOffset + BloomSkip.HEADER_BYTES + written * BloomSkip.entryBytes(filter.filterBytes());
-            if (skipIndex.getFilePointer() != expected) {
-                throw new IllegalStateException(
-                    "the skip index is at [" + skipIndex.getFilePointer() + "] where [" + expected + "] was expected"
-                );
-            }
-            out = skipIndex;
+        if (staged == null) {
+            staged = directory.createTempOutput(dataName, "columnar-plain-membership", context);
         }
-        out.writeLong(pendingSlot);
-        out.writeInt(pendingDoc);
-        filter.writeTo(out);
+        staged.writeLong(pendingSlot);
+        staged.writeInt(pendingDoc);
+        filter.writeTo(staged);
         written++;
     }
 }

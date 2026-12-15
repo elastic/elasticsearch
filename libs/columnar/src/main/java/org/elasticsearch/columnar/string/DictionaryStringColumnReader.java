@@ -777,9 +777,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         // Bounded by the ordinals the terms name; an empty range when none does, so only an escape can be a match.
         final long lowOrdinal = matching.cardinality() == 0 ? 0L : matching.nextSetBit(0);
         final long highOrdinal = matching.cardinality() == 0 ? -1L : matching.prevSetBit(end - 1);
-        final MembershipProbe probe = escapesCanMatch && terms.size() <= PlainStringColumnReader.ANY_OF_FILTER_MAX_TERMS
-            ? probeOf(terms)
-            : null;
+        final MembershipProbe probe = escapesCanMatch && terms.size() <= BloomSkip.ANY_OF_MAX_TERMS ? probeOf(terms) : null;
         // Without escapes that can match, the ordinals are read in blocks over every document, as before.
         final ColumnIterator presence = escapesCanMatch ? presenceForOrdinalRange(lowOrdinal, highOrdinal, true, probe) : iterator();
         final BytesRef value = new BytesRef();

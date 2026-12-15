@@ -11,7 +11,10 @@ package org.elasticsearch.columnar.string;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.RandomAccessInput;
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.membership.Hash64;
 import org.elasticsearch.columnar.membership.MembershipFilterBuilder;
+import org.elasticsearch.columnar.membership.MembershipProbe;
 
 import java.io.IOException;
 
@@ -26,6 +29,8 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     private final long numValues;
     private final int filterBytes;
     private final long entryBytes;
+    private PlainSkipQuery probedQuery;
+    private MembershipProbe probe;
 
     BloomSkipReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         this.entryCount = skipper.entryCount();
@@ -107,8 +112,38 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     @Override
     public boolean excludes(int entry, PlainSkipQuery query) throws IOException {
         checkEntry(entry);
-        return query.membership() != null
-            && query.membership().mayContainAny(region, entryPosition(entry) + BloomSkip.ENTRY_HEADER_BYTES, filterBytes) == false;
+        final MembershipProbe probe = probeOf(query);
+        return probe != null && probe.mayContainAny(region, entryPosition(entry) + BloomSkip.ENTRY_HEADER_BYTES, filterBytes) == false;
+    }
+
+    @Override
+    public boolean mayExclude(PlainSkipQuery query) {
+        return probeOf(query) != null;
+    }
+
+    /**
+     * The probe for the terms of {@code query}, or null where the filters cannot help: the query holds no terms, or more than
+     * they pay for. A probe reads a bucket a term in each entry, and the more terms there are the likelier an entry holds
+     * one. Terms that are all held keep about {@code 1 - (1 - 1/e)^n} of {@code e} entries, so the filters pay while the
+     * terms are no more than the entries, which measured about even at twice that, and are capped where the probes alone
+     * cost too much.
+     */
+    private MembershipProbe probeOf(PlainSkipQuery query) {
+        if (query != probedQuery) {
+            final var terms = query.terms();
+            if (terms == null || terms.isEmpty() || terms.size() > Math.min(entryCount, BloomSkip.ANY_OF_MAX_TERMS)) {
+                probe = null;
+            } else {
+                final long[] hashes = new long[terms.size()];
+                int at = 0;
+                for (BytesRef term : terms) {
+                    hashes[at++] = Hash64.ofBytes(term);
+                }
+                probe = MembershipProbe.of(hashes);
+            }
+            probedQuery = query;
+        }
+        return probe;
     }
 
     @Override

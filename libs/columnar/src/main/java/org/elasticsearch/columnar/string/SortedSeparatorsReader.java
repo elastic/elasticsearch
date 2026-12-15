@@ -128,6 +128,10 @@ final class SortedSeparatorsReader implements PlainSkipKind.Reader {
     @Override
     public boolean includes(int entry, PlainSkipQuery query) throws IOException {
         checkEntry(entry);
+        // The values between two separators that match a range or a prefix match it, but not those of a set of terms.
+        if (query.terms() != null && query.terms().size() > 1) {
+            return false;
+        }
         if (separatorMatches(entry, query) && separatorMatches(entry + 1, query)) {
             requireOrdered(entry);
             return true;

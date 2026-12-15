@@ -92,6 +92,11 @@ interface PlainSkipKind {
         /** Whether the region proves that every value of every slot {@code entry} owns matches {@code query}. */
         boolean includes(int entry, PlainSkipQuery query) throws IOException;
 
+        /** Whether the region can rule out any entry for {@code query}; when it cannot, the caller need not ask. */
+        default boolean mayExclude(PlainSkipQuery query) {
+            return true;
+        }
+
         /** The first entry at or after {@code fromEntry} that {@code query} does not rule out, or {@link #entryCount()}. */
         int nextCandidate(int fromEntry, PlainSkipQuery query) throws IOException;
 

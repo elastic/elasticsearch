@@ -928,6 +928,27 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertNull("a double field is not a string column", supplier.columnarFields().stringOptionsOf("score"));
     }
 
+    public void testNoFieldOptsIntoChunkBounds() throws IOException {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {
+            final PerFieldFormatSupplier fields = createColumnarFormatSupplier(mode, IndexVersion.current());
+            for (String field : List.of("category", "body", IdFieldMapper.NAME)) {
+                final StringColumnOptions options = fields.columnarFields().stringOptionsOf(field);
+                assertNotNull(mode + " " + field, options);
+                assertFalse(mode + " " + field, options.enableAdaptivePlainSkipIndex());
+            }
+            final StringColumnOptions payload = fields.columnarFields().stringOptionsOf("payload");
+            assertTrue(mode + " payload", payload == null || payload.enableAdaptivePlainSkipIndex() == false);
+        }
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            final PerFieldFormatSupplier fields = createColumnarFormatSupplier(mode, IndexVersion.current(), COLUMNAR_IP_MAPPING);
+            for (String field : List.of("ip", "ip_single", "ip_keyword")) {
+                final StringColumnOptions options = fields.columnarFields().stringOptionsOf(field);
+                assertNotNull(mode + " " + field, options);
+                assertFalse(mode + " " + field, options.enableAdaptivePlainSkipIndex());
+            }
+        }
+    }
+
     /** A field the codec does not store is not written as a string column, whatever its type. */
     public void testColumnarStringOptionsAbsentWhenTheCodecIsOff() throws IOException {
         final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(

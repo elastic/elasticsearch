@@ -982,12 +982,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         return e;
     }
 
-    /**
-     * Deleting an index while it is searched makes the shard fail in whatever way the storage layer does (closed engine, missing blob,
-     * ...), typically as a 5xx. If the index is gone from the cluster state, report that instead, which is what a search started after
-     * the delete would get. The coordinating node then retries other copies as for any shard-not-available failure, and returns a 404
-     * if they all fail the same way. Client errors (4xx) are left untouched, so that e.g. a cancellation is not reported as a deletion.
-     */
+
     static Exception indexNotFoundIfIndexDeleted(Exception e, ShardId shardId, Predicate<Index> indexExists) {
         if (ExceptionsHelper.status(e).getStatus() < 500 || indexExists.test(shardId.getIndex())) {
             return e;
@@ -997,11 +992,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         return indexNotFound;
     }
 
-    /**
-     * Marks an {@link IndexNotFoundException} reported by a shard that knows its index was deleted, as opposed to one thrown because the
-     * index is not (or no longer) allocated on that node, e.g. after a relocation. The coordinating node keeps the former as is, instead
-     * of flattening it into a retriable, 503 shard-not-available failure.
-     */
     public static final String INDEX_DELETED_METADATA_KEY = "es.index_deleted";
 
     public static boolean isIndexDeletedFailure(Throwable e) {
@@ -1013,10 +1003,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         return indexExists(clusterService.state(), index);
     }
 
-    /**
-     * Whether the index exists in the cluster state. It is matched on its UUID as well as its name, so an index created again under the
-     * name of a deleted one does not make the deleted one look like it still exists.
-     */
     static boolean indexExists(ClusterState state, Index index) {
         return state.metadata().lookupProject(index).isPresent();
     }

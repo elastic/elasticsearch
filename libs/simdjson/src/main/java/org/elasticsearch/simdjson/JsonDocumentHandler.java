@@ -115,8 +115,11 @@ public interface JsonDocumentHandler {
     /** An integer element inside an array whose value exceeds the range of {@code long}. */
     void arrayElemBigInteger(BigInteger value, byte[] srcBuf, int srcOff, int srcLen);
 
-    /** A float or double element inside an array. */
-    void arrayElemDouble(double value, boolean fitsFloat);
+    /**
+     * A float or double element inside an array. {@code fitsFloat} is true if {@code (float)value == value}.
+     * The raw source bytes ({@code srcBuf[srcOff..srcOff+srcLen)}) contain the original text.
+     */
+    void arrayElemDouble(double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen);
 
     /** A boolean element inside an array ({@code true} or {@code false}). */
     void arrayElemBoolean(boolean value);

@@ -65,6 +65,9 @@ public final class DatasetDefinitionValidator {
     /**
      * The same validation for a definition read inline, via the request a registration would have made. Its
      * {@code validate()} is run here because, unlike a REST registration, nothing in front of this will run it.
+     *
+     * @throws VerificationException if the definition is refused, for an unknown data source or anything it says
+     * @throws IllegalStateException if no validator is registered for the data source's type, a fault of the node
      */
     public BoundDataset validateInline(ProjectMetadata project, InlineDataset inline) {
         // First, because the request below takes the data source's name as the dataset's, and a registration's name rules
@@ -74,7 +77,8 @@ public final class DatasetDefinitionValidator {
             throw new VerificationException("unknown data source [{}]", inline.dataSource());
         }
         // A definition refused here is a mistake in the query, so it is answered as one whichever check refused it, and
-        // counted with the query's other verification failures. The registration path keeps the exceptions it had.
+        // counted with the query's other verification failures. Registration goes through validate, which lets these
+        // exceptions through as they are. A type with no validator is the node's fault, not the query's, so it is not caught.
         try {
             PutDatasetAction.Request request = inline.asRegistrationRequest(UNUSED_TIMEOUT);
             ActionRequestValidationException invalid = request.validate();

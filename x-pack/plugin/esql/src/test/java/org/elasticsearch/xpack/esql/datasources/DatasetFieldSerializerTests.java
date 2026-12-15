@@ -99,6 +99,17 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
     }
 
+    /** Children are keyed by name, so a stream naming one twice is refused rather than read as the later of the two. */
+    public void testRepeatedChildNameIsRefused() throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.writeVInt(2);
+        DatasetFieldSerializer.writeField(out, DatasetField.value("n", DataType.LONG, true), true);
+        DatasetFieldSerializer.writeField(out, DatasetField.value("n", DataType.KEYWORD, true), true);
+        StreamInput in = out.bytes().streamInput();
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+        assertEquals("dataset field has two children named [n]", e.getMessage());
+    }
+
     /** A field with {@code levels} levels of children below it, one child at each. */
     private static DatasetField nested(int levels) {
         DatasetField field = DatasetField.value("leaf", DataType.KEYWORD, true);

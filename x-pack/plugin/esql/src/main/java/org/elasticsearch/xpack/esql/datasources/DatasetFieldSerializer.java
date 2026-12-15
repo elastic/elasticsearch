@@ -95,7 +95,9 @@ public final class DatasetFieldSerializer {
         }
         Map<String, DatasetField> children = Maps.newHashMapWithExpectedSize(read.size());
         for (DatasetField child : read) {
-            children.put(child.name(), child);
+            if (children.put(child.name(), child) != null) {
+                throw new IOException("dataset field has two children named [" + child.name() + "]");
+            }
         }
         return children;
     }

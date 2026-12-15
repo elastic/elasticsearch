@@ -437,12 +437,8 @@ public class ListExpanderTests extends ListReadTestCase {
         return out;
     }
 
-    private <T> T onRowGroup(
-        File file,
-        BlockFactory factory,
-        List<DatasetField> read,
-        CheckedFunction<ListExpander, T, IOException> use
-    ) throws IOException {
+    private <T> T onRowGroup(File file, BlockFactory factory, List<DatasetField> read, CheckedFunction<ListExpander, T, IOException> use)
+        throws IOException {
         Plan plan = ElementLeaves.resolve(file.schema(), request(read.toArray(DatasetField[]::new)), FILE, warnings::add);
         return onRowGroup(file.data(), rowGroup -> {
             try (ListExpander expander = expander(plan, rowGroup::getPageReader, rowGroup.getRowCount(), 0, factory)) {

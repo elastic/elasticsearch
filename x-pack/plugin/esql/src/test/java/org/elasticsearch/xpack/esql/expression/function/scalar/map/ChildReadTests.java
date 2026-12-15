@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.AbstractScalarFunctionTestCase;
 import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtractTests;
 import org.hamcrest.Matcher;
 
 import java.util.ArrayList;
@@ -58,23 +59,6 @@ public class ChildReadTests extends AbstractScalarFunctionTestCase {
     private static final String FAILED =
         "Line 1:1: evaluation of [source] failed, treating result as null. Only first 20 failures recorded.";
     private static final String INVALID_JSON = "Line 1:1: java.lang.IllegalArgumentException: invalid JSON input";
-
-    /**
-     * What a key can hold, as JSON.
-     */
-    private static final List<String> VALUES = List.of(
-        "\"a\"",
-        "1.50",
-        "1E2",
-        "true",
-        "false",
-        "null",
-        "{\"x\":\"y\"}",
-        "[]",
-        "[\"b\",\"a\",\"a\"]",
-        "[\"only\"]",
-        "[1,[2,[3]],null,{\"x\":4},true]"
-    );
 
     /**
      * What a row can hold in place of a map with keys: other JSON values, nothing, and JSON that ends too early or goes on with
@@ -172,9 +156,13 @@ public class ChildReadTests extends AbstractScalarFunctionTestCase {
         // A map that cannot be parsed fails the row, also when the other maps of the row hold the child
         fails(suppliers, "one invalid map of several", List.of("{\"host\":\"a\"}", "{\"host\":"), "host");
 
-        for (String value : VALUES) {
-            String map = "{\"other\":\"o\",\"host\":" + value + ",\"last\":1}";
-            suppliers.add(supplier("like FIELD_EXTRACT for [" + value + "]", () -> likeFieldExtract(List.of(map), "host")));
+        for (FieldExtractTests.ValueShape shape : FieldExtractTests.VALUE_SHAPES) {
+            suppliers.add(
+                supplier(
+                    "like FIELD_EXTRACT for [" + shape.key() + "] of [" + shape.json() + "]",
+                    () -> likeFieldExtract(List.of(shape.json()), shape.key())
+                )
+            );
         }
         for (String map : NOT_A_MAP_WITH_KEYS) {
             for (String key : List.of("host", "port")) {
@@ -198,9 +186,10 @@ public class ChildReadTests extends AbstractScalarFunctionTestCase {
                 List<String> row = randomList(2, 5, () -> switch (between(0, 9)) {
                     case 0 -> "{\"port\":1}";
                     case 1 -> randomFrom(NOT_A_MAP_WITH_KEYS);
-                    default -> "{\"other\":\"o\",\"host\":" + randomFrom(VALUES) + "}";
+                    default -> randomFrom(FieldExtractTests.VALUE_SHAPES).json();
                 });
-                return likeFieldExtract(row, "host");
+                // The key of nearly all the shapes
+                return likeFieldExtract(row, "v");
             }));
         }
 

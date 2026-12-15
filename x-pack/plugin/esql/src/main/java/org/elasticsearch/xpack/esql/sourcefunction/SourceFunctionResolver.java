@@ -11,6 +11,7 @@ import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
@@ -236,6 +237,19 @@ public class SourceFunctionResolver {
             }
             if (relations[i] instanceof UnresolvedSourceFunctionRelation) {
                 throw new IllegalStateException("[" + leaves.get(i).call().name() + "] returned another source function call");
+            }
+            // A page is built while the query is planned, so nothing on a failure path releases it. One on the
+            // factory whose breaker is exactly the no-op one holds no reservation to leak; a subclass may count, so
+            // anything else is refused before use.
+            if (relations[i] instanceof LocalRelation local) {
+                Page page = local.supplier().peek();
+                for (int b = 0; page != null && b < page.getBlockCount(); b++) {
+                    if (page.getBlock(b).blockFactory().breaker().getClass() != NoopCircuitBreaker.class) {
+                        throw new IllegalStateException(
+                            "[" + functions.get(i).name() + "] returned a page whose blocks are charged to a circuit breaker"
+                        );
+                    }
+                }
             }
         }
     }

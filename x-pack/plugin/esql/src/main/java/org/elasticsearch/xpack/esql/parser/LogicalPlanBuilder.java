@@ -660,7 +660,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     /**
      * The value types a payload may carry. A payload folds to the same plain map an XContent parse of the
      * equivalent JSON would produce, so it is confined to the types such a parse could have produced. ES|QL's
-     * {@code constant} rule is wider than that: {@code 1 day} yields a {@link java.time.Period}, which no JSON
+     * {@code constant} rule is wider than that: {@code 1 day} yields a {@code Period}, which no JSON
      * parse produces and which normalizing would have to invent a value for. An integer past
      * {@link Long#MAX_VALUE} is held as {@code UNSIGNED_LONG}, and that one is recoverable -- {@code
      * foldOptionLiterals} below un-biases exactly this case with {@code NumericUtils.unsignedLongAsBigInteger}

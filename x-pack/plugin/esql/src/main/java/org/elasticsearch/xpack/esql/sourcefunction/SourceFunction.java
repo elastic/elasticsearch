@@ -54,7 +54,7 @@ public interface SourceFunction {
 
     /**
      * Whatever must be true of an invocation beyond its {@link #signature()}. Raises
-     * {@link org.elasticsearch.xpack.esql.parser.ParsingException} against the offending argument's source rather
+     * {@code ParsingException} against the offending argument's source rather
      * than the whole call's, so the error points at what the user has to change.
      */
     default void validate(SourceFunctionInvocation call) {}
@@ -93,11 +93,10 @@ public interface SourceFunction {
      * it with a scope that varies per place, so one object at two places is resolved once and the other place
      * inherits that answer.
      * <p>
-     * One requirement comes back onto a function that materializes its rows, and it is not a promise: build the
-     * page on {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, as the facility's own test functions do. The page
-     * is built while the query is still being planned rather than by the operator that will read it, so an
-     * accounted one can outlive anything that would release its circuit-breaker reservation. Bounding a materialized
-     * relation properly is a follow-up; until then, this is a constraint a function has to meet.
+     * A function that materializes its rows builds the page on a block factory whose breaker is a no-op, such as
+     * {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, and the facility refuses any other. The page is built while the query is still being planned rather than by the
+     * operator that will read it, so an accounted one could outlive anything that would release its circuit-breaker
+     * reservation.
      *
      * @param metadataFields the names from the user's {@code METADATA} clause, threaded to every leaf in the source
      *                       list. A leaf that binds its own metadata consumes them; one that does not may ignore

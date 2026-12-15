@@ -11,10 +11,15 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
@@ -614,6 +619,38 @@ public class SourceFunctionResolverTests extends ESTestCase {
         }
     }
 
+    /** Builds its page on a factory charged to a real breaker, which nothing on a failure path would release. */
+    private static class Accounted implements SourceFunction {
+        private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+
+        @Override
+        public String name() {
+            return "accounted";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            listener.onResponse(
+                new LocalRelation(
+                    call.source(),
+                    List.of(new ReferenceAttribute(call.source(), "n", DataType.LONG)),
+                    LocalSupplier.of(new Page(factory.newConstantLongBlockWith(1L, 1)))
+                )
+            );
+        }
+    }
+
     /** Hands back another call rather than a relation, which the rewrite would otherwise leave in the plan. */
     private static class Recursing implements SourceFunction {
 
@@ -645,6 +682,16 @@ public class SourceFunctionResolverTests extends ESTestCase {
     public void testAFunctionBindingNoRelationIsRefusedByName() {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new Nulling(), named("nulling")));
         assertThat(e.getMessage(), containsString("[nulling] bound no relation for a call in this query"));
+    }
+
+    /**
+     * A page charged to a circuit breaker is refused before it is used: it is built while the query is planned, so a
+     * failure anywhere after would leave its reservation held with nothing to release it.
+     */
+    public void testAPageChargedToABreakerIsRefused() {
+        Accounted function = new Accounted();
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(function, named("accounted")));
+        assertThat(e.getMessage(), containsString("[accounted] returned a page whose blocks are charged to a circuit breaker"));
     }
 
     /**

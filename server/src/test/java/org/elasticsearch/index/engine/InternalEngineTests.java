@@ -6696,6 +6696,68 @@ public class InternalEngineTests extends EngineTestCase {
         }
     }
 
+    /**
+     * Holds one prune in progress and checks that concurrent {@link InternalEngine#maybePruneDeletes()} calls and a flush return without
+     * pruning, and that pruning still happens once it is due again.
+     */
+    public void testOnlyOneThreadPrunesTombstones() throws Exception {
+        final AtomicLong clock = new AtomicLong(0);
+        final AtomicBoolean trackPrunes = new AtomicBoolean();
+        final AtomicInteger pruneCount = new AtomicInteger();
+        final CountDownLatch pruneStarted = new CountDownLatch(1);
+        final CountDownLatch finishPrune = new CountDownLatch(1);
+        threadPool = spy(threadPool);
+        // Each prune reads the clock once, so this counts prunes and gives a place to hold the first one.
+        when(threadPool.relativeTimeInMillis()).thenAnswer(invocation -> {
+            final boolean pruning = StackWalker.getInstance()
+                .walk(
+                    frames -> frames.anyMatch(
+                        frame -> frame.getClassName().equals(InternalEngine.class.getName())
+                            && frame.getMethodName().equals("pruneDeletedTombstones")
+                    )
+                );
+            if (trackPrunes.get() && pruning && pruneCount.incrementAndGet() == 1) {
+                pruneStarted.countDown();
+                safeAwait(finishPrune);
+            }
+            return clock.get();
+        });
+        final long gcDeletesMillis = engine.config().getIndexSettings().getGcDeletesInMillis();
+        try (Store store = createStore(); InternalEngine engine = createEngine(store, createTempDir())) {
+            final int numDeletes = between(1, 10);
+            for (int i = 0; i < numDeletes; i++) {
+                engine.delete(new Engine.Delete(Integer.toString(i), Uid.encodeId(Integer.toString(i)), primaryTerm.get()));
+            }
+            engine.refresh("test");
+            assertThat(tombstonesInVersionMap(engine).size(), equalTo(numDeletes));
+
+            // Creating the engine flushes, which prunes, so only count from here.
+            trackPrunes.set(true);
+            clock.set(gcDeletesMillis * 2);
+            final Thread pruner = new Thread(engine::maybePruneDeletes, "TEST-pruner");
+            pruner.start();
+            try {
+                safeAwait(pruneStarted);
+                startInParallel(between(2, 8), i -> engine.maybePruneDeletes());
+                engine.flush(true, true);
+                assertThat(pruneCount.get(), equalTo(1));
+                assertThat(tombstonesInVersionMap(engine).size(), equalTo(numDeletes));
+            } finally {
+                finishPrune.countDown();
+                pruner.join();
+            }
+            assertThat(tombstonesInVersionMap(engine).values(), empty());
+
+            engine.delete(new Engine.Delete("another", Uid.encodeId("another"), primaryTerm.get()));
+            engine.refresh("test");
+            assertThat(pruneCount.get(), equalTo(1));
+            clock.set(gcDeletesMillis * 4);
+            engine.maybePruneDeletes();
+            assertThat(pruneCount.get(), equalTo(2));
+            assertThat(tombstonesInVersionMap(engine).values(), empty());
+        }
+    }
+
     public void testTrimUnsafeCommits() throws Exception {
         final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
         final int maxSeqNo = 40;

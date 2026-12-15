@@ -633,7 +633,7 @@ class TransportVersionValidationFuncTest extends AbstractTransportVersionFuncTes
         execute("git checkout -b test-sync lucene_snapshot")
         execute("git merge --no-edit main")
 
-        // This pins limitation 5 of the comment on TransportVersionResourcesService#getChangeSet: matching main's version again is
+        // This pins the limitation noted on TransportVersionResourcesState#getChanged: matching main's version again is
         // accepted in two base mode, even though it removes an id from the point of view of the target branch.
         referableTransportVersion("existing_92", "8123000,8012001")
         transportVersionUpperBound("9.0", "initial_9.0.0", "8000000")
@@ -660,7 +660,7 @@ class TransportVersionValidationFuncTest extends AbstractTransportVersionFuncTes
         execute("git checkout -b test-sync lucene_snapshot")
         execute("git merge --no-edit main")
 
-        // This pins limitation 5 of the comment on TransportVersionResourcesService#getChangeSet: matching main's version again is
+        // This pins the limitation noted on TransportVersionResourcesState#getChanged: matching main's version again is
         // accepted in two base mode, even though the definition looks new from the point of view of the target branch.
         referableAndReferencedTransportVersion("existing_91", "8012000")
         commitAll("re-add-from-main")

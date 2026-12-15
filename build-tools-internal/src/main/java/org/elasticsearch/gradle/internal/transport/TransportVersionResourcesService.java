@@ -93,14 +93,14 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     private final boolean baseRefOverridden;
     private final int diffChunkSize;
     private final Set<String> developmentBranches;
-    private final AtomicReference<TransportVersionChangeBase> changeBase = new AtomicReference<>();
+    private final AtomicReference<TransportVersionResourcesState> resourcesState = new AtomicReference<>();
 
     @Inject
     public TransportVersionResourcesService(Parameters params) {
         this.transportResourcesDir = params.getTransportResourcesDirectory().get().getAsFile().toPath();
         this.rootDir = params.getRootDirectory().get().getAsFile().toPath();
         this.baseRefOverridden = params.getBaseRefOverride().isPresent();
-        this.diffChunkSize = params.getDiffChunkSize().getOrElse(TransportVersionChangeBase.DEFAULT_DIFF_CHUNK_SIZE);
+        this.diffChunkSize = params.getDiffChunkSize().getOrElse(TransportVersionResourcesState.DEFAULT_DIFF_CHUNK_SIZE);
         this.developmentBranches = params.getDevelopmentBranches().get();
         if (baseRefOverridden) {
             this.baseRefName.set(params.getBaseRefOverride().get());
@@ -277,7 +277,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
             if (upstreamPath.startsWith(UPPER_BOUNDS_DIR) == false) {
                 continue;
             }
-            upperBounds.add(getChangeBase().upperBoundToGenerateFrom(upstreamPathString));
+            upperBounds.add(getResourcesState().upperBoundToGenerateFrom(upstreamPathString));
         }
         return upperBounds;
     }
@@ -333,7 +333,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     }
 
     // Return the first base, which limits what the current work is considered to have changed. When merging main into a long-lived
-    // branch a second base is also used, see TransportVersionChangeBase.
+    // branch a second base is also used, see TransportVersionResourcesState.
     private String getBaseRefName() {
         if (baseRefName.get() == null) {
             synchronized (baseRefName) {
@@ -427,23 +427,23 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         return elasticRemote + "/" + branchName;
     }
 
-    // Return the git state that changes to transport version resources are compared against
-    private TransportVersionChangeBase getChangeBase() {
-        TransportVersionChangeBase resolved = changeBase.get();
+    // Return the state of the transport version resources before the current work
+    private TransportVersionResourcesState getResourcesState() {
+        TransportVersionResourcesState resolved = resourcesState.get();
         if (resolved == null) {
-            synchronized (changeBase) {
-                resolved = changeBase.get();
+            synchronized (resourcesState) {
+                resolved = resourcesState.get();
                 if (resolved == null) {
-                    resolved = TransportVersionChangeBase.resolve(
+                    resolved = TransportVersionResourcesState.resolve(
                         this::gitCommand,
                         getBaseRefName(),
                         baseRefOverridden || refExists("MERGE_HEAD") || refExists("CHERRY_PICK_HEAD"),
                         getTargetBranchName(),
                         developmentBranches,
-                        () -> findRemoteRef(TransportVersionChangeBase.MAIN_BRANCH_NAME),
+                        () -> findRemoteRef(TransportVersionResourcesState.MAIN_BRANCH_NAME),
                         diffChunkSize
                     );
-                    changeBase.set(resolved);
+                    resourcesState.set(resolved);
                 }
             }
         }
@@ -452,17 +452,17 @@ public abstract class TransportVersionResourcesService implements BuildService<T
 
     // Return the transport version resources paths that exist in upstream
     private Set<String> getUpstreamResources() {
-        return getChangeBase().upstreamPaths();
+        return getResourcesState().upstreamPaths();
     }
 
     // Return the transport version resources paths that have been changed relative to upstream
     private Set<String> getChangedResources() {
-        return getChangeBase().changed();
+        return getResourcesState().changed();
     }
 
     // Forget which resources changed, after modifying the working tree
     private void invalidateChangedResources() {
-        TransportVersionChangeBase resolved = changeBase.get();
+        TransportVersionResourcesState resolved = resourcesState.get();
         if (resolved != null) {
             resolved.invalidateChanged();
         }
@@ -486,7 +486,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     // Read a transport version resource from the upstream, or return null if it doesn't exist there
     private <T> T getUpstreamFile(Path resourcePath, BiFunction<Path, String, T> parser) {
         String pathString = resourcePath.toString().replace('\\', '/'); // normalize to forward slash that git uses
-        String originalRef = getChangeBase().originalRef(pathString);
+        String originalRef = getResourcesState().originalRef(pathString);
         if (originalRef == null) {
             return null;
         }

@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
@@ -91,6 +93,35 @@ public class ParquetNestedFilterTests extends ESTestCase {
         ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate(and(Literal.TRUE, isCname()), type), false);
         assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(isCname())));
+    }
+
+    public void testConjunctThatMixesSupportedAndUnsupportedFieldsIsLeftOutWhole() {
+        Expression either = new Or(Source.EMPTY, isCname(), isRecent());
+        ParquetNestedFilter.Translation none = ParquetNestedFilter.translate(predicate(either, type, seen), false);
+        assertThat(none.pushability(), equalTo(ParquetNestedFilter.Pushability.NO));
+        ParquetNestedFilter.Translation some = ParquetNestedFilter.translate(predicate(and(either, isShort()), type, seen, ttl), false);
+        assertThat(some.pushability(), equalTo(ParquetNestedFilter.Pushability.RECHECK));
+        assertThat(some.filter().conjuncts(), equalTo(List.of(isShort())));
+        assertThat(some.filter().fields().stream().map(ParquetNestedFilter.Field::path).toList(), equalTo(List.of("ttl")));
+    }
+
+    public void testNegatedTrueBodyIsTranslated() {
+        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate(Literal.TRUE), true);
+        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        assertThat(translation.filter().negated(), equalTo(true));
+        assertThat(translation.filter().fields(), empty());
+        assertThat(translation.filter().conjuncts(), empty());
+    }
+
+    public void testEveryTypeTheReaderSupportsIsTranslated() {
+        for (DataType dataType : List.of(DataType.INTEGER, DataType.LONG, DataType.DOUBLE, DataType.KEYWORD, DataType.BOOLEAN)) {
+            Attribute field = new ReferenceAttribute(Source.EMPTY, "answers.value", dataType);
+            ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(
+                predicate(new IsNull(Source.EMPTY, field), field),
+                false
+            );
+            assertThat(dataType.typeName(), translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        }
     }
 
     public void testInputsWithoutPathsAreNotTranslated() {

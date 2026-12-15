@@ -58,7 +58,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
      * The rows to keep, out of the rows whose elements are given. The caller keeps the blocks.
      *
      * @param first the position of the first element of each row, then the number of elements; a row with no element, or no list,
-     *              starts where the next one does
+     *              starts where the next one does. A null element of a list is not a child, so it takes no position
      * @param fields one block of the elements' values for each field of the filter, in its order
      */
     boolean[] mask(int[] first, Block[] fields) {
@@ -72,6 +72,16 @@ final class ParquetNestedMaskBuilder implements Releasable {
 
     /** What the elements of each row say, before any negation: true, false, or null when no element is true and one is unknown. */
     Answers answers(int[] first, Block[] fields) {
+        if (first.length == 0 || first[0] != 0) {
+            throw new IllegalArgumentException("the positions of the first elements must start at 0");
+        }
+        for (int i = 1; i < first.length; i++) {
+            if (first[i] < first[i - 1]) {
+                throw new IllegalArgumentException(
+                    "the positions of the first elements must not decrease, [" + first[i] + "] follows [" + first[i - 1] + "]"
+                );
+            }
+        }
         int rows = first.length - 1;
         int elements = first[rows];
         if (fields.length != filter.fields().size()) {

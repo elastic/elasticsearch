@@ -188,6 +188,35 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         }
     }
 
+    public void testFirstPositionsThatAreNotOffsetsAreRefused() {
+        ParquetNestedFilter filter = translated(predicate(new Literal(Source.EMPTY, true, DataType.BOOLEAN)), false);
+        try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
+            Block[] none = new Block[0];
+            expectThrows(IllegalArgumentException.class, () -> builder.mask(new int[0], none));
+            expectThrows(IllegalArgumentException.class, () -> builder.mask(new int[] { 1, 1 }, none));
+            expectThrows(IllegalArgumentException.class, () -> builder.mask(new int[] { 0, 2, 1 }, none));
+        }
+    }
+
+    public void testRecheckFilterKeepsEveryRowWithAnElementThatSatisfiesWhatItTook() {
+        Attribute question = new ReferenceAttribute(Source.EMPTY, "question", DataType.KEYWORD);
+        Expression body = new And(
+            Source.EMPTY,
+            new Equals(Source.EMPTY, type, keyword("CNAME"), null),
+            new Equals(Source.EMPTY, question, keyword("r0"), null)
+        );
+        NestedPredicate predicate = new NestedPredicate(Source.EMPTY, "answers", body, List.of(type), List.of("type"), null, TEST_CFG);
+        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.RECHECK));
+        try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(translation.filter(), driverContext)) {
+            List<Boolean> kept = new ArrayList<>();
+            for (boolean survivor : mask(builder, translation.filter(), rows())) {
+                kept.add(survivor);
+            }
+            assertThat(kept, equalTo(rows("TFFTFFTT")));
+        }
+    }
+
     private List<Boolean> survivors(List<List<Answer>> rows, NestedPredicate predicate, boolean negated) {
         ParquetNestedFilter filter = translated(predicate, negated);
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {

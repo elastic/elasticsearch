@@ -12,6 +12,7 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
@@ -262,7 +263,7 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     }
 
     private void reconcileGlobalAfterProjectDrop(String modelId) {
-        boolean stillReferenced = referencedModelsByProject.values().stream().anyMatch(set -> set.contains(modelId));
+        boolean stillReferenced = isReferenced(modelId);
         if (stillReferenced == false) {
             modelStates.remove(modelId);
             recomputeHeapRequirement();
@@ -295,16 +296,17 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     }
 
     private void dispatchFetch(String modelId, long token, boolean revalidate) {
+        ActionListener<TrainedModelConfig> listener = ActionListener.wrap(
+            config -> completeFetch(modelId, token, current -> storedSizeForConfig(config)),
+            e -> onFetchFailure(modelId, token, revalidate, e)
+        );
+        // ActionRunnable routes a throw from getTrainedModel, or a rejected task, to the listener; otherwise the fetch token would
+        // stay set and block every later fetch of this model.
         threadPool.executor(MachineLearning.UTILITY_THREAD_POOL_NAME)
             .execute(
-                () -> trainedModelProvider.getTrainedModel(
-                    modelId,
-                    GetTrainedModelsAction.Includes.empty(),
-                    null,
-                    ActionListener.wrap(
-                        config -> completeFetch(modelId, token, current -> storedSizeForConfig(config)),
-                        e -> onFetchFailure(modelId, token, revalidate, e)
-                    )
+                ActionRunnable.wrap(
+                    listener,
+                    l -> trainedModelProvider.getTrainedModel(modelId, GetTrainedModelsAction.Includes.empty(), null, l)
                 )
             );
     }
@@ -349,11 +351,6 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
         return referencedModelsByProject.values().stream().anyMatch(set -> set.contains(modelId));
     }
 
-    private void propagateModelSize(String modelId, OptionalLong size) {
-        modelStates.computeIfPresent(modelId, (id, state) -> isReferenced(id) ? state.withSize(size) : null);
-        recomputeHeapRequirement();
-    }
-
     private static OptionalLong storedSizeForConfig(TrainedModelConfig config) {
         TrainedModelType modelType = config.getModelType();
         if (modelType == TrainedModelType.PYTORCH) {
@@ -370,10 +367,6 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
 
     boolean isTrackingModelForProjectForTests(ProjectId projectId, String modelId) {
         return referencedModelsByProject.getOrDefault(projectId, Set.of()).contains(modelId);
-    }
-
-    void propagateModelSizeForTests(String modelId, OptionalLong size) {
-        propagateModelSize(modelId, size);
     }
 
     boolean isFetchScheduledForTests(String modelId) {

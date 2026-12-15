@@ -74,8 +74,9 @@ import java.util.function.LongSupplier;
  *       CURRENT mtime, which gates the identity-keyed caches above), so it keeps that TTL.</li>
  *   <li>Listing cache (~63% of budget, five minutes by default) — shares one weighted store between complete
  *       file sets ({@code CompleteListingEntry}, isolated by credential hash) and durable-continuation paged
- *       prefixes ({@link PrefixListingEntry}, each capped at a quarter of the listing per-entry ceiling so
- *       prefixes cannot flush complete listings, while non-prefix deployments keep the full 63% slice).</li>
+ *       prefixes ({@link PrefixListingEntry}, each capped at a quarter of the listing per-entry ceiling so a
+ *       single oversized prefix cannot flush the store and non-prefix deployments keep the full 63% slice,
+ *       though many prefix entries share the same LRU budget and can evict complete listings).</li>
  * </ul>
  * The identity-keyed caches are bounded by weight + LRU and by a clock — the schema store from
  * {@link ExternalSourceCacheSettings#SCHEMA_TTL}, the dataset aggregate from the listing's. The statistics

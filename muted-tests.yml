@@ -420,3 +420,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testJoinedDataNodeDecryptsTheSecret
   issue: https://github.com/elastic/elasticsearch/issues/170285
+- class: org.elasticsearch.xpack.esql.CsvFlattenedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:k8s-timeseries.firstAndLastWithNullSort}
+  issue: https://github.com/elastic/elasticsearch/issues/170291

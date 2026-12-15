@@ -15,6 +15,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -35,6 +36,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -256,25 +258,39 @@ public class SourceFunctionResolver {
      */
     private static ActionListener<Void> releasingOnFailure(LeafPlan[] relations, ActionListener<Void> delegate) {
         return ActionListener.wrap(delegate::onResponse, e -> {
-            releaseChargedPages(relations);
+            try {
+                releaseChargedPages(relations);
+            } catch (Exception releasing) {
+                // The query is failing anyway; a release that fails too must not stop the failure being answered.
+                e.addSuppressed(releasing);
+            }
             delegate.onFailure(e);
         });
     }
 
-    /** Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none. */
+    /**
+     * Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none. Each
+     * block is closed once, by identity: two pages a function returned for two places may wrap the same block, which
+     * is refused further on, and closing it twice would throw before the rest were released.
+     */
     private static int releaseChargedPages(LeafPlan[] relations) {
         int first = -1;
+        // Gathered before any is closed, since reading a page whose block was already closed through another throws.
+        Set<Block> charged = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int i = 0; i < relations.length; i++) {
             if (relations[i] instanceof LocalRelation local) {
                 Page page = local.supplier().peek();
                 if (page != null && chargedToABreaker(page)) {
-                    page.releaseBlocks();
+                    for (int b = 0; b < page.getBlockCount(); b++) {
+                        charged.add(page.getBlock(b));
+                    }
                     if (first < 0) {
                         first = i;
                     }
                 }
             }
         }
+        Releasables.close(charged);
         return first;
     }
 

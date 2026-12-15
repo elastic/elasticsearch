@@ -619,6 +619,36 @@ public class SourceFunctionResolverTests extends ESTestCase {
         }
     }
 
+    /** One charged block, wrapped in a fresh page for every place the function is asked: an author's mistake. */
+    private static class SharingOneChargedBlock implements SourceFunction {
+        private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        private final Block shared = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+            .breaker(breaker)
+            .build()
+            .newConstantLongBlockWith(1L, 1);
+
+        @Override
+        public String name() {
+            return "sharing_charged";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
+            listener.onResponse(new LocalRelation(call.source(), List.of(column), LocalSupplier.of(new Page(shared))));
+        }
+    }
+
     /** Builds its page on a factory charged to a real breaker, which nothing on a failure path would release. */
     private static class Accounted implements SourceFunction {
         private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
@@ -714,6 +744,39 @@ public class SourceFunctionResolverTests extends ESTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
         assertThat(e.getMessage(), containsString("cannot say what my columns are"));
         assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Two pages a function returned for two places may wrap one charged block. It is closed once, the refusal still
+     * names the function, and the breaker ends empty rather than the second close throwing.
+     */
+    public void testAChargedBlockSharedByTwoPagesIsReleasedOnce() {
+        SharingOneChargedBlock function = new SharingOneChargedBlock();
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("sharing_charged"), named("sharing_charged")), List.of());
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(function, plan));
+        assertThat(e.getMessage(), containsString("[sharing_charged] returned a page whose blocks are charged to a circuit breaker"));
+        assertThat(function.breaker.getUsed(), equalTo(0L));
+    }
+
+    /** And when another call fails, the same shared block is released once and the failure still arrives. */
+    public void testAChargedBlockSharedByTwoPagesIsReleasedOnceWhenAnotherCallFails() {
+        SharingOneChargedBlock function = new SharingOneChargedBlock();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function, new Throwing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(
+            Source.EMPTY,
+            List.of(named("sharing_charged"), named("sharing_charged"), named("boom")),
+            List.of()
+        );
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), containsString("cannot say what my columns are"));
+        assertThat(function.breaker.getUsed(), equalTo(0L));
     }
 
     /**

@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
 import org.elasticsearch.xpack.esql.datasources.InlineDataset;
@@ -87,8 +88,32 @@ public final class DatasetDefinitionValidator {
             }
             return bind(project, request);
         } catch (IllegalArgumentException e) {
-            throw new VerificationException(e.getMessage(), e);
+            throw new VerificationException(inQueryTerms(e), e);
         }
+    }
+
+    /**
+     * A refusal as the query's author can read it. The registration parser reads JSON built from the query rather than
+     * written by its author, so its positions in that JSON and its own name mean nothing to them and are dropped; a field
+     * that failed to parse is followed by why, which the parser keeps in the cause.
+     */
+    static String inQueryTerms(IllegalArgumentException refused) {
+        StringBuilder message = new StringBuilder();
+        Throwable t = refused;
+        while (t instanceof IllegalArgumentException e) {
+            String part = e.getMessage();
+            if (e instanceof XContentParseException parse && parse.getLocation() != null) {
+                part = part.substring(("[" + parse.getLocation() + "] ").length());
+            }
+            part = part.replace("[" + PutDatasetAction.Request.PARSER_NAME + "] ", "");
+            if (message.isEmpty() == false) {
+                message.append(": ");
+            }
+            message.append(part);
+            // Only the parser nests: a cause it attached says why the field failed. Anything else is already the reason.
+            t = e instanceof XContentParseException && e.getCause() != e ? e.getCause() : null;
+        }
+        return message.toString();
     }
 
     /** The data source a definition reads through, as {@code project} has it. */

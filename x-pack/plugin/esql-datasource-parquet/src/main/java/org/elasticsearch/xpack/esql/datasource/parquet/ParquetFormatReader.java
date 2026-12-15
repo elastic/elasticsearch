@@ -54,6 +54,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
+import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
@@ -4864,8 +4865,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
      * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. With {@code describeElements}, a
-     * {@code LIST<STRUCT>} attribute that holds one list per row carries the element's fields as its children, when they
-     * fit what the cap leaves and their names are distinct.
+     * {@code LIST<STRUCT>} attribute that holds one list per row carries the element's fields as its children, a struct
+     * among them carrying its own, when they fit what the cap leaves.
      *
      * <p>VARIANT is deliberately not descended into. Its children are the Variant encoding's own
      * internals ({@code metadata}, {@code value}, and {@code typed_value.*} when shredded), not
@@ -4899,58 +4900,50 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // The attributes are charged as they are built and released on return, so a declared read, which the width cap
         // does not bound, still trips the breaker part-way through a footer with millions of leaves.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
-            FlattenedSchema flattened = new FlattenedSchema();
+            List<DatasetField> columns = new ArrayList<>();
+            List<StructList> structLists = new ArrayList<>();
             for (Type field : schema.getFields()) {
                 boolean required = field.isRepetition(Type.Repetition.REQUIRED);
-                collectAttributes(field, field.getName(), 1, required, describeElements && single(field), flattened, budget);
+                collectAttributes(field, field.getName(), 1, required, describeElements && single(field), columns, structLists, budget);
             }
-            describeElements(flattened, budget);
-            return flattened.columns;
+            describeElements(columns, structLists, budget);
+            return columns;
         }
     }
 
+    /** A list column whose element is a struct: its position among the columns, its element, and the depth the list sits at. */
+    private record StructList(int column, GroupType element, int depth) {}
+
     /**
-     * Describes the elements of the list columns, in file order, once every column is known: each list takes its element's
-     * fields while they fit in what the cap leaves after the columns and the element fields described before it. Past that
-     * the list describes no element rather than refusing a file whose columns fit.
+     * Gives each list of structs its element's fields as children, in file order, once every column is known. Columns and
+     * the fields under them count towards the field cap together: a list takes its element's fields while they fit in what
+     * the cap leaves, and past that it describes no element rather than refusing a file whose columns fit.
      */
-    private void describeElements(FlattenedSchema flattened, SchemaBudget budget) {
-        int elementFields = 0;
-        for (FlattenedSchema.ListOfStructs list : flattened.listsOfStructs) {
-            int allowance = schemaMaxFields - flattened.columns.size() - elementFields;
-            Map<String, DatasetField> children = describeElement(list.element(), list.depth(), allowance, budget);
-            DatasetField column = flattened.columns.get(list.column());
-            if (children.isEmpty()) {
+    private void describeElements(List<DatasetField> columns, List<StructList> structLists, SchemaBudget budget) {
+        int room = schemaMaxFields - columns.size();
+        for (StructList list : structLists) {
+            DatasetField column = columns.get(list.column());
+            Map<String, DatasetField> children = elementFields(list.element(), list.depth() + 1, room, budget);
+            if (children == null) {
                 logger.debug(
-                    "Parquet list [{}] is left without its element's fields: either two of them flatten to one name, or they are "
-                        + "more than the [{}] the field cap [{}] leaves for them",
+                    "Parquet list [{}] is left without its element's fields: they are more than the [{}] the field cap [{}] leaves",
                     column.name(),
-                    Math.max(allowance, 0),
+                    Math.max(room, 0),
                     schemaMaxFields
                 );
                 continue;
             }
-            elementFields += children.size();
-            flattened.columns.set(list.column(), new DatasetField(column.name(), column.dataType(), column.nullable(), children));
+            room -= fieldCount(children);
+            columns.set(list.column(), new DatasetField(column.name(), column.dataType(), column.nullable(), children));
         }
-    }
-
-    /** The columns a footer flattens into, and the list columns among them whose element is a struct to describe. */
-    private static final class FlattenedSchema {
-        /** A list column to describe: its index in {@link #columns}, its element, and the depth the list sits at. */
-        record ListOfStructs(int column, GroupType element, int depth) {}
-
-        private final List<DatasetField> columns = new ArrayList<>();
-        private final List<ListOfStructs> listsOfStructs = new ArrayList<>();
     }
 
     /**
      * Charges the circuit breaker for the attributes a footer is flattened into, in batches, so a very wide schema trips
      * the breaker while it is built rather than after. Each field visited is charged {@link HeapEstimates#columnBytes} of
      * the name it is built under: the attribute for a leaf, the path string the children are built from for a group. A
-     * column is charged its dotted path, and a field inside a list's element the name relative to the element, which is
-     * what each keeps. An element that ends up undescribed gives back what its walk charged. Closing releases everything
-     * still charged. An allowance, not a measured size.
+     * column is charged its dotted path, and a field inside a list's element its own name, which is what each keeps.
+     * Closing releases everything charged. An allowance, not a measured size.
      */
     static final class SchemaBudget implements Releasable {
         static final String LABEL = "parquet_schema_columns";
@@ -4964,27 +4957,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             this.breaker = breaker;
         }
 
-        /** Charges one field built under {@code name} and returns the bytes charged for it. */
-        long add(String name) {
-            long charged = HeapEstimates.columnBytes(name.length());
-            pending += charged;
+        void add(String name) {
+            pending += HeapEstimates.columnBytes(name.length());
             if (pending >= BATCH_BYTES) {
                 long bytes = pending;
                 pending = 0;
                 breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
                 reserved += bytes;
-            }
-            return charged;
-        }
-
-        /** Gives back {@code bytes} that {@link #add} charged for fields that were then dropped. */
-        void giveBack(long bytes) {
-            long unreserved = Math.min(pending, bytes);
-            pending -= unreserved;
-            long fromBreaker = bytes - unreserved;
-            if (fromBreaker > 0) {
-                breaker.addWithoutBreaking(-fromBreaker);
-                reserved -= fromBreaker;
             }
         }
 
@@ -5004,12 +4983,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         int depth,
         boolean pathAllRequired,
         boolean describeElements,
-        FlattenedSchema out,
+        List<DatasetField> columns,
+        List<StructList> structLists,
         SchemaBudget budget
     ) {
         // Stop at the cap rather than finish the list: a schema is flattened to one attribute per leaf, so a narrow
         // footer of deeply nested groups can still describe far more columns than it has fields.
-        if (out.columns.size() >= schemaMaxFields) {
+        if (columns.size() >= schemaMaxFields) {
             throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields));
         }
         budget.add(dottedPath);
@@ -5019,28 +4999,37 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dottedPath,
                 MAX_STRUCT_FLATTENING_DEPTH
             );
-            out.columns.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
+            columns.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
             return;
         }
         boolean leafNullable = pathAllRequired == false;
         if (field.isPrimitive()) {
-            out.columns.add(DatasetField.value(dottedPath, convertParquetTypeToEsql(field), leafNullable));
+            columns.add(DatasetField.value(dottedPath, convertParquetTypeToEsql(field), leafNullable));
             return;
         }
         GroupType group = field.asGroupType();
         if (isListMapOrVariant(group)) {
             GroupType element = describeElements ? structListElement(group) : null;
             if (element != null) {
-                out.listsOfStructs.add(new FlattenedSchema.ListOfStructs(out.columns.size(), element, depth));
+                structLists.add(new StructList(columns.size(), element, depth));
             }
-            out.columns.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
+            columns.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
             return;
         }
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
             // A list below a repeated group is one list per entry of that group, not one per row, so it is not described.
             boolean describeChild = describeElements && single(child);
-            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, describeChild, out, budget);
+            collectAttributes(
+                child,
+                dottedPath + "." + child.getName(),
+                depth + 1,
+                childAllRequired,
+                describeChild,
+                columns,
+                structLists,
+                budget
+            );
         }
     }
 
@@ -5084,61 +5073,58 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * The fields of a list's struct element, keyed by their dotted name relative to the element ({@code addr.city}).
-     * Nested structs flatten as at top level; a list, map or variant inside the element, a repeated field, or a struct
-     * past {@link #MAX_STRUCT_FLATTENING_DEPTH}, is one {@link DataType#UNSUPPORTED} field without children. Every field
-     * is nullable. Empty when two fields would share a name, or at the first field past {@code allowance}, so the list
-     * column then describes no element and a wide element is not walked to its end.
+     * The fields of a struct inside a list's element, by name, each described by {@link #elementField}. {@code null} when
+     * they are more than {@code room} fields, counting the fields below them, so a wide element is not walked to its end.
      */
-    private static Map<String, DatasetField> describeElement(GroupType element, int listDepth, int allowance, SchemaBudget budget) {
-        ElementWalk walk = new ElementWalk(allowance);
-        for (Type field : element.getFields()) {
-            if (collectElementFields(field, field.getName(), listDepth + 1, walk, budget) == false) {
-                // The fields built so far are dropped, so they stop counting against the rest of the footer.
-                budget.giveBack(walk.charged);
-                return Map.of();
+    @Nullable
+    private static Map<String, DatasetField> elementFields(GroupType struct, int depth, int room, SchemaBudget budget) {
+        Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(struct.getFieldCount());
+        int used = 0;
+        for (Type field : struct.getFields()) {
+            if (used >= room) {
+                return null;
             }
+            budget.add(field.getName());
+            DatasetField described = elementField(field, depth, room - used - 1, budget);
+            if (described == null) {
+                return null;
+            }
+            fields.put(described.name(), described);
+            used += 1 + fieldCount(described.children());
         }
-        return walk.fields;
+        return fields;
     }
 
-    /** One list element's fields as they are described, up to the number the width cap leaves for them. */
-    private static final class ElementWalk {
-        private final int allowance;
-        private final Map<String, DatasetField> fields = new HashMap<>();
-        /** What this walk has charged, given back if the element ends up undescribed. */
-        private long charged;
-
-        ElementWalk(int allowance) {
-            this.allowance = allowance;
+    /**
+     * One field of a list's element. A primitive is typed as the same Parquet type is typed as a column. A struct carries
+     * its own fields as children, from {@link #elementFields}, down to {@link #MAX_STRUCT_FLATTENING_DEPTH}. Anything that
+     * is not one value per element (a list, a map, a variant, a repeated field) is {@link DataType#UNSUPPORTED}, as is a
+     * struct past the depth cap. Every field is nullable. {@code null} when a struct's fields do not fit in {@code room}.
+     */
+    @Nullable
+    private static DatasetField elementField(Type field, int depth, int room, SchemaBudget budget) {
+        String name = field.getName();
+        if (single(field) == false || depth > MAX_STRUCT_FLATTENING_DEPTH) {
+            return DatasetField.value(name, DataType.UNSUPPORTED, true);
         }
-
-        /** {@code false} when {@code name} is already taken or the allowance is spent: the element is then not described. */
-        boolean add(String name, DataType type) {
-            if (fields.containsKey(name) || fields.size() >= allowance) {
-                return false;
-            }
-            fields.put(name, DatasetField.value(name, type, true));
-            return true;
+        if (field.isPrimitive()) {
+            return DatasetField.value(name, convertParquetTypeToEsql(field), true);
         }
+        GroupType group = field.asGroupType();
+        if (isListMapOrVariant(group)) {
+            return DatasetField.value(name, DataType.UNSUPPORTED, true);
+        }
+        Map<String, DatasetField> children = elementFields(group, depth + 1, room, budget);
+        return children == null ? null : new DatasetField(name, DataType.UNSUPPORTED, true, children);
     }
 
-    /** Adds {@code field} and anything it flattens into to {@code out}; {@code false} once the element is not described. */
-    private static boolean collectElementFields(Type field, String name, int depth, ElementWalk out, SchemaBudget budget) {
-        out.charged += budget.add(name);
-        boolean withinDepth = depth <= MAX_STRUCT_FLATTENING_DEPTH;
-        // An element field holds one value per element, so a repeated one is neither typed nor flattened through.
-        boolean single = single(field);
-        if (withinDepth && single && field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false) {
-            for (Type child : field.asGroupType().getFields()) {
-                if (collectElementFields(child, name + "." + child.getName(), depth + 1, out, budget) == false) {
-                    return false;
-                }
-            }
-            return true;
+    /** How many fields {@code fields} hold, counting the fields below each. */
+    private static int fieldCount(Map<String, DatasetField> fields) {
+        int count = fields.size();
+        for (DatasetField field : fields.values()) {
+            count += fieldCount(field.children());
         }
-        DataType type = withinDepth && single && field.isPrimitive() ? convertParquetTypeToEsql(field) : DataType.UNSUPPORTED;
-        return out.add(name, type);
+        return count;
     }
 
     static DataType convertParquetTypeToEsql(Type parquetType) {

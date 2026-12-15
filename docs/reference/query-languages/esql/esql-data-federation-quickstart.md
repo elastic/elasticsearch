@@ -238,7 +238,10 @@ The new dataset appears on the **Datasets** tab, showing its data source and res
 ::::::{step} Check field mappings
 Before writing queries, check the column names and types {{es}} inferred from the Parquet files.
 
-{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` Run [`DESCRIBE`](commands/describe.md) on the dataset, and keep the `name` and `type` columns:
+::::::{applies-switch}
+
+:::::{applies-item} { "stack": "ga 9.7+", "serverless": "ga" }
+Run [`DESCRIBE`](commands/describe.md) on the dataset, and keep the `name` and `type` columns:
 
 ::::{tab-set}
 :group: surface
@@ -275,8 +278,20 @@ FROM speedtest_fixed
 :::
 
 ::::
+:::::
 
-{applies_to}`stack: preview =9.6, experimental =9.5` Query the dataset with `FROM speedtest_fixed | LIMIT 0`. The `columns` array in the response lists each column's name and type.
+:::::{applies-item} stack: preview =9.6, experimental =9.5
+Query the dataset with the following query. The `columns` array in the response lists each column's name and type.
+
+```esql
+FROM speedtest_fixed
+| LIMIT 0
+```
+
+`LIMIT 0` keeps working in later versions, but [`DESCRIBE`](commands/describe.md) is the recommended way to get a dataset's schema once it's available.
+:::::
+
+::::::
 
 The dataset has the following columns:
 

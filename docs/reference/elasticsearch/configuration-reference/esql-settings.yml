@@ -98,6 +98,104 @@ groups:
           self: ga
           serverless: unavailable
 
+      - setting: esql.query.settings.approximation
+        id: esql-query-settings-approximation
+        description: |
+          Sets the cluster default for [`SET approximation`](/reference/query-languages/esql/directives/set.md#esql-approximation) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. The cluster setting value is a string. `true` enables approximation with default sampling settings, and `false` disables it. A JSON object string sets custom sampling. `rows` is an integer of at least `10000`, and `confidence_level` is a double from `0.5` to `0.95`. For example, `{"rows":10000,"confidence_level":0.95}`. Enabling it cluster-wide requires an Enterprise license; without one the cluster default does not apply and queries run exactly. This is a dynamic cluster setting.
+        type: dynamic
+        default: false
+        example: |
+          ```console
+          PUT _cluster/settings
+          {
+            "persistent": {
+              "esql.query.settings.approximation": "{\"rows\":10000,\"confidence_level\":0.95}"
+            }
+          }
+          ```
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.column_metadata
+        id: esql-query-settings-column-metadata
+        description: |
+          Sets the cluster default for [`SET column_metadata`](/reference/query-languages/esql/directives/set.md#esql-column_metadata) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.time_zone
+        id: esql-query-settings-time-zone
+        description: |
+          Sets the cluster default for [`SET time_zone`](/reference/query-languages/esql/directives/set.md#esql-time_zone) when the query does not specify a timezone. A value in the query or the `_query` request body overrides this default. This is a dynamic cluster setting.
+        datatype: keyword
+        type: dynamic
+        default: UTC
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.unmapped_fields
+        id: esql-query-settings-unmapped-fields
+        description: |
+          Sets the cluster default for [`SET unmapped_fields`](/reference/query-languages/esql/directives/set.md#esql-unmapped_fields) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. Allowed values are those of the `SET` command. This is a dynamic cluster setting.
+        datatype: keyword
+        type: dynamic
+        default: DEFAULT
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.wildcards_match_datasets
+        id: esql-query-settings-wildcards-match-datasets
+        description: |
+          Sets the cluster default for [`SET wildcards_match_datasets`](/reference/query-languages/esql/directives/set.md#esql-wildcards_match_datasets) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. When `true`, a wildcard in `FROM` also matches registered datasets. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: preview 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.wildcards_match_views
+        id: esql-query-settings-wildcards-match-views
+        description: |
+          Sets the cluster default for [`SET wildcards_match_views`](/reference/query-languages/esql/directives/set.md#esql-wildcards_match_views) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. When `true`, a wildcard in `FROM` also matches registered views. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
       - setting: esql.query.shard_routing_wait_timeout
         id: esql-query-shard-routing-wait-timeout
         description: |

@@ -15,6 +15,9 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
+import org.elasticsearch.xpack.esql.plan.PrunableSource;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
+import org.elasticsearch.xpack.esql.plan.PruningConditionsTests;
 
 import java.io.IOException;
 import java.util.List;
@@ -26,6 +29,14 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class EsRelationSerializationTests extends AbstractLogicalPlanSerializationTests<EsRelation> {
     public static EsRelation randomEsRelation() {
+        return randomEsRelation(true);
+    }
+
+    private static EsRelation randomEsRelation(boolean withPruning) {
+        List<Attribute> attrs = randomFieldAttributes(0, 10, false);
+        PruningConditions pruning = withPruning == false || attrs.isEmpty() || randomBoolean()
+            ? PruningConditions.EMPTY
+            : PruningConditions.of(List.of(PruningConditionsTests.eqCond(attrs.getFirst(), randomAlphaOfLength(4))));
         return new EsRelation(
             randomSource(),
             randomIdentifier(),
@@ -33,8 +44,9 @@ public class EsRelationSerializationTests extends AbstractLogicalPlanSerializati
             randomRemotesWithIndices(),
             randomRemotesWithIndices(),
             randomIndexProperties(),
-            randomFieldAttributes(0, 10, false),
-            randomSlices()
+            attrs,
+            randomSlices(),
+            pruning
         );
     }
 
@@ -56,7 +68,8 @@ public class EsRelationSerializationTests extends AbstractLogicalPlanSerializati
         Map<String, IndexProperties> indexProperties = instance.indexProperties();
         List<Attribute> attributes = instance.output();
         SliceSelection slices = instance.slices();
-        switch (between(0, 6)) {
+        PruningConditions pruningConditions = instance.pruningConditionsHolder();
+        switch (between(0, 7)) {
             case 0 -> indexPattern = randomValueOtherThan(indexPattern, ESTestCase::randomIdentifier);
             case 1 -> indexMode = randomValueOtherThan(indexMode, () -> randomFrom(IndexMode.availableModes()));
             case 2 -> indexProperties = randomValueOtherThan(indexProperties, EsIndexGenerator::randomIndexProperties);
@@ -64,6 +77,12 @@ public class EsRelationSerializationTests extends AbstractLogicalPlanSerializati
             case 4 -> concreteIndices = randomValueOtherThan(concreteIndices, EsIndexGenerator::randomRemotesWithIndices);
             case 5 -> attributes = randomValueOtherThan(attributes, () -> randomFieldAttributes(0, 10, false));
             case 6 -> slices = randomValueOtherThan(slices, EsRelationSerializationTests::randomSlices);
+            case 7 -> pruningConditions = randomValueOtherThan(
+                pruningConditions,
+                () -> PruningConditions.of(
+                    List.of(PruningConditionsTests.eqCond(randomFieldAttributes(1, 1, false).getFirst(), randomAlphaOfLength(5)))
+                )
+            );
             default -> throw new IllegalArgumentException();
         }
         return new EsRelation(
@@ -74,8 +93,18 @@ public class EsRelationSerializationTests extends AbstractLogicalPlanSerializati
             concreteIndices,
             indexProperties,
             attributes,
-            slices
+            slices,
+            pruningConditions
         );
+    }
+
+    public void testPruningConditionsRoundTripAndDroppedOnOlderVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(PrunableSource.ESQL_SOURCE_PRUNING_CONDITIONS);
+        List<Attribute> attrs = randomFieldAttributes(1, 3, false, before);
+        EsRelation cleared = PruningConditionsTests.esRel(attrs);
+        EsRelation relation = cleared.withPruningConditions(List.of(PruningConditionsTests.eqCond(attrs.getFirst(), "v1")));
+        assertThat(copyInstance(relation, TransportVersion.current()), equalTo(relation));
+        assertThat(copyInstance(relation, before), equalTo(cleared));
     }
 
     /**
@@ -84,21 +113,8 @@ public class EsRelationSerializationTests extends AbstractLogicalPlanSerializati
      */
     public void testSliceSelectionIsDroppedForNodesThatCannotReadIt() throws IOException {
         TransportVersion before = TransportVersionUtils.getPreviousVersion(EsRelation.SLICES);
-        EsRelation relation = withSlices(randomEsRelation(), SliceSelection.of(List.of("s1")));
-        assertThat(copyInstance(relation, before), equalTo(withSlices(relation, SliceSelection.UNSPECIFIED)));
-    }
-
-    private static EsRelation withSlices(EsRelation relation, SliceSelection slices) {
-        return new EsRelation(
-            relation.source(),
-            relation.indexPattern(),
-            relation.indexMode(),
-            relation.originalIndices(),
-            relation.concreteIndices(),
-            relation.indexProperties(),
-            relation.output(),
-            slices
-        );
+        EsRelation relation = randomEsRelation(false).withSlices(SliceSelection.of(List.of("s1")));
+        assertThat(copyInstance(relation, before), equalTo(relation.withSlices(SliceSelection.UNSPECIFIED)));
     }
 
     @Override

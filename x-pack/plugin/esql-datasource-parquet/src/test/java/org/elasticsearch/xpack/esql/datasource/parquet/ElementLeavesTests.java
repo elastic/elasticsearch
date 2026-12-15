@@ -244,7 +244,7 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testTopLevelNameWithDotsResolvesLiterally() {
         Type items = Types.optionalList().optionalGroupElement().optional(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("a.b");
-        Plan plan = ElementLeaves.resolve(new MessageType("m", items), request("a.b", value("x", DataType.LONG)), FILE, null);
+        Plan plan = ElementLeaves.resolve(new MessageType("m", items), request("a.b", value("x", DataType.LONG)), FILE, new ArrayList<>());
         assertEquals(Set.of("a.b.list.element.x"), plan.leafPaths());
         assertArrayEquals(new String[] { "a.b", "list", "element", "x" }, plan.fields().get(0).info().descriptor().getPath());
     }
@@ -275,9 +275,9 @@ public class ElementLeavesTests extends ESTestCase {
     }
 
     private static void assertNoElements(String text, String holds) {
-        List<String> warnings = new ArrayList<>();
-        assertNull(resolve(text, warnings, value("x", DataType.LONG)));
-        assertWarnings(warnings, "column [items]: " + holds + " in the file, [a list of structs] in the query");
+        List<String> nullReasons = new ArrayList<>();
+        assertNull(resolve(text, nullReasons, value("x", DataType.LONG)));
+        assertNullReasons(nullReasons, "column [items]: " + holds + " in the file, [a list of structs] in the query");
     }
 
     public void testListInsideRepeatedGroupHasNoElements() {
@@ -288,18 +288,27 @@ public class ElementLeavesTests extends ESTestCase {
                 optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } }
               }
             }""";
-        List<String> warnings = new ArrayList<>();
+        List<String> nullReasons = new ArrayList<>();
         MessageType schema = MessageTypeParser.parseMessageType(text);
-        assertNull(ElementLeaves.resolve(schema, request("outer.items", value("x", DataType.LONG)), FILE, warnings::add));
-        assertWarnings(warnings, "column [outer.items]: [a list inside a repeated field] in the file, [a list of structs] in the query");
+        assertNull(ElementLeaves.resolve(schema, request("outer.items", value("x", DataType.LONG)), FILE, nullReasons));
+        assertNullReasons(
+            nullReasons,
+            "column [outer.items]: [a list inside a repeated field] in the file, [a list of structs] in the query"
+        );
     }
 
     public void testMissingChildIsNull() {
         String text = collection("standard", "optional int64 x; optional int32 addr;", false);
-        List<String> warnings = new ArrayList<>();
-        Plan plan = resolve(text, warnings, value("x", DataType.LONG), value("y", DataType.KEYWORD), value("addr.city", DataType.KEYWORD));
+        List<String> nullReasons = new ArrayList<>();
+        Plan plan = resolve(
+            text,
+            nullReasons,
+            value("x", DataType.LONG),
+            value("y", DataType.KEYWORD),
+            value("addr.city", DataType.KEYWORD)
+        );
         assertEquals(List.of("x"), readChildren(plan));
-        assertEquals(List.of(), warnings);
+        assertEquals(List.of(), nullReasons);
         assertTrue(plan.isInFile("items.x"));
         assertFalse(plan.isInFile("items.y"));
         assertFalse(plan.isInFile("items.addr.city"));
@@ -308,20 +317,20 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testUnsupportedRequestIsNull() {
         String text = collection("standard", "optional binary sku (STRING); optional binary payload (BSON); optional int32 qty;", false);
-        List<String> warnings = new ArrayList<>();
-        Plan plan = resolve(text, warnings, value("payload", DataType.UNSUPPORTED), value("sku", DataType.NULL));
+        List<String> nullReasons = new ArrayList<>();
+        Plan plan = resolve(text, nullReasons, value("payload", DataType.UNSUPPORTED), value("sku", DataType.NULL));
         assertEquals(List.of(), readChildren(plan));
         assertEquals(Set.of("items.list.element.qty"), plan.leafPaths());
-        assertEquals(List.of(), warnings);
+        assertEquals(List.of(), nullReasons);
     }
 
-    /** A child widens to the requested type, or is null with a warning, as a top-level column is. */
+    /** A child widens to the requested type, or is null with a reason, as a top-level column is. */
     public void testTypeMismatchFollowsTheTopLevelRule() {
         String text = collection("standard", "optional int64 qty; optional int32 n; optional int32 d (DATE); optional int32 w;", false);
-        List<String> warnings = new ArrayList<>();
+        List<String> nullReasons = new ArrayList<>();
         Plan plan = resolve(
             text,
-            warnings,
+            nullReasons,
             value("qty", DataType.INTEGER),
             value("n", DataType.DOUBLE),
             value("d", DataType.LONG),
@@ -330,8 +339,8 @@ public class ElementLeavesTests extends ESTestCase {
         assertEquals(List.of("n", "w"), readChildren(plan));
         assertEquals(DataType.DOUBLE, child(plan, "n").esqlType());
         assertEquals(DataType.INTEGER, child(plan, "n").fileEsqlType());
-        assertWarnings(
-            warnings,
+        assertNullReasons(
+            nullReasons,
             "column [items.d]: [datetime] in the file, [long] in the query",
             "column [items.qty]: [long] in the file, [integer] in the query"
         );
@@ -339,31 +348,28 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testStructAtARequestedNameIsUnread() {
         String text = collection("standard", "optional group addr { optional int64 zip; } optional int64 address;", false);
-        List<String> warnings = new ArrayList<>();
-        Plan plan = resolve(text, warnings, value("addr", DataType.LONG), value("address", DataType.LONG));
+        List<String> nullReasons = new ArrayList<>();
+        Plan plan = resolve(text, nullReasons, value("addr", DataType.LONG), value("address", DataType.LONG));
         assertEquals(List.of("address"), readChildren(plan));
-        assertWarnings(warnings, "column [items.addr]: [unsupported] in the file, [long] in the query");
+        assertNullReasons(nullReasons, "column [items.addr]: [unsupported] in the file, [long] in the query");
         assertTrue("the file has it, at another type", plan.isInFile("items.addr"));
     }
 
     public void testListAtARequestedNameIsUnread() {
         String text = collection("standard", TAGS.replace("%s", "tags") + " repeated int32 r; optional int64 x;", false);
-        List<String> warnings = new ArrayList<>();
-        Plan plan = resolve(text, warnings, value("tags", DataType.KEYWORD), value("r", DataType.INTEGER), value("x", DataType.LONG));
+        List<String> nullReasons = new ArrayList<>();
+        Plan plan = resolve(text, nullReasons, value("tags", DataType.KEYWORD), value("r", DataType.INTEGER), value("x", DataType.LONG));
         assertEquals(List.of("x"), readChildren(plan));
-        assertWarnings(
-            warnings,
+        assertNullReasons(
+            nullReasons,
             "column [items.r]: [unsupported] in the file, [integer] in the query",
             "column [items.tags]: [unsupported] in the file, [keyword] in the query"
         );
     }
 
-    private static void assertWarnings(List<String> warnings, String... details) {
-        List<String> expected = new ArrayList<>();
-        expected.add("Some columns in [" + FILE + "] have a type the query cannot read; returning null");
-        expected.addAll(List.of(details));
-        assertEquals(expected, warnings);
-        warnings.forEach(ElementLeavesTests::assertNoInternalNames);
+    private static void assertNullReasons(List<String> nullReasons, String... expected) {
+        assertEquals(List.of(expected), nullReasons);
+        nullReasons.forEach(ElementLeavesTests::assertNoInternalNames);
     }
 
     public void testDecimalAndFloat16FieldsAreRead() {
@@ -456,7 +462,7 @@ public class ElementLeavesTests extends ESTestCase {
             .named("sku")
             .named("items");
         Type sibling = Types.optional(PrimitiveType.PrimitiveTypeName.BOOLEAN).named("items.list.element.flag");
-        Plan plan = ElementLeaves.resolve(new MessageType("m", sibling, items), request("items"), FILE, null);
+        Plan plan = ElementLeaves.resolve(new MessageType("m", sibling, items), request("items"), FILE, new ArrayList<>());
         assertArrayEquals(new String[] { "items", "list", "element", "sku" }, plan.reference().descriptor().getPath());
     }
 
@@ -503,10 +509,13 @@ public class ElementLeavesTests extends ESTestCase {
             .named("items");
         MessageType schema = new MessageType("m", items);
         assertEquals(Set.of("a.b", "c"), describedChildren(schema, "items").keySet());
-        assertEquals(List.of("c"), readChildren(ElementLeaves.resolve(schema, request("items", value("c", DataType.LONG)), FILE, null)));
+        assertEquals(
+            List.of("c"),
+            readChildren(ElementLeaves.resolve(schema, request("items", value("c", DataType.LONG)), FILE, new ArrayList<>()))
+        );
         String message = expectThrows(
             IllegalArgumentException.class,
-            () -> ElementLeaves.resolve(schema, request("items", value("a.b", DataType.LONG)), FILE, null)
+            () -> ElementLeaves.resolve(schema, request("items", value("a.b", DataType.LONG)), FILE, new ArrayList<>())
         ).getMessage();
         assertEquals("Cannot expand [items] in [" + FILE + "]: two of its children have the name [a.b]", message);
     }
@@ -516,9 +525,9 @@ public class ElementLeavesTests extends ESTestCase {
         Type list = Types.optionalList().optionalGroupElement().optional(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("c.items");
         Type decoy = Types.optionalGroup().optional(PrimitiveType.PrimitiveTypeName.INT64).named("b").named("a");
         MessageType schema = new MessageType("m", decoy, Types.optionalGroup().addField(list).named("a.b"));
-        Plan plan = ElementLeaves.resolve(schema, request("a.b.c.items", value("x", DataType.LONG)), FILE, null);
+        Plan plan = ElementLeaves.resolve(schema, request("a.b.c.items", value("x", DataType.LONG)), FILE, new ArrayList<>());
         assertArrayEquals(new String[] { "a.b", "c.items", "list", "element", "x" }, plan.reference().descriptor().getPath());
-        assertNull(ElementLeaves.resolve(schema, request("a.b.items", value("x", DataType.LONG)), FILE, null));
+        assertNull(ElementLeaves.resolve(schema, request("a.b.items", value("x", DataType.LONG)), FILE, new ArrayList<>()));
     }
 
     /**
@@ -541,12 +550,12 @@ public class ElementLeavesTests extends ESTestCase {
         return Pattern.compile("\\b" + Pattern.quote(word) + "\\b", Pattern.CASE_INSENSITIVE);
     }
 
-    private static Plan resolve(String text, List<String> warnings, DatasetField... fields) {
-        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), request("items", fields), FILE, warnings::add);
+    private static Plan resolve(String text, List<String> nullReasons, DatasetField... fields) {
+        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), request("items", fields), FILE, nullReasons);
     }
 
     private static Plan resolve(String text, String column, DatasetField... fields) {
-        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), request(column, fields), FILE, null);
+        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), request(column, fields), FILE, new ArrayList<>());
     }
 
     /** A map, a list of values and a list inside an element are described by the schema but not read here. */
@@ -563,15 +572,17 @@ public class ElementLeavesTests extends ESTestCase {
         String onlyStructs = "Cannot expand [items] in [" + FILE + "]: only a list of structs can be expanded";
         assertEquals(
             onlyStructs,
-            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, map, FILE, null)).getMessage()
+            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, map, FILE, new ArrayList<>())).getMessage()
         );
         assertEquals(
             onlyStructs,
-            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, listOfValues, FILE, null)).getMessage()
+            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, listOfValues, FILE, new ArrayList<>()))
+                .getMessage()
         );
         assertEquals(
             "Cannot expand [items] in [" + FILE + "]: its child [tags] is a list or a map",
-            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, listInside, FILE, null)).getMessage()
+            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, listInside, FILE, new ArrayList<>()))
+                .getMessage()
         );
     }
 

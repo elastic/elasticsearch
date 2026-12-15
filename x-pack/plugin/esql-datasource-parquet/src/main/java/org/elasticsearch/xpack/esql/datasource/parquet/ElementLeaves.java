@@ -14,12 +14,9 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.logging.LogManager;
-import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
-import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -31,19 +28,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Consumer;
 
 /**
  * Finds the children of an expanded list in one file's schema: the Parquet leaf each is read from, the definition level of
  * an element, and the leaf whose levels say where rows and elements start.
  * <p>
  * A child follows the rules of a top-level column. One the file does not have is null. One the file holds at a type that
- * does not widen to the requested type is null, with a warning. A file that holds the column as anything but a list of
- * structs has no elements, with the same warning.
+ * does not widen to the requested type is null, with a reason to warn about. A file that holds the column as anything but a
+ * list of structs has no elements, with a reason too.
  */
 final class ElementLeaves {
-
-    private static final Logger logger = LogManager.getLogger(ElementLeaves.class);
 
     private ElementLeaves() {}
 
@@ -113,12 +107,13 @@ final class ElementLeaves {
     record Terminal(Type type, String[] pathBelowElement, boolean typed) {}
 
     /**
-     * @param requested the list column, pruned to the children to read
+     * @param requested   the list column, pruned to the children to read
+     * @param nullReasons receives why the list, or a child, that the file has reads as null
      * @return {@code null} when the file does not have the column as a list of structs, so no row has elements
      * @throws IllegalArgumentException when the request cannot be read from any file
      */
     @Nullable
-    static Plan resolve(MessageType fileSchema, DatasetField requested, String fileLocation, @Nullable Consumer<String> warningSink) {
+    static Plan resolve(MessageType fileSchema, DatasetField requested, String fileLocation, List<String> nullReasons) {
         String column = requested.name();
         List<DatasetField> children = requestedChildren(requested, fileLocation);
         String[] colPath = find(fileSchema, column);
@@ -128,12 +123,14 @@ final class ElementLeaves {
         Type collection = fileSchema.getType(colPath);
         GroupType element = collection.isPrimitive() ? null : structElement(collection.asGroupType(), colPath.length);
         if (element == null) {
-            return noElements(column, describe(collection), fileLocation, warningSink);
+            nullReasons.add(notAListOfStructs(column, describe(collection)));
+            return null;
         }
         Type repeated = collection.asGroupType().getType(0);
         String[] repeatedPath = append(colPath, repeated.getName());
         if (fileSchema.getMaxRepetitionLevel(repeatedPath) != 1) {
-            return noElements(column, "a list inside a repeated field", fileLocation, warningSink);
+            nullReasons.add(notAListOfStructs(column, "a list inside a repeated field"));
+            return null;
         }
         // Two-level lists use the repeated group itself as the element.
         String[] elementPath = element == repeated ? repeatedPath : append(repeatedPath, element.getName());
@@ -141,16 +138,10 @@ final class ElementLeaves {
         boolean elementOptional = elementDef > fileSchema.getMaxDefinitionLevel(repeatedPath);
 
         Map<String, Terminal> terminals = elementFields(element, colPath.length);
-        List<String> mismatches = new ArrayList<>();
         List<Field> fields = new ArrayList<>(children.size());
         for (DatasetField child : children) {
-            ColumnInfo info = resolveField(fileSchema, elementPath, column, terminals, child, fileLocation, mismatches);
+            ColumnInfo info = resolveField(fileSchema, elementPath, column, terminals, child, fileLocation, nullReasons);
             fields.add(new Field(child.name(), info, isInFile(terminals, child.name())));
-        }
-        if (mismatches.isEmpty() == false) {
-            SkipWarnings warnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
-            mismatches.forEach(warnings::add);
-            logger.warn("Children in [{}] have a type the query cannot read; returning null: {}", fileLocation, mismatches);
         }
         ColumnInfo reference = fields.stream()
             .map(Field::info)
@@ -213,7 +204,7 @@ final class ElementLeaves {
         Map<String, Terminal> terminals,
         DatasetField requested,
         String fileLocation,
-        List<String> mismatches
+        List<String> nullReasons
     ) {
         String name = requested.name();
         DataType wanted = requested.dataType();
@@ -226,13 +217,13 @@ final class ElementLeaves {
                 throw refusal(column, fileLocation, "two of its children have the name [" + name + "]");
             }
             if (isInFile(terminals, name)) {
-                mismatches.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column + "." + name, DataType.UNSUPPORTED, wanted));
+                nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column + "." + name, DataType.UNSUPPORTED, wanted));
             }
             return null;
         }
         DataType fileType = terminal.typed() ? ParquetFormatReader.convertParquetTypeToEsql(terminal.type()) : DataType.UNSUPPORTED;
         if (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(wanted, fileType) == false) {
-            mismatches.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column + "." + name, fileType, wanted));
+            nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column + "." + name, fileType, wanted));
             return null;
         }
         return leafInfo(fileSchema.getColumnDescription(append(elementPath, terminal.pathBelowElement())), wanted);
@@ -369,18 +360,8 @@ final class ElementLeaves {
         return "a struct";
     }
 
-    @Nullable
-    private static Plan noElements(String column, String inFile, String fileLocation, @Nullable Consumer<String> warningSink) {
-        logger.warn(
-            "Column [{}] in [{}] is [{}] in the file, [a list of structs] in the query; returning null",
-            column,
-            fileLocation,
-            inFile
-        );
-        new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink).add(
-            "column [" + column + "]: [" + inFile + "] in the file, [a list of structs] in the query"
-        );
-        return null;
+    private static String notAListOfStructs(String column, String inFile) {
+        return "column [" + column + "]: [" + inFile + "] in the file, [a list of structs] in the query";
     }
 
     private static IllegalArgumentException refusal(String column, String fileLocation, String why) {

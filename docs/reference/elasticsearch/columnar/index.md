@@ -277,14 +277,13 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 **Leaf arrays keep their order and duplicates, but not their nulls**
 :   A multi-valued leaf field is returned with the original order of its values and any duplicates
 
-    How `null` elements are handled depends on your version: 
+    How `null` elements are handled depends on your version:
     * {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `null` elements are dropped, so `["a", null, "b"]` is returned as `["a", "b"]`, an array left with a single value is returned as that value, and a field with only `null` values is missing from `_source`. A field's [`null_value`](/reference/elasticsearch/mapping-reference/null-value.md) replaces each `null` in its position before anything is dropped.
     * {applies_to}`stack: preview 9.5-9.6` `null` elements are preserved.
 
     Some field types are exceptions to the order guarantee:
     * `counted_keyword` fields return their values sorted, with duplicates kept, because they store a count of each value rather than its position.
-    * Range fields return their values sorted, without duplicates.
-    * {applies_to}`stack: preview 9.5-9.6` `version`, `point`, and `geo_point` fields return their values sorted. `version` fields also drop duplicates.
+    * {applies_to}`stack: preview 9.5-9.6` `version`, `point`, `geo_point`, and range fields other than `ip_range` return their values sorted. `version` and range fields, including `ip_range`, drop duplicates.
 
 **Arrays of objects lose their grouping**
 :   Auto-flattening turns an array of objects into one multi-valued leaf field per property. Which values belonged to which object is not retained and can't be recovered.

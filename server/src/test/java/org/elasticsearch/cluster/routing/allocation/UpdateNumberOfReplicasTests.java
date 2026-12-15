@@ -32,6 +32,7 @@ import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.indices.cluster.ClusterStateChanges;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -338,10 +339,12 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
     }
 
     private static ClusterState markForRemoval(ClusterState state, String nodeId) {
+        final var type = randomFrom(SingleNodeShutdownMetadata.Type.REMOVE, SingleNodeShutdownMetadata.Type.SIGTERM);
         final SingleNodeShutdownMetadata shutdown = SingleNodeShutdownMetadata.builder()
             .setNodeId(nodeId)
             .setNodeEphemeralId(state.nodes().get(nodeId).getEphemeralId())
-            .setType(SingleNodeShutdownMetadata.Type.REMOVE)
+            .setType(type)
+            .setGracePeriod(type == SingleNodeShutdownMetadata.Type.SIGTERM ? TimeValue.ONE_MINUTE : null)
             .setReason("test")
             .setStartedAtMillis(0)
             .build();

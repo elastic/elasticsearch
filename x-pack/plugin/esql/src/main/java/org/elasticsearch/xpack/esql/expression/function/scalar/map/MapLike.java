@@ -35,24 +35,24 @@ public interface MapLike {
     DataType childType(String path);
 
     /**
-     * How the child at {@code path} is read from one value of the type. Only called for a path that has a {@link #childType}.
+     * How the child at {@code path} is read from one value of the type, for a child whose values are bytes, as those of a
+     * {@code keyword} are. Only called for such a path, see {@link #childType}.
      * <p>
      * This is all that differs between the types. What a row is made of the children, also of a row without a value or with
-     * several, is the same for every type and is up to {@link ChildRead}.
+     * several, is the same for every type and is up to {@link ChildRead}, which picks the reader by the kind of values that the
+     * child has. A child with other values, like numbers, needs a reader of its own next to this one.
      */
-    ChildReader childReader(String path);
+    BytesChildReader bytesChildReader(String path);
 
     /**
-     * Reads one child from one value of a map-like type. One reader is shared by all threads that run a query, so it keeps no
-     * state.
-     * <p>
-     * The value and the children are bytes, because those of {@code flattened}, the only map-like type, are. A type whose
-     * values or children are of another kind needs a reader for them, and no other handling of rows.
+     * Reads one child whose values are bytes from one value of a map-like type. One reader is shared by all threads that run a
+     * query, so it keeps no state.
      */
-    interface ChildReader {
+    interface BytesChildReader {
         /**
-         * Adds the values of the child that {@code map} holds to {@code children}, in their order, and nothing when it does not
-         * hold the child. The bytes of {@code map} are only valid during the call.
+         * Adds the values of the child that {@code map} holds to the end of {@code children}, in their order, and nothing when
+         * it does not hold the child. {@link ChildRead} calls this once for every map of a row with the same list, so what is in
+         * the list stays as it is. The bytes of {@code map} are only valid during the call, so no added value refers to them.
          *
          * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row
          */

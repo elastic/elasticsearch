@@ -106,8 +106,8 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
     /**
      * Full constructor carrying the dataset's user-declared mapping ({@link DatasetMapping}), if any. Only a
      * dataset read built by {@code DatasetRewriter}, named or not, supplies a non-null mapping; the parser's
-     * relation for a path written in the query and tests carry none (inference only). The mapping is consumed in pre-analysis by the external-source resolver to
-     * drive the strict-skip / non-strict-overlay decision.
+     * relation for a path written in the query and tests carry none (inference only). The mapping is consumed in
+     * pre-analysis by the external-source resolver to drive the strict-skip / non-strict-overlay decision.
      */
     public UnresolvedExternalRelation(
         Source source,

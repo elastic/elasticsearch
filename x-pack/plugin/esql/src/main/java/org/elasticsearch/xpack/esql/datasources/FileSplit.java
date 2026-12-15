@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -322,12 +321,9 @@ public class FileSplit implements ExternalSplit {
         }
         if (in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (in.readBoolean()) {
-                int count = in.readVInt();
-                List<DatasetField> attrs = new ArrayList<>(count);
                 boolean withChildren = in.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN);
-                for (int i = 0; i < count; i++) {
-                    attrs.add(DatasetFieldSerializer.readField(in, withChildren));
-                }
+                // The collection read checks the count against the bytes left before sizing the list from it.
+                List<DatasetField> attrs = in.readCollectionAsList(i -> DatasetFieldSerializer.readField(i, withChildren));
                 // Local list never escapes; wrap rather than copy.
                 this.readSchema = Collections.unmodifiableList(attrs);
             } else {

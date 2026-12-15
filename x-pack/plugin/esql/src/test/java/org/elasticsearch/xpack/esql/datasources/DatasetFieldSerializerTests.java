@@ -13,6 +13,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -67,7 +68,10 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         out.writeVInt(1 << 20);
         DatasetFieldSerializer.writeField(out, DatasetField.value("a", DataType.KEYWORD, true), true);
         StreamInput in = out.bytes().streamInput();
-        expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+        int left = in.available() - 3;
+        EOFException e = expectThrows(EOFException.class, () -> DatasetFieldSerializer.readChildren(in));
+        // The refusal names the count, so it comes from the check on the count and not from running out of fields.
+        assertEquals("tried to read: " + (1 << 20) + " bytes but only " + left + " remaining", e.getMessage());
     }
 
     /** Children nest as deep as the bound and no deeper. */

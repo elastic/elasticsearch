@@ -16,7 +16,6 @@ import org.apache.parquet.schema.Type;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,7 +28,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Resolves an {@link ElementRead} against one file's schema: which Parquet leaf holds each requested element field, at
+ * Resolves a request for a list column's elements against one file's schema: which Parquet leaf holds each requested child, at
  * which levels an element starts, and which leaf supplies the element counts when no field is read. A requested field
  * the file's element does not hold under that dotted name is absent, null in every element, including when the file
  * holds a prefix of the name with another shape (requested {@code addr.city}, the element holds {@code addr} as a
@@ -81,7 +80,7 @@ final class ElementLeaves {
     }
 
     /**
-     * One element field as the file holds it.
+     * One child as the file holds it.
      *
      * @param type             the field's node: a primitive when {@code typed}, otherwise the node described as unsupported
      * @param pathBelowElement the schema path from the element to {@code type}
@@ -90,18 +89,18 @@ final class ElementLeaves {
     record Terminal(Type type, String[] pathBelowElement, boolean typed) {}
 
     /**
-     * Resolves {@code read} against {@code fileSchema}.
+     * Resolves {@code requested}, a list column pruned to the children to read, against {@code fileSchema}.
      *
      * @return {@code null} when the file does not have the column, so no row has elements
      * @throws IllegalArgumentException when the file has the column but cannot answer the request: it is not a list of
-     *                                  structs, it sits inside another repeated field, two of its element fields flatten
+     *                                  structs, it sits inside another repeated field, two of its children flatten
      *                                  to one name, a requested field has another type or is a decimal or float16, or
      *                                  no field is read and its element has no fields
-     * @throws IllegalStateException    when a field is requested twice, which no schema produces
      */
     @Nullable
-    static Plan resolve(MessageType fileSchema, ElementRead read, String fileLocation) {
-        String column = read.column();
+    static Plan resolve(MessageType fileSchema, DatasetField requested, String fileLocation) {
+        String column = requested.name();
+        List<DatasetField> children = requestedChildren(requested, fileLocation);
         String[] colPath = ParquetFormatReader.resolveFieldPath(fileSchema, column);
         if (colPath == null) {
             return null;
@@ -123,24 +122,49 @@ final class ElementLeaves {
 
         Map<String, Terminal> terminals = elementFields(element, colPath.length);
         if (terminals == null) {
-            throw refusal(column, fileLocation, "two of its element fields flatten to the same name");
+            throw refusal(column, fileLocation, "two of its children flatten to the same name");
         }
-        List<Field> fields = new ArrayList<>(read.fields().size());
-        Set<String> seen = new HashSet<>();
+        List<Field> fields = new ArrayList<>(children.size());
         boolean anyValues = false;
-        for (DatasetField requested : read.fields()) {
-            String name = requested.name();
-            if (seen.add(name) == false) {
-                throw new IllegalStateException(
-                    "Cannot read element field [" + column + "." + name + "] in [" + fileLocation + "]: it is requested twice"
-                );
-            }
-            Field field = resolveField(fileSchema, elementPath, column, terminals.get(name), requested, fileLocation);
+        for (DatasetField child : children) {
+            Field field = resolveField(fileSchema, elementPath, column, terminals.get(child.name()), child, fileLocation);
             anyValues |= field.kind() == FieldKind.VALUES;
             fields.add(field);
         }
         ColumnInfo countLeaf = anyValues ? null : countLeaf(fileSchema, elementPath, listRep, column, fileLocation);
         return new Plan(column, elementDef, listRep, List.copyOf(fields), countLeaf);
+    }
+
+    /** The requested children in the order they are packed, each named by its path below the element. */
+    private static List<DatasetField> requestedChildren(DatasetField requested, String fileLocation) {
+        DatasetField element = requested.element();
+        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+            throw refusal(requested.name(), fileLocation, "only the elements of a list of structs are read");
+        }
+        if (holdsListOrMap(element)) {
+            throw refusal(requested.name(), fileLocation, "a list or a map inside an element is not read");
+        }
+        List<DatasetField> children = new ArrayList<>();
+        element.leaves().forEach((path, child) -> children.add(child.withName(path)));
+        return children;
+    }
+
+    private static boolean holdsListOrMap(DatasetField struct) {
+        for (DatasetField child : struct.children().values()) {
+            switch (child.kind()) {
+                case LIST, MAP -> {
+                    return true;
+                }
+                case STRUCT -> {
+                    if (holdsListOrMap(child)) {
+                        return true;
+                    }
+                }
+                case VALUE -> {
+                }
+            }
+        }
+        return false;
     }
 
     private static Field resolveField(
@@ -162,13 +186,7 @@ final class ElementLeaves {
         if (terminal.typed() && isDecimalOrFloat16(terminal.type())) {
             // Inference types both as DOUBLE, but the element decode has no path for either encoding.
             throw new IllegalArgumentException(
-                "Cannot read element field ["
-                    + column
-                    + "."
-                    + name
-                    + "] in ["
-                    + fileLocation
-                    + "]: decimal and float16 fields are not supported"
+                "Cannot read child [" + column + "." + name + "] in [" + fileLocation + "]: decimal and float16 fields are not supported"
             );
         }
         DataType fileType = terminal.typed() ? ParquetFormatReader.convertParquetTypeToEsql(terminal.type()) : DataType.UNSUPPORTED;
@@ -180,7 +198,7 @@ final class ElementLeaves {
             readAs = DataType.LONG;
         } else {
             throw new IllegalArgumentException(
-                "Cannot read element field ["
+                "Cannot read child ["
                     + column
                     + "."
                     + name

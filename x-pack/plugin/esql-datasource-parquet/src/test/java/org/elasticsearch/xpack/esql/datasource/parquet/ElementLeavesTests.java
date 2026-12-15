@@ -30,7 +30,6 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
 import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Terminal;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.ByteArrayInputStream;
@@ -78,7 +77,7 @@ public class ElementLeavesTests extends ESTestCase {
     /**
      * {@code elementFields} is a second walk of an element beside inference's, so their names and types must agree. The
      * schemas cover every list encoding {@link #collection} writes, optional and required elements and struct ancestors,
-     * and element fields drawn from {@link #randomElementFields}. Generated names never flatten to one another; that case
+     * and children drawn from {@link #randomElementFields}. Generated names never flatten to one another; that case
      * is pinned separately.
      */
     public void testChildNamesMatchDescribedChildren() throws IOException {
@@ -231,7 +230,7 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testTopLevelNameWithDotsResolvesLiterally() {
         Type items = Types.optionalList().optionalGroupElement().optional(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("a.b");
-        Plan plan = ElementLeaves.resolve(new MessageType("m", items), new ElementRead("a.b", List.of(value("x", DataType.LONG))), FILE);
+        Plan plan = ElementLeaves.resolve(new MessageType("m", items), request("a.b", value("x", DataType.LONG)), FILE);
         assertEquals(Set.of("a.b.list.element.x"), plan.leafPaths());
         assertArrayEquals(new String[] { "a.b", "list", "element", "x" }, plan.fields().get(0).info().descriptor().getPath());
     }
@@ -332,10 +331,7 @@ public class ElementLeavesTests extends ESTestCase {
         for (String name : List.of("d32", "d64", "db", "df", "h")) {
             String message = expectThrows(IllegalArgumentException.class, () -> resolve(text, "items", value(name, DataType.DOUBLE)))
                 .getMessage();
-            assertEquals(
-                "Cannot read element field [items." + name + "] in [" + FILE + "]: decimal and float16 fields are not supported",
-                message
-            );
+            assertEquals("Cannot read child [items." + name + "] in [" + FILE + "]: decimal and float16 fields are not supported", message);
             assertNoInternalNames(message);
         }
         assertEquals(FieldKind.VALUES, resolve(text, "items", value("ok", DataType.DOUBLE)).fields().get(0).kind());
@@ -352,7 +348,7 @@ public class ElementLeavesTests extends ESTestCase {
 
     private static void assertMismatch(String text, DatasetField field, String expected) {
         String message = expectThrows(IllegalArgumentException.class, () -> resolve(text, "items", field)).getMessage();
-        assertEquals("Cannot read element field " + expected, message);
+        assertEquals("Cannot read child " + expected, message);
         assertNoInternalNames(message);
     }
 
@@ -407,7 +403,7 @@ public class ElementLeavesTests extends ESTestCase {
             .named("sku")
             .named("items");
         Type sibling = Types.optional(PrimitiveType.PrimitiveTypeName.BOOLEAN).named("items.list.element.flag");
-        Plan plan = ElementLeaves.resolve(new MessageType("m", sibling, items), new ElementRead("items", List.of()), FILE);
+        Plan plan = ElementLeaves.resolve(new MessageType("m", sibling, items), request("items"), FILE);
         assertArrayEquals(new String[] { "items", "list", "element", "sku" }, plan.countLeaf().descriptor().getPath());
     }
 
@@ -440,20 +436,6 @@ public class ElementLeavesTests extends ESTestCase {
         );
     }
 
-    /** No schema yields one name twice, so a duplicate is the caller's bug rather than something the file cannot answer. */
-    public void testDuplicateFieldNameIsACallerBug() {
-        String message = expectThrows(
-            IllegalStateException.class,
-            () -> resolve(
-                collection("standard", "optional int64 qty;", false),
-                "items",
-                value("qty", DataType.LONG),
-                value("qty", DataType.LONG)
-            )
-        ).getMessage();
-        assertEquals("Cannot read element field [items.qty] in [" + FILE + "]: it is requested twice", message);
-    }
-
     /** Inference keeps the two fields apart, but a request names both by one dotted path, so reading them is refused. */
     public void testFlattenedNameCollisionIsRefused() throws IOException {
         Type items = Types.optionalList()
@@ -470,9 +452,9 @@ public class ElementLeavesTests extends ESTestCase {
         assertEquals(Map.of("a.b", value("a.b", DataType.LONG)), describedChildren(schema, "items"));
         String message = expectThrows(
             IllegalArgumentException.class,
-            () -> ElementLeaves.resolve(schema, new ElementRead("items", List.of(value("a.b", DataType.LONG))), FILE)
+            () -> ElementLeaves.resolve(schema, request("items", value("a.b", DataType.LONG)), FILE)
         ).getMessage();
-        assertEquals("Cannot read the elements of [items] in [" + FILE + "]: two of its element fields flatten to the same name", message);
+        assertEquals("Cannot read the elements of [items] in [" + FILE + "]: two of its children flatten to the same name", message);
     }
 
     /**
@@ -496,7 +478,42 @@ public class ElementLeavesTests extends ESTestCase {
     }
 
     private static Plan resolve(String text, String column, DatasetField... fields) {
-        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), new ElementRead(column, List.of(fields)), FILE);
+        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), request(column, fields), FILE);
+    }
+
+    /** A map, a list of values and a list inside an element are described by the schema but not read here. */
+    public void testRequestThatIsNotAListOfStructsOfValuesIsRefused() {
+        MessageType schema = MessageTypeParser.parseMessageType(collection("standard", "optional int64 x;", false));
+        DatasetField x = value("x", DataType.LONG);
+        DatasetField map = DatasetField.map("items", true, value("k", DataType.KEYWORD), x);
+        DatasetField listOfValues = DatasetField.list("items", true, x);
+        DatasetField listInside = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("tags", DatasetField.list("tags", true, value("e", DataType.KEYWORD))))
+        );
+        String onlyStructs = "Cannot read the elements of [items] in [" + FILE + "]: only the elements of a list of structs are read";
+        assertEquals(
+            onlyStructs,
+            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, map, FILE)).getMessage()
+        );
+        assertEquals(
+            onlyStructs,
+            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, listOfValues, FILE)).getMessage()
+        );
+        assertEquals(
+            "Cannot read the elements of [items] in [" + FILE + "]: a list or a map inside an element is not read",
+            expectThrows(IllegalArgumentException.class, () -> ElementLeaves.resolve(schema, listInside, FILE)).getMessage()
+        );
+    }
+
+    /** A list column pruned to the given children, each named by its path below the element. */
+    private static DatasetField request(String column, DatasetField... children) {
+        Map<String, DatasetField> byName = new HashMap<>();
+        for (DatasetField child : children) {
+            byName.put(child.name(), child);
+        }
+        return DatasetField.list(column, true, DatasetField.struct("element", true, byName));
     }
 
     private static DatasetField value(String name, DataType type) {

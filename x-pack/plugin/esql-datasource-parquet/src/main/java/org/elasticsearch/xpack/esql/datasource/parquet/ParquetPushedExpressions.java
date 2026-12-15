@@ -353,6 +353,7 @@ final class ParquetPushedExpressions {
                 declaredTypeColumns,
                 false,
                 allowBinary,
+                true,
                 boundColumns,
                 boundPhysicalPaths,
                 temporalBoundsColumns,
@@ -648,6 +649,7 @@ final class ParquetPushedExpressions {
         Set<String> declaredTypeColumns,
         boolean underNot,
         boolean allowBinary,
+        boolean atRoot,
         @Nullable Set<String> boundColumns,
         @Nullable Map<String, String[]> boundPhysicalPaths,
         Set<ColumnPath> temporalBoundsColumns,
@@ -1063,6 +1065,7 @@ final class ParquetPushedExpressions {
                 declaredTypeColumns,
                 underNot,
                 allowBinary,
+                false,
                 boundColumns,
                 boundPhysicalPaths,
                 temporalBoundsColumns,
@@ -1075,6 +1078,7 @@ final class ParquetPushedExpressions {
                 declaredTypeColumns,
                 underNot,
                 allowBinary,
+                false,
                 boundColumns,
                 boundPhysicalPaths,
                 temporalBoundsColumns,
@@ -1098,6 +1102,7 @@ final class ParquetPushedExpressions {
                 declaredTypeColumns,
                 underNot,
                 allowBinary,
+                false,
                 boundColumns,
                 boundPhysicalPaths,
                 temporalBoundsColumns,
@@ -1110,6 +1115,7 @@ final class ParquetPushedExpressions {
                 declaredTypeColumns,
                 underNot,
                 allowBinary,
+                false,
                 boundColumns,
                 boundPhysicalPaths,
                 temporalBoundsColumns,
@@ -1153,6 +1159,7 @@ final class ParquetPushedExpressions {
                     declaredTypeColumns,
                     underNot,
                     allowBinary,
+                    false,
                     boundColumns,
                     boundPhysicalPaths,
                     temporalBoundsColumns,
@@ -1173,6 +1180,7 @@ final class ParquetPushedExpressions {
                 declaredTypeColumns,
                 true,
                 allowBinary,
+                false,
                 boundColumns,
                 boundPhysicalPaths,
                 temporalBoundsColumns,
@@ -1221,6 +1229,21 @@ final class ParquetPushedExpressions {
                     nonNegativeLongColumns
                 );
             return new TranslatedExpr(fp, exact);
+        }
+        if (atRoot && allowBinary && expr instanceof CIDRMatch cm && cm.ipField() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            ResolvedLeaf resolved = resolveLeaf(schema, ne.name(), false);
+            if (resolved == null || isStringBackedIpLeaf(resolved.type()) == false) {
+                return TranslatedExpr.NONE;
+            }
+            byte[][] intervals = cachedCidrIntervals(cm);
+            if (intervals == null) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = FilterApi.userDefined(binaryColumn(schema, ne.name()), IpIntervalSetPredicate.of(intervals));
+            return new TranslatedExpr(fp, false);
         }
         // WildcardLike has no native Parquet FilterPredicate translation: Parquet only supports
         // ordered comparisons, equality, and IN. The pattern is evaluated during late materialization

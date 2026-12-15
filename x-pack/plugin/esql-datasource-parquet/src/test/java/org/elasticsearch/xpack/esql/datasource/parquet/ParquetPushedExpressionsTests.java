@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -41,6 +42,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInte
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvRLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
@@ -3764,6 +3766,103 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             .toTranslatedFilter(schema, Map.of());
         assertNotNull(translated.predicate());
         assertFalse(translated.allConjunctsExact());
+    }
+
+    /** Acceptance test (PR4b): root CIDR_MATCH translates to IpIntervalSetPredicate. */
+    public void testCidrMatchToFilterPredicateAcceptance() {
+        MessageType schema = Types.buildMessage().optional(BINARY).as(stringType()).named("src_ip").named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        FilterPredicate singleBlock = predicateFor(
+            schema,
+            new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)))
+        );
+        assertTrue(singleBlock instanceof Operators.UserDefined<?, ?>);
+        assertTrue(((Operators.UserDefined<?, ?>) singleBlock).getUserDefinedPredicate() instanceof IpIntervalSetPredicate);
+
+        FilterPredicate multiBlock = predicateFor(
+            schema,
+            new CIDRMatch(
+                Source.EMPTY,
+                srcIp,
+                List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD), lit(new BytesRef("2001:db8::/32"), DataType.TEXT))
+            )
+        );
+        assertTrue(multiBlock instanceof Operators.UserDefined<?, ?>);
+        IpIntervalSetPredicate multiUdp = (IpIntervalSetPredicate) ((Operators.UserDefined<?, ?>) multiBlock).getUserDefinedPredicate();
+        assertEquals(2, multiUdp.intervalCount());
+
+        FilterPredicate singleAddr = predicateFor(
+            schema,
+            new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.1"), DataType.KEYWORD)))
+        );
+        assertTrue(singleAddr instanceof Operators.UserDefined<?, ?>);
+        IpIntervalSetPredicate singleUdp = (IpIntervalSetPredicate) ((Operators.UserDefined<?, ?>) singleAddr).getUserDefinedPredicate();
+        assertEquals(1, singleUdp.intervalCount());
+    }
+
+    /**
+     * <b>Guard test (PR4b)</b>: invalid/non-foldable CIDR blocks, {@code NOT(CIDR_MATCH)}, nested
+     * {@code CIDR_MATCH} inside {@code AND}/{@code OR}, {@code FLBA(16)} / {@code LIST<string>}, and
+     * {@code toPruningFilterPredicate} ({@code allowBinary == false}) decline the CIDR UDP arm.
+     */
+    public void testCidrMatchGuards() {
+        MessageType schema = Types.buildMessage()
+            .optional(BINARY)
+            .as(stringType())
+            .named("src_ip")
+            .optional(BINARY)
+            .as(stringType())
+            .named("label")
+            .named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        // Invalid or non-foldable CIDR blocks decline
+        for (Expression badSpec : List.of(
+            lit(new BytesRef("::ffff:10.0.0.0/104"), DataType.KEYWORD),
+            lit(new BytesRef("not-a-cidr"), DataType.KEYWORD),
+            lit(new BytesRef("999.0.0.0/8"), DataType.KEYWORD),
+            new Concat(Source.EMPTY, lit(new BytesRef("10.0.0.0"), DataType.KEYWORD), List.of(lit(new BytesRef("/8"), DataType.KEYWORD))),
+            attr("label", DataType.KEYWORD)
+        )) {
+            assertNull(
+                "Expected null for bad CIDR spec " + badSpec,
+                predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(badSpec)))
+            );
+        }
+
+        Expression validCidr = new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)));
+        Expression labelEq = eq("label", DataType.KEYWORD, new BytesRef("web"));
+
+        // NOT(CIDR_MATCH) declines native filter translation (evaluated via PR4a late-mat + FilterExec)
+        assertNull(predicateFor(schema, new Not(Source.EMPTY, validCidr)));
+
+        // Nested CIDR_MATCH inside AND / OR declines (P3-7: only root CIDR is collected for dictionary pre-warming)
+        assertEquals(
+            FilterApi.eq(FilterApi.binaryColumn("label"), Binary.fromString("web")),
+            predicateFor(schema, new And(Source.EMPTY, validCidr, labelEq))
+        );
+        assertNull(predicateFor(schema, new Or(Source.EMPTY, validCidr, labelEq)));
+
+        // Non-string physical leaf and LIST<string> decline
+        MessageType flbaSchema = Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test");
+        assertNull(predicateFor(flbaSchema, validCidr));
+        MessageType listSchema = Types.buildMessage()
+            .optionalList()
+            .element(Types.optional(BINARY).as(stringType()).named("element"))
+            .named("src_ip")
+            .named("test");
+        assertNull(predicateFor(listSchema, validCidr));
+
+        // toPruningFilterPredicate (allowBinary == false) declines
+        assertNull(
+            new ParquetPushedExpressions(List.of(validCidr)).toPruningFilterPredicate(
+                schema,
+                Map.of(),
+                Set.of("src_ip"),
+                Map.of("src_ip", new String[] { "src_ip" })
+            )
+        );
     }
 
     private static FilterPredicate predicateFor(MessageType schema, Expression expr) {

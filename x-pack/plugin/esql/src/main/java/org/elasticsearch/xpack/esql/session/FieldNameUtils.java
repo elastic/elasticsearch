@@ -72,11 +72,9 @@ import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PreAnalysisResult;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 
@@ -124,35 +122,44 @@ public class FieldNameUtils {
     /**
      * A key of a {@code flattened} field below a collection that an EVAL or a RENAME made a column of is named by the column, not by
      * the collection: {@code RENAME items AS i | NESTED_EXPAND i | KEEP i.attrs.color}. Index resolution reads the names as the
-     * mapping spells them, so each name under such a column is also added under the name it copies. Chains of columns are followed
-     * once per column, which bounds a column that copies a path below itself.
+     * mapping spells them, so each name under such a column is also added under the name it copies.
      */
     private static void addNamesBehindAliases(LogicalPlan parsed, Set<String> names) {
-        Map<String, Set<String>> copies = new HashMap<>();
-        parsed.forEachDown(Eval.class, eval -> eval.fields().forEach(field -> {
-            if (field.child() instanceof UnresolvedAttribute source) {
-                copies.computeIfAbsent(field.name(), k -> new HashSet<>()).add(source.name());
-            }
-        }));
-        parsed.forEachDown(Rename.class, rename -> rename.renamings().forEach(field -> {
-            if (field.child() instanceof UnresolvedAttribute source) {
-                copies.computeIfAbsent(field.name(), k -> new HashSet<>()).add(source.name());
-            }
-        }));
-        for (int round = 0; round < copies.size(); round++) {
-            Set<String> added = new HashSet<>();
-            for (String name : names) {
-                for (Map.Entry<String, Set<String>> copy : copies.entrySet()) {
-                    if (name.startsWith(copy.getKey() + ".")) {
-                        for (String source : copy.getValue()) {
-                            added.add(source + name.substring(copy.getKey().length()));
-                        }
+        addNamesBehindAliases(parsed, Set.of(), names);
+    }
+
+    /**
+     * Walks from the last command to the first. {@code readAfter} holds the names the commands after {@code plan} read. An assignment
+     * of {@code plan} replaces those under the column it defines by the same names under its source, which the commands before it
+     * read in turn, so a name follows only the assignments in force where it is read, and each assignment rewrites a name once.
+     */
+    private static void addNamesBehindAliases(LogicalPlan plan, Set<String> readAfter, Set<String> names) {
+        Set<String> read = new HashSet<>(readAfter);
+        List<Alias> assignments = plan instanceof Eval eval ? eval.fields() : plan instanceof Rename rename ? rename.renamings() : null;
+        if (assignments == null) {
+            plan.forEachExpression(UnresolvedAttribute.class, attribute -> read.add(attribute.name()));
+        } else {
+            // The assignments of one command apply in order, so the last one that defines a name is the one in force after it.
+            for (Alias assignment : assignments.reversed()) {
+                String column = assignment.name();
+                Set<String> under = new HashSet<>();
+                read.removeIf(name -> {
+                    if (name.startsWith(column + ".")) {
+                        under.add(name.substring(column.length()));
+                    }
+                    return name.equals(column) || name.startsWith(column + ".");
+                });
+                if (assignment.child() instanceof UnresolvedAttribute source) {
+                    for (String suffix : under) {
+                        read.add(source.name() + suffix);
+                        names.add(source.name() + suffix);
                     }
                 }
+                assignment.child().forEachDown(UnresolvedAttribute.class, attribute -> read.add(attribute.name()));
             }
-            if (names.addAll(added) == false) {
-                return;
-            }
+        }
+        for (LogicalPlan child : plan.children()) {
+            addNamesBehindAliases(child, read, names);
         }
     }
 

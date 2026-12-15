@@ -520,11 +520,10 @@ FROM nested_orders
 | KEEP *
 | SORT id, items.sku
 | LIMIT 1
-| KEEP id, items.sku
 ;
 
-id:keyword | items.sku:keyword
-1          | a
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1              | a
 ;
 
 
@@ -539,9 +538,46 @@ FROM nested_orders
 | KEEP *
 | SORT id, items.sku
 | LIMIT 1
-| KEEP id, items.sku
 ;
 
-id:keyword | items.sku:keyword
-1          | a
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1              | a
+;
+
+
+forkOfExpansionsLeavesTheCollectionColumnsOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (NESTED_EXPAND items) (NESTED_EXPAND items)
+;
+ignoreOrder:true
+
+id:keyword | items.qty:long | items.sku:keyword | _fork:keyword
+1          | 1              | a                 | fork1
+1          | 2              | b                 | fork1
+2          | null           | null              | fork1
+3          | 5              | c                 | fork1
+1          | 1              | a                 | fork2
+1          | 2              | b                 | fork2
+2          | null           | null              | fork2
+3          | 5              | c                 | fork2
+;
+
+
+subqueriesOfExpansionsLeaveTheCollectionColumnsOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | WHERE id == "1" | NESTED_EXPAND items), (FROM nested_orders | WHERE id == "3" | NESTED_EXPAND items)
+| SORT id, items.sku
+;
+
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1              | a
+1          | 2              | b
+3          | 5              | c
 ;

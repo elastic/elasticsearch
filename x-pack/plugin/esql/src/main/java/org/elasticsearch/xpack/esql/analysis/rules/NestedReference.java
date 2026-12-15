@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,13 +38,17 @@ public final class NestedReference {
         return collections(plan).origins();
     }
 
-    /** The mapped nested field each collection column came from, and the ids of all collection columns, copies included. */
+    /**
+     * The mapped nested field each collection column came from, and the ids of all collection columns: the mapped parents, their
+     * copies, and the columns of a merge that a branch has as a collection column. A merge gives each column an attribute of its own,
+     * so those have no origin.
+     */
     public record CollectionColumns(Map<NameId, FieldAttribute> origins, Set<NameId> ids) {
         private static final CollectionColumns NONE = new CollectionColumns(Map.of(), Set.of());
     }
 
     /**
-     * Walks the plan from the leaves up, so an alias sees the collection columns of everything below it. A collection
+     * Walks the plan from the leaves up, so an alias or a merge sees the collection columns of everything below it. A collection
      * column starts at an index whose field discovery mapped a nested parent, so a plan without one has none, and only its relations
      * are looked at.
      */
@@ -73,6 +78,21 @@ public final class NestedReference {
                     }
                 }
             });
+            if (p instanceof MergePlan merge && ids.isEmpty() == false && merge.resolved()) {
+                Set<String> inBranches = new HashSet<>();
+                for (LogicalPlan branch : merge.children()) {
+                    for (Attribute column : branch.output()) {
+                        if (ids.contains(column.id())) {
+                            inBranches.add(column.name());
+                        }
+                    }
+                }
+                for (Attribute column : merge.output()) {
+                    if (inBranches.contains(column.name())) {
+                        ids.add(column.id());
+                    }
+                }
+            }
         });
         return new CollectionColumns(origins, ids);
     }

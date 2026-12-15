@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -29,7 +30,7 @@ import java.util.Set;
  * A nested collection column holds no value: it stands for the nested documents of a row, which {@code NESTED_EXPAND} and
  * {@code NESTED_ANY} read through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a
  * {@code STATS}, a function or a {@code FORK} branch, is rejected. Copying or moving it is not reading it, and the columns that are
- * left are not part of the result.
+ * left are not part of the result, nor of the rows {@code INTO} writes.
  */
 public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     @Override
@@ -51,6 +52,15 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
             }
         }));
         plan.forEachDown(p -> checkNotRead(p, origins, collections, expanded));
+        LogicalPlan written = plan.transformDown(Into.class, into -> {
+            LogicalPlan rows = withoutCollections(into.child(), collections);
+            return rows == into.child() ? into : into.replaceChild(rows);
+        });
+        return withoutCollections(written, collections);
+    }
+
+    /** The rows of {@code plan} without the collection columns: those of the result, and those {@code INTO} writes. */
+    private static LogicalPlan withoutCollections(LogicalPlan plan, Set<NameId> collections) {
         List<Attribute> visible = plan.output().stream().filter(column -> collections.contains(column.id()) == false).toList();
         return visible.size() == plan.output().size() ? plan : new Project(plan.source(), plan, visible);
     }

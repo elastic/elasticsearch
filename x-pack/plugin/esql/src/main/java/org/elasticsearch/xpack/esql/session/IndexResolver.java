@@ -676,9 +676,11 @@ public class IndexResolver {
                     obj = new EsField(parent, OBJECT, new HashMap<>(), false, true, EsField.TimeSeriesFieldType.NONE);
                     isAlias = true;
                     fields.put(parent, obj);
-                } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent) {
-                    firstUnsupportedParent = unsupportedParent;
-                }
+                } else if (firstUnsupportedParent == null
+                    && obj instanceof UnsupportedEsField unsupportedParent
+                    && makesFieldsUnderItUnsupported(unsupportedParent)) {
+                        firstUnsupportedParent = unsupportedParent;
+                    }
                 fields = obj.getProperties();
                 name = name.substring(nextDot + 1);
             }
@@ -948,7 +950,9 @@ public class IndexResolver {
                 }
             }
             for (IndexFieldCapabilities fc : rest) {
-                if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType())) {
+                // A nested parent that the nodes cannot use yet is unsupported in every mapping, not a conflict between them.
+                boolean unsupportedNestedParent = type == UNSUPPORTED && isNested(first) && isNested(fc);
+                if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType()) && unsupportedNestedParent == false) {
                     return conflictingTypes(name, fullName, fieldsInfo, indexDedupCache, timeSeriesFieldType, inNestedScope);
                 }
             }
@@ -1189,6 +1193,15 @@ public class IndexResolver {
         }
         int dot = fc.name().lastIndexOf('.');
         return dot < 0 || NestedScopeField.pathFor(fc.name().substring(0, dot), fields) == null;
+    }
+
+    /**
+     * Whether the fields under an unsupported field are unsupported too. Under a nested parent that the nodes cannot use yet they are
+     * not: the fields there are fields of the parent documents, such as runtime fields, as the fields of the nested documents are only
+     * in the private nested schema.
+     */
+    private static boolean makesFieldsUnderItUnsupported(UnsupportedEsField parent) {
+        return parent.getOriginalTypes().contains(NESTED.esType()) == false;
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */

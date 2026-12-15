@@ -1731,7 +1731,7 @@ setup:
         - "No limit defined, adding default limit of \\[.*\\]"
       esql.query:
         body:
-          query: 'FROM ne_long, ne_nested_x | EVAL v = x::long | KEEP v | SORT v'
+          query: 'FROM ne_long, ne_nested_x | NESTED_EXPAND items | EVAL v = x::long | KEEP v | SORT v'
   - length: { values: 2 }
   - match: { values.0: [7] }
   - match: { values.1: [null] }

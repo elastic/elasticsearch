@@ -163,6 +163,24 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertThat(namedFields("from test | eval a = b, b = a | nested_expand a | keep a.attrs.color"), hasItem("b.attrs.color"));
     }
 
+    public void testNamedFieldsDoNotFollowAnAliasDefinedAfterTheRead() {
+        assertThat(namedFields("from orders | where nested_any(items.qty > 1) | eval items = attrs"), not(hasItem("attrs.qty")));
+    }
+
+    public void testNamedFieldsFollowOnlyTheAssignmentInForceAtTheRead() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        Set<String> names = namedFields("from test | eval o = items | eval o = attrs | nested_expand o | keep o.color");
+        assertThat(names, hasItem("attrs.color"));
+        assertThat(names, not(hasItem("items.color")));
+    }
+
+    public void testNamedFieldsOfAnAssignmentReplacedInTheSameEvalAreNotFollowed() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        Set<String> names = namedFields("from test | eval o = items, o = attrs | nested_expand o | keep o.color");
+        assertThat(names, hasItem("attrs.color"));
+        assertThat(names, not(hasItem("items.color")));
+    }
+
     public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
         assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
     }

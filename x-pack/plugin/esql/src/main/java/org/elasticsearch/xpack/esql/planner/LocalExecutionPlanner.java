@@ -208,6 +208,7 @@ import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromDataset;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
@@ -2820,6 +2821,7 @@ public class LocalExecutionPlanner {
             .queryId(externalCompute.queryId())
             .config(externalSource.config())
             .declaredReadSpec(externalSource.declaredReadSpec())
+            .elementReads(externalSource.elementReads())
             .sourceMetadata(externalSource.sourceMetadata())
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
@@ -3701,6 +3703,9 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
+        if (expand.collection() != null) {
+            return planDatasetNestedExpand(expand, source, context);
+        }
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {
             if (EsQueryExec.isDocAttribute(attribute)) {
@@ -3727,6 +3732,38 @@ public class LocalExecutionPlanner {
         return source.with(
             new NestedExpandOperator.Factory(docChannel, children, expand.path(), context.pageSize(expand, expand.estimatedRowSize())),
             layout.build()
+        );
+    }
+
+    /**
+     * Expands the elements the scan below packed into the collection column. The children's channels follow the input's, as
+     * on an index; child {@code i} is read from the position of its path in the fields the scan was asked for.
+     */
+    private PhysicalOperation planDatasetNestedExpand(
+        NestedExpandExec expand,
+        PhysicalOperation source,
+        LocalExecutionPlannerContext context
+    ) {
+        // Throws unless the scan below was asked for exactly these fields, in this order.
+        LoadNestedFromDataset.stampedRead(expand);
+        List<String> requested = LoadNestedFromDataset.requestedFields(expand);
+        int[] fieldSlots = new int[expand.paths().size()];
+        ElementType[] types = new ElementType[fieldSlots.length];
+        for (int i = 0; i < fieldSlots.length; i++) {
+            fieldSlots[i] = requested.indexOf(expand.paths().get(i));
+            types[i] = PlannerUtils.toElementType(expand.expanded().get(i).dataType());
+        }
+        int collectionChannel = source.layout.get(expand.collection().id()).channel();
+        Layout layout = source.layout.builder().append(expand.expanded()).build();
+        return source.with(
+            new NestedExpandOperator.DatasetFactory(
+                collectionChannel,
+                expand.path(),
+                fieldSlots,
+                types,
+                context.pageSize(expand, expand.estimatedRowSize())
+            ),
+            layout
         );
     }
 

@@ -45,8 +45,8 @@ final class FlattenedMapLike implements MapLike {
      */
     private record KeyReader(String key) implements BytesChildReader {
         @Override
-        public void read(BytesRef map, BytesRefBlock.Builder children) {
-            collectKey(map, key, children);
+        public void read(BytesRef map, BytesRefBlock.Builder previousChildren) {
+            collectKey(map, key, previousChildren);
         }
     }
 

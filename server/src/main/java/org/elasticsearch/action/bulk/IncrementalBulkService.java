@@ -9,21 +9,28 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -38,6 +45,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -49,6 +57,8 @@ import static java.util.Collections.emptySet;
 import static org.elasticsearch.common.settings.Setting.boolSetting;
 
 public class IncrementalBulkService {
+
+    private static final Logger logger = LogManager.getLogger(IncrementalBulkService.class);
     public static final String CHUNK_WAIT_TIME_HISTOGRAM_NAME = "es.rest.incremental_bulk.wait_for_next_chunk.duration.histogram";
     public static final String BULK_SESSION_TASK_TYPE = "bulk";
     public static final String BULK_SESSION_ACTION = "internal:bulk";
@@ -183,6 +193,110 @@ public class IncrementalBulkService {
         }
     }
 
+    /**
+     * Collects the responses to the sub-requests of one incremental bulk request. These are retained until the response to the whole
+     * request has been written to the client, which takes as long as the client takes to read it, so the causes of their failed items,
+     * which are most of what they take on the heap, are held serialized, see {@link BulkItemResponse.Failure#withSerializedCause}, and
+     * accounted for in the indexing pressure.
+     * <p>
+     * The accounting is released together with the last reference to this. The handler holds the initial reference, whatever is going
+     * to complete the request holds another, and the response that {@link #build()} returns takes that one over and holds it until it is
+     * itself released. So whoever goes last releases the accounting, without having to know whether a response is going to be built.
+     */
+    private static final class Responses extends AbstractRefCounted {
+
+        private final List<BulkResponse> responses = new ArrayList<>(2);
+        private final IndexingPressure.RetainedCoordinatingResponse reservation;
+
+        Responses(IndexingPressure indexingPressure) {
+            this.reservation = indexingPressure.trackCoordinatingResponseRetained();
+        }
+
+        /**
+         * Adds the response to the next sub-request. The caller must not retain the given response, since its failures are only
+         * replaced by serialized ones in the response that is retained here. A response that is added after the last reference to this
+         * has been released is dropped.
+         */
+        synchronized void add(BulkResponse response) {
+            if (tryIncRef() == false) {
+                return;
+            }
+            try {
+                responses.add(response.hasFailures() ? withSerializedCauses(response) : response);
+            } finally {
+                decRef();
+            }
+        }
+
+        /**
+         * Returns a copy of the response in which the failed items hold their causes serialized. Many items often fail for one reason,
+         * such as a shard that is unavailable, and then share one cause, which is serialized once and stays shared.
+         */
+        private BulkResponse withSerializedCauses(BulkResponse response) {
+            final BulkItemResponse[] items = response.getItems();
+            // the bounds of each distinct cause in the serialized causes
+            final Map<Exception, int[]> bounds = new IdentityHashMap<>();
+            final BytesReference serializedCauses;
+            try (BytesStreamOutput out = new BytesStreamOutput()) {
+                for (BulkItemResponse item : items) {
+                    if (item.isFailed() && bounds.containsKey(item.getFailure().getCause()) == false) {
+                        final int start = Math.toIntExact(out.position());
+                        ElasticsearchException.writeExceptionWithoutStackTrace(item.getFailure().getCause(), out);
+                        bounds.put(item.getFailure().getCause(), new int[] { start, Math.toIntExact(out.position()) - start });
+                    }
+                }
+                // Copied into an array of the exact size, since the buffer has allocated more than it holds. The causes are not sliced
+                // out of one buffer shared with the other responses either: as it grows, it moves to a larger array, and the slices
+                // taken from it until then would keep the smaller ones on the heap.
+                serializedCauses = new BytesArray(BytesReference.toBytes(out.bytes()));
+            } catch (Exception e) {
+                // Not expected, an exception that cannot be serialized is written as a wrapper. The response is still valid as it is, so
+                // prefer keeping it unaccounted for over failing a sub-request that has already been executed.
+                assert false : e;
+                logger.warn("failed to serialize the causes of bulk item failures, retaining them as they are", e);
+                return response;
+            }
+            final Map<Exception, BytesReference> slices = new IdentityHashMap<>(bounds.size());
+            final BulkItemResponse[] compactItems = new BulkItemResponse[items.length];
+            for (int i = 0; i < items.length; i++) {
+                final BulkItemResponse item = items[i];
+                if (item.isFailed()) {
+                    final BytesReference serializedCause = slices.computeIfAbsent(item.getFailure().getCause(), cause -> {
+                        final int[] causeBounds = bounds.get(cause);
+                        return serializedCauses.slice(causeBounds[0], causeBounds[1]);
+                    });
+                    compactItems[i] = BulkItemResponse.failure(
+                        item.getItemId(),
+                        item.getOpType(),
+                        item.getFailure().withSerializedCause(serializedCause)
+                    );
+                } else {
+                    compactItems[i] = item;
+                }
+            }
+            reservation.add(serializedCauses.ramBytesUsed());
+            return new BulkResponse(compactItems, response.getTookInMillis(), response.getIngestTookInMillis());
+        }
+
+        /**
+         * Builds the combined response, which takes over the caller's reference to this and releases it together with its own last
+         * reference: the caller must release the returned response with {@link BulkResponse#decRef()} once it has been passed on.
+         */
+        synchronized BulkResponse build() {
+            assert hasReferences() : "already released";
+            return BulkResponse.combine(responses, this::decRef);
+        }
+
+        /**
+         * Releases the accounting for the responses that have been added. A response that has been built keeps its items.
+         */
+        @Override
+        protected synchronized void closeInternal() {
+            responses.clear();
+            reservation.close();
+        }
+    }
+
     public static class Handler implements Releasable {
 
         public static final BulkRequest.IncrementalState EMPTY_STATE = new BulkRequest.IncrementalState(Collections.emptyMap(), true);
@@ -194,10 +308,10 @@ public class IncrementalBulkService {
         private final WriteRequest.RefreshPolicy refreshPolicy;
 
         private final ArrayList<Releasable> releasables = new ArrayList<>(4);
-        // The responses to the sub-requests so far, with their failed items serialized and accounted for in the indexing pressure.
-        // This handler holds a reference until it is closed, and so does the completion of the request once the last items have been
-        // received, since that outlives this handler, which is closed as soon as the request body has been fully read.
-        private final SerializedFailuresBulkResponse.Builder responses;
+        // The responses to the sub-requests so far, with the causes of their failed items serialized and accounted for in the indexing
+        // pressure. This handler holds a reference until it is closed, and so does the completion of the request once the last items
+        // have been received, since that outlives this handler, which is closed as soon as the request body has been fully read.
+        private final Responses responses;
         private final IndexingPressure.Incremental incrementalOperation;
         private final Releasable requestContextReservation;
         // Ideally this should be in RestBulkAction, but it's harder to inject the metric registry there
@@ -233,7 +347,7 @@ public class IncrementalBulkService {
             this.refreshPolicy = refreshPolicy;
             this.paramsUsed = paramsUsed;
             this.chunkWaitTimeMillisHistogram = chunkWaitTimeMillisHistogram;
-            this.responses = new SerializedFailuresBulkResponse.Builder(indexingPressure);
+            this.responses = new Responses(indexingPressure);
             // The REST request's context (headers and transient security metadata) is retained until this handler closes, which
             // outlives the coordinating operations that are split off per sub-request. Reserve it once for the handler's lifetime.
             this.requestContextReservation = indexingPressure.markCoordinatingOperationStarted(
@@ -463,8 +577,8 @@ public class IncrementalBulkService {
         /**
          * Completes the listener with the combination of the responses to all the sub-requests. The combined response takes over the
          * reference to the responses that {@link #lastItems} acquired, which keeps the indexing pressure that accounts for its
-         * serialized failures until its last reference is released, so a listener that holds
-         * on to the response for longer than this call, such as one that writes it to a REST channel, must acquire its own reference.
+         * serialized failure causes until its last reference is released, so a listener that holds on to the response for longer than
+         * this call, such as one that writes it to a REST channel, must acquire its own reference.
          */
         private void combinedResponse(ActionListener<BulkResponse> listener) {
             final BulkResponse response = responses.build();

@@ -14,6 +14,9 @@ import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
+import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.ToXContent;
 
@@ -39,12 +42,14 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
     private final long tookInMillis;
     private final long ingestTookInMillis;
     private final BulkRequest.IncrementalState incrementalState;
+    private final RefCounted refCounted;
 
     public BulkResponse(StreamInput in) throws IOException {
         responses = in.readArray(BulkItemResponse::new, BulkItemResponse[]::new);
         tookInMillis = in.readVLong();
         ingestTookInMillis = in.readZLong();
         incrementalState = new BulkRequest.IncrementalState(in);
+        refCounted = RefCounted.ALWAYS_REFERENCED;
     }
 
     public BulkResponse(BulkItemResponse[] responses, long tookInMillis) {
@@ -61,10 +66,21 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
         long ingestTookInMillis,
         BulkRequest.IncrementalState incrementalState
     ) {
+        this(responses, tookInMillis, ingestTookInMillis, incrementalState, RefCounted.ALWAYS_REFERENCED);
+    }
+
+    private BulkResponse(
+        BulkItemResponse[] responses,
+        long tookInMillis,
+        long ingestTookInMillis,
+        BulkRequest.IncrementalState incrementalState,
+        RefCounted refCounted
+    ) {
         this.responses = responses;
         this.tookInMillis = tookInMillis;
         this.ingestTookInMillis = ingestTookInMillis;
         this.incrementalState = incrementalState;
+        this.refCounted = refCounted;
     }
 
     /**
@@ -100,7 +116,7 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
      * Has anything failed with the execution.
      */
     public boolean hasFailures() {
-        for (BulkItemResponse response : this) {
+        for (BulkItemResponse response : responses) {
             if (response.isFailed()) {
                 return true;
             }
@@ -111,8 +127,8 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
     public String buildFailureMessage() {
         StringBuilder sb = new StringBuilder();
         sb.append("failure in bulk execution:");
-        int i = 0;
-        for (BulkItemResponse response : this) {
+        for (int i = 0; i < responses.length; i++) {
+            BulkItemResponse response = responses[i];
             if (response.isFailed()) {
                 sb.append("\n[")
                     .append(i)
@@ -124,7 +140,6 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
                     .append(response.getFailureMessage())
                     .append("]");
             }
-            i++;
         }
         return sb.toString();
     }
@@ -136,13 +151,6 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
         return responses;
     }
 
-    /**
-     * The number of items, without materializing them.
-     */
-    int itemCount() {
-        return responses.length;
-    }
-
     @Override
     public Iterator<BulkItemResponse> iterator() {
         return Iterators.forArray(responses);
@@ -150,10 +158,7 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        out.writeVInt(itemCount());
-        for (BulkItemResponse response : this) {
-            response.writeTo(out);
-        }
+        out.writeArray(responses);
         out.writeVLong(tookInMillis);
         out.writeZLong(ingestTookInMillis);
         incrementalState.writeTo(out);
@@ -169,13 +174,46 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
                 builder.field(INGEST_TOOK, ingestTookInMillis);
             }
             return builder.startArray(ITEMS);
-        }), iterator(), Iterators.<ToXContent>single((builder, p) -> builder.endArray().endObject()));
+        }), Iterators.forArray(responses), Iterators.<ToXContent>single((builder, p) -> builder.endArray().endObject()));
+    }
+
+    @Override
+    public void incRef() {
+        refCounted.incRef();
+    }
+
+    @Override
+    public boolean tryIncRef() {
+        return refCounted.tryIncRef();
+    }
+
+    @Override
+    public boolean decRef() {
+        return refCounted.decRef();
+    }
+
+    @Override
+    public boolean hasReferences() {
+        return refCounted.hasReferences();
     }
 
     /**
      * Combine many bulk responses into one.
      */
     public static BulkResponse combine(List<BulkResponse> responses) {
+        return combine(responses, RefCounted.ALWAYS_REFERENCED);
+    }
+
+    /**
+     * Combine many bulk responses into one, which runs {@code onLastReferenceReleased} once its last reference has been released.
+     * This is for a response that holds on to resources, such as an indexing pressure reservation for its items, which is to be released
+     * only once the response has been fully written out. The caller holds the initial reference.
+     */
+    static BulkResponse combine(List<BulkResponse> responses, Releasable onLastReferenceReleased) {
+        return combine(responses, AbstractRefCounted.of(onLastReferenceReleased::close));
+    }
+
+    private static BulkResponse combine(List<BulkResponse> responses, RefCounted refCounted) {
         long tookInMillis = 0;
         long ingestTookInMillis = NO_INGEST_TOOK;
         int itemResponseCount = 0;
@@ -197,6 +235,6 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
             }
         }
 
-        return new BulkResponse(bulkItemResponses, tookInMillis, ingestTookInMillis);
+        return new BulkResponse(bulkItemResponses, tookInMillis, ingestTookInMillis, BulkRequest.IncrementalState.EMPTY, refCounted);
     }
 }

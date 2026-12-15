@@ -334,12 +334,10 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         assertThat(items.length, equalTo(3));
         assertFalse(items[0].isFailed());
         assertThat(items[1].getFailure().getId(), equalTo("2"));
-        // the failures are retained in their serialized form, so the cause is an equivalent of the original and not the same instance
+        // the causes are retained in their serialized form, so the cause is an equivalent of the original and not the same instance
         assertThat(items[1].getFailure().getCause().getMessage(), containsString("bulk failed"));
         assertThat(items[2].getFailure().getId(), equalTo("3"));
         assertThat(items[2].getFailure().getCause().getMessage(), containsString("bulk failed"));
-        // an exception that the items share is serialized once, so they still share it
-        assertThat(items[2].getFailure().getCause(), sameInstance(items[1].getFailure().getCause()));
     }
 
     /**

@@ -24,6 +24,7 @@ import org.elasticsearch.action.update.UpdateResponseTests;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
@@ -48,6 +49,8 @@ import static org.elasticsearch.common.xcontent.XContentParserUtils.throwUnknown
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXContentEquivalent;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class BulkItemResponseTests extends ESTestCase {
 
@@ -209,6 +212,63 @@ public class BulkItemResponseTests extends ESTestCase {
             xContentType
         );
         assertThat(sharedCause.getSuppressed().length, equalTo(causeHasOwnSuppressed ? 1 : 0));
+    }
+
+    /**
+     * A failure that holds its cause serialized behaves as the original, except that its cause is read back without a stack trace.
+     */
+    public void testFailureWithSerializedCause() throws IOException {
+        final Exception cause = randomBoolean()
+            ? new ElasticsearchException("outer", new IllegalArgumentException("inner"))
+            : new IllegalStateException("not an elasticsearch exception");
+        final Failure original = randomBoolean()
+            ? new Failure("index", randomBoolean() ? "id" : null, cause, randomFrom(RestStatus.values()))
+            : new Failure(
+                "index",
+                "id",
+                cause,
+                randomNonNegativeLong(),
+                randomNonNegativeLong(),
+                randomBoolean(),
+                IndexDocFailureStoreStatus.FAILED
+            );
+        if (randomBoolean()) {
+            original.setFailureStoreCause(new ElasticsearchException("failure store failure"));
+        }
+        final BytesStreamOutput out = new BytesStreamOutput();
+        ElasticsearchException.writeExceptionWithoutStackTrace(cause, out);
+        final Failure failure = original.withSerializedCause(out.bytes());
+
+        assertThat(failure.getIndex(), equalTo(original.getIndex()));
+        assertThat(failure.getId(), equalTo(original.getId()));
+        assertThat(failure.getStatus(), equalTo(original.getStatus()));
+        assertThat(failure.getSeqNo(), equalTo(original.getSeqNo()));
+        assertThat(failure.getTerm(), equalTo(original.getTerm()));
+        assertThat(failure.isAborted(), equalTo(original.isAborted()));
+        assertThat(failure.getFailureStoreStatus(), equalTo(original.getFailureStoreStatus()));
+        assertThat(failure.getFailureStoreCause(), sameInstance(original.getFailureStoreCause()));
+        assertThat(failure.getMessage(), equalTo(original.getMessage()));
+
+        final Exception readCause = failure.getCause();
+        assertThat(readCause, not(sameInstance(cause)));
+        assertThat(readCause.getClass(), equalTo(cause.getClass()));
+        assertThat(readCause.getMessage(), equalTo(cause.getMessage()));
+        for (Throwable t = readCause; t != null; t = t.getCause()) {
+            assertThat(t.getStackTrace().length, equalTo(0));
+        }
+
+        // stack traces are skipped by default
+        final XContentType xContentType = randomFrom(XContentType.values());
+        assertToXContentEquivalent(
+            toXContent(original, xContentType, ToXContent.EMPTY_PARAMS, false),
+            toXContent(failure, xContentType, ToXContent.EMPTY_PARAMS, false),
+            xContentType
+        );
+
+        final Failure copy = copyWriteable(failure, writableRegistry(), Failure::new);
+        assertThat(copy.getStatus(), equalTo(ExceptionsHelper.status(cause)));
+        assertThat(copy.getCause().getMessage(), equalTo(cause.getMessage()));
+        assertThat(copy.getSeqNo(), equalTo(original.getSeqNo()));
     }
 
     /**

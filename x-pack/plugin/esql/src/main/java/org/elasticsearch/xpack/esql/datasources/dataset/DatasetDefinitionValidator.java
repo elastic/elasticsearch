@@ -73,12 +73,18 @@ public final class DatasetDefinitionValidator {
         if (DataSourceMetadata.get(project).get(inline.dataSource()) == null) {
             throw new VerificationException("unknown data source [{}]", inline.dataSource());
         }
-        PutDatasetAction.Request request = inline.asRegistrationRequest(UNUSED_TIMEOUT);
-        ActionRequestValidationException invalid = request.validate();
-        if (invalid != null) {
-            throw invalid;
+        // A definition refused here is a mistake in the query, so it is answered as one whichever check refused it, and
+        // counted with the query's other verification failures. The registration path keeps the exceptions it had.
+        try {
+            PutDatasetAction.Request request = inline.asRegistrationRequest(UNUSED_TIMEOUT);
+            ActionRequestValidationException invalid = request.validate();
+            if (invalid != null) {
+                throw invalid;
+            }
+            return bind(project, request);
+        } catch (IllegalArgumentException e) {
+            throw new VerificationException(e.getMessage(), e);
         }
-        return bind(project, request);
     }
 
     /** The data source a definition reads through, as {@code project} has it. */

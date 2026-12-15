@@ -14,6 +14,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
@@ -95,7 +96,8 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withElementReads", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -209,6 +211,19 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
     }
 
     /**
+     * {@code withElementReads} is declared IDENTITY_NO_COPY above, and that check passes an empty request only. This
+     * pins the other half of the inherited SPI default: a non-empty request is refused, because a reader that ignored it
+     * would fill the column's channel with nulls that read as "no elements".
+     */
+    public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
+        CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
+        assertSame(receiver, receiver.withElementReads(List.of()));
+        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
+        assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
+    }
+
+    /**
      * Invokes the wither with each candidate sample until one defeats the no-op short-circuits some withers have
      * (e.g. {@code withDirectBlockEnabled} returns {@code this} when the flag already matches). For copying
      * lifecycles a product identical to the receiver means every candidate hit a shortcut — fail loudly rather
@@ -281,6 +296,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
             case "withPruningConditions" -> List.<Object[]>of(new Object[] { List.of() });
             case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
+            case "withElementReads" -> List.<Object[]>of(new Object[] { List.of() });
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

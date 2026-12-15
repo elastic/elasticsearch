@@ -25,7 +25,9 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.columnar.ColumNARDocValuesConsumer.MergeInput;
 import org.elasticsearch.columnar.ColumNARDocValuesConsumer.MergedVocabulary;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
@@ -169,6 +171,32 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
                 assertTrue(column.hasDictionary());
                 assertEquals(List.of("head", "tail-live"), dictionaryTerms(column));
             });
+        }
+    }
+
+    // NOTE: SoftDeletesRetentionMergePolicy gives a merge a live set with the retained documents turned back on, so a
+    // segment can carry a live set with every bit set. It deleted nothing, so it must not send the merge to the values.
+    public void testALiveSetWithNoClearedBitIsNotADeletion() {
+        assertFalse(ColumNARDocValuesConsumer.deletesAny(null, 10));
+        final FixedBitSet allLive = new FixedBitSet(10);
+        allLive.set(0, 10);
+        assertFalse(ColumNARDocValuesConsumer.deletesAny(allLive, 10));
+        assertFalse(ColumNARDocValuesConsumer.deletesAny(new BitsOf(allLive), 10));
+        allLive.clear(7);
+        assertTrue(ColumNARDocValuesConsumer.deletesAny(allLive, 10));
+        assertTrue(ColumNARDocValuesConsumer.deletesAny(new BitsOf(allLive), 10));
+    }
+
+    /** A {@link Bits} that is not a {@link FixedBitSet}, so the scan rather than the cardinality shortcut decides. */
+    private record BitsOf(FixedBitSet bits) implements Bits {
+        @Override
+        public boolean get(int index) {
+            return bits.get(index);
+        }
+
+        @Override
+        public int length() {
+            return bits.length();
         }
     }
 
@@ -1114,7 +1142,9 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
             final List<MergeInput> inputs = new ArrayList<>(reader.leaves().size());
             for (LeafReaderContext leaf : reader.leaves()) {
                 final StringColumnReader column = leaf.reader().getBinaryDocValues(FIELD) == null ? null : stringColumn(leaf.reader());
-                inputs.add(new MergeInput(column, leaf.reader().hasDeletions()));
+                inputs.add(
+                    new MergeInput(column, ColumNARDocValuesConsumer.deletesAny(leaf.reader().getLiveDocs(), leaf.reader().maxDoc()))
+                );
             }
             return ColumNARDocValuesConsumer.vocabularyFrom(inputs, dictionaryPolicy, summaryPolicy).source();
         }

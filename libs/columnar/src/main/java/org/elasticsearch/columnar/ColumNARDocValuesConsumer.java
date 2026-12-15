@@ -24,7 +24,9 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
@@ -378,13 +380,33 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     /**
+     * Whether a segment's live documents leave out at least one of its {@code maxDoc} documents. A segment with a live
+     * set is not necessarily one with deletions: a soft-deletes retention policy hands a merge a live set with the
+     * retained documents turned back on, which can leave every bit set.
+     */
+    static boolean deletesAny(Bits liveDocs, int maxDoc) {
+        if (liveDocs == null) {
+            return false;
+        }
+        if (liveDocs instanceof FixedBitSet fixed) {
+            return fixed.cardinality() < maxDoc;
+        }
+        for (int doc = 0; doc < maxDoc; doc++) {
+            if (liveDocs.get(doc) == false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Each input's column for {@code field} (null where the segment lacks it), or null overall where any input
      * holds a binary column this codec did not write.
      */
     private static List<MergeInput> mergeInputs(FieldInfo field, MergeState mergeState) throws IOException {
         final List<MergeInput> inputs = new ArrayList<>(mergeState.docValuesProducers.length);
         for (int i = 0; i < mergeState.docValuesProducers.length; i++) {
-            final boolean hasDeletions = mergeState.liveDocs[i] != null;
+            final boolean hasDeletions = deletesAny(mergeState.liveDocs[i], mergeState.maxDocs[i]);
             final DocValuesProducer producer = mergeState.docValuesProducers[i];
             final FieldInfo readerField = producer == null ? null : mergeState.fieldInfos[i].fieldInfo(field.name);
             if (readerField == null || readerField.getDocValuesType() != DocValuesType.BINARY) {

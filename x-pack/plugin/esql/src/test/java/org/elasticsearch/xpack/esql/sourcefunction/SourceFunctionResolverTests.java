@@ -697,6 +697,26 @@ public class SourceFunctionResolverTests extends ESTestCase {
     }
 
     /**
+     * When another call in the query fails, the shapes are never looked at, and a charged page already bound is
+     * released on the failure path instead.
+     */
+    public void testAChargedPageIsReleasedWhenAnotherCallFails() {
+        Accounted accounted = new Accounted();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(accounted, new Throwing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("accounted"), named("boom")), List.of());
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("cannot say what my columns are"));
+        assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * And a function handing back another call is refused too, rather than the leaf surviving the rewrite and being
      * reported to the user as their own syntax being unresolved.
      */

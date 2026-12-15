@@ -187,11 +187,11 @@ public class SourceFunctionResolver {
             executor,
             new ContextPreservingActionListener<>(
                 threadContext.newRestorableContext(true),
-                PlanningCpuTracker.inheritMeteredCpu(listener.delegateFailureAndWrap((l, ignored) -> {
+                PlanningCpuTracker.inheritMeteredCpu(releasingOnFailure(relations, listener.delegateFailureAndWrap((l, ignored) -> {
                     raised.forEach(this::addResponseHeaders);
                     checkShapes(leaves, functions, relations);
                     refuseViews(functions, relations, projectRouting, l.map(none -> substitute(parsed, leaves, functions, relations)));
-                }))
+                })))
             )
         );
         try (var refs = new RefCountingListener(onPlanningPool)) {
@@ -232,22 +232,11 @@ public class SourceFunctionResolver {
         // A page is built while the query is planned, so nothing downstream releases one refused here. One on the
         // factory whose breaker is exactly the no-op one holds no reservation; a subclass may count, so any other is
         // released and refused, and first, so that a refusal below does not leave it held either.
-        IllegalStateException charged = null;
-        for (int i = 0; i < leaves.size(); i++) {
-            if (relations[i] instanceof LocalRelation local) {
-                Page page = local.supplier().peek();
-                if (page != null && chargedToABreaker(page)) {
-                    page.releaseBlocks();
-                    if (charged == null) {
-                        charged = new IllegalStateException(
-                            "[" + functions.get(i).name() + "] returned a page whose blocks are charged to a circuit breaker"
-                        );
-                    }
-                }
-            }
-        }
-        if (charged != null) {
-            throw charged;
+        int charged = releaseChargedPages(relations);
+        if (charged >= 0) {
+            throw new IllegalStateException(
+                "[" + functions.get(charged).name() + "] returned a page whose blocks are charged to a circuit breaker"
+            );
         }
         for (int i = 0; i < leaves.size(); i++) {
             // First, because everything after it dereferences the relation. A function that completes with
@@ -259,6 +248,34 @@ public class SourceFunctionResolver {
                 throw new IllegalStateException("[" + leaves.get(i).call().name() + "] returned another source function call");
             }
         }
+    }
+
+    /**
+     * When a bind fails, or the hand-off to the planning pool is rejected, the shapes are never looked at, so the pages
+     * the other functions already returned are released here instead.
+     */
+    private static ActionListener<Void> releasingOnFailure(LeafPlan[] relations, ActionListener<Void> delegate) {
+        return ActionListener.wrap(delegate::onResponse, e -> {
+            releaseChargedPages(relations);
+            delegate.onFailure(e);
+        });
+    }
+
+    /** Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none. */
+    private static int releaseChargedPages(LeafPlan[] relations) {
+        int first = -1;
+        for (int i = 0; i < relations.length; i++) {
+            if (relations[i] instanceof LocalRelation local) {
+                Page page = local.supplier().peek();
+                if (page != null && chargedToABreaker(page)) {
+                    page.releaseBlocks();
+                    if (first < 0) {
+                        first = i;
+                    }
+                }
+            }
+        }
+        return first;
     }
 
     private static boolean chargedToABreaker(Page page) {

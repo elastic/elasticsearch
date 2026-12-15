@@ -437,7 +437,9 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             releaseOnce();
             if (terminal.compareAndSet(false, true)) {
                 listener.onFailure(e);
+                return;
             }
+            logger.warn("async read failed after terminal completion", e);
         }
 
         void failWithoutPermit(ActionListener<?> listener, Exception e) {

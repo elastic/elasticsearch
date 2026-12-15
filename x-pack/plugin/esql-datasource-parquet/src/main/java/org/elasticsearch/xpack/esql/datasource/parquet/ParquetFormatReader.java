@@ -1620,13 +1620,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
             return "Parquet schema has more than ["
                 + maxFields
-                + "] columns, the most ["
+                + "] fields, the most ["
                 + CONFIG_SCHEMA_MAX_FIELDS
                 + "] allows; the file is wider than any Parquet schema that can be read, even when the dataset declares its columns";
         }
         return "Parquet schema has more than ["
             + maxFields
-            + "] columns; raise [esql.external.schema_max_fields] or the dataset's ["
+            + "] fields; raise [esql.external.schema_max_fields] or the dataset's ["
             + CONFIG_SCHEMA_MAX_FIELDS
             + "] to read a wider schema";
     }
@@ -4856,16 +4856,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * group sits at depth {@code MAX_STRUCT_FLATTENING_DEPTH}. The ORC flattener uses the
      * same convention so the two formats accept the same set of valid paths.
      */
-    static final int MAX_STRUCT_FLATTENING_DEPTH = 64;
+    static final int MAX_STRUCT_FLATTENING_DEPTH = DatasetField.MAX_DEPTH;
 
     /**
      * Recursively converts a Parquet {@link MessageType} into {@link DatasetField}s, flattening
      * nested STRUCT groups into dotted attribute names (e.g. {@code event.action}). Primitive
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
-     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. A {@code LIST<STRUCT>} attribute that holds one
-     * list per row carries the element's fields as its children, a struct among them carrying its own. They count
-     * towards the field cap as columns do.
+     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. Such a column still says what it holds: a list
+     * carries its element and a map its key and value, each described in full below the column. Every field made
+     * counts towards the field cap, as a column does.
      *
      * <p>VARIANT is deliberately not descended into. Its children are the Variant encoding's own
      * internals ({@code metadata}, {@code value}, and {@code typed_value.*} when shredded), not
@@ -4940,14 +4940,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return DatasetField.struct(name, nullable, fields);
         }
 
-        /** A list of structs, each element holding {@code elementFields}. */
-        DatasetField listOfStructs(String name, boolean nullable, Map<String, DatasetField> elementFields) {
+        /** A list of {@code element}. */
+        DatasetField list(String name, boolean nullable, DatasetField element) {
             admit(name);
-            return DatasetField.listOfStructs(name, nullable, elementFields);
+            return DatasetField.list(name, nullable, element);
         }
 
-        /** A field that is not described: it is there, and nothing can be done with it. */
-        DatasetField undescribed(String name, boolean nullable) {
+        /** A map from {@code key} to {@code value}. */
+        DatasetField map(String name, boolean nullable, DatasetField key, DatasetField value) {
+            admit(name);
+            return DatasetField.map(name, nullable, key, value);
+        }
+
+        /** A field Elasticsearch has no type for and that nothing is said about: it is there, and nothing reads it. */
+        DatasetField unsupported(String name, boolean nullable) {
             admit(name);
             return DatasetField.value(name, DataType.UNSUPPORTED, nullable);
         }
@@ -4998,6 +5004,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /**
      * Adds the columns {@code field} flattens into. A struct is not a column: its fields become columns under dotted
      * names, as {@link #convertParquetSchemaToAttributes} describes. Anything else is one column.
+     *
+     * @param insideRepeated whether a struct above {@code field}, flattened into its name, repeats
      */
     private void collectAttributes(
         Type field,
@@ -5016,93 +5024,127 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             return;
         }
-        schema.column(describe(field, dottedPath, depth, pathAllRequired == false, repeated, false, schema));
+        schema.column(column(field, dottedPath, depth, pathAllRequired == false, repeated, schema));
     }
 
     /**
-     * The field {@code field} is described as: a value, a struct, a list of structs, or a field that is not described.
-     * Every shape that is not described is decided here and nowhere else, and the walk does not look inside one. A field
-     * that is not described is still there, as {@link DataType#UNSUPPORTED}; only an operation that needs it fails. These
-     * are limits of what is built today, not of what a schema can say, so lifting one is a change to this method.
-     *
-     * @param insideRepeated whether {@code field}, or a struct above it that was flattened into its name, repeats
-     * @param insideElement  whether {@code field} is inside a list's element
+     * The column a field that is not a struct is. A value, and a list of values, are the columns they have always been.
+     * Anything else is described in full by {@link #describe}, unless a row holds several of it: the struct that repeats
+     * is flattened into the column's name, so nothing in the schema would say that there are several.
      */
-    private static DatasetField describe(
-        Type field,
-        String name,
-        int depth,
-        boolean nullable,
-        boolean insideRepeated,
-        boolean insideElement,
-        SchemaBuilder schema
-    ) {
+    private static DatasetField column(Type field, String name, int depth, boolean nullable, boolean repeated, SchemaBuilder schema) {
         if (depth > MAX_STRUCT_FLATTENING_DEPTH) {
-            // Not described: nested deeper than structs are followed.
             logger.debug(
                 "Parquet field [{}] exceeds STRUCT flattening depth cap [{}]; emitting as UNSUPPORTED",
                 name,
                 MAX_STRUCT_FLATTENING_DEPTH
             );
-            return schema.undescribed(name, true);
+            return schema.unsupported(name, true);
         }
-        // Inside an element a repeated field is a list written without the list annotation.
-        boolean repeatedInElement = insideElement && single(field) == false;
         if (field.isPrimitive()) {
-            if (repeatedInElement) {
-                // Not described: a list of values inside an element.
-                return schema.undescribed(name, nullable);
-            }
+            // Repeated or not, a value is a column of its type.
             return schema.value(name, convertParquetTypeToEsql(field), nullable);
         }
         GroupType group = field.asGroupType();
-        if (isMap(group) || isVariant(group)) {
-            // Not described: neither is modelled.
-            return schema.undescribed(name, nullable);
-        }
-        if (isList(group) == false) {
-            Map<String, DatasetField> fields = fieldsOf(group, depth + 1, schema);
-            return repeatedInElement ? schema.listOfStructs(name, nullable, fields) : schema.struct(name, nullable, fields);
-        }
-        if (repeatedInElement) {
-            // Not described: a repeated list is a list of lists.
-            return schema.undescribed(name, nullable);
-        }
-        Type element = listElement(group);
+        Type element = isList(group) ? listElement(group) : null;
         if (element != null && element.isPrimitive()) {
-            if (insideElement) {
-                // Not described: a list of values inside an element.
-                return schema.undescribed(name, nullable);
-            }
-            // As a column, a list of values is a multivalued column.
+            // A list of values is a multivalued column of the values' type.
             return schema.value(name, convertGroupTypeToEsql(group), nullable);
         }
-        GroupType struct = structListElement(group);
-        if (struct == null) {
-            // Not described: a list of lists, of maps or of variants.
-            return schema.undescribed(name, nullable);
+        if (repeated) {
+            return schema.unsupported(name, nullable);
         }
-        if (insideRepeated) {
-            // Not described: a row holds several of this list, and the struct that repeats is flattened into the
-            // column's name, so nothing in the schema would say so.
-            return schema.undescribed(name, nullable);
-        }
-        return schema.listOfStructs(name, nullable, fieldsOf(struct, depth + 1, schema));
+        return describe(field, name, depth, nullable, schema);
     }
 
-    /** The fields of a struct inside a list's element, by name. Each is nullable: an element may lack it. */
-    private static Map<String, DatasetField> fieldsOf(GroupType struct, int depth, SchemaBuilder schema) {
+    /**
+     * What a Parquet field is, whatever its own repetition: a value, a struct, a list or a map, with everything below it
+     * described the same way. Nothing is left out because no operation can use it yet; an operation that cannot work with
+     * a field says so when a query asks for it. What is {@linkplain SchemaBuilder#unsupported unsupported} here is what
+     * has nothing to describe or cannot be told apart: a variant, a list or a map that is not written as Parquet writes
+     * one, a struct with two fields of one name, and anything nested deeper than {@link DatasetField#MAX_DEPTH}.
+     */
+    private static DatasetField describe(Type field, String name, int depth, boolean nullable, SchemaBuilder schema) {
+        if (depth > MAX_STRUCT_FLATTENING_DEPTH) {
+            return schema.unsupported(name, true);
+        }
+        if (field.isPrimitive()) {
+            return schema.value(name, convertParquetTypeToEsql(field), nullable);
+        }
+        GroupType group = field.asGroupType();
+        if (isVariant(group)) {
+            return schema.unsupported(name, nullable);
+        }
+        if (isList(group)) {
+            Type element = listElement(group);
+            if (element == null) {
+                return schema.unsupported(name, nullable);
+            }
+            return schema.list(name, nullable, describe(element, element.getName(), depth + 1, true, schema));
+        }
+        if (isMap(group)) {
+            GroupType entry = mapEntry(group);
+            if (entry == null) {
+                return schema.unsupported(name, nullable);
+            }
+            DatasetField key = describe(entry.getType(0), entry.getType(0).getName(), depth + 1, true, schema);
+            DatasetField value = describe(entry.getType(1), entry.getType(1).getName(), depth + 1, true, schema);
+            return schema.map(name, nullable, key, value);
+        }
+        if (hasTwoFieldsOfOneName(group)) {
+            // Fields are held by name, so neither of the two could be told from the other.
+            return schema.unsupported(name, nullable);
+        }
         // Not sized from the struct's field count: a struct wider than the cap is refused part-way through.
         Map<String, DatasetField> fields = new HashMap<>();
-        for (Type field : struct.getFields()) {
-            fields.put(field.getName(), describe(field, field.getName(), depth, true, false, true, schema));
+        for (Type child : group.getFields()) {
+            fields.put(child.getName(), structField(child, depth + 1, schema));
         }
-        return fields;
+        return schema.struct(name, nullable, fields);
+    }
+
+    /**
+     * A field of a struct. A repeated field is a list written without the list annotation, so it is the list of what the
+     * field is. Every field below a column is nullable: a file that lacks one reads it as null.
+     */
+    private static DatasetField structField(Type field, int depth, SchemaBuilder schema) {
+        String name = field.getName();
+        if (single(field)) {
+            return describe(field, name, depth, true, schema);
+        }
+        return schema.list(name, true, describe(field, name, depth + 1, true, schema));
     }
 
     /** Whether {@code field} is a plain struct: a group that is not a list, a map or a variant. */
     private static boolean isStruct(Type field) {
         return field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false;
+    }
+
+    /**
+     * The repeated group holding a map's key and value, in that order, or {@code null} when {@code map} is not written as
+     * Parquet writes a map: one repeated group of exactly two fields, neither repeated. A map with no value is not one.
+     */
+    @Nullable
+    private static GroupType mapEntry(GroupType map) {
+        if (map.getFieldCount() != 1) {
+            return null;
+        }
+        Type entry = map.getType(0);
+        if (entry.isPrimitive() || single(entry) || entry.asGroupType().getFieldCount() != 2) {
+            return null;
+        }
+        GroupType keyAndValue = entry.asGroupType();
+        return single(keyAndValue.getType(0)) && single(keyAndValue.getType(1)) ? keyAndValue : null;
+    }
+
+    private static boolean hasTwoFieldsOfOneName(GroupType struct) {
+        Set<String> names = new HashSet<>();
+        for (Type field : struct.getFields()) {
+            if (names.add(field.getName()) == false) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Whether {@code field} holds at most one value where it sits. */
@@ -5142,33 +5184,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return null;
         }
         return isListElementType(repeatedType, group.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
-    }
-
-    /**
-     * The struct element of a list of structs, the one shape whose element is described, or {@code null} when
-     * {@code group} is anything else.
-     */
-    @Nullable
-    private static GroupType structListElement(GroupType group) {
-        if (isList(group) == false) {
-            // A map or a variant.
-            return null;
-        }
-        Type element = listElement(group);
-        if (element == null) {
-            // Not a list as Parquet encodes one.
-            return null;
-        }
-        if (element.isPrimitive()) {
-            // A list of values, which is typed as a multivalued column.
-            return null;
-        }
-        GroupType struct = element.asGroupType();
-        if (isListMapOrVariant(struct)) {
-            // A list of lists, of maps or of variants.
-            return null;
-        }
-        return struct;
     }
 
     static DataType convertParquetTypeToEsql(Type parquetType) {

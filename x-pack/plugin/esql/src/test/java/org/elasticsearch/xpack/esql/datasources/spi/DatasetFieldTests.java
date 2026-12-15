@@ -123,7 +123,7 @@ public class DatasetFieldTests extends ESTestCase {
         assertTrue(value.children().isEmpty());
         expectThrows(UnsupportedOperationException.class, () -> value.children().put("x", value));
         Map<String, DatasetField> given = new LinkedHashMap<>();
-        DatasetField empty = new DatasetField("id", DataType.LONG, false, given);
+        DatasetField empty = new DatasetField("id", DatasetField.Kind.VALUE, DataType.LONG, false, given);
         given.put("x", value);
         assertTrue(empty.children().isEmpty());
         expectThrows(UnsupportedOperationException.class, () -> empty.children().put("x", value));
@@ -149,11 +149,12 @@ public class DatasetFieldTests extends ESTestCase {
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
         DatasetField addr = DatasetField.struct("addr", true, Map.of("city", city));
-        DatasetField items = DatasetField.listOfStructs("items", true, Map.of("addr", addr, "id", leaf));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("addr", addr, "id", leaf)));
         assertThat(
             HeapEstimates.columnBytes(items),
             equalTo(
-                HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(2)
+                HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(items.element().name().length()) + HeapEstimates.columnBytes(4)
+                    + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(2)
             )
         );
     }
@@ -169,15 +170,15 @@ public class DatasetFieldTests extends ESTestCase {
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
         DatasetField addr = DatasetField.struct("addr", true, Map.of("city", city));
-        DatasetField items = DatasetField.listOfStructs("items", true, Map.of("addr", addr, "id", leaf));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("addr", addr, "id", leaf)));
         long addrBytes = shell + HeapEstimates.stringBytes("addr") + HeapEstimates.mapShapeBytes(addr.children()) + HeapEstimates
             .fieldBytes(city);
+        DatasetField element = items.element();
+        long elementBytes = shell + HeapEstimates.stringBytes(element.name()) + HeapEstimates.mapShapeBytes(element.children()) + addrBytes
+            + HeapEstimates.fieldBytes(leaf);
         assertThat(
             HeapEstimates.fieldBytes(items),
-            equalTo(
-                shell + HeapEstimates.stringBytes("items") + HeapEstimates.mapShapeBytes(items.children()) + addrBytes + HeapEstimates
-                    .fieldBytes(leaf)
-            )
+            equalTo(shell + HeapEstimates.stringBytes("items") + HeapEstimates.mapShapeBytes(items.children()) + elementBytes)
         );
     }
 }

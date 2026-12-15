@@ -195,9 +195,10 @@ public final class SchemaReconciliation {
 
     /**
      * The one read contract every entry of {@code known} was built from, carrying no harvest: statistics and
-     * footer types are the individual file's, and a file nobody listed has neither. A list column whose element the
-     * entries describe differently is pinned without one: no listed file's element fields are known to be those of a
-     * file nobody listed. A column they describe alike keeps its description.
+     * footer types are the individual file's, and a file nobody listed has neither. A column the entries describe
+     * differently, as a list in one and a map in another, or as lists of different things, is pinned as a column
+     * nothing is said about: no listed file's description is known to be that of a file nobody listed. A column they
+     * describe alike keeps its description.
      */
     private static FileSchemaInfo sharedReadContract(Map<StoragePath, FileSchemaInfo> known) {
         Iterator<FileSchemaInfo> entries = known.values().iterator();
@@ -213,24 +214,24 @@ public final class SchemaReconciliation {
                         + "read the files resolution did not list under"
                 );
             }
-            pinned = agreedChildren(pinned, other.fileSchema());
+            pinned = agreedShapes(pinned, other.fileSchema());
         }
         return new FileSchemaInfo(pinned, first.mapping(), null, null);
     }
 
-    /** {@code pinned}, with the children dropped from each column that {@code other} describes differently. */
-    private static ExternalSchema agreedChildren(ExternalSchema pinned, ExternalSchema other) {
+    /**
+     * {@code pinned}, with each column that {@code other} describes differently left as a column nothing is said about.
+     * A value is read the same whatever is said of it, so only what a list or a map holds can differ here.
+     */
+    private static ExternalSchema agreedShapes(ExternalSchema pinned, ExternalSchema other) {
         if (pinned == other || pinned.equals(other)) {
             return pinned;
         }
         List<DatasetField> columns = new ArrayList<>(pinned.size());
         for (int i = 0; i < pinned.size(); i++) {
             DatasetField column = pinned.get(i);
-            boolean agreed = column.children().equals(other.get(i).children());
-            // A list the files describe differently is still a list: it keeps that, and loses the element's fields.
-            columns.add(
-                agreed ? column : new DatasetField(column.name(), column.dataType(), column.nullable(), column.repeated(), Map.of())
-            );
+            boolean agreed = column.kind() == DatasetField.Kind.VALUE || column.equals(other.get(i));
+            columns.add(agreed ? column : DatasetField.value(column.name(), DataType.UNSUPPORTED, column.nullable()));
         }
         return new ExternalSchema(columns);
     }
@@ -243,9 +244,9 @@ public final class SchemaReconciliation {
     }
 
     /**
-     * Compares columns on name, type and nullability only. A column's children (the element fields of a list of
-     * structs) do not change how the top-level column is read, so files that differ only in them still share a read
-     * contract; {@link #sharedReadContract} keeps only the children they agree on.
+     * Compares columns on name, type and nullability only. What a list or a map holds does not change how the column is
+     * read, so files that differ only in that still share a read contract; {@link #sharedReadContract} keeps the
+     * description of a column only where they describe it alike.
      */
     private static boolean sameColumns(ExternalSchema a, ExternalSchema b) {
         if (a.size() != b.size()) {

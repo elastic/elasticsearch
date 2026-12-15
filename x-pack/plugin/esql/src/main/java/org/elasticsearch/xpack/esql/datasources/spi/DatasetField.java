@@ -12,31 +12,54 @@ import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
- * One field of a dataset's schema, as a source describes it. It is one of four things, wherever it sits:
+ * One field of a dataset's schema, as a source describes it: its name, what kind of thing it is, the type Elasticsearch has
+ * for it, whether it can be missing, and the fields below it. A schema describes what a source holds in full; whether an
+ * operation can work with a field is for that operation to decide.
  * <ul>
- * <li>a value: a value type and no children;</li>
- * <li>a struct: {@link DataType#OBJECT}, with its fields as children. There is one of it where it sits;</li>
- * <li>a list of structs: {@code repeated}, with the fields of one element as children. A row, or an element of a list
- *     it sits in, holds any number of elements. Its type is {@link DataType#UNSUPPORTED}, because it is not usable as a
- *     column;</li>
- * <li>a field the source does not describe: {@link DataType#UNSUPPORTED} and no children.</li>
+ * <li>A {@link Kind#VALUE} has no children. Its type is the value's, or {@link DataType#UNSUPPORTED} when Elasticsearch has
+ *     no type for it.</li>
+ * <li>A {@link Kind#STRUCT} is {@link DataType#OBJECT}, and its children are its fields.</li>
+ * <li>A {@link Kind#LIST} has one child, its {@link #element()}, which is a field of any kind.</li>
+ * <li>A {@link Kind#MAP} has two children, its {@link #key()} and its {@link #value()}.</li>
  * </ul>
- * A child is itself one of these. Its name is its own, not a path.
- *
- * @param repeated whether there are any number of this field where it sits, rather than one
+ * Elasticsearch has no type for a list, so a list is {@link DataType#UNSUPPORTED}. A map is {@link DataType#UNSUPPORTED}
+ * until a source can serve it as {@link DataType#FLATTENED}. The children that stand for a list's element and a map's key
+ * and value have names of their own, which no query sees and no other class spells; a struct may hold a field of the same
+ * name, and the parent's kind tells the two apart. A child's name is its own, not a path.
+ * <p>
+ * A struct is not a column. A source gives a struct at the top of what it holds as that struct's fields, each a column
+ * under a dotted name, so a struct is only ever found below a list or a map.
  */
-public record DatasetField(String name, DataType dataType, boolean nullable, boolean repeated, Map<String, DatasetField> children)
+public record DatasetField(String name, Kind kind, DataType dataType, boolean nullable, Map<String, DatasetField> children)
     implements
         SchemaField<DatasetField> {
 
+    /** What a field is. */
+    public enum Kind {
+        VALUE,
+        STRUCT,
+        LIST,
+        MAP
+    }
+
+    /** How many levels of fields a column may have below it. */
+    public static final int MAX_DEPTH = 64;
+
+    private static final String ELEMENT = "_element";
+    private static final String KEY = "_key";
+    private static final String VALUE = "_value";
+
     /**
      * Each child must be keyed by its name. The stored map is keyed by each child's own {@code name()} instance, so a key
-     * that is an equal but separate {@code String} is not kept alongside the name. A field that is none of the four
-     * things a field can be is refused.
+     * that is an equal but separate {@code String} is not kept alongside the name. A field whose type or children are not
+     * those of its kind is refused.
      */
     public DatasetField {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(dataType, "dataType");
         boolean keyedByOwnName = true;
         for (Map.Entry<String, DatasetField> child : children.entrySet()) {
             String childName = child.getValue().name();
@@ -45,20 +68,42 @@ public record DatasetField(String name, DataType dataType, boolean nullable, boo
             }
             keyedByOwnName &= childName == child.getKey();
         }
-        if (repeated && dataType != DataType.UNSUPPORTED) {
-            throw new IllegalArgumentException("repeated field [" + name + "] must be [UNSUPPORTED], got [" + dataType + "]");
-        }
-        if (children.isEmpty() == false && repeated == false && dataType != DataType.OBJECT) {
-            throw new IllegalArgumentException(
-                "field [" + name + "] of type [" + dataType + "] has children, which only a struct or a list of structs has"
-            );
+        switch (kind) {
+            case VALUE -> {
+                if (children.isEmpty() == false) {
+                    throw new IllegalArgumentException("value [" + name + "] has children");
+                }
+                if (dataType == DataType.OBJECT) {
+                    throw new IllegalArgumentException("value [" + name + "] is [OBJECT], which is a struct's type");
+                }
+            }
+            case STRUCT -> {
+                if (dataType != DataType.OBJECT) {
+                    throw new IllegalArgumentException("struct [" + name + "] must be [OBJECT], got [" + dataType + "]");
+                }
+            }
+            case LIST -> {
+                if (dataType != DataType.UNSUPPORTED) {
+                    throw new IllegalArgumentException("list [" + name + "] must be [UNSUPPORTED], got [" + dataType + "]");
+                }
+                if (children.size() != 1 || children.containsKey(ELEMENT) == false) {
+                    throw new IllegalArgumentException(
+                        "list [" + name + "] must have its element as its one child, got " + children.keySet()
+                    );
+                }
+            }
+            case MAP -> {
+                if (dataType != DataType.UNSUPPORTED && dataType != DataType.FLATTENED) {
+                    throw new IllegalArgumentException("map [" + name + "] must be [UNSUPPORTED] or [FLATTENED], got [" + dataType + "]");
+                }
+                if (children.size() != 2 || children.containsKey(KEY) == false || children.containsKey(VALUE) == false) {
+                    throw new IllegalArgumentException(
+                        "map [" + name + "] must have its key and its value as its children, got " + children.keySet()
+                    );
+                }
+            }
         }
         children = keyedByOwnName ? Map.copyOf(children) : keyedByOwnName(children);
-    }
-
-    /** A field there is one of where it sits: a value, a struct, or a field the source does not describe. */
-    public DatasetField(String name, DataType dataType, boolean nullable, Map<String, DatasetField> children) {
-        this(name, dataType, nullable, false, children);
     }
 
     private static Map<String, DatasetField> keyedByOwnName(Map<String, DatasetField> children) {
@@ -69,28 +114,66 @@ public record DatasetField(String name, DataType dataType, boolean nullable, boo
         return Map.copyOf(rekeyed);
     }
 
-    /** A field with no children. */
+    /** A value of {@code dataType}. */
     public static DatasetField value(String name, DataType dataType, boolean nullable) {
-        return new DatasetField(name, dataType, nullable, false, Map.of());
+        return new DatasetField(name, Kind.VALUE, dataType, nullable, Map.of());
     }
 
     /** A struct holding {@code fields}. */
     public static DatasetField struct(String name, boolean nullable, Map<String, DatasetField> fields) {
-        return new DatasetField(name, DataType.OBJECT, nullable, false, fields);
+        return new DatasetField(name, Kind.STRUCT, DataType.OBJECT, nullable, fields);
     }
 
-    /** A list of structs, each element holding {@code elementFields}. */
-    public static DatasetField listOfStructs(String name, boolean nullable, Map<String, DatasetField> elementFields) {
-        return new DatasetField(name, DataType.UNSUPPORTED, nullable, true, elementFields);
+    /** A list of {@code element}, which takes the name a list's element has. */
+    public static DatasetField list(String name, boolean nullable, DatasetField element) {
+        DatasetField child = element.withName(ELEMENT);
+        return new DatasetField(name, Kind.LIST, DataType.UNSUPPORTED, nullable, Map.of(child.name(), child));
+    }
+
+    /** A map from {@code key} to {@code value}, which take the names a map's key and value have. */
+    public static DatasetField map(String name, boolean nullable, DatasetField key, DatasetField value) {
+        DatasetField keyChild = key.withName(KEY);
+        DatasetField valueChild = value.withName(VALUE);
+        return new DatasetField(
+            name,
+            Kind.MAP,
+            DataType.UNSUPPORTED,
+            nullable,
+            Map.of(keyChild.name(), keyChild, valueChild.name(), valueChild)
+        );
+    }
+
+    /** What each element of this list is. */
+    public DatasetField element() {
+        if (kind != Kind.LIST) {
+            throw new IllegalStateException("field [" + name + "] is a " + kind + ", which has no element");
+        }
+        return children.get(ELEMENT);
+    }
+
+    /** What each key of this map is. */
+    public DatasetField key() {
+        if (kind != Kind.MAP) {
+            throw new IllegalStateException("field [" + name + "] is a " + kind + ", which has no key");
+        }
+        return children.get(KEY);
+    }
+
+    /** What each value of this map is. */
+    public DatasetField value() {
+        if (kind != Kind.MAP) {
+            throw new IllegalStateException("field [" + name + "] is a " + kind + ", which has no value");
+        }
+        return children.get(VALUE);
     }
 
     /** This field under another name, and otherwise the same. */
     public DatasetField withName(String newName) {
-        return new DatasetField(newName, dataType, nullable, repeated, children);
+        return newName.equals(name) ? this : new DatasetField(newName, kind, dataType, nullable, children);
     }
 
     /** This field with the given nullability, and otherwise the same. */
     public DatasetField withNullability(boolean newNullable) {
-        return new DatasetField(name, dataType, newNullable, repeated, children);
+        return newNullable == nullable ? this : new DatasetField(name, kind, dataType, newNullable, children);
     }
 }

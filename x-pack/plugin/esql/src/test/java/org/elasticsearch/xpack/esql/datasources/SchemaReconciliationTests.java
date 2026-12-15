@@ -1801,17 +1801,29 @@ public class SchemaReconciliationTests extends ESTestCase {
         // The listed files keep their own description; the unlisted one reads under the shared columns and claims neither.
         assertSame(withA, pinned.get(first).fileSchema());
         assertSame(withB, pinned.get(second).fileSchema());
-        assertEquals(listColumnSchema(Map.of()), pinned.get(unlisted).fileSchema());
+        assertEquals(undescribedListColumnSchema(), pinned.get(unlisted).fileSchema());
     }
 
-    /** Only the list column the listed files describe differently loses its element; one they agree on keeps it. */
+    /** Only the list column the listed files describe differently is left a column nothing is said about; one they agree on keeps its description. */
     public void testOnlyDisagreedElementFieldsAreLeftOutOfThePin() {
         StoragePath first = StoragePath.of("s3://b/a.parquet");
         StoragePath second = StoragePath.of("s3://b/b.parquet");
         StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
-        DatasetField agreed = DatasetField.listOfStructs("tags", true, Map.of("t", DatasetField.value("t", DataType.KEYWORD, true)));
-        DatasetField itemsA = DatasetField.listOfStructs("items", true, Map.of("a", DatasetField.value("a", DataType.LONG, true)));
-        DatasetField itemsB = DatasetField.listOfStructs("items", true, Map.of("a", DatasetField.value("a", DataType.KEYWORD, true)));
+        DatasetField agreed = DatasetField.list(
+            "tags",
+            true,
+            DatasetField.struct("element", true, Map.of("t", DatasetField.value("t", DataType.KEYWORD, true)))
+        );
+        DatasetField itemsA = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("a", DatasetField.value("a", DataType.LONG, true)))
+        );
+        DatasetField itemsB = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("a", DatasetField.value("a", DataType.KEYWORD, true)))
+        );
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
             first,
             new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(agreed, itemsA)), null, null),
@@ -1825,7 +1837,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
 
         assertEquals(
-            new ExternalSchema(List.of(agreed, DatasetField.listOfStructs("items", true, Map.of()))),
+            new ExternalSchema(List.of(agreed, DatasetField.value("items", DataType.UNSUPPORTED, true))),
             pinned.get(unlisted).fileSchema()
         );
     }
@@ -1855,7 +1867,7 @@ public class SchemaReconciliationTests extends ESTestCase {
             GlobExpander.fileListOf(listed.stream().map(path -> new StorageEntry(path, 1, Instant.EPOCH)).toList(), "s3://b/*.parquet")
         );
 
-        assertEquals(listColumnSchema(Map.of()), pinned.get(unlisted).fileSchema());
+        assertEquals(undescribedListColumnSchema(), pinned.get(unlisted).fileSchema());
     }
 
     /** Where every listed file describes the element alike, a file resolution did not list reads under that description. */
@@ -1904,9 +1916,19 @@ public class SchemaReconciliationTests extends ESTestCase {
         }
     }
 
+    /** The schema of {@link #listColumnSchema} when nothing is said of what the list column holds. */
+    private static ExternalSchema undescribedListColumnSchema() {
+        return new ExternalSchema(
+            List.of(DatasetField.value("id", DataType.LONG, false), DatasetField.value("items", DataType.UNSUPPORTED, true))
+        );
+    }
+
     private static ExternalSchema listColumnSchema(Map<String, DatasetField> children) {
         return new ExternalSchema(
-            List.of(DatasetField.value("id", DataType.LONG, false), DatasetField.listOfStructs("items", true, children))
+            List.of(
+                DatasetField.value("id", DataType.LONG, false),
+                DatasetField.list("items", true, DatasetField.struct("element", true, children))
+            )
         );
     }
 

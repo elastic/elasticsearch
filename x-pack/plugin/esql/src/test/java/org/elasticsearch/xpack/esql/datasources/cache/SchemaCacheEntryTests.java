@@ -359,14 +359,18 @@ public class SchemaCacheEntryTests extends ESTestCase {
     }
 
     private static DatasetField withChildren(String name) {
-        return DatasetField.listOfStructs(
+        return DatasetField.list(
             name,
             true,
-            Map.of(
-                "sku",
-                DatasetField.value("sku", DataType.KEYWORD, true),
-                "addr.city",
-                DatasetField.value("addr.city", DataType.KEYWORD, true)
+            DatasetField.struct(
+                "element",
+                true,
+                Map.of(
+                    "sku",
+                    DatasetField.value("sku", DataType.KEYWORD, true),
+                    "addr.city",
+                    DatasetField.value("addr.city", DataType.KEYWORD, true)
+                )
             )
         );
     }

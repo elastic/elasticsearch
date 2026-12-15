@@ -28,12 +28,13 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
  * Schema reconciliation algorithms for multi-file external sources.
@@ -449,22 +450,75 @@ public final class SchemaReconciliation {
         DatasetField fileAttr,
         Function<StoragePath, String> label
     ) {
-        if (refAttr.dataType() != fileAttr.dataType() || refAttr.children().equals(fileAttr.children()) == false) {
+        validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), label);
+    }
+
+    /**
+     * Compares one field and what is below it, and names the first field that differs by its path below the column
+     * ({@code answers.ttl}), so the message stays short however much the column holds. Nullability is tolerated
+     * below a column as it is for one.
+     */
+    private static void validateStrictTypeMatch(
+        StoragePath refPath,
+        DatasetField refAttr,
+        StoragePath filePath,
+        DatasetField fileAttr,
+        String name,
+        Function<StoragePath, String> label
+    ) {
+        if (refAttr.kind() != fileAttr.kind() || refAttr.dataType() != fileAttr.dataType()) {
             throw new IllegalArgumentException(
                 "["
                     + label.apply(filePath)
                     + "]: column ["
-                    + fileAttr.name()
+                    + name
                     + "] is ["
-                    + described(fileAttr)
+                    + typeName(fileAttr)
                     + "], in ["
                     + label.apply(refPath)
                     + "] it is ["
-                    + described(refAttr)
+                    + typeName(refAttr)
                     + "]"
                     + STRICT_MISMATCH_FIX
             );
         }
+        if (refAttr.children().equals(fileAttr.children())) {
+            return;
+        }
+        for (DatasetField refChild : refAttr.children().values()) {
+            DatasetField fileChild = fileAttr.children().get(refChild.name());
+            String childName = nameBelow(refAttr, name, refChild);
+            if (fileChild == null) {
+                throw strictMissingField(filePath, refPath, childName, label);
+            }
+            validateStrictTypeMatch(refPath, refChild, filePath, fileChild, childName, label);
+        }
+        for (DatasetField fileChild : fileAttr.children().values()) {
+            if (refAttr.children().containsKey(fileChild.name()) == false) {
+                throw strictMissingField(refPath, filePath, nameBelow(fileAttr, name, fileChild), label);
+            }
+        }
+    }
+
+    private static IllegalArgumentException strictMissingField(
+        StoragePath without,
+        StoragePath with,
+        String name,
+        Function<StoragePath, String> label
+    ) {
+        return new IllegalArgumentException(
+            "[" + label.apply(without) + "] has no column [" + name + "], which [" + label.apply(with) + "] has" + STRICT_MISMATCH_FIX
+        );
+    }
+
+    /** The name of a field below {@code parent}: a struct's field adds its name, a list's element or a map's key or value does not. */
+    private static String nameBelow(DatasetField parent, String parentName, DatasetField child) {
+        return parent.kind() == DatasetField.Kind.STRUCT ? parentName + "." + child.name() : parentName;
+    }
+
+    /** A value's type, or the kind of a struct, list or map: what it holds is not printed. */
+    private static String typeName(DatasetField field) {
+        return field.kind() == DatasetField.Kind.VALUE ? field.dataType().typeName() : field.kind().name().toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -472,8 +526,8 @@ public final class SchemaReconciliation {
      * Missing columns are NULL-filled. Type differences use {@link TypeWidening#join}: lossless
      * promotions, {@code LONG + DOUBLE → DOUBLE} with a precision-loss warning, or
      * {@link DataType#KEYWORD} with a stringification warning when there is no closer supertype.
-     * Lists, maps and structs merge what they hold, and a column unsupported in any file is unsupported
-     * ({@link #joined}).
+     * Lists, maps and structs merge what they hold ({@link #joined}). A column the files have as different
+     * kinds, or that is unsupported in any file, is unsupported; when the files disagree about it, with a warning.
      * <p>
      * The merge is by exact name for every format, so a scalar {@code user} in one file and dotted
      * {@code user.id}/{@code user.tier} in another are simply different columns: all three names survive and
@@ -482,7 +536,7 @@ public final class SchemaReconciliation {
      * both spellings of one name to one column and take no position on a name that only prefixes others.
      *
      * @param fileMetadata ordered map of file path → metadata (insertion order = file sort order)
-     * @param warningSink where the widening notices (keyword fallback, long/double precision loss) go. Reconciliation
+     * @param warningSink where the merge notices (keyword fallback, long/double precision loss, unsupported) go. Reconciliation
      *                    runs on the resolver's executor, off the request thread, so the resolver passes its buffered sink.
      * @return reconciliation result with unified schema and per-file mappings
      */
@@ -512,8 +566,8 @@ public final class SchemaReconciliation {
      * Same as {@link #reconcileUnionByName(Map, Consumer, SchemaInterner)}, refusing once the merged schema has more
      * than {@code maxFields} fields, counting columns and the fields below them. Each file is already held to the schema
      * cap by its reader, but files that diverge merge into a schema that is the sum of their distinct names, so the
-     * per-file cap does not bound it. Columns are checked as they are added, which also bounds the merge scratch below;
-     * fields below columns are counted once the merge is done.
+     * per-file cap does not bound it. The check runs as fields are added, so a merge that is too wide stops before the
+     * rest of it is built. It also bounds the merge scratch below, which has at most one entry per merged field.
      *
      * @param maxFields the most fields the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
@@ -534,10 +588,11 @@ public final class SchemaReconciliation {
         // returns. The scratch is O(columns) and dead before return, so it is not charged on
         // ExternalPlanningReservation. chargeQuery holds until query close; reserving this scratch would
         // sit on the breaker after the objects are gone. The 760 × files credit is for the retained
-        // schema map, not this. The scratch has one entry per merged column, so the maxFields check below bounds
+        // schema map, not this. The scratch has at most one entry per merged field, so the maxFields check below bounds
         // it and a charge would add nothing.
         LinkedHashMap<String, ColumnContributions> contributions = new LinkedHashMap<>();
         FileLabels label = new FileLabels(fileMetadata.keySet());
+        long fields = 0;
 
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
@@ -547,17 +602,37 @@ public final class SchemaReconciliation {
 
             for (DatasetField attr : fileSchema) {
                 String name = attr.name();
-                contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr.dataType());
+                ColumnContributions column = contributions.computeIfAbsent(name, ColumnContributions::new);
+                column.add(filePath, attr);
                 DatasetField existing = unified.get(name);
-                unified.put(name, existing == null ? attr : joined(existing, attr));
-                if (unified.size() > maxFields) {
-                    throw unionTooWide(maxFields);
+                DatasetField merged = existing == null ? attr : joined(existing, attr, column);
+                if (merged != existing) {
+                    unified.put(name, merged);
+                    // Fields below a column count towards the cap, as in one file's schema.
+                    fields += existing == null ? 1 + fieldsBelow(merged) : fieldsBelow(merged) - fieldsBelow(existing);
+                    if (fields > maxFields) {
+                        throw unionTooWide(maxFields);
+                    }
                 }
             }
         }
 
-        emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
-        emitPrecisionLossWarnings(unified, contributions, warningSink, label);
+        List<MergedField> warnable = new ArrayList<>(unified.size());
+        for (Map.Entry<String, DatasetField> column : unified.entrySet()) {
+            warnable.add(new MergedField(column.getValue(), contributions.get(column.getKey())));
+        }
+        // What the files have below a column is walked again, which only a column whose type changed somewhere pays for.
+        for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
+            for (DatasetField attr : entry.getValue().schema()) {
+                ColumnContributions column = contributions.get(attr.name());
+                if (column.typeChanged) {
+                    addFieldsBelow(unified.get(attr.name()), attr, column, entry.getKey(), warnable);
+                }
+            }
+        }
+        emitKeywordFallbackWarnings(warnable, warningSink, label);
+        emitPrecisionLossWarnings(warnable, warningSink, label);
+        emitUnsupportedWarnings(warnable, warningSink, label);
 
         // Mark columns as nullable when missing from any file
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
@@ -572,16 +647,7 @@ public final class SchemaReconciliation {
             }
         }
 
-        List<DatasetField> unifiedSchema = new ArrayList<>(unified.size());
-        // Fields below a column count towards the cap, as in one file's schema.
-        long fields = 0;
-        for (DatasetField column : unified.values()) {
-            fields += 1 + fieldsBelow(column);
-            if (fields > maxFields) {
-                throw unionTooWide(maxFields);
-            }
-            unifiedSchema.add(column);
-        }
+        List<DatasetField> unifiedSchema = new ArrayList<>(unified.values());
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
@@ -807,26 +873,30 @@ public final class SchemaReconciliation {
     /**
      * One field as two files describe it: values widen or become keyword, structs join their fields, lists their
      * elements, maps their keys and values. Different kinds are unsupported, and unsupported stays unsupported whatever
-     * it meets, so the result does not depend on the order of the files. Nullable if either is.
+     * it meets, so the result does not depend on the order of the files. Nullable if either is. {@code column} is told
+     * when a type changes, in the column or below it.
      */
-    private static DatasetField joined(DatasetField x, DatasetField y) {
+    private static DatasetField joined(DatasetField x, DatasetField y, ColumnContributions column) {
         if (x.equals(y)) {
             return x;
         }
         String name = x.name();
         boolean nullable = x.nullable() || y.nullable();
         if (x.kind() != y.kind() || isUnsupportedValue(x) || isUnsupportedValue(y)) {
+            column.typeChanged = true;
             return DatasetField.value(name, DataType.UNSUPPORTED, nullable);
         }
         return switch (x.kind()) {
-            case VALUE -> DatasetField.value(
-                name,
-                x.dataType() == y.dataType() ? x.dataType() : widenToCommonOrKeyword(x.dataType(), y.dataType()),
-                nullable
-            );
-            case STRUCT -> DatasetField.struct(name, nullable, unionOf(x.children(), y.children()));
-            case LIST -> DatasetField.list(name, nullable, joined(x.element(), y.element()));
-            case MAP -> DatasetField.map(name, nullable, joined(x.key(), y.key()), joined(x.value(), y.value()));
+            case VALUE -> {
+                if (x.dataType() == y.dataType()) {
+                    yield DatasetField.value(name, x.dataType(), nullable);
+                }
+                column.typeChanged = true;
+                yield DatasetField.value(name, widenToCommonOrKeyword(x.dataType(), y.dataType()), nullable);
+            }
+            case STRUCT -> DatasetField.struct(name, nullable, unionOf(x.children(), y.children(), column));
+            case LIST -> DatasetField.list(name, nullable, joined(x.element(), y.element(), column));
+            case MAP -> DatasetField.map(name, nullable, joined(x.key(), y.key(), column), joined(x.value(), y.value(), column));
         };
     }
 
@@ -835,11 +905,11 @@ public final class SchemaReconciliation {
     }
 
     /** The fields of two structs by name. A field only one has is null for the other. */
-    private static Map<String, DatasetField> unionOf(Map<String, DatasetField> a, Map<String, DatasetField> b) {
+    private static Map<String, DatasetField> unionOf(Map<String, DatasetField> a, Map<String, DatasetField> b, ColumnContributions column) {
         Map<String, DatasetField> union = Maps.newHashMapWithExpectedSize(a.size() + b.size());
         for (DatasetField field : a.values()) {
             DatasetField other = b.get(field.name());
-            union.put(field.name(), other == null ? field.withNullability(true) : joined(field, other));
+            union.put(field.name(), other == null ? field.withNullability(true) : joined(field, other, column));
         }
         for (DatasetField field : b.values()) {
             union.putIfAbsent(field.name(), field.withNullability(true));
@@ -863,21 +933,6 @@ public final class SchemaReconciliation {
                 : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] to merge a wider schema"));
     }
 
-    /** What a field is, for an error message: {@code list<struct<ttl: long, type: keyword>>}. */
-    private static String described(DatasetField field) {
-        return switch (field.kind()) {
-            case VALUE -> field.dataType().typeName();
-            case STRUCT -> field.children()
-                .values()
-                .stream()
-                .map(child -> child.name() + ": " + described(child))
-                .sorted()
-                .collect(Collectors.joining(", ", "struct<", ">"));
-            case LIST -> "list<" + described(field.element()) + ">";
-            case MAP -> "map<" + described(field.key()) + ", " + described(field.value()) + ">";
-        };
-    }
-
     private static boolean isStringType(DataType type) {
         return type == DataType.KEYWORD || type == DataType.TEXT;
     }
@@ -890,8 +945,7 @@ public final class SchemaReconciliation {
     private static final int MAX_FILES_IN_WARNING_DETAIL = 3;
 
     private static void emitKeywordFallbackWarnings(
-        LinkedHashMap<String, DatasetField> unified,
-        LinkedHashMap<String, ColumnContributions> contributions,
+        List<MergedField> merged,
         Consumer<String> warningSink,
         Function<StoragePath, String> label
     ) {
@@ -899,13 +953,9 @@ public final class SchemaReconciliation {
         // A column that was KEYWORD in every file (and stayed KEYWORD) is not a degradation: the
         // user-visible type matches the on-disk inferences and nothing was stringified.
         List<ColumnContributions> warned = new ArrayList<>();
-        for (Map.Entry<String, DatasetField> e : unified.entrySet()) {
-            if (e.getValue().dataType() != DataType.KEYWORD) {
-                continue;
-            }
-            ColumnContributions fb = contributions.get(e.getKey());
-            if (fb != null && fb.hasNonStringContributor()) {
-                warned.add(fb);
+        for (MergedField e : merged) {
+            if (e.field().dataType() == DataType.KEYWORD && e.contributions().hasNonStringContributor()) {
+                warned.add(e.contributions());
             }
         }
         if (warned.isEmpty()) {
@@ -922,8 +972,7 @@ public final class SchemaReconciliation {
     }
 
     private static void emitPrecisionLossWarnings(
-        LinkedHashMap<String, DatasetField> unified,
-        LinkedHashMap<String, ColumnContributions> contributions,
+        List<MergedField> merged,
         Consumer<String> warningSink,
         Function<StoragePath, String> label
     ) {
@@ -931,13 +980,9 @@ public final class SchemaReconciliation {
         // promotion and stays silent. LONG + DOUBLE + KEYWORD unifies to KEYWORD, so this gate
         // does not fire and the keyword warning is the only one.
         List<ColumnContributions> warned = new ArrayList<>();
-        for (Map.Entry<String, DatasetField> e : unified.entrySet()) {
-            if (e.getValue().dataType() != DataType.DOUBLE) {
-                continue;
-            }
-            ColumnContributions fb = contributions.get(e.getKey());
-            if (fb != null && fb.hasLongAndDoubleContributor()) {
-                warned.add(fb);
+        for (MergedField e : merged) {
+            if (e.field().dataType() == DataType.DOUBLE && e.contributions().hasLongAndDoubleContributor()) {
+                warned.add(e.contributions());
             }
         }
         if (warned.isEmpty()) {
@@ -953,33 +998,107 @@ public final class SchemaReconciliation {
         }
     }
 
+    private static void emitUnsupportedWarnings(
+        List<MergedField> merged,
+        Consumer<String> warningSink,
+        Function<StoragePath, String> label
+    ) {
+        // Unsupported because the files disagree. A column unsupported in every file that has it is what the files say.
+        List<ColumnContributions> warned = new ArrayList<>();
+        for (MergedField e : merged) {
+            if (isUnsupportedValue(e.field()) && e.contributions().hasSupportedContributor()) {
+                warned.add(e.contributions());
+            }
+        }
+        if (warned.isEmpty()) {
+            return;
+        }
+        SkipWarnings warnings = new SkipWarnings(
+            "Columns that differ in kind between files, or are [unsupported] in only some, cannot be read; "
+                + "set [schema_resolution] to [strict] to fail instead",
+            warningSink
+        );
+        for (ColumnContributions fb : warned) {
+            warnings.add(fb.buildDetail(label));
+        }
+    }
+
+    /** A merged column, or a field below one, with what the files contributed to it. */
+    private record MergedField(DatasetField field, ColumnContributions contributions) {}
+
+    /**
+     * Adds what {@code file} has in each field below {@code fileField} to the contributions below {@code parent}, and
+     * each field met for the first time to {@code merged}, named by its path ({@code answers.ttl}). One entry per merged
+     * field, so the field cap bounds it.
+     */
+    private static void addFieldsBelow(
+        DatasetField mergedField,
+        DatasetField fileField,
+        ColumnContributions parent,
+        StoragePath file,
+        List<MergedField> merged
+    ) {
+        // By name, so the warnings come in one order whatever order a map gives its fields in.
+        for (String childName : new TreeSet<>(fileField.children().keySet())) {
+            DatasetField mergedChild = mergedField.children().get(childName);
+            if (mergedChild == null) {
+                // The merged field is unsupported, so nothing below it is kept.
+                continue;
+            }
+            ColumnContributions child = parent.below.get(childName);
+            if (child == null) {
+                child = new ColumnContributions(nameBelow(mergedField, parent.columnName, mergedChild));
+                parent.below.put(childName, child);
+                merged.add(new MergedField(mergedChild, child));
+            }
+            DatasetField fileChild = fileField.children().get(childName);
+            child.add(file, fileChild);
+            addFieldsBelow(mergedChild, fileChild, child, file, merged);
+        }
+    }
+
     /**
      * Per-column warning scratch. Keeps the first {@link #MAX_FILES_IN_WARNING_DETAIL} contributing
      * files in glob order, the contributor count for the "+N more" suffix, and the distinct inferred
-     * types in first-seen order. A file that lacks the column is not a contributor. Discarded when
+     * types in first-seen order. A list or a map is recorded by its kind alone, so what it holds never reaches a warning.
+     * A file that lacks the column is not a contributor. Discarded when
      * {@link #reconcileUnionByName} returns, so it is not charged on the planning breaker.
      */
     private static final class ColumnContributions {
         private final String columnName;
         private final StoragePath[] sampleFiles = new StoragePath[MAX_FILES_IN_WARNING_DETAIL];
-        private final DataType[] sampleTypes = new DataType[MAX_FILES_IN_WARNING_DETAIL];
+        private final String[] sampleTypes = new String[MAX_FILES_IN_WARNING_DETAIL];
         private int contributorCount;
         // LinkedHashSet, not EnumSet: warning text must follow first-seen order, and EnumSet would reorder it.
         private final LinkedHashSet<DataType> distinctTypes = new LinkedHashSet<>();
+        private final LinkedHashSet<String> distinctTypeNames = new LinkedHashSet<>();
+        private boolean supportedContributor;
+        /** Set by {@link #joined} when files gave the column, or a field below it, different types. */
+        private boolean typeChanged;
+        /** The same scratch for the fields below, by name; filled only when {@link #typeChanged}. */
+        private final Map<String, ColumnContributions> below = new HashMap<>(0);
 
         ColumnContributions(String columnName) {
             this.columnName = columnName;
         }
 
-        void add(StoragePath file, DataType inferredType) {
+        void add(StoragePath file, DatasetField field) {
             // One pass per file, and validateNoDuplicateColumns already rejects two types for the same
             // name in one file, so there is no per-file dedup to do here.
+            String typeName = typeName(field);
             if (contributorCount < MAX_FILES_IN_WARNING_DETAIL) {
                 sampleFiles[contributorCount] = file;
-                sampleTypes[contributorCount] = inferredType;
+                sampleTypes[contributorCount] = typeName;
             }
             contributorCount++;
-            distinctTypes.add(inferredType);
+            distinctTypes.add(field.dataType());
+            distinctTypeNames.add(typeName);
+            supportedContributor |= isUnsupportedValue(field) == false;
+        }
+
+        /** Whether any file has the column as something other than an unsupported value. */
+        boolean hasSupportedContributor() {
+            return supportedContributor;
         }
 
         boolean hasNonStringContributor() {
@@ -1005,19 +1124,19 @@ public final class SchemaReconciliation {
                 if (i > 0) {
                     sb.append(", ");
                 }
-                sb.append(label.apply(sampleFiles[i])).append(" (").append(sampleTypes[i].typeName()).append(")");
+                sb.append(label.apply(sampleFiles[i])).append(" (").append(sampleTypes[i]).append(")");
             }
             if (contributorCount > MAX_FILES_IN_WARNING_DETAIL) {
                 sb.append(", +").append(contributorCount - shown).append(" more");
             }
-            if (distinctTypes.size() > 1) {
+            if (distinctTypeNames.size() > 1) {
                 sb.append("; types [");
                 int t = 0;
-                for (DataType type : distinctTypes) {
+                for (String type : distinctTypeNames) {
                     if (t > 0) {
                         sb.append(", ");
                     }
-                    sb.append(type.typeName());
+                    sb.append(type);
                     t++;
                 }
                 sb.append("]");

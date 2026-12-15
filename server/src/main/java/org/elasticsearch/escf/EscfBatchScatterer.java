@@ -221,21 +221,26 @@ public final class EscfBatchScatterer implements Releasable {
 
         switch (childKind) {
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> {
-                // Both LONG and DOUBLE: raw 64-bit words via appendFixedBits (no decode/re-encode).
+                // Both LONG and DOUBLE: raw 64-bit words via appendFixedBits (no decode/re-encode). A DOUBLE element's stored
+                // spelling, if any, is looked up by its index in the unsliced child.
                 var childCursor = ((AbstractFixed64Column) child).longValuesCursor();
+                EscfDoubleColumn doubles = child instanceof EscfDoubleColumn d ? d : null;
                 if (docCount > 0 && startElem > 0) {
                     childCursor.skip(startElem);
                 }
+                int elem = startElem;
                 for (int row = 0; row < docCount; row++) {
                     int p = partitionIds[row];
                     int elemCount = offs[base + row + 1] - offs[base + row];
                     if (col.isPresent(row)) {
                         builders[p].beginArray(destRow[p]);
                         for (int e = 0; e < elemCount; e++) {
-                            builders[p].appendFixedBits(childKind, childCursor.nextLong());
+                            BytesRef lexicalForm = doubles == null ? null : doubles.lexicalForm(elem + e);
+                            builders[p].appendFixedBits(childKind, childCursor.nextLong(), lexicalForm);
                         }
                         builders[p].endArray();
                     }
+                    elem += elemCount;
                     // Absent row: child elements take up zero space (zero-width offset range).
                     destRow[p]++;
                 }

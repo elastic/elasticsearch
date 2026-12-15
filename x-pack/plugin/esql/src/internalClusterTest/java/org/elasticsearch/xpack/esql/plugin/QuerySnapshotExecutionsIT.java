@@ -10,12 +10,14 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
@@ -283,6 +285,27 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
             values("FROM test*,-test-excluded,test* | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"),
             equalTo(List.of((long) DOCS + 1, (long) DOCS + 1))
         );
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * The snapshot of a slice-enabled index opens on the slices the query reads.
+     */
+    public void testSlices() {
+        assertAcked(
+            prepareCreate("tenants").setSettings(indexSettings(2, 0).put(IndexSettings.SLICE_ENABLED.getKey(), true))
+                .setMapping("v", "type=long")
+        );
+        for (String slice : List.of("acme", "globex")) {
+            for (int i = 0; i < 3; i++) {
+                client().index(new IndexRequest("tenants").source("v", i).routing(slice).setRoutingFromSlice(true)).actionGet();
+            }
+        }
+        indicesAdmin().prepareRefresh("tenants").get();
+        String acme = "FROM tenants METADATA _slice | WHERE _slice == \"acme\"";
+        assertThat(values(acme + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"), equalTo(List.of(3L, 3L)));
+        // one relation reads a slice and the other an index without slices
+        assertThat(values("FROM " + INDEX + " | WHERE v IN (" + acme + " | KEEP v) | STATS c = COUNT(*)"), equalTo(List.of(3L)));
         assertNoSnapshotLeft();
     }
 

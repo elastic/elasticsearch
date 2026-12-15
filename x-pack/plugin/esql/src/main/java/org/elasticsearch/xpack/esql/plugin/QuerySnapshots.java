@@ -27,6 +27,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -34,6 +35,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -80,9 +82,23 @@ public final class QuerySnapshots {
         TransportVersion minimumVersion,
         @Nullable QueryBuilder requestFilter
     ) {
-        List<String> indices = PlannerUtils.snapshotExpressions(PlannerUtils.snapshotRelations(plan));
+        List<EsRelation> relations = PlannerUtils.snapshotRelations(plan);
+        List<String> indices = PlannerUtils.snapshotExpressions(relations);
         QueryBuilder filter = PlannerUtils.snapshotFilter(flags, configuration, minimumVersion, plan, requestFilter);
-        return openRequest(indices.toArray(String[]::new), filter, configuration.allowPartialResults(), KEEP_ALIVE);
+        OpenPointInTimeRequest request = openRequest(
+            indices.toArray(String[]::new),
+            filter,
+            configuration.allowPartialResults(),
+            KEEP_ALIVE
+        );
+        // a slice-enabled index opens on the slices the relations read, or on every slice if one of them reads any
+        if (relations.stream().anyMatch(relation -> relation.slices().isRestricted())) {
+            request.setRoutingFromSlice(true);
+            if (relations.stream().allMatch(relation -> relation.slices().isRestricted())) {
+                request.routing(SliceSelection.of(relations.stream().flatMap(r -> r.slices().names().stream()).toList()).toRouting());
+            }
+        }
+        return request;
     }
 
     /**

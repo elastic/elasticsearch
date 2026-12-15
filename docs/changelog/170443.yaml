@@ -1,0 +1,8 @@
+area: Aggregations
+issues: []
+pr: 170443
+summary: >-
+  Return an error for a deeply nested regex in aggregation `include`/`exclude` and in PromQL label matchers. In aggregation
+  `include` and `exclude` patterns, `~` is now the complement operator on every shard; a pattern that uses `~` as a literal
+  character must escape it as `\~`
+type: bug

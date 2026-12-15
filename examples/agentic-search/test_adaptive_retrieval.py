@@ -1,0 +1,55 @@
+import unittest
+from adaptive_retrieval import adaptive_search
+
+
+def response(n, **extra):
+    return {"hits": {"hits": [{} for _ in range(n)]},
+            "_shards": {"failed": 0}, **extra}
+
+
+class AdaptiveRetrievalTests(unittest.TestCase):
+    def test_early_exit(self):
+        calls = []
+        def call(*args, **kwargs):
+            calls.append(args)
+            return response(5)
+        result = adaptive_search(call, "docs", {}, {}, min_results=5)
+        self.assertEqual(1, len(calls))
+        self.assertEqual("minimum_results_satisfied", result["stages"][1]["reason"])
+
+    def test_fallback_replaces_primary(self):
+        replies = iter([response(1), response(7)])
+        result = adaptive_search(lambda *args, **kwargs: next(replies),
+                                 "docs", {}, {}, min_results=5)
+        self.assertEqual(7, len(result["search"]["hits"]["hits"]))
+        self.assertEqual("fallback", result["stages"][1]["stage"])
+
+    def test_budget_exhausted_skips_fallback(self):
+        now = [0.0]
+        def call(*args, **kwargs):
+            now[0] = 1.0
+            return response(1)
+        result = adaptive_search(call, "docs", {}, {}, timeout_ms=100,
+                                 clock=lambda: now[0])
+        self.assertEqual("budget_exhausted", result["status"])
+        self.assertEqual("skipped", result["stages"][1]["status"])
+
+    def test_errors_propagate(self):
+        def call(*args, **kwargs):
+            raise PermissionError("denied")
+        with self.assertRaises(PermissionError):
+            adaptive_search(call, "docs", {}, {})
+
+    def test_incomplete_response_rejected(self):
+        with self.assertRaises(RuntimeError):
+            adaptive_search(lambda *args, **kwargs: response(1, timed_out=True),
+                            "docs", {}, {})
+
+    def test_size_limit(self):
+        with self.assertRaises(ValueError):
+            adaptive_search(lambda *args, **kwargs: self.fail("unexpected call"),
+                            "docs", {"size": 101}, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

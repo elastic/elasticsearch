@@ -543,7 +543,8 @@ public class GatewayMetaState implements Closeable {
                         throw new AlreadyClosedException("persisted state has been closed");
                     }
                     try {
-                        // The synchronous first write deliberately delays local application and its acknowledgement until persistence completes.
+                        // The synchronous first write deliberately delays local application and its acknowledgement until persistence
+                        // completes.
                         persistedState = writeFirstCommit(resetVotingConfiguration(committedState));
                     } catch (IOException e) {
                         throw new ElasticsearchException(e);

@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.telemetry.InstrumentType;
@@ -780,6 +781,68 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
     }
 
+    /// When the scheduled command fires for a shard that was closed, the wait ends with `SHARD_CLOSED` instead of
+    /// `TIMEOUT_NOT_EXTENDED`, recovery is resumed, and no "timed out" warning is logged.
+    public void testSearchRecoveryWarmingListenerRecordsShardClosedOutcome() {
+        final var shard = randomMockIndexShard();
+        // the mock shard is stubbed because the lifecycle state is what the expiring task must react to
+        when(shard.state()).thenReturn(IndexShardState.CLOSED);
+        assertShardLifecycleOutcome(shard, SearchRecoveryWaitOutcome.SHARD_CLOSED);
+    }
+
+    /// When the scheduled command fires for a shard whose recovery was cancelled, the wait ends with `RECOVERY_CANCELLED` instead of
+    /// `TIMEOUT_NOT_EXTENDED`, recovery is resumed, and no "timed out" warning is logged.
+    public void testSearchRecoveryWarmingListenerRecordsRecoveryCancelledOutcome() {
+        final var shard = randomMockIndexShard();
+        // the mock shard is stubbed because the lifecycle state is what the expiring task must react to
+        when(shard.state()).thenReturn(IndexShardState.RECOVERING);
+        when(shard.isRecoveryCancellationRequested()).thenReturn(true);
+        assertShardLifecycleOutcome(shard, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+    }
+
+    private void assertShardLifecycleOutcome(IndexShard shard, SearchRecoveryWaitOutcome expectedOutcome) {
+        final var meterRegistry = new RecordingMeterRegistry();
+        try (var threadPool = new ReevaluationThreadPool(getTestName())) {
+            var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
+            var resume = new PlainActionFuture<Void>();
+            service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(
+                    TimeValue.timeValueMillis(randomLongBetween(1, 100_000)),
+                    TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY
+                ),
+                () -> null, // unused in this test case: the shard lifecycle check precedes any re-evaluation
+                shard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                resume
+            );
+            final var expiry = threadPool.drainTask();
+            assertThat(expiry, notNullValue());
+            assertThatLogger(() -> {
+                expiry.run();
+                safeGet(resume);
+            },
+                SharedBlobCacheWarmingService.class,
+                new MockLog.UnseenEventExpectation(
+                    "no timeout warning for a shard that is going away",
+                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    WARN,
+                    "Search shard recovery cache warming timed out*"
+                )
+            );
+            assertThat("the timeout was not extended: no new timeout task was scheduled", threadPool.drainTask(), nullValue());
+        }
+        List<Measurement> measurements = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+        assertThat(measurements, hasSize(1));
+        assertSearchRecoveryAttributes(
+            measurements.getFirst(),
+            expectedOutcome,
+            TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
+            "<=100MiB"
+        );
+    }
+
     /// Deterministic regression test for https://github.com/elastic/elasticsearch/issues/154033: the timeout command fires first
     /// and decides the race, yet the subsequent best-effort cancel() of the scheduled task reports success (which can genuinely
     /// happen, see [CapturingScheduleThreadPool]). The recorded outcome must be `TIMEOUT_NOT_EXTENDED` regardless of what cancel() reports,
@@ -862,7 +925,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomNonNegativeLong(),
                 resume
             );
-            assertTrue(service.shardsAwaitingRecoveryWarming.contains(indexShard));
+            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             switch (between(0, 2)) {
                 case 0 -> warmingListener.onResponse(null);
@@ -870,9 +933,93 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 case 2 -> threadPool.scheduledCommand.get().run();
                 default -> throw new AssertionError("unexpected case");
             }
-            assertFalse(service.shardsAwaitingRecoveryWarming.contains(indexShard));
             assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
         }
+    }
+
+    /// Closing the shard ends the wait at once, instead of holding the recovery (and so the store reference that keeps the shard lock)
+    /// until warming completes or times out. The warming and the timeout that lose the race afterwards are discarded no-ops, and only
+    /// one wait measurement is recorded, attributed to `SHARD_CLOSED`.
+    public void testOnShardClosingEndsRecoveryWaitAndRecordsOutcome() {
+        final var meterRegistry = new RecordingMeterRegistry();
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            final var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
+            final var indexShard = randomMockIndexShard();
+            final PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var warmingListener = service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
+                () -> null, // unused in this test case: re-evaluation is disabled, so the cluster state is never read
+                indexShard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                resume
+            );
+            assertFalse(resume.isDone());
+            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+
+            // another shard closing does not end this shard's wait
+            service.onShardClosing(randomMockIndexShard());
+            assertFalse(resume.isDone());
+            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+
+            service.onShardClosing(indexShard);
+
+            safeGet(resume);
+            assertFalse(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            // warming and the timeout fire after losing the race: discarded no-ops
+            warmingListener.onResponse(null);
+            threadPool.scheduledCommand.get().run();
+        }
+        final List<Measurement> measurements = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+        assertThat(measurements, hasSize(1));
+        assertSearchRecoveryAttributes(
+            measurements.getFirst(),
+            SearchRecoveryWaitOutcome.SHARD_CLOSED,
+            TimeoutContext.RESHARD_SPLIT_TARGET,
+            "<=100MiB"
+        );
+    }
+
+    /// If the shard closed before the wait was registered, [SharedBlobCacheWarmingService#onShardClosing] found nothing to end. The wait
+    /// must then end as soon as it is registered, instead of holding the recovery until warming completes or times out.
+    public void testWaitEndsImmediatelyWhenShardClosedBeforeItWasRegistered() {
+        final var meterRegistry = new RecordingMeterRegistry();
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            final var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
+            final var indexShard = randomMockIndexShard();
+            // The shard is CLOSED by the time its recovery reaches the warming wait; the mocked shard has no state otherwise.
+            when(indexShard.state()).thenReturn(IndexShardState.CLOSED);
+
+            // onShardClosing ran before the registration, so it is a no-op
+            service.onShardClosing(indexShard);
+            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+
+            final PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var warmingListener = service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
+                () -> null, // unused in this test case: re-evaluation is disabled, so the cluster state is never read
+                indexShard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                resume
+            );
+
+            safeGet(resume);
+            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            // warming and the timeout fire after losing the race: discarded no-ops
+            warmingListener.onResponse(null);
+            threadPool.scheduledCommand.get().run();
+        }
+        final List<Measurement> measurements = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+        assertThat(measurements, hasSize(1));
+        assertSearchRecoveryAttributes(
+            measurements.getFirst(),
+            SearchRecoveryWaitOutcome.SHARD_CLOSED,
+            TimeoutContext.RESHARD_SPLIT_TARGET,
+            "<=100MiB"
+        );
     }
 
     /// A warming failure that beats the timeout must propagate to the resume listener and still record the wait metric (attributed
@@ -1362,12 +1509,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 TimeValue.timeValueMillis(50)
             )
             .build();
+        final var meterRegistry = new RecordingMeterRegistry();
 
         try (var threadPool = new ReevaluationThreadPool(getTestName())) {
             final var service = newReevaluatingService(
                 threadPool,
                 settings,
-                () -> new SearchRecoveryTimeout(sliceSize, TimeoutContext.RELOCATION_SOURCE_SHUTTING_DOWN_EQUAL_SHARE)
+                telemetryProvider(meterRegistry),
+                (bytesToWarm, previous) -> new SearchRecoveryTimeout(sliceSize, TimeoutContext.RELOCATION_SOURCE_SHUTTING_DOWN_EQUAL_SHARE)
             );
             final var resume = new PlainActionFuture<Void>();
             service.searchRecoveryWarmingListener(
@@ -1403,6 +1552,13 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             );
             assertThat("no task scheduled after the failure", threadPool.drainTask(), nullValue());
         }
+        // Documents current behavior: `extended` is set to true before the next re-evaluation is scheduled. When the thread pool rejects
+        // that scheduling, the timeout is never actually extended, yet the wait is reported as `TIMEOUT` rather than `TIMEOUT_NOT_EXTENDED`
+        assertSingleWaitOutcome(
+            meterRegistry,
+            SearchRecoveryWaitOutcome.TIMEOUT,
+            TimeoutContext.RELOCATION_SOURCE_SHUTTING_DOWN_EQUAL_SHARE
+        );
     }
 
     /// A wait whose timeout was extended and then expired records `TIMEOUT`.
@@ -1681,7 +1837,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }) {
             final var service = newWarmingService(threadPool);
             for (int i = 0; i < otherShardsAwaitingWarming; i++) {
-                service.shardsAwaitingRecoveryWarming.add(randomMockIndexShard());
+                service.shardsAwaitingRecoveryWarming.put(randomMockIndexShard(), outcome -> {});
             }
             threadPool.advanceTime(uptimeBeforeRecovery);
             final var resume = new PlainActionFuture<Void>();
@@ -2070,7 +2226,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         boolean isAwaitingWarming() {
-            return service.shardsAwaitingRecoveryWarming.contains(indexShard);
+            return service.shardsAwaitingRecoveryWarming.containsKey(indexShard);
         }
 
         boolean awaitingWarmingEmpty() {

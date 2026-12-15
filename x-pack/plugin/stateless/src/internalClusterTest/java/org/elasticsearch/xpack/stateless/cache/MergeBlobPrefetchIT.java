@@ -492,6 +492,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onShardOpenReady,
+            SubscribableListener<Map<String, Object>> warmDurationAttributes,
             ActionListener<Void> fullWarmingListener
         ) {
             final var currentHold = hold.get();
@@ -507,6 +508,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
                 warmingRatioProvider,
                 endTargetsToWarm,
                 onShardOpenReady,
+                warmDurationAttributes,
                 held ? fullWarmingListener.delegateFailure((l, ignored) -> currentHold.addListener(l)) : fullWarmingListener
             );
         }

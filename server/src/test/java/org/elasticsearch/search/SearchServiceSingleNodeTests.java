@@ -4059,6 +4059,42 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         }
     }
 
+    public void testRelocatedPitContextBackToOriginNodeCanBeFreed() {
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        IndexService indexService = createIndex("index");
+        IndexShard shard = indexService.getShard(0);
+        ShardSearchContextId contextId = openReaderContext(searchService, shard.shardId());
+
+        assertEquals(1, searchService.getActivePITContexts());
+        assertTrue("the PIT context is freed as it relocates away", searchService.freeReaderContext(contextId));
+        assertEquals(0, searchService.getActiveContexts());
+
+        Engine.SearcherSupplier searcherSupplier = shard.acquireExternalSearcherSupplier(SplitShardCountSummary.IRRELEVANT);
+        ReaderContext relocated = null;
+        boolean relocatedFreed = false;
+        try {
+            relocated = searchService.createAndPutRelocatedPitContext(
+                contextId,
+                indexService,
+                shard,
+                searcherSupplier,
+                TimeValue.timeValueMinutes(1).millis(),
+                null,
+                SplitShardCountSummary.IRRELEVANT
+            );
+            assertEquals("relocation preserves the original id", contextId, relocated.id());
+            assertEquals(1, searchService.getActivePITContexts());
+
+            assertTrue("freeing the original PIT id releases the relocated context", searchService.freeReaderContext(contextId));
+            relocatedFreed = true;
+            assertEquals(0, searchService.getActiveContexts());
+        } finally {
+            if (relocatedFreed == false) {
+                Releasables.closeWhileHandlingException(relocated == null ? searcherSupplier : relocated);
+            }
+        }
+    }
+
     public void testCreateAndPutRelocatedPitContextConcurrently() {
         SearchService searchService = getInstanceFromNode(SearchService.class);
         IndexService indexService = createIndex("index");

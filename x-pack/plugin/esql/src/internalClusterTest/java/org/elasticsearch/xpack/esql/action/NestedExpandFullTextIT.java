@@ -72,6 +72,7 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
 
     public void testMatchOnATextChildSearchesWithItsSearchAnalyzer() {
         assertRows("MATCH(items.searched, \"Hello\")", "items.searched");
+        assertRows("MATCH(items.searched, \"hello\")", "items.searched", row("a", "Hello"));
     }
 
     public void testMatchOnAKeywordChildWithANormalizerNormalizesTheQuery() {
@@ -87,19 +88,35 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testMatchAfterKeep() {
-        assertQuery("NESTED_EXPAND items | KEEP id, items.searched | WHERE MATCH(items.searched, \"Hello\")");
+        assertQuery(
+            "NESTED_EXPAND items | KEEP id, items.note | WHERE MATCH(items.note, \"hello\") | SORT id",
+            row("a", "hello world"),
+            row("b", "say Hello there")
+        );
     }
 
     public void testMatchAfterSort() {
-        assertQuery("NESTED_EXPAND items | SORT id | WHERE MATCH(items.searched, \"Hello\") | KEEP id, items.searched");
+        assertQuery(
+            "NESTED_EXPAND items | SORT id | WHERE MATCH(items.note, \"hello\") | KEEP id, items.note",
+            row("a", "hello world"),
+            row("b", "say Hello there")
+        );
     }
 
     public void testMatchOnARenamedChild() {
-        assertQuery("NESTED_EXPAND items | RENAME items.searched AS s | WHERE MATCH(s, \"Hello\") | KEEP id, s");
+        assertQuery(
+            "NESTED_EXPAND items | RENAME items.note AS n | WHERE MATCH(n, \"hello\") | KEEP id, n | SORT id",
+            row("a", "hello world"),
+            row("b", "say Hello there")
+        );
     }
 
     public void testMatchOnACopyOfAChild() {
-        assertQuery("NESTED_EXPAND items | EVAL s = items.searched | WHERE MATCH(s, \"Hello\") | KEEP id, s");
+        assertQuery(
+            "NESTED_EXPAND items | EVAL s = items.note | WHERE MATCH(s, \"hello\") | KEEP id, s | SORT id",
+            row("a", "hello world"),
+            row("b", "say Hello there")
+        );
     }
 
     public void testMatchOnAParentFieldOrAChildField() {

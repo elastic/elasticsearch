@@ -32,6 +32,8 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
   private final MapLike.BytesChildReader reader;
 
+  private final ChildRead.Row row;
+
   private final BytesRef scratch;
 
   private final DriverContext driverContext;
@@ -39,10 +41,12 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
   private Warnings warnings;
 
   public ChildReadEvaluator(Source source, ExpressionEvaluator maps,
-      MapLike.BytesChildReader reader, BytesRef scratch, DriverContext driverContext) {
+      MapLike.BytesChildReader reader, ChildRead.Row row, BytesRef scratch,
+      DriverContext driverContext) {
     this.source = source;
     this.maps = maps;
     this.reader = reader;
+    this.row = row;
     this.scratch = scratch;
     this.driverContext = driverContext;
   }
@@ -73,7 +77,7 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
           continue position;
         }
         try {
-          ChildRead.process(result, p, mapsBlock, this.reader, this.scratch);
+          ChildRead.process(result, p, mapsBlock, this.reader, this.row, this.scratch);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -107,19 +111,22 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
     private final MapLike.BytesChildReader reader;
 
+    private final Function<DriverContext, ChildRead.Row> row;
+
     private final Function<DriverContext, BytesRef> scratch;
 
     public Factory(Source source, ExpressionEvaluator.Factory maps, MapLike.BytesChildReader reader,
-        Function<DriverContext, BytesRef> scratch) {
+        Function<DriverContext, ChildRead.Row> row, Function<DriverContext, BytesRef> scratch) {
       this.source = source;
       this.maps = maps;
       this.reader = reader;
+      this.row = row;
       this.scratch = scratch;
     }
 
     @Override
     public ChildReadEvaluator get(DriverContext context) {
-      return new ChildReadEvaluator(source, maps.get(context), reader, scratch.apply(context), context);
+      return new ChildReadEvaluator(source, maps.get(context), reader, row.apply(context), scratch.apply(context), context);
     }
 
     @Override

@@ -170,6 +170,7 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
                 source(),
                 toEvaluator.apply(map),
                 mapLike.bytesChildReader(path),
+                context -> new Row(),
                 context -> new BytesRef()
             );
             // A child with other values needs a reader for them, see MapLike, and an evaluator like the one for bytes
@@ -184,9 +185,9 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
      * a multivalue in the order of the maps when they hold several values. This is the same for every map-like type, and only
      * {@code reader} knows the type.
      * <p>
-     * This takes the block and not a single value, because a row can hold several maps. The reader appends what it reads
-     * to the builder of the result, which accounts for the memory. The position stays open until every map of the row is
-     * read, so that a map that cannot be read leaves nothing of the row behind.
+     * This takes the block and not a single value, because a row can hold several maps. What the reader reads goes to the
+     * builder of the result, which accounts for the memory, see {@link Row}. A map that cannot be read leaves nothing of the
+     * row behind.
      */
     @Evaluator(warnExceptions = IllegalArgumentException.class)
     static void process(
@@ -194,27 +195,83 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
         @Position int position,
         BytesRefBlock maps,
         @Fixed MapLike.BytesChildReader reader,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) Row row,
         @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch
     ) {
-        // The builder that an evaluator gets is one that can take an open position back
-        AbstractBlockBuilder row = (AbstractBlockBuilder) builder;
         int first = maps.getFirstValueIndex(position);
         int end = first + maps.getValueCount(position);
-        builder.beginPositionEntry();
+        row.begin(builder);
         try {
             for (int i = first; i < end; i++) {
-                reader.read(maps.getBytesRef(i, scratch), builder);
+                reader.read(maps.getBytesRef(i, scratch), row);
             }
         } catch (IllegalArgumentException e) {
             // The row becomes null with a warning
-            row.cancelPositionEntry();
+            row.takeBack();
             throw e;
         }
-        if (row.currentPositionEntryIsEmpty()) {
-            row.cancelPositionEntry();
-            builder.appendNull();
-        } else {
-            builder.endPositionEntry();
+        row.end();
+    }
+
+    /**
+     * The children of one row of the result, which go straight to the builder of the result as they are read.
+     * <p>
+     * A row with one value is by far the most common one, and a block is cheaper for everything that reads it when none of
+     * its rows was ever built as a multivalue. So the first value of a row is appended as a single value, and the row only
+     * becomes a multivalue when a second one comes.
+     * <p>
+     * One evaluator has one of these and uses it for one row after the other.
+     */
+    static final class Row implements MapLike.BytesChildren {
+        // The builder that an evaluator gets is one that can reopen its last position and take an open one back
+        private AbstractBlockBuilder positions;
+        private BytesRefBlock.Builder values;
+        private int count;
+
+        void begin(BytesRefBlock.Builder builder) {
+            positions = (AbstractBlockBuilder) builder;
+            values = builder;
+            count = 0;
+        }
+
+        @Override
+        public void add(BytesRef value) {
+            if (count == 1) {
+                reopen();
+            }
+            values.appendBytesRef(value);
+            count++;
+        }
+
+        /**
+         * A row without a value is {@code null}.
+         */
+        void end() {
+            if (count == 0) {
+                values.appendNull();
+            } else if (count > 1) {
+                positions.endPositionEntry();
+            }
+        }
+
+        /**
+         * Removes what the row has so far, so that the row can become {@code null}.
+         */
+        void takeBack() {
+            if (count == 1) {
+                reopen();
+            }
+            if (count > 0) {
+                positions.cancelPositionEntry();
+            }
+        }
+
+        /**
+         * Makes the single value that the row has the first one of an open multivalue.
+         */
+        private void reopen() {
+            boolean reopened = positions.reopenLastPositionEntry();
+            assert reopened : "the last position is the value that this row appended";
         }
     }
 

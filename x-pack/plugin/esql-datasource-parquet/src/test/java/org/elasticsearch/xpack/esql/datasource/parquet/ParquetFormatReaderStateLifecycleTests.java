@@ -307,7 +307,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
             // An empty request takes the identity shortcut; one read forces the copy.
-            case "withElementReads" -> new Object[] { List.of(new ElementRead("items", List.of())) };
+            case "withElementReads" -> new Object[] { List.of(DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()))) };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

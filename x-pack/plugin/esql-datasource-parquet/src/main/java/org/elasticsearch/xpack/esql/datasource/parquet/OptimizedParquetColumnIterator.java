@@ -169,7 +169,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final ColumnarRowDropHelper rowDropHelper;
     private final ColumnInfo[] columnInfos;
     /**
-     * Per projected slot, the plan for reading the element fields of the list column in that slot into it, or
+     * Per projected slot, the plan for reading the children of the list column in that slot into it, or
      * {@code null} for a slot read as {@link #columnInfos} says. The whole array is {@code null} when no slot has a plan.
      */
     @Nullable
@@ -4662,7 +4662,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private Page nextTwoPhaseBatch(int firstRowOfBatchInRG) {
         if (elementPlans != null) {
             // The element slot has no ColumnInfo, so this path would fill it with nulls: "no elements".
-            throw new IllegalStateException("two-phase I/O cannot read element fields");
+            throw new IllegalStateException("two-phase I/O cannot read children");
         }
         TwoPhaseRowGroup state = twoPhase;
         // hasBufferedRows() drains any leading fully-filtered batches before next() emits, so the

@@ -54,7 +54,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -78,6 +77,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -185,7 +185,7 @@ public class ParquetElementReadTests extends ESTestCase {
     }
 
     /**
-     * Three collections in one projection beside a scalar, each with its own element fields and its own list lengths per
+     * Three collections in one projection beside a scalar, each with its own children and its own list lengths per
      * row, one of them inside a struct, read through a late-materialized filter: each channel holds its own column's
      * elements for its own row.
      */
@@ -216,7 +216,7 @@ public class ParquetElementReadTests extends ESTestCase {
         });
         Expression filter = new Or(Source.EMPTY, idIn(5, 60), idIn(230, 300));
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withElementReads(
-            List.of(new ElementRead("items", itemFields), new ElementRead("tags", tagFields), new ElementRead("outer.labels", labelFields))
+            List.of(elements("items", itemFields), elements("tags", tagFields), elements("outer.labels", labelFields))
         ).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
 
         List<String> expected = new ArrayList<>();
@@ -437,7 +437,7 @@ public class ParquetElementReadTests extends ESTestCase {
             });
             assertEquals("pages before the failing batch were emitted", 5, pages.size());
             pages.forEach(Page::releaseBlocks);
-            String expected = "field [items.s] has [3] elements in row [78] where [items.x] has [2]";
+            String expected = "field [items.x] has [2] elements in row [78] where [items.s] has [3]";
             assertThat(policy.toString(), causes(e), containsString(expected));
         }
     }
@@ -454,7 +454,7 @@ public class ParquetElementReadTests extends ESTestCase {
         for (long limit = 16 * 1024; limit < 4 * 1024 * 1024; limit += limit / 2) {
             CircuitBreaker limited = new LimitedBreaker("element-trip", ByteSizeValue.ofBytes(limit));
             BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build();
-            FormatReader reader = new ParquetFormatReader(factory).withElementReads(List.of(new ElementRead("items", List.of(X, S))));
+            FormatReader reader = new ParquetFormatReader(factory).withElementReads(List.of(elements("items", List.of(X, S))));
             try (CloseableIterator<Page> it = reader.read(storage(file), context(List.of("id", "items"), 50))) {
                 while (it.hasNext()) {
                     it.next().releaseBlocks();
@@ -470,7 +470,7 @@ public class ParquetElementReadTests extends ESTestCase {
         for (int charge = 0;; charge++) {
             ElementDecodeTrip limited = new ElementDecodeTrip(charge);
             BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build();
-            FormatReader reader = new ParquetFormatReader(factory).withElementReads(List.of(new ElementRead("items", List.of(X, S))));
+            FormatReader reader = new ParquetFormatReader(factory).withElementReads(List.of(elements("items", List.of(X, S))));
             boolean completed = false;
             try (CloseableIterator<Page> it = reader.read(storage(file), context(List.of("id", "items"), 50))) {
                 while (it.hasNext()) {
@@ -590,7 +590,7 @@ public class ParquetElementReadTests extends ESTestCase {
         byte[] file = write("standard", rows, 3, 10, i -> "c" + i);
         IllegalStateException baseline = expectThrows(
             IllegalStateException.class,
-            () -> new ParquetFormatReader(blockFactory, false).withElementReads(List.of(new ElementRead("items", List.of(X))))
+            () -> new ParquetFormatReader(blockFactory, false).withElementReads(List.of(elements("items", List.of(X))))
                 .read(storage(file), context(List.of("id", "items"), 4))
         );
         assertThat(baseline.getMessage(), containsString("baseline"));
@@ -630,7 +630,7 @@ public class ParquetElementReadTests extends ESTestCase {
         IllegalArgumentException twice = expectThrows(
             IllegalArgumentException.class,
             () -> new ParquetFormatReader(blockFactory).withElementReads(
-                List.of(new ElementRead("items", List.of()), new ElementRead("items", List.of(X)))
+                List.of(elements("items", List.of()), elements("items", List.of(X)))
             )
         );
         assertEquals("the elements of [items] are requested twice", twice.getMessage());
@@ -671,7 +671,7 @@ public class ParquetElementReadTests extends ESTestCase {
     }
 
     private ParquetFormatReader reader(List<DatasetField> fields) {
-        return new ParquetFormatReader(blockFactory).withElementReads(List.of(new ElementRead("items", fields)));
+        return new ParquetFormatReader(blockFactory).withElementReads(List.of(elements("items", fields)));
     }
 
     private FormatReadContext context(List<String> columns, int batchSize) {
@@ -712,7 +712,7 @@ public class ParquetElementReadTests extends ESTestCase {
         int[] slots = new int[fields.size()];
         for (int f = 0; f < fields.size(); f++) {
             types[f] = fields.get(f).dataType() == DataType.LONG ? ElementType.LONG : ElementType.BYTES_REF;
-            slots[f] = f;
+            slots[f] = slotOf(fields, fields.get(f));
         }
         List<String> out = new ArrayList<>();
         try (Elements elements = NestedElements.unpack(page.getBlock(itemsChannel), types, slots, blockFactory)) {
@@ -1002,5 +1002,19 @@ public class ParquetElementReadTests extends ESTestCase {
             out.append(c.getMessage()).append('\n');
         }
         return out.toString();
+    }
+
+    /** Children are packed in path order, whatever order a test lists them in. */
+    private static int slotOf(List<DatasetField> children, DatasetField child) {
+        return (int) children.stream().filter(other -> other.name().compareTo(child.name()) < 0).count();
+    }
+
+    /** The list column pruned to the given children, each named by its path below the element. */
+    private static DatasetField elements(String column, List<DatasetField> children) {
+        Map<String, DatasetField> byName = new HashMap<>();
+        for (DatasetField child : children) {
+            byName.put(child.name(), child);
+        }
+        return DatasetField.list(column, true, DatasetField.struct("element", true, byName));
     }
 }

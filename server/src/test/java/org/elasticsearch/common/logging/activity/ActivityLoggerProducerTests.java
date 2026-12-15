@@ -145,7 +145,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     }
 
     public void testNoKibanaContext() {
-        for (String opaqueId : new String[] { "test_task", "my-app;job:42", "req;kibana:not-kibana" }) {
+        for (String opaqueId : new String[] { "test_task", "my-app;job:42", "req;kibana:" }) {
             QueryCaptureContext context = makeSuccessContext();
             when(context.getOpaqueId()).thenReturn(opaqueId);
             ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();

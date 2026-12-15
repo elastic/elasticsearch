@@ -102,12 +102,11 @@ public interface QueryLogging {
      * Adds the Kibana screen and widget a query comes from to its log message.
      */
     static void addKibanaContext(ESLogMessage msg, KibanaExecutionContext kibana) {
-        KibanaExecutionContext.Context screen = kibana.screen();
-        msg.field(ActivityLogProducer.APP_SCREEN_NAME_FIELD, screen.name() == null ? screen.type() : screen.name());
-        msg.field(ActivityLogProducer.APP_SCREEN_ID_FIELD, screen.id());
-        kibana.widget().ifPresent(widget -> {
-            msg.field(ActivityLogProducer.APP_WIDGET_NAME_FIELD, KibanaExecutionContext.widgetName(widget));
-            msg.field(ActivityLogProducer.APP_WIDGET_ID_FIELD, widget.id());
-        });
+        msg.field(ActivityLogProducer.APP_SCREEN_NAME_FIELD, kibana.screenName());
+        msg.field(ActivityLogProducer.APP_SCREEN_ID_FIELD, kibana.screen().id());
+        if (kibana.widget() != null) {
+            msg.field(ActivityLogProducer.APP_WIDGET_NAME_FIELD, kibana.widgetName());
+            msg.field(ActivityLogProducer.APP_WIDGET_ID_FIELD, kibana.widget().id());
+        }
     }
 }

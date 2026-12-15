@@ -13,8 +13,6 @@ import org.elasticsearch.core.Nullable;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Optional;
 
 /**
@@ -22,18 +20,18 @@ import java.util.Optional;
  * control a query comes from. Kibana writes {@code <request id>;kibana:<type>:<name>:<id>;<type>:<name>:<id>...}, outermost
  * context first, with each part URI encoded, and cuts the contexts at {@link #MAX_LENGTH} characters.
  * <p>
- * The query log takes two of these contexts: the {@link #screen()}, the outermost context, which Kibana names after the app
- * for requests from the browser, and the {@link #widget()}, the innermost context, which wraps the call that ran the query.
+ * Only two contexts are read: the {@link #screen}, the outermost context, which Kibana names after the app for requests from
+ * the browser, and the {@link #widget}, the innermost context, which wraps the call that ran the query. Parsing is lenient
+ * after the {@code ;kibana:} marker, so that contexts Kibana adds later are read as well.
  *
- * @param requestId the id of the Kibana request
- * @param contexts  the contexts, outermost first, never empty
- * @param truncated whether Kibana cut the contexts, in which case the last, partial, one is dropped and the widget is unknown
+ * @param screen the outermost context
+ * @param widget the innermost context, {@code null} if it is the screen itself or Kibana cut it
  */
-public record KibanaExecutionContext(String requestId, List<Context> contexts, boolean truncated) {
+public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
 
     /**
-     * One level of the context, such as {@code application:dashboards:<id>} or {@code lens:lnsXY:<id>}. Kibana leaves parts empty
-     * when they are not set, which gives {@code null}.
+     * One context, such as {@code application:dashboards:<id>} or {@code lens:lnsXY:<id>}. A part is {@code null} when Kibana
+     * leaves it empty.
      */
     public record Context(@Nullable String type, @Nullable String name, @Nullable String id) {}
 
@@ -41,30 +39,21 @@ public record KibanaExecutionContext(String requestId, List<Context> contexts, b
     static final int MAX_LENGTH = 1024;
 
     /**
-     * The Kibana screen the query comes from: the outermost context. For a request from the browser its name is the app, such
-     * as {@code dashboards}, and its id is what the app shows, such as the dashboard. For background work, such as an alerting
-     * rule, it is the work itself.
-     */
-    public Context screen() {
-        return contexts.getFirst();
-    }
-
-    /**
-     * The component that sent the query, such as a panel or a control: the innermost context, unless it is the screen itself
-     * or Kibana cut it.
-     */
-    public Optional<Context> widget() {
-        if (truncated || contexts.size() == 1) {
-            return Optional.empty();
-        }
-        return Optional.of(contexts.getLast());
-    }
-
-    /**
-     * The kind of widget, its type and name, such as {@code lens:lnsXY} or {@code control:optionsList}.
+     * The name of the screen: the app, or the type if the context has no name.
      */
     @Nullable
-    public static String widgetName(Context widget) {
+    public String screenName() {
+        return screen.name() == null ? screen.type() : screen.name();
+    }
+
+    /**
+     * The kind of the widget, its type and name, such as {@code lens:lnsXY} or {@code control:optionsList}.
+     */
+    @Nullable
+    public String widgetName() {
+        if (widget == null) {
+            return null;
+        }
         if (widget.type() == null || widget.name() == null) {
             return widget.type() == null ? widget.name() : widget.type();
         }
@@ -72,8 +61,7 @@ public record KibanaExecutionContext(String requestId, List<Context> contexts, b
     }
 
     /**
-     * Parses the context of an {@code X-Opaque-Id}, if Kibana set one. Anything that does not follow Kibana's format exactly,
-     * such as an opaque id set by another client, gives nothing.
+     * Parses the context of an {@code X-Opaque-Id}, if Kibana set one.
      */
     public static Optional<KibanaExecutionContext> parse(@Nullable String opaqueId) {
         if (opaqueId == null) {
@@ -84,28 +72,33 @@ public record KibanaExecutionContext(String requestId, List<Context> contexts, b
             return Optional.empty();
         }
         String encoded = opaqueId.substring(marker + MARKER.length());
-        boolean truncated = encoded.length() >= MAX_LENGTH;
-        String[] segments = encoded.split(";", -1);
-        int complete = truncated ? segments.length - 1 : segments.length;
-        if (complete == 0) {
+        String[] contexts = encoded.split(";");
+        if (contexts.length == 0 || contexts[0].isEmpty()) {
             return Optional.empty();
         }
-        List<Context> contexts = new ArrayList<>(complete);
-        for (int i = 0; i < complete; i++) {
-            // Kibana always writes the three parts, empty when unset, and encodes the separators within them.
-            String[] parts = segments[i].split(":", -1);
-            if (parts.length != 3) {
-                return Optional.empty();
-            }
-            contexts.add(new Context(decode(parts[0]), decode(parts[1]), decode(parts[2])));
+        Context widget = null;
+        // When Kibana cuts the contexts the last one is partial, so the widget is unknown.
+        if (contexts.length > 1 && encoded.length() < MAX_LENGTH) {
+            widget = context(contexts[contexts.length - 1]);
         }
-        return Optional.of(new KibanaExecutionContext(opaqueId.substring(0, marker), List.copyOf(contexts), truncated));
+        return Optional.of(new KibanaExecutionContext(context(contexts[0]), widget));
+    }
+
+    /**
+     * Reads {@code type:name:id}. Missing parts are {@code null} and the id keeps any further colon.
+     */
+    private static Context context(String context) {
+        String[] parts = context.split(":", 3);
+        return new Context(decode(parts[0]), parts.length > 1 ? decode(parts[1]) : null, parts.length > 2 ? decode(parts[2]) : null);
     }
 
     @Nullable
     private static String decode(String part) {
         if (part.isEmpty()) {
             return null;
+        }
+        if (part.indexOf('%') < 0) {
+            return part;
         }
         try {
             // Kibana encodes a '+' as %2B, so a literal one is not a space.

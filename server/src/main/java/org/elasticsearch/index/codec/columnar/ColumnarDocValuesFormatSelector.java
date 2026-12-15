@@ -29,8 +29,8 @@ import org.elasticsearch.index.IndexVersions;
 public final class ColumnarDocValuesFormatSelector {
 
     /**
-     * Documents in a block window of an index written with the ColumNAR codec, a power of two. Plain string columns
-     * end their chunks where a window starts, so a reader working through one window decompresses only its chunks.
+     * Documents in a block window of an index written with the ColumNAR codec, a power of two. Columns end their
+     * chunks where a window starts, so a reader working through one window decompresses only its chunks.
      */
     public static final Setting<Integer> BLOCK_WINDOW_SIZE_SETTING = Setting.intSetting(
         "index.columnar.block_window_size",

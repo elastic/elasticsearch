@@ -11,6 +11,7 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
@@ -147,6 +148,7 @@ public class PlainValuesTests extends ESTestCase {
                 numValues,
                 -1,
                 out.outputs(),
+                BlockWindows.NONE,
                 true
             );
             for (int slot = 0; slot < numValues; slot++) {
@@ -209,6 +211,7 @@ public class PlainValuesTests extends ESTestCase {
                         values.size(),
                         -1,
                         out.outputs(),
+                        BlockWindows.NONE,
                         false
                     );
                     final PiecewiseValue piecewise = new PiecewiseValue();
@@ -282,6 +285,7 @@ public class PlainValuesTests extends ESTestCase {
                     values.size(),
                     -1,
                     out.outputs(),
+                    BlockWindows.NONE,
                     false
                 );
                 for (BytesRef value : values) {
@@ -378,6 +382,7 @@ public class PlainValuesTests extends ESTestCase {
                     values.size(),
                     constantLength,
                     out.outputs(),
+                    BlockWindows.NONE,
                     false
                 );
                 long runs = 0;

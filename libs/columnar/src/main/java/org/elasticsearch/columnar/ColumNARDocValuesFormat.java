@@ -164,8 +164,8 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
 
     /**
      * As above, with the documents in a block window, a power of two in [{@value #MIN_BLOCK_WINDOW_SIZE},
-     * {@value #MAX_BLOCK_WINDOW_SIZE}]. Plain string columns end their chunks where a window starts, so a reader working
-     * through one window, as a bulk scorer does, decompresses only that window's chunks. Readers do not depend on it.
+     * {@value #MAX_BLOCK_WINDOW_SIZE}]. Columns end their chunks where a window starts, so a reader working through one
+     * window, as a bulk scorer does, decompresses only that window's chunks. Readers do not depend on it.
      */
     public ColumNARDocValuesFormat(
         final NumericPipelineSelector pipelineSelector,

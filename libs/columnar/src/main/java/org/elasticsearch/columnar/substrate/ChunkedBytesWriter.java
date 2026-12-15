@@ -23,6 +23,11 @@ import java.io.IOException;
  * themselves, which is what {@link #uncompressedLength()} returns after each append; this class records
  * where each chunk starts in that stream and where it lands in the file.
  *
+ * <p>A stream written in document order is told where each document starts, and closes its chunk at the first cut
+ * point of a new {@link BlockWindows block window} once that chunk holds at least half of either bound; a smaller chunk
+ * stays open for the next window, so a sparse column keeps full chunks. Bytes cannot be appended in a new window before
+ * that cut point is reached.
+ *
  * <p>The chunks go to the data and the two tables to the navigation, each as it is produced. Nothing on the
  * heap grows with the column: one chunk is buffered, and a table holds at most one block of its entries.
  */
@@ -55,9 +60,13 @@ public final class ChunkedBytesWriter {
     private long uncompressedLength = 0;
     private int numChunks = 0;
     private boolean finished = false;
+    private final BlockWindows windows;
+    private int lastDoc = -1;
+    private boolean windowStarted = false;
 
-    public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, IndexOutput data, IndexOutput navigation) {
+    public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, BlockWindows windows, IndexOutput data, IndexOutput navigation) {
         this.codec = codec;
+        this.windows = windows;
         this.compressor = codec.newCompressor();
         this.bounds = bounds;
         this.data = data;
@@ -83,6 +92,7 @@ public final class ChunkedBytesWriter {
      * is enforced as the bytes arrive.
      */
     public void boundary(int values) throws IOException {
+        cutAtWindowStart();
         // A chunk with no bytes in it is nothing to decompress and nothing to cut, so only a chunk that holds
         // something closes: a run of zero-length values reaches the value bound while holding no bytes at all.
         if (pendingLength > 0 && pendingValues + values > bounds.maxValues()) {
@@ -96,18 +106,28 @@ public final class ChunkedBytesWriter {
      * the next chunk. A value larger than a chunk still spreads over as many as it takes.
      */
     public void fit(int length) throws IOException {
+        cutAtWindowStart();
         if (pendingLength > 0 && length > bounds.targetBytes() - pendingLength) {
             flushChunk();
         }
     }
 
-    /**
-     * Marks the start of a block window: closes the pending chunk if it holds at least half of either bound. A smaller
-     * chunk stays open for the next window, so a sparse column keeps full chunks.
-     */
-    public void windowStart() throws IOException {
-        if (pendingLength > 0 && (pendingLength >= bounds.targetBytes() / 2 || pendingValues >= bounds.maxValues() / 2)) {
-            flushChunk();
+    /** Marks the start of document {@code doc}, in a stream written in document order. */
+    public void startDoc(int doc) {
+        assert windows.docOrdered() : "a stream not in document order has no documents";
+        assert doc >= lastDoc : "document " + doc + " after " + lastDoc;
+        if (lastDoc >= 0 && windows.windowOf(doc) != windows.windowOf(lastDoc)) {
+            windowStarted = true;
+        }
+        lastDoc = doc;
+    }
+
+    private void cutAtWindowStart() throws IOException {
+        if (windowStarted) {
+            windowStarted = false;
+            if (pendingLength > 0 && (pendingLength >= bounds.targetBytes() / 2 || pendingValues >= bounds.maxValues() / 2)) {
+                flushChunk();
+            }
         }
     }
 
@@ -116,6 +136,8 @@ public final class ChunkedBytesWriter {
      * is spread over as many as it takes, so the bound holds whatever the caller appends in one go.
      */
     public void append(byte[] bytes, int offset, int length) throws IOException {
+        assert windows.docOrdered() == false || (lastDoc >= 0 && windowStarted == false)
+            : "bytes appended before the first document or before the cut point of a new window";
         int at = offset;
         int remaining = length;
         while (remaining > 0) {

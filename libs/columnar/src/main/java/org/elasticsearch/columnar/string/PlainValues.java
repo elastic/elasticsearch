@@ -18,6 +18,7 @@ import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
@@ -177,11 +178,12 @@ final class PlainValues {
             long numValues,
             int constantLength,
             ColumnOutputs outputs,
+            BlockWindows windows,
             boolean tracksOwnerChunk
         ) {
             assert valuesPerBlock <= lengthBlockSize : valuesPerBlock + " > " + lengthBlockSize;
             this.tracksOwnerChunk = tracksOwnerChunk;
-            this.chunks = new ChunkedBytesWriter(codec, bounds, outputs.data(), outputs.navigation());
+            this.chunks = new ChunkedBytesWriter(codec, bounds, windows, outputs.data(), outputs.navigation());
             this.constantLength = constantLength;
             if (constantLength >= 0) {
                 this.lengths = null;
@@ -307,9 +309,9 @@ final class PlainValues {
             count++;
         }
 
-        /** Marks the start of a block window; see {@link ChunkedBytesWriter#windowStart()}. */
-        void windowStart() throws IOException {
-            chunks.windowStart();
+        /** Marks the start of document {@code doc}; see {@link ChunkedBytesWriter#startDoc}. */
+        void startDoc(int doc) {
+            chunks.startDoc(doc);
         }
 
         /**

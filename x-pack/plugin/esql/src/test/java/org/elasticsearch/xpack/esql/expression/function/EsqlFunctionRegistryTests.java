@@ -11,6 +11,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.function.scalar.ScalarFunction;
@@ -23,7 +24,9 @@ import org.elasticsearch.xpack.esql.expression.OnlySurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.inference.InferenceFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FoldablesConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -53,6 +56,18 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
         );
         FunctionDefinition def = r.resolveFunction(ur.name());
         assertEquals(ur.source(), ur.buildResolved(randomConfiguration(), def).source());
+    }
+
+    public void testCapabilitiesAddUp() {
+        FunctionDefinition def = FunctionDefinition.def(DummyFunction.class)
+            .capabilities("a")
+            .snapshotCapabilities("c")
+            .noArgs(DummyFunction::new)
+            .capabilities("b")
+            .snapshotCapabilities("d")
+            .name("dummyFunction");
+        assertEquals(List.of("a", "b"), def.capabilities());
+        assertEquals(List.of("c", "d"), def.snapshotCapabilities());
     }
 
     public void testBinaryFunction() {
@@ -154,6 +169,19 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
         assertThat(EsqlFunctionRegistry.isSnapshotOnly("tstep"), is(true));
         assertThat(registry.functionExists("tstep"), is(false));
         assertThat(registry.snapshotRegistry().functionExists("tstep"), is(Build.current().isSnapshot()));
+    }
+
+    public void testNestedAnyFollowsTheNestedFeatureFlag() {
+        boolean nestedEnabled = EsqlPlugin.NESTED_FEATURE_FLAG.isEnabled();
+        EsqlFunctionRegistry registry = new EsqlFunctionRegistry();
+        assertThat(registry.functionExists("nested_any"), is(nestedEnabled));
+        assertThat(registry.snapshotRegistry().functionExists("nested_any"), is(nestedEnabled));
+        assertThat(EsqlCapabilities.capabilities(registry, false).capabilities().contains("fn_nested_any"), is(nestedEnabled));
+    }
+
+    public void testNestedAnyIsNotSnapshotOnly() {
+        assertThat(EsqlFunctionRegistry.isSnapshotOnly("nested_any"), is(false));
+        assertThat(EsqlFunctionRegistry.isSnapshotOnly(NestedAny.class), is(false));
     }
 
     public void testUnaryFunction() {
@@ -304,7 +332,6 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
                 .item("org.elasticsearch.xpack.esql.expression.function.aggregate.PercentileOverTimeSerializationTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.aggregate.PresentOverTimeErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.aggregate.RateErrorTests is missing")
-                .item("org.elasticsearch.xpack.esql.expression.function.aggregate.SparklineErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialCentroidErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialExtentErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.aggregate.StdDevErrorTests is missing")
@@ -335,10 +362,12 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.math.AbsSerializationTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.math.AbsTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersectionErrorTests is missing")
+                // NESTED_ANY is lowered to NestedPredicate during analysis and is never evaluated or serialized as itself
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnyErrorTests is missing")
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnySerializationTests is missing")
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnyTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.nulls.CoalesceErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.string.ContainsErrorTests is missing")
-                .item("org.elasticsearch.xpack.esql.expression.function.scalar.util.DelayErrorTests is missing")
-                .item("org.elasticsearch.xpack.esql.expression.function.scalar.util.DelayTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.vector.MagnitudeErrorTests is missing")
         );
     }

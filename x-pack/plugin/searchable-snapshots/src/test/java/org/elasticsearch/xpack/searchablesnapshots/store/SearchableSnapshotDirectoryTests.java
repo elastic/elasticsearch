@@ -163,6 +163,16 @@ public class SearchableSnapshotDirectoryTests extends AbstractSearchableSnapshot
         );
     }
 
+    public void testMarkStoreCorruptedDoesNotWriteMarker() throws Exception {
+        testDirectories((directory, snapshotDirectory) -> {
+            final ShardId shardId = new ShardId("_name", "_id", 0);
+            try (Store store = new Store(shardId, newIndexSettings(), snapshotDirectory, new DummyShardLock(shardId))) {
+                store.markStoreCorrupted(new IOException("test"));
+                assertFalse(store.isMarkedCorrupted());
+            }
+        });
+    }
+
     public void testFileLength() throws Exception {
         testDirectories(
             (directory, snapshotDirectory) -> Arrays.stream(directory.listAll())

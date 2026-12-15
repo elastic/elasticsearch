@@ -244,7 +244,9 @@ public abstract class AbstractScriptFieldType<LeafFactory> extends MappedFieldTy
         // We could optimize this, but at this stage feels like a rare scenario.
         if (isParsedFromSource
             && indexSettings.getIndexMappingSourceMode() == SourceFieldMapper.Mode.SYNTHETIC
-            && blContext.lookup().onlyMappedAsRuntimeField(name())) {
+            && blContext.lookup().onlyMappedAsRuntimeField(name())
+            // A runtime field under a nested field has no ignored source entry in its parent document, so it reads through its script.
+            && blContext.mappingLookup().nestedLookup().hasNestedParent(name()) == false) {
             var reader = readerSupplier.get();
 
             return new FallbackSyntheticSourceBlockLoader(reader, name(), IgnoredSourceFieldMapper.ignoredSourceFormat(indexSettings)) {
@@ -304,15 +306,11 @@ public abstract class AbstractScriptFieldType<LeafFactory> extends MappedFieldTy
             true,
             () -> null,
             RuntimeField::parseScript,
-            RuntimeField.initializerNotSupported(),
             XContentBuilder::field,
             Objects::toString
         ).setSerializerCheck((id, ic, v) -> ic);
 
-        private final FieldMapper.Parameter<OnScriptError> onScriptError = FieldMapper.Parameter.onScriptErrorParam(
-            m -> m.builderParams.onScriptError(),
-            script
-        );
+        private final FieldMapper.Parameter<OnScriptError> onScriptError = FieldMapper.Parameter.onScriptErrorParam(script);
 
         protected Builder(String name, ScriptContext<Factory> scriptContext) {
             super(name);

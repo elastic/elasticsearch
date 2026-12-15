@@ -184,6 +184,7 @@ Useful references:
 
 - [`COALESCE`](functions-operators/conditional-functions-and-expressions/coalesce.md) returns the first non-null value.
 - [`CASE`](functions-operators/conditional-functions-and-expressions/case.md) chooses a result based on conditions.
+- [`FILLNULL`](commands/fillnull.md) {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` replaces the nulls of one or more columns with a value, or with a default for their type, in one command.
 - [Type conversion functions](functions-operators/type-conversion-functions.md) can produce `NULL` when a value cannot be converted.
 
 For exact behavior, check the reference page for the function you are using.
@@ -301,6 +302,7 @@ Refer to [multivalued fields](esql-multivalued-fields.md) and [`MV_APPEND`](func
 - [`SORT`](commands/sort.md)
 - [`IS NULL`](functions-operators/operators.md#esql-is_null) and [`IS NOT NULL`](functions-operators/operators.md#esql-is_not_null)
 - [Conditional functions and expressions](functions-operators/conditional-functions-and-expressions.md)
+- [`FILLNULL`](commands/fillnull.md)
 - [Aggregation functions](functions-operators/aggregation-functions.md)
 - [Multivalued fields](esql-multivalued-fields.md)
 - [Unmapped fields](esql-unmapped-fields.md)

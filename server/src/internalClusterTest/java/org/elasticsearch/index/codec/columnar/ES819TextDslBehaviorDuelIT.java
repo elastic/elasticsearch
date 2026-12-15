@@ -30,11 +30,12 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
- * DSL behavior duel of {@code text} and {@code match_only_text} fields in a columnar-mode index with the ColumNAR
- * codec disabled (the ES819 tsdb doc-values format) against a ColumNAR contender. Both indices use the same strict
- * columnar index mode and differ only in the codec setting, so the duel isolates the codec substitution as the
+ * DSL behavior duel of {@code text} and {@code match_only_text} fields in a columnar-mode index created just before
+ * the ColumNAR codec (the ES819 tsdb doc-values format) against a ColumNAR contender. Both indices use the same strict
+ * columnar index mode and differ only in the doc-values format, so the duel isolates the codec substitution as the
  * single variable. Each scenario runs in {@code columnar} and in {@code logsdb_columnar}, and each index pair maps
  * both types with the default {@code index} and with {@code index: false}. A text field is searched by the tokens of
  * its analyzed value either way, so all four fields run the same checks, once on the unmerged segments and again
@@ -51,6 +52,12 @@ public class ES819TextDslBehaviorDuelIT extends ESIntegTestCase {
     private static final String TEXT_UNINDEXED = "text_unindexed";
     private static final String MATCH_ONLY_TEXT_INDEXED = "mot_indexed";
     private static final String MATCH_ONLY_TEXT_UNINDEXED = "mot_unindexed";
+
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        // Need to set IndexVersion of baseline ES819 index.
+        return false;
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -102,7 +109,16 @@ public class ES819TextDslBehaviorDuelIT extends ESIntegTestCase {
         runDuel(TextScenarios.randomizedMixed());
     }
 
+    /** A ColumNAR contender at the current version, with documents whose arrays hold no null element. */
+    public void testSentencesDenseOnCurrentVersion() {
+        runDuel(TextScenarios.sentencesDense(), DuelIndexConfig::columnarAtCurrentVersion);
+    }
+
     private void runDuel(final DuelScenario scenario) {
+        runDuel(scenario, DuelIndexConfig::columnar);
+    }
+
+    private void runDuel(final DuelScenario scenario, final BiFunction<String, IndexMode, DuelIndexConfig> contender) {
         final BehaviorDuelHarness harness = new BehaviorDuelHarness(client(), this::indexSettings, this::docValuesFormats);
         for (final IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             harness.run(
@@ -110,7 +126,7 @@ public class ES819TextDslBehaviorDuelIT extends ESIntegTestCase {
                 scenario,
                 BehaviorWritePlan.multiSegmentCheckedBeforeAndAfterMerge(randomIntBetween(2, 4)),
                 DuelIndexConfig.es819("text_baseline", mode),
-                DuelIndexConfig.columnar("text_contender", mode),
+                contender.apply("text_contender", mode),
                 fields()
             );
         }

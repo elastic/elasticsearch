@@ -27,12 +27,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
- * DSL keyword behavior duel of a columnar-mode index with the ColumNAR codec disabled (the ES819 tsdb
- * doc-values format, {@code ES819Version3TSDBDocValuesFormat} at current index versions) against a ColumNAR
- * contender. Both indices use the same strict columnar index mode and differ only in the keyword doc-values
- * format, so the duel isolates the codec substitution as the single variable and compares API-visible DSL
+ * DSL keyword behavior duel of a columnar-mode index created just before the ColumNAR codec (the ES819 tsdb
+ * doc-values format, {@code ES819Version3TSDBDocValuesFormat}) against a ColumNAR contender. Both indices use the
+ * same strict columnar index mode and differ only in the keyword doc-values format, so the duel isolates the
+ * codec substitution as the single variable and compares API-visible DSL
  * behavior, not doc-values bytes. It runs every named corpus scenario through the shared
  * {@link BehaviorDuelHarness}.
  */
@@ -44,6 +45,12 @@ public class ES819KeywordDslBehaviorDuelIT extends ESIntegTestCase {
 
     private static final String KEYWORD_FIELD = "kw";
     private static final String DUEL_NAME = "es819_vs_columnar_dsl";
+
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        // Need to set IndexVersion of baseline ES819 index.
+        return false;
+    }
 
     @Override
     protected Settings.Builder setRandomIndexSettings(final Random random, final Settings.Builder builder) {
@@ -108,14 +115,23 @@ public class ES819KeywordDslBehaviorDuelIT extends ESIntegTestCase {
         runDuel(KeywordScenarios.singleValued());
     }
 
+    /** A ColumNAR contender at the current version, with documents whose arrays hold no null element. */
+    public void testMultiDenseOnCurrentVersion() {
+        runDuel(KeywordScenarios.multiDense(), DuelIndexConfig::columnarAtCurrentVersion);
+    }
+
     private void runDuel(final DuelScenario scenario) {
+        runDuel(scenario, DuelIndexConfig::columnar);
+    }
+
+    private void runDuel(final DuelScenario scenario, final BiFunction<String, IndexMode, DuelIndexConfig> contender) {
         final BehaviorDuelHarness harness = new BehaviorDuelHarness(client(), this::indexSettings, this::docValuesFormats);
         harness.run(
             DUEL_NAME,
             scenario,
             BehaviorWritePlan.random(),
             DuelIndexConfig.es819("kw_baseline", IndexMode.COLUMNAR),
-            DuelIndexConfig.columnar("kw_contender", IndexMode.COLUMNAR),
+            contender.apply("kw_contender", IndexMode.COLUMNAR),
             List.of(DuelField.keyword(KEYWORD_FIELD, checks()))
         );
     }

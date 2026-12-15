@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.esql.view;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceAlreadyExistsException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
+import org.elasticsearch.action.support.ListenerTimeouts;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.action.support.master.MasterNodeRequest;
 import org.elasticsearch.cluster.AckedClusterStateUpdateTask;
@@ -31,18 +34,27 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.gateway.GatewayService;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.analysis.LetResolver;
+import org.elasticsearch.xpack.esql.analysis.PlanSize;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
+import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -51,7 +63,19 @@ import java.util.function.Predicate;
 
 public class ViewService {
 
+    private static final TimeValue VIEW_VERIFICATION_TIMEOUT = TimeValue.timeValueSeconds(10);
+
+    /**
+     * Analyzes a view query against the current cluster state without running it.
+     * It fails the listener with the error that running the query would hit, for example an unknown index or column.
+     */
+    @FunctionalInterface
+    public interface QueryAnalyzer {
+        void analyze(EsqlStatement statement, String viewName, ActionListener<Void> listener);
+    }
+
     private final EsqlParser parser;
+    private final QueryAnalyzer queryAnalyzer;
     protected final ClusterService clusterService;
     private final MasterServiceTaskQueue<AckedClusterStateUpdateTask> taskQueue;
 
@@ -80,9 +104,10 @@ public class ViewService {
     private volatile int maxViewsCount;
     private volatile int maxViewLength;
 
-    public ViewService(ClusterService clusterService, EsqlParser parser) {
+    public ViewService(ClusterService clusterService, EsqlParser parser, QueryAnalyzer queryAnalyzer) {
         this.clusterService = clusterService;
         this.parser = parser;
+        this.queryAnalyzer = queryAnalyzer;
         this.taskQueue = clusterService.createTaskQueue(
             "update-esql-view-metadata",
             Priority.NORMAL,
@@ -137,6 +162,47 @@ public class ViewService {
     }
 
     /**
+     * Reports what is wrong with a view definition without storing it, so that a caller can validate on the node it received the
+     * request on rather than on the master. Problems with the query are returned as the texts of warnings for the caller to put on
+     * its response, and an empty list means there is nothing to warn about; only a definition that could never be stored, such as
+     * an unparsable query, fails the listener.
+     * <p>
+     * A named subquery that the definition declares but never references gets a warning. The analysis covers its body too, so a
+     * mistake in it is reported like any other problem with the query.
+     */
+    public void validateView(ProjectId projectId, View view, ActionListener<List<String>> listener) {
+        try {
+            final ValidatedView validated = validatePutView(clusterService.state().metadata().getProject(projectId), view);
+            final List<String> unreferenced = validated.unreferenced().stream().map(LetResolver::unreferencedWarning).toList();
+            final var threadPool = clusterService.threadPool();
+            // The analysis completes on another thread. Go back to the request context, so that the warnings of the analysis itself
+            // do not end up on the response.
+            final ActionListener<List<String>> warningOnFailure = listener.delegateResponse((l, e) -> {
+                final Throwable cause = ExceptionsHelper.unwrapCause(e);
+                if (cause instanceof VerificationException || cause instanceof ResourceNotFoundException) {
+                    // HeaderWarning percent-encodes newlines, which makes the multi-line verification message unreadable.
+                    final String message = String.valueOf(cause.getMessage()).replace('\n', ' ');
+                    final List<String> warnings = new ArrayList<>(unreferenced);
+                    warnings.add(Strings.format("view [%s] query is not valid: %s", view.name(), message));
+                    l.onResponse(warnings);
+                } else {
+                    l.onResponse(unreferenced);
+                }
+            });
+            final ActionListener<List<String>> analyzed = ListenerTimeouts.wrapWithTimeout(
+                threadPool,
+                new ContextPreservingActionListener<>(threadPool.getThreadContext().newRestorableContext(false), warningOnFailure),
+                VIEW_VERIFICATION_TIMEOUT,
+                threadPool.generic(),
+                "view [" + view.name() + "] verification"
+            );
+            ActionListener.run(analyzed, l -> queryAnalyzer.analyze(validated.statement(), view.name(), l.map(ignored -> unreferenced)));
+        } catch (Exception e) {
+            listener.onFailure(e);
+        }
+    }
+
+    /**
      * Removes views from the cluster state.
      */
     public void deleteViews(
@@ -187,9 +253,17 @@ public class ViewService {
     }
 
     /**
+     * A view definition that may be stored.
+     *
+     * @param statement    the parsed definition
+     * @param unreferenced the named subqueries that the definition declares but never references
+     */
+    record ValidatedView(EsqlStatement statement, List<LetBinding> unreferenced) {}
+
+    /**
      * Validates that a view may be inserted into the cluster state
      */
-    void validatePutView(ProjectMetadata metadata, View view) {
+    ValidatedView validatePutView(ProjectMetadata metadata, View view) {
         if (view.query().length() > this.maxViewLength) {
             throw new IllegalArgumentException(
                 "view query is too large: " + view.query().length() + " characters, the maximum allowed is " + this.maxViewLength
@@ -226,9 +300,32 @@ public class ViewService {
                     entry.getValue().getType().getDisplayName()
                 );
             });
-        // Parse the query to ensure it's syntactically valid; parseView rejects any SET statements
-        var statement = parser.parseView(view.query(), new QueryParams(), new InferenceSettings(Settings.EMPTY), view.name());
+
+        // Parse the query to ensure it's syntactically valid. A definition may SET only the settings scoped at view
+        // boundaries; anything else, including unmapped_fields=LOAD_ALL, is rejected here. TS must be followed by STATS.
+        // A PUT request carries no pragmas, so the command and branch limits come from the cluster settings only, read now:
+        // EsqlFlags is a snapshot of them.
+        var flags = new EsqlFlags(clusterService.getClusterSettings());
+        // Warn about column names starting with _ here, where the view's author sees it, and not on every query that reads the view.
+        var statement = parser.parseView(
+            view.query(),
+            new QueryParams(),
+            new InferenceSettings(Settings.EMPTY),
+            view.name(),
+            QueryPragmas.EMPTY,
+            flags,
+            true
+        );
+        // Named subqueries are substituted before anything is resolved, so their errors (forward-referenced names, a named
+        // subquery read by TS or LOOKUP JOIN) depend only on the definition, and a view that has one could never be queried.
+        LetResolver.Resolution letResolution = LetResolver.resolve(
+            statement.plan(),
+            statement.letBindings(),
+            flags.maxCommandCount(),
+            PlanSize.CLUSTER_SETTING_SOURCE
+        );
         validateTsView(view.name(), statement.plan());
+        return new ValidatedView(statement, letResolution.unreferenced());
     }
 
     /**

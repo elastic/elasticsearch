@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.qa.mixed;
 
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.local.LocalClusterSpecBuilder;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.Version;
 import org.elasticsearch.test.cluster.util.resource.Resource;
@@ -23,6 +24,22 @@ public class Clusters {
     }
 
     public static ElasticsearchCluster mixedVersionCluster(Path csvDataPath, boolean shared) {
+        return mixedVersionClusterSpec(csvDataPath, shared).build();
+    }
+
+    /**
+     * A mixed cluster that can store data source secrets: they are encrypted with a project key, which needs cluster state
+     * encryption configured in the keystore. Only for suites that run against 9.5.0 or later; an older node does not know
+     * these keystore settings and would not start.
+     */
+    public static ElasticsearchCluster mixedVersionClusterWithStateEncryption() {
+        return mixedVersionClusterSpec(CsvTestUtils.createCsvDataDirectory(), false).keystore(
+            "cluster.state.encryption.password.mixed",
+            "esql-mixed-cluster-encryption-password"
+        ).keystore("cluster.state.encryption.active_password_id", "mixed").build();
+    }
+
+    private static LocalClusterSpecBuilder<ElasticsearchCluster> mixedVersionClusterSpec(Path csvDataPath, boolean shared) {
         String oldVersionString = System.getProperty("tests.old_cluster_version");
         Version oldVersion = Version.fromString(oldVersionString);
         org.elasticsearch.Version oldServerVersion = org.elasticsearch.Version.fromString(oldVersionString.replace("-SNAPSHOT", ""));
@@ -85,7 +102,7 @@ public class Clusters {
         if (shared) {
             cluster.shared(true);
         }
-        return cluster.build();
+        return cluster;
     }
 
     private static boolean supportRetryOnShardFailures(Version version) {

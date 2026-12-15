@@ -9,15 +9,18 @@
 
 package org.elasticsearch;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.IndexFormatTooNewException;
 import org.apache.lucene.index.IndexFormatTooOldException;
+import org.apache.lucene.search.IndexSearcher;
 import org.elasticsearch.action.ShardOperationFailedException;
+import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.transport.ConnectTransportException;
@@ -79,9 +82,14 @@ public final class ExceptionsHelper {
 
     public static RestStatus status(Throwable t) {
         if (t != null) {
+            if (isWrappedCircuitBreakingException(t)) {
+                return RestStatus.TOO_MANY_REQUESTS;
+            }
             if (t instanceof ElasticsearchException) {
                 return ((ElasticsearchException) t).status();
             } else if (t instanceof IllegalArgumentException) {
+                return RestStatus.BAD_REQUEST;
+            } else if (t instanceof IndexSearcher.TooManyClauses) {
                 return RestStatus.BAD_REQUEST;
             } else if (t instanceof XContentParseException) {
                 return RestStatus.BAD_REQUEST;
@@ -90,6 +98,20 @@ public final class ExceptionsHelper {
             }
         }
         return RestStatus.INTERNAL_SERVER_ERROR;
+    }
+
+    /**
+     * Whether {@code t} is a circuit breaker trip wrapped only in parse exceptions, so that it is a 429 rather than a 400. A trip while a
+     * request is parsed is wrapped by {@code ObjectParser} once per level of nesting, and some parsers wrap it again.
+     */
+    private static boolean isWrappedCircuitBreakingException(Throwable t) {
+        Throwable cause = t;
+        while (cause instanceof XContentParseException
+            || cause instanceof ParsingException
+            || cause instanceof ElasticsearchParseException) {
+            cause = cause.getCause();
+        }
+        return cause != t && cause instanceof CircuitBreakingException;
     }
 
     public static Throwable unwrapCause(Throwable t) {
@@ -514,20 +536,19 @@ public final class ExceptionsHelper {
      * @param failures array to deduplicate
      * @return deduplicated array; if failures is null or empty, it will be returned without modification
      */
-    public static ShardOperationFailedException[] groupBy(ShardOperationFailedException[] failures) {
-        if (failures == null || failures.length == 0) {
-            return failures;
+    public static List<ShardOperationFailedException> groupBy(List<? extends ShardOperationFailedException> failures) {
+        if (failures.isEmpty()) {
+            return Collections.emptyList();
         }
         List<ShardOperationFailedException> uniqueFailures = new ArrayList<>();
         Set<GroupBy> reasons = new HashSet<>();
         for (ShardOperationFailedException failure : failures) {
             GroupBy reason = new GroupBy(failure);
-            if (reasons.contains(reason) == false) {
-                reasons.add(reason);
+            if (reasons.add(reason)) {
                 uniqueFailures.add(failure);
             }
         }
-        return uniqueFailures.toArray(new ShardOperationFailedException[0]);
+        return Collections.unmodifiableList(uniqueFailures);
     }
 
     /**
@@ -550,6 +571,12 @@ public final class ExceptionsHelper {
             || t instanceof org.elasticsearch.cluster.block.ClusterBlockException);
     }
 
+    private static final Class<?>[] REMOTE_UNAVAILABLE_EXCEPTIONS = {
+        ConnectTransportException.class,
+        NoSuchRemoteClusterException.class,
+        NoSeedNodeLeftException.class };
+    private static final Class<?>[] REMOTE_CONNECTION_FAILURES = { IllegalStateException.class, IllegalArgumentException.class };
+
     /**
      * Checks the exception against a known list of exceptions that indicate a remote cluster
      * cannot be connected to.
@@ -559,16 +586,38 @@ public final class ExceptionsHelper {
      *         is unavailable (cannot be connected to by the transport layer)
      */
     public static boolean isRemoteUnavailableException(Exception e) {
-        Throwable unwrap = unwrap(e, ConnectTransportException.class, NoSuchRemoteClusterException.class, NoSeedNodeLeftException.class);
+        Throwable unwrap = unwrap(e, REMOTE_UNAVAILABLE_EXCEPTIONS);
         if (unwrap != null) {
             return true;
         }
-        Throwable ill = unwrap(e, IllegalStateException.class, IllegalArgumentException.class);
-        if (ill != null && (ill.getMessage().contains("Unable to open any connections") || ill.getMessage().contains("unknown host"))) {
+        Throwable ill = unwrap(e, REMOTE_CONNECTION_FAILURES);
+        if (isRemoteConnectionFailure(ill)) {
             return true;
         }
         // doesn't look like any of the known remote exceptions
         return false;
+    }
+
+    // Like isRemoteUnavailableException, but for the exception itself once wrapper exceptions are removed, not for its causes:
+    // an exception reporting another failure, such as a lost shard, can carry a disconnect as its cause.
+    public static boolean isTopLevelRemoteUnavailableException(Exception e) {
+        Throwable t = unwrapCause(e);
+        return isInstanceOfAny(t, REMOTE_UNAVAILABLE_EXCEPTIONS)
+            || (isInstanceOfAny(t, REMOTE_CONNECTION_FAILURES) && isRemoteConnectionFailure(t));
+    }
+
+    private static boolean isInstanceOfAny(Throwable t, Class<?>[] classes) {
+        for (Class<?> clazz : classes) {
+            if (clazz.isInstance(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRemoteConnectionFailure(@Nullable Throwable t) {
+        String message = t == null ? null : t.getMessage();
+        return message != null && (message.contains("Unable to open any connections") || message.contains("unknown host"));
     }
 
     /**
@@ -622,5 +671,40 @@ public final class ExceptionsHelper {
         public int hashCode() {
             return Objects.hash(reason, index, causeType);
         }
+    }
+
+    private static final Logger bugLogger = LogManager.getLogger("org.elasticsearch.BugLogger");
+
+    /**
+     * Unwraps the given exception, and if the real cause happens to indicate a bug in Elasticsearch, log it at {@code ERROR} level on the
+     * dedicated {@code org.elasticsearch.BugLogger} logger. Otherwise, do nothing.
+     * <p>
+     * The list of exceptions treated as bugs is as follows:
+     * <ul>
+     *     <li>{@link NullPointerException}
+     *     <li>{@link IndexOutOfBoundsException} and the exceptions that extend it
+     *     <li>{@link ClassCastException}
+     *     <li>{@link UnsupportedOperationException}
+     * </ul>
+     * Unwrapping the exception and logging the actual cause fills the {@code error.type} attribute with the real exception class name,
+     * allowing to set up alerts on it reliably.
+     *
+     * @param t the exception to check
+     */
+    public static void logIfUnexpectedBug(Throwable t) {
+        if (bugLogger.isErrorEnabled() == false) {
+            return;
+        }
+        t = unwrapCause(t);
+        if (isUnexpectedBug(t)) {
+            bugLogger.error("Exception indicating a bug was thrown: {} with message: {}", t.getClass().getSimpleName(), t.getMessage(), t);
+        }
+    }
+
+    private static boolean isUnexpectedBug(Throwable t) {
+        return t instanceof NullPointerException
+            || t instanceof IndexOutOfBoundsException
+            || t instanceof ClassCastException
+            || t instanceof UnsupportedOperationException;
     }
 }

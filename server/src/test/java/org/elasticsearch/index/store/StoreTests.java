@@ -37,6 +37,8 @@ import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.store.MMapDirectory;
+import org.apache.lucene.store.MemorySegmentAccessInput;
 import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.store.BaseDirectoryWrapper;
@@ -1230,6 +1232,33 @@ public class StoreTests extends ESTestCase {
             store.markStoreCorrupted(new IOException("test exception"));
             var metadata = Store.readMetadataSnapshot(dir, shardId, (id, l, d) -> new DummyShardLock(id), logger);
             assertThat(metadata, equalTo(Store.MetadataSnapshot.EMPTY));
+        }
+    }
+
+    public void testStoreMetricsAreOptIn() throws IOException {
+        for (boolean enabled : new boolean[] { false, true }) {
+            Settings nodeSettings = enabled
+                ? Settings.builder().put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true).build()
+                : Settings.EMPTY;
+            ShardId shardId = new ShardId("index", "_na_", 1);
+            try (
+                Store store = new Store(
+                    shardId,
+                    new IndexSettings(INDEX_SETTINGS.getIndexMetadata(), nodeSettings),
+                    new MMapDirectory(createTempDir()),
+                    new DummyShardLock(shardId)
+                )
+            ) {
+                try (IndexOutput out = store.directory().createOutput("file", IOContext.DEFAULT)) {
+                    out.writeBytes(new byte[1024], 1024);
+                }
+                try (IndexInput in = store.directory().openInput("file", IOContext.DEFAULT)) {
+                    for (IndexInput input : List.of(in, in.clone(), in.slice("slice", 128, 512))) {
+                        assertEquals(enabled, input instanceof StoreMetricsIndexInput);
+                        assertEquals(enabled == false, input instanceof MemorySegmentAccessInput);
+                    }
+                }
+            }
         }
     }
 }

@@ -12,21 +12,51 @@ If you are migrating from a version prior to version 9.0, you must first upgrade
 
 % ## Next version [elasticsearch-nextversion-breaking-changes]
 
-## 9.5.5 [elasticsearch-9.5.5-breaking-changes]
+## 9.5.8 [elasticsearch-9.5.8-breaking-changes]
 ```{applies_to}
-stack: ga 9.5.5
+stack: ga 9.5.8
 ```
+
+There are no breaking changes associated with this release.
+
+## 9.6.0 [elasticsearch-9.6.0-breaking-changes]
+
+ILM:
+* Lifecycle features skip lookup indices [#157195](https://github.com/elastic/elasticsearch/pull/157195) (issue: [#157133](https://github.com/elastic/elasticsearch/issues/157133))
+
+Ingest Node:
+* Introducing configurable limits to ingest pipelines [#152703](https://github.com/elastic/elasticsearch/pull/152703)
+
+Search:
+* Add `array` and `binary` fields API formats to `dense_vector` field [#159603](https://github.com/elastic/elasticsearch/pull/159603)
+
+TSDB:
+* Introduce the setting to enable minimum lifecycle [#161049](https://github.com/elastic/elasticsearch/pull/161049)
+* Migrate metrics data streams' default lifecycle management to DLM [#161501](https://github.com/elastic/elasticsearch/pull/161501)
+
+
+
+## 9.4.10 [elasticsearch-9.4.10-breaking-changes]
+
+There are no breaking changes associated with this release.
+
+## 9.5.7 [elasticsearch-9.5.7-breaking-changes]
+
+There are no breaking changes associated with this release.
+
+## 9.5.6 [elasticsearch-9.5.6-breaking-changes]
+
+There are no breaking changes associated with this release.
+
+## 9.4.9 [elasticsearch-9.4.9-breaking-changes]
+
+There are no breaking changes associated with this release.
+
+## 9.5.5 [elasticsearch-9.5.5-breaking-changes]
 
 There are no breaking changes associated with this release.
 
 ## 9.4.8 [elasticsearch-9.4.8-breaking-changes]
-```{applies_to}
-stack: ga 9.4.8
-```
-
-There are no breaking changes associated with this release.
-
-## 9.5.4 [elasticsearch-9.5.4-breaking-changes]
 
 There are no breaking changes associated with this release.
 
@@ -297,7 +327,7 @@ Callers must check the `is_partial` flag in the response to determine whether th
 **Action:**
 If partial results are not acceptable for your use case, you can disable this behavior by:
 * Setting `allow_partial_results=false` in the query URL per request, or
-* Setting the `esql.query.allow_partial_results` cluster setting to `false`.
+* Setting the [`esql.query.allow_partial_results`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-allow-partial-results) cluster setting to `false`.
 
 For more information, view [#127351](https://github.com/elastic/elasticsearch/pull/127351) (issue: [#122802](https://github.com/elastic/elasticsearch/issues/122802))
 :::

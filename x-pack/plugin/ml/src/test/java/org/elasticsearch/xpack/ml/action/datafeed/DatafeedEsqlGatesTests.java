@@ -10,7 +10,6 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
@@ -18,6 +17,8 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedUpdate;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
+import org.elasticsearch.xpack.ml.MachineLearning;
+import org.junit.Before;
 
 import java.util.List;
 
@@ -25,6 +26,11 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class DatafeedEsqlGatesTests extends ESTestCase {
+
+    @Before
+    public void assumeEsqlDatafeedsEnabled() {
+        assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
+    }
 
     public void testValidateDatafeedCreateEsqlDatafeedOnUpgradedClusterShouldSucceed() {
         DatafeedConfig datafeed = esqlDatafeed();
@@ -116,10 +122,7 @@ public class DatafeedEsqlGatesTests extends ESTestCase {
     }
 
     private static DatafeedConfig esqlDatafeed() {
-        return new DatafeedConfig.Builder("datafeed-1", "job-1").setEsqlQuery("FROM logs")
-            .setSourceTimeField("@timestamp")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        return new DatafeedConfig.Builder("datafeed-1", "job-1").setEsqlQuery("FROM logs").build();
     }
 
     private static ClusterState clusterStateWithMinTransportVersion(TransportVersion transportVersion) {

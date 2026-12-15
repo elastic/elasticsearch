@@ -113,7 +113,7 @@ public class DefaultMappingParametersHandler implements DataSourceHandler {
         return () -> {
             var mapping = commonMappingParameters();
 
-            mapping.put("doc_values", extendedDocValuesParams());
+            putExtendedDocValuesParams(mapping);
 
             // Inject copy_to sometimes but reflect that it is not widely used in reality.
             // We only add copy_to to keywords because we get into trouble with numeric fields that are copied to dynamic fields.
@@ -246,7 +246,7 @@ public class DefaultMappingParametersHandler implements DataSourceHandler {
         return () -> {
             var mapping = commonMappingParameters();
 
-            mapping.put("doc_values", extendedDocValuesParams());
+            putExtendedDocValuesParams(mapping);
 
             if (ESTestCase.randomDouble() <= 0.2) {
                 mapping.put("null_value", NetworkAddress.format(ESTestCase.randomIp(ESTestCase.randomBoolean())));
@@ -339,20 +339,61 @@ public class DefaultMappingParametersHandler implements DataSourceHandler {
         };
     }
 
-    protected Object extendedDocValuesParams() {
+    protected void putExtendedDocValuesParams(Map<String, Object> mapping) {
         if (indexMode.isStrictColumnar() == false) {
-            // The object form (including multi_value) is only valid in strict-columnar mode.
-            return ESTestCase.randomBoolean();
+            // Sub-params are only valid in strict-columnar mode, so only toggle doc_values itself.
+            mapping.put("doc_values", ESTestCase.randomBoolean());
+            return;
         }
 
-        // doc_values can't be disabled here; multi_value:false is in SingleValueDocValuesDataSourceHandler.
-        var choices = new ArrayList<Object>(List.of(true, Map.of("multi_value", true)));
-        if (supportsOnFailure()) {
-            choices.add(Map.of("on_failure", ESTestCase.randomFrom("fail", "ignore")));
-            choices.add(Map.of("multi_value", true, "on_failure", ESTestCase.randomFrom("fail", "ignore")));
-            choices.add(Map.of("nullability", false, "on_failure", "ignore"));
+        if (supportsTopLevelDocValuesAttributes() == false) {
+            var choices = new ArrayList<Object>(List.of(true, Map.of("multi_value", true)));
+            if (supportsOnFailure()) {
+                choices.add(Map.of("on_failure", ESTestCase.randomFrom("fail", "ignore")));
+                choices.add(Map.of("multi_value", true, "on_failure", ESTestCase.randomFrom("fail", "ignore")));
+                choices.add(Map.of("nullability", false, "on_failure", "ignore"));
+            }
+            mapping.put("doc_values", ESTestCase.randomFrom(choices));
+            return;
         }
-        return ESTestCase.randomFrom(choices);
+
+        if (supportsOnFailure() == false) {
+            switch (ESTestCase.between(0, 2)) {
+                case 0 -> {
+                }
+                case 1 -> mapping.put("doc_values", true);
+                case 2 -> mapping.put("multi_value", true);
+                default -> throw new AssertionError("unreachable");
+            }
+            return;
+        }
+        var choices = new ArrayList<Runnable>(
+            List.of(
+                () -> {},
+                () -> mapping.put("doc_values", true),
+                () -> mapping.put("multi_value", true),
+                () -> mapping.put("on_failure", ESTestCase.randomFrom("fail", "ignore")),
+                () -> {
+                    mapping.put("multi_value", true);
+                    mapping.put("on_failure", ESTestCase.randomFrom("fail", "ignore"));
+                },
+                () -> {
+                    mapping.put("nullability", false);
+                    mapping.put("on_failure", "ignore");
+                }
+            )
+        );
+        ESTestCase.randomFrom(choices).run();
+    }
+
+    /**
+     * Returns {@code true} if the target cluster supports top-level doc-values attributes
+     * ({@code multi_value}, {@code nullability}, {@code on_failure} at field level rather than
+     * nested under {@code doc_values: {...}}).
+     * Override in mixed-version tests to gate on the old cluster's capabilities.
+     */
+    protected boolean supportsTopLevelDocValuesAttributes() {
+        return true;
     }
 
     /**
@@ -372,7 +413,11 @@ public class DefaultMappingParametersHandler implements DataSourceHandler {
                 var parameters = new HashMap<String, Object>();
 
                 if (ESTestCase.randomBoolean()) {
-                    parameters.put("dynamic", randomFrom("true", "false", "strict"));
+                    // dynamic: false is ignored with a warning in strict-columnar mode, so generating it there tests nothing
+                    parameters.put(
+                        "dynamic",
+                        indexMode.isStrictColumnar() ? randomFrom("true", "strict") : randomFrom("true", "false", "strict")
+                    );
                 }
                 // synthetic_source_keep is not allowed on objects in strict-columnar mode
                 if (indexMode.isStrictColumnar() == false && ESTestCase.randomBoolean()) {
@@ -403,9 +448,9 @@ public class DefaultMappingParametersHandler implements DataSourceHandler {
             }
 
             if (indexMode.isStrictColumnar()) {
-                // subobjects and synthetic_source_keep are not allowed on objects in strict-columnar mode
+                // subobjects and synthetic_source_keep are not allowed on objects in strict-columnar mode, and dynamic: false is ignored
                 if (ESTestCase.randomBoolean()) {
-                    parameters.put("dynamic", randomFrom("true", "false", "strict"));
+                    parameters.put("dynamic", randomFrom("true", "strict"));
                 }
                 if (ESTestCase.randomBoolean()) {
                     parameters.put("enabled", request.isRoot() ? "true" : randomFrom("true", "false"));

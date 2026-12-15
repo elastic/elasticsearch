@@ -13,6 +13,8 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 
 /**
  * Describes one doc-values layout in a duel: the index mode and settings that select it, the expected
@@ -42,24 +44,53 @@ public final class DuelIndexConfig {
         this.enforceColumnarSelectorGuard = enforceColumnarSelectorGuard;
     }
 
+    /**
+     * A strict columnar index created just before {@link IndexVersions#COLUMNAR_CODEC_NO_FEATURE_FLAG}, the last version whose
+     * columnar indices write doc values with ES819 rather than the ColumNAR codec.
+     */
     public static DuelIndexConfig es819(final String indexName, final IndexMode mode) {
         return new DuelIndexConfig(
             indexName,
             "es819/" + mode.getName(),
             baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true)
-                .put(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey(), false)
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG)
+                )
                 .build(),
             "ES8193TSDB",
             false
         );
     }
 
+    /**
+     * A strict columnar index whose doc values the ColumNAR codec writes, created at the current version. It drops the null elements of
+     * an array, which the {@link #es819} baseline keeps, so it only takes part in a duel whose documents have none.
+     */
+    public static DuelIndexConfig columnarAtCurrentVersion(final String indexName, final IndexMode mode) {
+        return new DuelIndexConfig(
+            indexName,
+            "columnar/" + mode.getName(),
+            baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true).build(),
+            "ColumNAR",
+            true
+        );
+    }
+
+    /**
+     * A strict columnar index whose doc values the ColumNAR codec writes, created just before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}. It keeps the null elements of an array like the {@link #es819}
+     * baseline, so the two layouts differ only in the codec, which is what a duel compares.
+     */
     public static DuelIndexConfig columnar(final String indexName, final IndexMode mode) {
         return new DuelIndexConfig(
             indexName,
             "columnar/" + mode.getName(),
             baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true)
-                .put(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey(), true)
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+                )
                 .build(),
             "ColumNAR",
             true
@@ -102,8 +133,8 @@ public final class DuelIndexConfig {
 
     /**
      * @return whether the duel must assert {@link org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector}
-     *         engages for this layout. Only a ColumNAR-backed layout requests the guard, so the feature-flag
-     *         assumption and the selector assertion apply to it and not to other codecs.
+     *         engages for this layout. Only a ColumNAR-backed layout requests the guard, so the selector assertion
+     *         applies to it and not to other codecs.
      */
     public boolean enforcesColumnarSelectorGuard() {
         return enforceColumnarSelectorGuard;

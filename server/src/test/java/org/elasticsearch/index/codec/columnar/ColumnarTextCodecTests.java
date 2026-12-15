@@ -12,15 +12,21 @@ package org.elasticsearch.index.codec.columnar;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReaderContext;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.columnar.ColumnarFormat;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -38,10 +44,16 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
 
     private static final String INDEX = "columnar-text-index";
+
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        // Need to set IndexVersion version of baseline ES819 index.
+        return false;
+    }
+
     private static final String FIELD = "body";
 
     public void testTextIsStoredByTheCodec() throws IOException {
-        assumeColumnarCodecEnabled();
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         createIndex(INDEX, columnarSettings(mode, true), "@timestamp", "type=date", FIELD, "type=text");
         index(0, "\"a line of a log\"");
@@ -52,7 +64,6 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
 
     /** With the codec off the same field keeps the format it had, so the gate is what moves it. */
     public void testTextIsNotStoredByTheCodecWhenItIsOff() throws IOException {
-        assumeColumnarCodecEnabled();
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         createIndex(INDEX, columnarSettings(mode, false), "@timestamp", "type=date", FIELD, "type=text");
         index(0, "\"a line of a log\"");
@@ -62,7 +73,6 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
     }
 
     public void testTextIsSearchableAndReadableThroughTheCodec() throws IOException {
-        assumeColumnarCodecEnabled();
         createIndex(
             INDEX,
             columnarSettings(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), true),
@@ -84,25 +94,31 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * The codec stores a document's values separately and puts them back together on the way out, so an array
-     * with an inline null has to come back through {@code _source} exactly as it went in, position and all.
+     * The codec stores a document's values separately and puts them back together on the way out, so an array has to come back
+     * through {@code _source} as it went in, with its values in place. An inline null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testArraysAndNullsRoundTripThroughSource() throws IOException {
-        assumeColumnarCodecEnabled();
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        final IndexVersion version = randomFrom(
+            IndexVersion.current(),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+        );
         createIndex(
             INDEX,
-            columnarSettings(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), true),
+            Settings.builder().put(IndexSettings.MODE.getKey(), mode).put(IndexMetadata.SETTING_VERSION_CREATED, version).build(),
             "@timestamp",
             "type=date",
             FIELD,
             "type=text"
         );
+        final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(mode, version);
         // Each array as it goes in, beside what _source has to render it as; a lone value is not wrapped in a list.
         final List<Map.Entry<String, Object>> cases = List.of(
-            Map.entry("[\"first\", null, \"third\"]", Arrays.asList("first", null, "third")),
-            Map.entry("[null, \"only value\"]", Arrays.asList(null, "only value")),
+            Map.entry("[\"first\", null, \"third\"]", dropsNulls ? List.of("first", "third") : Arrays.asList("first", null, "third")),
+            Map.entry("[null, \"only value\"]", dropsNulls ? "only value" : Arrays.asList(null, "only value")),
             Map.entry("[\"solo\"]", "solo"),
-            Map.entry("[\"\", null, \"\"]", Arrays.asList("", null, "")),
+            Map.entry("[\"\", null, \"\"]", dropsNulls ? List.of("", "") : Arrays.asList("", null, "")),
             Map.entry("[\"same\", \"same\"]", List.of("same", "same"))
         );
         for (int i = 0; i < cases.size(); i++) {
@@ -113,7 +129,7 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
         assertEquals(ColumnarFormat.NAME, docValuesFormat());
         for (int i = 0; i < cases.size(); i++) {
             final Map<String, Object> source = client().prepareGet(INDEX, Integer.toString(i)).get().getSourceAsMap();
-            assertEquals(cases.get(i).getKey(), cases.get(i).getValue(), source.get(FIELD));
+            assertEquals(version + " " + cases.get(i).getKey(), cases.get(i).getValue(), source.get(FIELD));
         }
     }
 
@@ -123,21 +139,25 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
             .get();
     }
 
-    private void assumeColumnarCodecEnabled() {
-        assumeTrue("columnar_codec feature flag must be enabled", ColumnarDocValuesFormatSelector.COLUMNAR_CODEC_FEATURE_FLAG.isEnabled());
-    }
-
+    /**
+     * A strictly columnar index, created just before {@link IndexVersions#COLUMNAR_CODEC_NO_FEATURE_FLAG} when it should not use
+     * the codec, since every columnar index created from that version does.
+     */
     private static Settings columnarSettings(IndexMode mode, boolean codecEnabled) {
-        return Settings.builder()
-            .put(IndexSettings.MODE.getKey(), mode)
-            .put(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey(), codecEnabled)
-            .build();
+        final Settings.Builder settings = Settings.builder().put(IndexSettings.MODE.getKey(), mode);
+        if (codecEnabled == false) {
+            settings.put(
+                IndexMetadata.SETTING_VERSION_CREATED,
+                IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG)
+            );
+        }
+        return settings.build();
     }
 
     /** The doc-values format the field's values were actually written with. */
     private String docValuesFormat() throws IOException {
         final IndexShard shard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(INDEX)).getShard(0);
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             String format = null;
             boolean found = false;
             for (LeafReaderContext leaf : searcher.getLeafContexts()) {

@@ -1,15 +1,21 @@
 import { describe, expect, test } from "vitest";
 
-import { BLOCKING_LABELS, type SkippedTest } from "../domain.ts";
+import type { BatchSummary, FlakinessReport, TestSummary } from "../analyzer/junit-reports-analyzer.ts";
+import { BLOCK_ALL_PRS, BLOCKING_LABELS, type SkippedTest } from "../domain.ts";
 
 import {
   allTargetTasksSkipped,
   buildFailedPayload,
+  isPullRequestBuild,
+  type JobReportSummary,
+  type JobStatusWithSignals,
   notApplicablePayload,
   parseReportInputs,
+  payloadFromSummary,
   provenFlakinessJobs,
   reportErrorPayload,
   shouldBlock,
+  summarizeJobReport,
 } from "./analyze.ts";
 
 describe("notApplicablePayload", () => {
@@ -29,6 +35,7 @@ describe("notApplicablePayload", () => {
       rc: 0,
       durationSec: 0,
       realFailures: 0,
+      exemptedFailures: 0,
       suiteTimeouts: 0,
       totalCases: 0,
       outcome: "not_applicable",
@@ -74,6 +81,7 @@ describe("buildFailedPayload", () => {
       rc: 1,
       durationSec: 0,
       realFailures: 0,
+      exemptedFailures: 0,
       suiteTimeouts: 0,
       totalCases: 0,
       outcome: "build_failed",
@@ -171,34 +179,215 @@ describe("provenFlakinessJobs", () => {
   });
 });
 
+describe("summarizeJobReport", () => {
+  const batch = (totalCases: number): BatchSummary => ({
+    reportPath: "TEST-x.xml",
+    totalCases,
+    failed: 0,
+    suiteTimeoutMarkers: 0,
+    tempDirExhaustedMarkers: 0,
+  });
+  const row = (className: string, failures: number, exemptReason?: string): TestSummary => ({
+    className,
+    method: "t",
+    passes: 1,
+    failures,
+    failureKinds: [],
+    exampleFailures: [],
+    iterationDependent: false,
+    ...(exemptReason === undefined ? {} : { exemptReason }),
+  });
+
+  test("takes the counts from the totals and lists only the classes with a real failure", () => {
+    const report: FlakinessReport = {
+      batches: [batch(3), batch(4)],
+      perTest: [row("Real", 1), row("Mixed", 3, "listed"), row("Mixed", 1), row("Passed", 0), row("Listed", 2, "listed")],
+      tempDirExhaustedClasses: [],
+      totals: { iterations: 0, realFailures: 4, exemptedFailures: 2, suiteTimeoutMarkers: 3, tempDirExhaustedMarkers: 1, successfulCases: 0 },
+    };
+    expect(summarizeJobReport(report)).toEqual({
+      realFailures: 4,
+      exemptedFailures: 2,
+      suiteTimeouts: 3,
+      tempDirExhaustedMarkers: 1,
+      totalCases: 7,
+      failingClasses: ["Real", "Mixed"],
+    });
+  });
+});
+
+describe("payloadFromSummary", () => {
+  const status = (rc: number): JobStatusWithSignals => ({
+    jobId: "job-1",
+    stepKey: "flakiness-detection:integ",
+    kind: "internalClusterTest",
+    rc,
+    durationSec: 600,
+    oomDetected: false,
+    taskSkipped: false,
+  });
+  const exemptedOnly: JobReportSummary = {
+    realFailures: 0,
+    exemptedFailures: 2,
+    suiteTimeouts: 0,
+    tempDirExhaustedMarkers: 0,
+    totalCases: 3,
+    failingClasses: [],
+  };
+
+  test("a job whose only failures are exempted is exempted and carries their count", () => {
+    expect(payloadFromSummary(status(1), exemptedOnly)).toEqual({
+      jobId: "job-1",
+      stepKey: "flakiness-detection:integ",
+      kind: "internalClusterTest",
+      rc: 1,
+      durationSec: 600,
+      realFailures: 0,
+      exemptedFailures: 2,
+      suiteTimeouts: 0,
+      totalCases: 3,
+      outcome: "exempted",
+      timedOut: false,
+      failingClasses: [],
+    });
+  });
+
+  test("the exempted count is kept when a timeout, a marker or a real failure decides the outcome", () => {
+    expect(payloadFromSummary(status(124), exemptedOnly)).toMatchObject({ outcome: "timeout", timedOut: true, exemptedFailures: 2 });
+    expect(payloadFromSummary(status(1), { ...exemptedOnly, suiteTimeouts: 1 })).toMatchObject({ outcome: "infra_fail", exemptedFailures: 2 });
+    expect(payloadFromSummary(status(1), { ...exemptedOnly, tempDirExhaustedMarkers: 1 })).toMatchObject({ outcome: "infra_fail", exemptedFailures: 2 });
+    const mixed: JobReportSummary = {
+      realFailures: 1,
+      exemptedFailures: 2,
+      suiteTimeouts: 1,
+      tempDirExhaustedMarkers: 0,
+      totalCases: 5,
+      failingClasses: ["org.acme.FlakyIT"],
+    };
+    expect(payloadFromSummary(status(1), mixed)).toMatchObject({
+      outcome: "flaky_detected",
+      realFailures: 1,
+      exemptedFailures: 2,
+      suiteTimeouts: 1,
+      totalCases: 5,
+      failingClasses: ["org.acme.FlakyIT"],
+    });
+  });
+});
+
+describe("isPullRequestBuild", () => {
+  test("a PR number is a PR build", () => {
+    expect(isPullRequestBuild("12345")).toBe(true);
+  });
+
+  test('"false" is what Buildkite sets on every non-PR build, such as the manual pipeline', () => {
+    expect(isPullRequestBuild("false")).toBe(false);
+  });
+
+  test("an unset value is not a PR build, so proven flakiness fails it", () => {
+    expect(isPullRequestBuild("")).toBe(false);
+    expect(isPullRequestBuild("  ")).toBe(false);
+  });
+});
+
 describe("shouldBlock", () => {
   const OPTED_IN = BLOCKING_LABELS[0];
+  const OTHER_LABELS = ">bug,Team:NotIncludedTeam";
+  const PR = "12345";
+  const NOT_A_PR = "false";
   const PROVEN = [{ outcome: "clean_pass" }, { outcome: "flaky_detected" }];
   const CLEAN = [{ outcome: "clean_pass" }, { outcome: "timeout" }];
 
-  test("blocks only when flakiness was proven AND the PR opted in", () => {
-    expect(shouldBlock(PROVEN, `>bug,${OPTED_IN}`)).toBe(true);
+  describe("on a PR build with blocking for all PRs off", () => {
+    const pr = (labels: string) => ({ pullRequest: PR, labels, blockAllPrs: false });
+
+    test("blocks when flakiness was proven AND the PR opted in, naming the label", () => {
+      expect(shouldBlock(PROVEN, pr(`>bug,${OPTED_IN}`))).toEqual({ block: true, reason: `PR labelled ${OPTED_IN}` });
+    });
+
+    test("a proven failure on a PR that did not opt in is reported, not blocked", () => {
+      expect(shouldBlock(PROVEN, pr(OTHER_LABELS))).toEqual({
+        block: false,
+        reason: "this PR carries no blocking label",
+      });
+      expect(shouldBlock(PROVEN, pr("")).block).toBe(false);
+    });
+
+    test("an opted-in PR with nothing proven still passes", () => {
+      expect(shouldBlock(CLEAN, pr(OPTED_IN)).block).toBe(false);
+      expect(shouldBlock([], pr(OPTED_IN)).block).toBe(false);
+    });
   });
 
-  test("a proven failure on a PR that did not opt in is reported, not blocked", () => {
-    // The default for the whole repo: the report and the outcomes artifact are identical either way, only
-    // the exit code differs.
-    expect(shouldBlock(PROVEN, ">bug,Team:NotIncludedTeam")).toBe(false);
+  describe("on a PR build with blocking for all PRs on", () => {
+    const pr = (labels: string) => ({ pullRequest: PR, labels, blockAllPrs: true });
+
+    test("a proven failure blocks without any label", () => {
+      expect(shouldBlock(PROVEN, pr(""))).toEqual({ block: true, reason: "blocking is enabled for all PRs" });
+      expect(shouldBlock(PROVEN, pr(OTHER_LABELS)).block).toBe(true);
+    });
+
+    test("the labels are a no-op, so the reason names the switch rather than the label", () => {
+      expect(shouldBlock(PROVEN, pr(OPTED_IN))).toEqual({ block: true, reason: "blocking is enabled for all PRs" });
+    });
+
+    test("nothing proven still passes", () => {
+      expect(shouldBlock(CLEAN, pr(OPTED_IN)).block).toBe(false);
+      expect(shouldBlock([], pr("")).block).toBe(false);
+    });
   });
 
-  test("an opted-in PR with nothing proven still passes", () => {
-    expect(shouldBlock(CLEAN, OPTED_IN)).toBe(false);
-    expect(shouldBlock([], OPTED_IN)).toBe(false);
+  describe("on a non-PR build, i.e. the manual pipeline", () => {
+    test("a proven failure blocks regardless of the labels and the all-PRs switch", () => {
+      for (const pullRequest of [NOT_A_PR, ""]) {
+        for (const labels of ["", OPTED_IN, OTHER_LABELS]) {
+          for (const blockAllPrs of [false, true]) {
+            expect(shouldBlock(PROVEN, { pullRequest, labels, blockAllPrs }).block).toBe(true);
+          }
+        }
+      }
+    });
+
+    test("the reason shows the raw value, so a PR build missing its PR number is easy to spot", () => {
+      expect(shouldBlock(PROVEN, { pullRequest: NOT_A_PR, labels: "" }).reason).toBe(
+        'this is not a PR build (BUILDKITE_PULL_REQUEST="false")'
+      );
+      expect(shouldBlock(PROVEN, { pullRequest: "", labels: "" }).reason).toBe(
+        'this is not a PR build (BUILDKITE_PULL_REQUEST="")'
+      );
+    });
+
+    test("nothing proven still passes", () => {
+      expect(shouldBlock(CLEAN, { pullRequest: NOT_A_PR, labels: "" }).block).toBe(false);
+      expect(shouldBlock([], { pullRequest: NOT_A_PR, labels: "" }).block).toBe(false);
+    });
   });
 
-  test("a build that did not compile is never blocked here", () => {
+  test("a build that did not compile is never blocked here, under any rule", () => {
     // Its own main build is already red for the same compile error.
-    expect(shouldBlock([buildFailedPayload()], OPTED_IN)).toBe(false);
+    for (const pullRequest of [PR, NOT_A_PR]) {
+      for (const blockAllPrs of [false, true]) {
+        expect(shouldBlock([buildFailedPayload()], { pullRequest, labels: OPTED_IN, blockAllPrs }).block).toBe(false);
+      }
+    }
   });
 
-  test("no labels at all never blocks, which is what keeps the manual pipeline green", () => {
-    // GITHUB_PR_LABELS is unset outside a PR build, and the caller passes "" for that.
-    expect(shouldBlock(PROVEN, "")).toBe(false);
+  test("an exempted job never blocks, under any rule, and does not stop a proven one from blocking", () => {
+    for (const pullRequest of [PR, NOT_A_PR, ""]) {
+      for (const labels of ["", OPTED_IN, OTHER_LABELS]) {
+        for (const blockAllPrs of [false, true]) {
+          expect(shouldBlock([{ outcome: "exempted" }, { outcome: "clean_pass" }], { pullRequest, labels, blockAllPrs })).toEqual({
+            block: false,
+            reason: "no job proved flakiness",
+          });
+        }
+      }
+    }
+    expect(shouldBlock([{ outcome: "exempted" }, ...PROVEN], { pullRequest: NOT_A_PR, labels: "" }).block).toBe(true);
+  });
+
+  test("the all-PRs switch defaults to BLOCK_ALL_PRS", () => {
+    expect(shouldBlock(PROVEN, { pullRequest: PR, labels: "" }).block).toBe(BLOCK_ALL_PRS);
   });
 });
 

@@ -18,6 +18,7 @@ import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.join.DiversifyingChildrenByteKnnVectorQuery;
 import org.apache.lucene.search.join.DiversifyingChildrenFloatKnnVectorQuery;
 import org.apache.lucene.search.knn.KnnSearchStrategy;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexSettings;
@@ -103,6 +104,14 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
         return randomFrom(
             new DenseVectorFieldMapper.HnswIndexOptions(randomIntBetween(1, 100), randomIntBetween(1, 3199), -1, randomBoolean()),
             new DenseVectorFieldMapper.Int8HnswIndexOptions(
+                randomIntBetween(1, 100),
+                randomIntBetween(1, 3199),
+                randomBoolean(),
+                randomFrom((DenseVectorFieldMapper.RescoreVector) null, randomRescoreVector()),
+                -1,
+                randomBoolean()
+            ),
+            new DenseVectorFieldMapper.BBQHnswIndexOptions(
                 randomIntBetween(1, 100),
                 randomIntBetween(1, 3199),
                 randomBoolean(),
@@ -1022,19 +1031,12 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
         assertThat(query.toString("ignored"), containsString(SliceIndexing.SLICE_KEY_FIELD_NAME + "=[s1,s2]"));
     }
 
-    public void testBBQIVFSearchesAllSlices() {
-        BitSetProducer parentFilter = random().nextBoolean() ? null : context -> null;
-        Query query = createSliceAwareKnnQuery(createBBQIVFFloatFieldType(), null, parentFilter, true, SliceSelection.ALL);
-        assertThat(query, instanceOf(parentFilter == null ? IVFKnnFloatSlicedVectorQuery.class : SLICED_NESTED_QUERY));
-        assertThat(query.toString("ignored"), containsString(SliceIndexing.SLICE_KEY_FIELD_NAME + "=[]"));
-    }
-
     /**
      * The vector format of an index without slices is not partitioned, whatever the request selects.
      */
     public void testBBQIVFIgnoresSlicesWhenIndexHasNone() {
         BitSetProducer parentFilter = random().nextBoolean() ? null : context -> null;
-        SliceSelection slices = randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.ALL, SliceSelection.of(List.of("s1")));
+        SliceSelection slices = randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.of(List.of("s1")));
         Query query = createSliceAwareKnnQuery(createBBQIVFFloatFieldType(), null, parentFilter, false, slices);
         assertThat(query, not(instanceOf(IVFKnnFloatSlicedVectorQuery.class)));
         assertThat(query, not(instanceOf(SLICED_NESTED_QUERY)));
@@ -1077,18 +1079,9 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
         assertThat(bitQuery.getFilter().toString(), equalTo("#color:red #" + SliceIndexing.SLICE_KEY_FIELD_NAME + ":s1"));
     }
 
-    public void testNonPartitionedFormatKeepsFilterForAllSlices() {
-        SliceSelection slices = SliceSelection.ALL;
-        KnnFloatVectorQuery query = (KnnFloatVectorQuery) createSliceAwareKnnQuery(createHnswFieldType(FLOAT), null, null, true, slices);
-        assertNull(query.getFilter());
-
-        Query userFilter = new TermQuery(new Term("color", "red"));
-        query = (KnnFloatVectorQuery) createSliceAwareKnnQuery(createHnswFieldType(FLOAT), userFilter, null, true, slices);
-        assertThat(query.getFilter().toString(), equalTo("color:red"));
-    }
-
     /**
-     * On a slice-enabled index the search needs to know which slices to visit, whatever the vector format.
+     * On a slice-enabled index the search needs the names of the slices to visit, whatever the vector format. Selecting
+     * every slice does not name them.
      */
     public void testRequiresSlicesToBeSelected() {
         for (DenseVectorFieldType fieldType : List.of(
@@ -1096,13 +1089,16 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             createHnswFieldType(FLOAT),
             createHnswFieldType(BYTE)
         )) {
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
+            SearchSliceMissingException e = expectThrows(
+                SearchSliceMissingException.class,
                 () -> createSliceAwareKnnQuery(fieldType, null, null, true, SliceSelection.UNSPECIFIED)
             );
             assertThat(
                 e.getMessage(),
-                equalTo("to perform knn search on field [f], the slices to search must be selected: its index is slice-enabled")
+                equalTo(
+                    "[_slice] is required when [index.slice.enabled] is true for knn search on field [f]: "
+                        + "at least one targeted index is slice-enabled"
+                )
             );
         }
     }
@@ -1120,6 +1116,10 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
 
     private static final Class<? extends Query> SLICED_NESTED_QUERY = DiversifyingChildrenIVFKnnFloatSlicedVectorQuery.class;
 
+    /**
+     * Builds the query with post-filtering turned off: the slice tests inspect the bare kNN query and the filter it carries,
+     * which post-filtering would wrap in a {@code PostFilterKnnQuery}.
+     */
     private static Query createSliceAwareKnnQuery(
         DenseVectorFieldType fieldType,
         Query filter,
@@ -1147,6 +1147,7 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             parentFilter,
             randomFrom(DenseVectorFieldMapper.FilterHeuristic.values()),
             randomBoolean(),
+            1.0f,
             sliceContext(sliceEnabled, slices)
         );
     }
@@ -1158,7 +1159,6 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
      */
     private static SearchExecutionContext sliceContext(boolean sliceEnabled, SliceSelection slices) {
         if (sliceEnabled) {
-            assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         }
         SearchExecutionContext context = mock(SearchExecutionContext.class);
         Settings settings = Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), sliceEnabled).build();

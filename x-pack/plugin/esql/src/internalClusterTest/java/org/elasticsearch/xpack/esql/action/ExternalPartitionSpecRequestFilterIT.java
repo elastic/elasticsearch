@@ -45,6 +45,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -639,18 +640,27 @@ public class ExternalPartitionSpecRequestFilterIT extends AbstractExternalDataSo
             request.params(params);
         }
         try (var response = run(request)) {
-            if (expectedFilesScanned > 0) {
+            int scanNodes = externalScanNodeNames(response).size();
+            int filesScanned = response.getExecutionInfo().queryProfile().filesScanned();
+            // COUNT(*) over a covering MATCH folds from footer stats: no data-node scan.
+            // files_scanned is 0 or the pruned listing count. Projection still scans.
+            boolean statsFold = tail.contains("STATS") && scanNodes == 0;
+            if (expectedFilesScanned > 0 && statsFold == false) {
+                assertThat("external scan must run on a data node via the distributed fragment path", scanNodes, greaterThanOrEqualTo(1));
+            }
+            if (statsFold) {
                 assertThat(
-                    "external scan must run on a data node via the distributed fragment path",
-                    externalScanNodeNames(response).size(),
-                    greaterThanOrEqualTo(1)
+                    "[" + tail + "] COUNT(*) must fold (0) or prune to " + expectedFilesScanned + " of " + PARQUET_TOTAL_FILES,
+                    filesScanned,
+                    either(equalTo(0)).or(equalTo(expectedFilesScanned))
+                );
+            } else {
+                assertThat(
+                    "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + PARQUET_TOTAL_FILES + " files",
+                    filesScanned,
+                    equalTo(expectedFilesScanned)
                 );
             }
-            assertThat(
-                "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + PARQUET_TOTAL_FILES + " files",
-                response.getExecutionInfo().queryProfile().filesScanned(),
-                equalTo(expectedFilesScanned)
-            );
             return getValuesList(response);
         }
     }

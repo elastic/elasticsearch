@@ -133,38 +133,33 @@ setup:
   - contains: { hits.hits: { _id: "4" } }
 
 ---
-"KNN search with _all":
+"Search without slice is rejected on a slice-enabled index":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
   - do:
-      search:
-        index: bbq_disk_slice
-        _slice: _all
-        body:
-          knn:
-            field: vector
-            query_vector: [0.707107, 0.707107, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            k: 4
-            num_candidates: 10
-
-  - match: { hits.total.value: 4 }
-  - length: { hits.hits: 4 }
-  - contains: { hits.hits: { _id: "1" } }
-  - contains: { hits.hits: { _id: "2" } }
-  - contains: { hits.hits: { _id: "3" } }
-  - contains: { hits.hits: { _id: "4" } }
----
-"Search without slice defaults to _all on slice-enabled index":
-  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       search:
         index: bbq_disk_slice
         body:
           query:
             match_all: {}
 
-  - match: { hits.total.value: 4 }
-
 ---
-"KNN search without slice defaults to _all on slice-enabled index":
+"KNN search without slice is rejected on slice-enabled index":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ slice_required_to_search ]
+      test_runner_features: [ capabilities ]
+      reason: "a search of a slice-enabled index must name its slices"
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       search:
         index: bbq_disk_slice
         body:
@@ -173,9 +168,6 @@ setup:
             query_vector: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             k: 1
             num_candidates: 10
-
-  - match: { hits.total.value: 1 }
-  - match: { hits.hits.0._id: "2" }
 
 ---
 "Index requires slice when slice indexing is enabled":

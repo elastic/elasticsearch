@@ -88,9 +88,10 @@ public final class AdaptiveStrategy implements ExternalDistributionStrategy {
     /**
      * True when a coordinator {@code LimitExec} is the only breaker: no aggregation, TopN, TopNBy, or
      * LimitBy on the physical tree or inside a fragment. A UNION STATS leaf that still carries a limit
-     * is not limit-only, so the reduction check can still hop it.
+     * is not limit-only, so the reduction check can still hop it. Public so {@code ComputeService} can
+     * request paged listing; {@code FileSplitProvider} does not call this.
      */
-    private static boolean isLimitOnly(PhysicalPlan plan) {
+    public static boolean isLimitOnly(PhysicalPlan plan) {
         return plan.anyMatch(n -> n instanceof LimitExec) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
     }
 }

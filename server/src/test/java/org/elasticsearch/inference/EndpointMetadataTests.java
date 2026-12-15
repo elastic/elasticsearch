@@ -43,7 +43,8 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         new EndpointMetadata.Capabilities(
             new EndpointMetadata.ReasoningCapability(List.of(ReasoningEffort.HIGH, ReasoningEffort.LOW), ReasoningEffort.HIGH),
             new EndpointMetadata.ContextWindow(100000, 8192),
-            new EndpointMetadata.TemplatesCapability(EndpointMetadata.TemplatePolicy.REQUIRED)
+            new EndpointMetadata.TemplatesCapability(EndpointMetadata.TemplatePolicy.REQUIRED),
+            new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.LISTWISE)
         )
     );
 
@@ -81,6 +82,9 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             },
             "templates": {
               "policy": "required"
+            },
+            "rerank": {
+              "scoring": "listwise"
             }
           }
         }
@@ -116,6 +120,9 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             },
             "templates": {
               "policy": "required"
+            },
+            "rerank": {
+              "scoring": "listwise"
             }
           }
         }
@@ -164,10 +171,15 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         var reasoning = randomBoolean() ? randomReasoningCapability() : null;
         var contextWindow = randomBoolean() ? randomContextWindow() : null;
         var templates = randomBoolean() ? randomTemplatesCapability() : null;
-        if (reasoning == null && contextWindow == null && templates == null) {
+        var rerank = randomBoolean() ? randomRerankCapability() : null;
+        if (reasoning == null && contextWindow == null && templates == null && rerank == null) {
             return EndpointMetadata.Capabilities.EMPTY_INSTANCE;
         }
-        return new EndpointMetadata.Capabilities(reasoning, contextWindow, templates);
+        return new EndpointMetadata.Capabilities(reasoning, contextWindow, templates, rerank);
+    }
+
+    public static EndpointMetadata.RerankCapability randomRerankCapability() {
+        return new EndpointMetadata.RerankCapability(randomFrom(EndpointMetadata.RerankScoring.values()));
     }
 
     public static EndpointMetadata.TemplatesCapability randomTemplatesCapability() {
@@ -485,8 +497,10 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         }
         if (version.supports(EndpointMetadata.CAPABILITIES_ADDED) == false) {
             capabilities = EndpointMetadata.Capabilities.EMPTY_INSTANCE;
-        } else if (version.supports(EndpointMetadata.CAPABILITIES_TEMPLATES_ADDED) == false) {
-            capabilities = new EndpointMetadata.Capabilities(capabilities.reasoning(), capabilities.contextWindow(), null);
+        } else {
+            var templates = version.supports(EndpointMetadata.CAPABILITIES_TEMPLATES_ADDED) ? capabilities.templates() : null;
+            var rerank = version.supports(EndpointMetadata.CAPABILITIES_RERANK_ADDED) ? capabilities.rerank() : null;
+            capabilities = new EndpointMetadata.Capabilities(capabilities.reasoning(), capabilities.contextWindow(), templates, rerank);
         }
         return new EndpointMetadata(modelIdentity, heuristics, internal, display, regions, deniedByRegionPolicy, capabilities);
     }
@@ -514,6 +528,41 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             var capabilities = EndpointMetadata.Capabilities.parse(parser);
             assertThat(capabilities, is(EndpointMetadata.Capabilities.EMPTY_INSTANCE));
         }
+    }
+
+    /**
+     * The upstream service may add scoring values this node does not know about. They are kept as {@code unknown} instead of being
+     * dropped, so callers can tell them apart from an endpoint that advertises nothing.
+     */
+    public void testCapabilitiesParse_RerankWithUnrecognizedScoring_IsUnknown() throws IOException {
+        var json = """
+            { "rerank": { "scoring": "setwise" }, "context_window": { "max_input_tokens": 10 } }
+            """;
+        try (var parser = createParser(JsonXContent.jsonXContent, json)) {
+            var capabilities = EndpointMetadata.Capabilities.parse(parser);
+            assertThat(capabilities.rerank(), is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.UNKNOWN)));
+            assertThat(capabilities.contextWindow(), is(new EndpointMetadata.ContextWindow(10, null)));
+        }
+    }
+
+    public void testCapabilitiesParse_RerankWithoutScoring_IsDropped() throws IOException {
+        var json = """
+            { "rerank": {} }
+            """;
+        try (var parser = createParser(JsonXContent.jsonXContent, json)) {
+            var capabilities = EndpointMetadata.Capabilities.parse(parser);
+            assertThat(capabilities, is(EndpointMetadata.Capabilities.EMPTY_INSTANCE));
+        }
+    }
+
+    public void testRerankScoring_FromString() {
+        assertThat(EndpointMetadata.RerankScoring.fromString("listwise"), is(EndpointMetadata.RerankScoring.LISTWISE));
+        assertThat(EndpointMetadata.RerankScoring.fromString(" POINTWISE "), is(EndpointMetadata.RerankScoring.POINTWISE));
+        assertThat(EndpointMetadata.RerankScoring.LISTWISE.toString(), is("listwise"));
+        assertThat(EndpointMetadata.RerankScoring.POINTWISE.toString(), is("pointwise"));
+        assertThat(EndpointMetadata.RerankScoring.fromString("unknown"), is(EndpointMetadata.RerankScoring.UNKNOWN));
+        assertThat(EndpointMetadata.RerankScoring.fromString("setwise"), is(EndpointMetadata.RerankScoring.UNKNOWN));
+        assertThat(EndpointMetadata.RerankScoring.UNKNOWN.toString(), is("unknown"));
     }
 
     public void testTemplatePolicy_FromString() {

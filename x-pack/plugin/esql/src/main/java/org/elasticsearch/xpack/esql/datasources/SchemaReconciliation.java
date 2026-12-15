@@ -447,9 +447,7 @@ public final class SchemaReconciliation {
         DatasetField fileAttr,
         Function<StoragePath, String> label
     ) {
-        if (refAttr.dataType() != fileAttr.dataType()
-            || refAttr.kind() != fileAttr.kind()
-            || refAttr.children().equals(fileAttr.children()) == false) {
+        if (refAttr.dataType() != fileAttr.dataType() || refAttr.children().equals(fileAttr.children()) == false) {
             throw new IllegalArgumentException(
                 "["
                     + label.apply(filePath)
@@ -508,12 +506,12 @@ public final class SchemaReconciliation {
 
     /**
      * Same as {@link #reconcileUnionByName(Map, Consumer, SchemaInterner)}, refusing once the merged schema has more
-     * than {@code maxFields} columns. Each file is already held to the schema cap by its reader, but files whose
-     * columns diverge merge into a schema that is the sum of their distinct names, so the per-file cap does not bound
-     * it. The check runs as columns are added, so a merge that is too wide stops before the rest of it is built. It
-     * also bounds the merge scratch below, which has one entry per merged column.
+     * than {@code maxFields} fields, counting columns and the fields below them. Each file is already held to the schema
+     * cap by its reader, but files that diverge merge into a schema that is the sum of their distinct names, so the
+     * per-file cap does not bound it. Columns are checked as they are added, which also bounds the merge scratch below;
+     * fields below columns are counted once the merge is done.
      *
-     * @param maxFields the most columns the merged schema may have
+     * @param maxFields the most fields the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
      */
     public static Result reconcileUnionByName(
@@ -801,12 +799,16 @@ public final class SchemaReconciliation {
 
     /**
      * One field as two files describe it: values widen or become keyword, structs join their fields, lists their
-     * elements, maps their keys and values. Different kinds are unsupported. Nullable if either is.
+     * elements, maps their keys and values. Different kinds are unsupported, and unsupported stays unsupported whatever
+     * it meets, so the result does not depend on the order of the files. Nullable if either is.
      */
     private static DatasetField joined(DatasetField x, DatasetField y) {
+        if (x.equals(y)) {
+            return x;
+        }
         String name = x.name();
         boolean nullable = x.nullable() || y.nullable();
-        if (x.kind() != y.kind()) {
+        if (x.kind() != y.kind() || isUnsupportedValue(x) || isUnsupportedValue(y)) {
             return DatasetField.value(name, DataType.UNSUPPORTED, nullable);
         }
         return switch (x.kind()) {
@@ -819,6 +821,10 @@ public final class SchemaReconciliation {
             case LIST -> DatasetField.list(name, nullable, joined(x.element(), y.element()));
             case MAP -> DatasetField.map(name, nullable, joined(x.key(), y.key()), joined(x.value(), y.value()));
         };
+    }
+
+    private static boolean isUnsupportedValue(DatasetField field) {
+        return field.kind() == DatasetField.Kind.VALUE && field.dataType() == DataType.UNSUPPORTED;
     }
 
     /** The fields of two structs by name. A field only one has is null for the other. */
@@ -851,7 +857,7 @@ public final class SchemaReconciliation {
     }
 
     /** What a field is, for an error message: {@code list<struct<ttl: long, type: keyword>>}. */
-    static String described(DatasetField field) {
+    private static String described(DatasetField field) {
         return switch (field.kind()) {
             case VALUE -> field.dataType().typeName();
             case STRUCT -> field.children()

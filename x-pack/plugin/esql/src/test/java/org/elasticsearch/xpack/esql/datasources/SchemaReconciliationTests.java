@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1853,6 +1854,51 @@ public class SchemaReconciliationTests extends ESTestCase {
         three.put(path("s3://b/b.parquet"), meta(List.of(map)));
         three.put(path("s3://b/c.parquet"), meta(List.of(list)));
         assertEquals(unsupported, SchemaReconciliation.reconcileUnionByName(three, WarningSinks.FAILING).unifiedSchema());
+    }
+
+    /** The merged column does not depend on the order the files come in. */
+    public void testUnionDoesNotDependOnFileOrder() {
+        DatasetField list = listOfStructs("x", below("a", DataType.LONG));
+        DatasetField map = DatasetField.map("x", true, below("k", DataType.KEYWORD), below("v", DataType.LONG));
+        List<List<DatasetField>> columns = List.of(
+            List.of(below("x", DataType.LONG), list, below("x", DataType.LONG)),
+            List.of(list, below("x", DataType.KEYWORD), below("x", DataType.KEYWORD)),
+            List.of(list, map, below("x", DataType.INTEGER)),
+            // The same below a column: a field that is a value in two files and a list in the third.
+            List.of(
+                listOfStructs("x", below("a", DataType.LONG)),
+                listOfStructs("x", listOfStructs("a", below("n", DataType.LONG))),
+                listOfStructs("x", below("a", DataType.LONG))
+            )
+        );
+        int[][] orders = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+        for (List<DatasetField> files : columns) {
+            ExternalSchema expected = null;
+            for (int[] order : orders) {
+                Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+                for (int i = 0; i < order.length; i++) {
+                    metadata.put(path("s3://b/" + i + ".parquet"), meta(List.of(files.get(order[i]))));
+                }
+                ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema();
+                if (expected == null) {
+                    expected = merged;
+                }
+                assertEquals(files + " in order " + Arrays.toString(order), expected, merged);
+            }
+        }
+        // And the conflict is unsupported, not what a later file would widen it to.
+        assertEquals(
+            new ExternalSchema(List.of(below("x", DataType.UNSUPPORTED))),
+            unionOf3(below("x", DataType.LONG), list, below("x", DataType.LONG))
+        );
+    }
+
+    private static ExternalSchema unionOf3(DatasetField first, DatasetField second, DatasetField third) {
+        Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+        metadata.put(path("s3://b/a.parquet"), meta(List.of(first)));
+        metadata.put(path("s3://b/b.parquet"), meta(List.of(second)));
+        metadata.put(path("s3://b/c.parquet"), meta(List.of(third)));
+        return SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema();
     }
 
     /** Below a column the same holds field by field: the rest of the description is kept. */

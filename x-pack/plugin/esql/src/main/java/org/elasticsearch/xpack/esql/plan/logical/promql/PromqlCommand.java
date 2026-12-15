@@ -589,6 +589,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         failures.add(fail(lp, "PromQL vector matching is not enabled in this build [{}]", lp.sourceText()));
                         return;
                     }
+                    if (matchesOnMetricName(binaryOperator.match())) {
+                        // Only an index that stores the metric name as a dimension, as Prometheus remote write does, holds
+                        // __name__ in a label set. Elsewhere it is null on both sides, so different metrics would match.
+                        failures.add(fail(lp, "vector matching on [__name__] is not supported [{}]", lp.sourceText()));
+                        return;
+                    }
                     if (binaryOperator instanceof VectorBinarySet == false
                         && binaryOperator.hasMismatchedLabelSets()
                         && EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled() == false) {
@@ -611,24 +617,27 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             && (containsVectorMatch(binaryOperator.left()) || containsVectorMatch(binaryOperator.right()));
                         if (binaryOperator.match() != VectorMatch.NONE && scalarOperand) {
                             failures.add(fail(lp, "vector matching only allowed between instant vectors [{}]", lp.sourceText()));
-                        } else if ((binaryOperator.match() != VectorMatch.NONE || joinComposed)
+                        } else if (enableTsMetaFunctions == false
+                            && (binaryOperator.match() != VectorMatch.NONE || joinComposed)
                             && (hasConcreteLabels(binaryOperator.left()) == false || hasConcreteLabels(binaryOperator.right()) == false)) {
                                 // TODO: Materialize match keys from runtime-defined labels.
                                 // https://github.com/elastic/elasticsearch/issues/157669
                                 // Operand shapes that produce them: without aggregations (#157671), label functions (#157672).
                                 failures.add(fail(lp, "vector matching requires operands with concrete label sets [{}]", lp.sourceText()));
-                            } else if (scalarOperand == false && pairsMetricsInSeparateSeries(binaryOperator)) {
-                                // Implicit ignoring(__name__) over opaque operands needs the same runtime-defined match keys.
-                                // https://github.com/elastic/elasticsearch/issues/157669
-                                failures.add(
-                                    fail(
-                                        lp,
-                                        "binary operations between different metrics require aggregating both operands by the "
-                                            + "labels to match on, such as sum by (instance) (a) / sum by (instance) (b) [{}]",
-                                        lp.sourceText()
-                                    )
-                                );
-                            }
+                            } else if (enableTsMetaFunctions == false
+                                && scalarOperand == false
+                                && pairsMetricsInSeparateSeries(binaryOperator)) {
+                                    // Implicit ignoring(__name__) over opaque operands needs runtime-defined match keys, which only the
+                                    // time series metadata functions provide, so this stays unsupported on older versions.
+                                    failures.add(
+                                        fail(
+                                            lp,
+                                            "binary operations between different metrics require aggregating both operands by the "
+                                                + "labels to match on, such as sum by (instance) (a) / sum by (instance) (b) [{}]",
+                                            lp.sourceText()
+                                        )
+                                    );
+                                }
                     }
                     if (binaryOperator instanceof VectorBinaryComparison comp) {
                         if (comp.match() == VectorMatch.NONE && root.get() == false) {
@@ -654,14 +663,22 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
+                        && enableTsMetaFunctions == false
                         && (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right()))) {
                         // TODO: Support WITHOUT-grouped operands in binary expressions.
                         // https://github.com/elastic/elasticsearch/issues/145308
                         failures.add(fail(lp, "binary expressions with WITHOUT are not supported at this time [{}]", lp.sourceText()));
                     }
-                    if (hasSourceBackedExpression(binaryOperator.left()) && hasSourceBackedExpression(binaryOperator.right())) {
-                        verifySourceBackedOperands(failures, binaryOperator);
-                    } else if (binaryOperator instanceof VectorBinarySet == false
+                    // With the time series metadata functions operands that cannot share one aggregate join, see sharesAggregate.
+                    if (enableTsMetaFunctions == false
+                        && hasSourceBackedExpression(binaryOperator.left())
+                        && hasSourceBackedExpression(binaryOperator.right())) {
+                        String limit = sourceBackedLimit(binaryOperator);
+                        if (limit != null) {
+                            failures.add(fail(binaryOperator, limit, binaryOperator.sourceText()));
+                        }
+                    } else if (enableTsMetaFunctions == false
+                        && binaryOperator instanceof VectorBinarySet == false
                         && binaryOperator.match() == VectorMatch.NONE
                         && (pairsCountValuesWithRawOperand(binaryOperator.left(), binaryOperator.right())
                             || pairsCountValuesWithRawOperand(binaryOperator.right(), binaryOperator.left()))) {
@@ -678,6 +695,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     // different offsets. `or` (UNION) translates to independent branches, so per-branch offsets
                     // are fine and excluded here.
                     if (binaryOperator instanceof VectorBinarySet == false
+                        && enableTsMetaFunctions == false
                         && hasSourceBackedExpression(binaryOperator.left())
                         && hasSourceBackedExpression(binaryOperator.right())
                         && collectAllOffsetsForBranch(binaryOperator).size() > 1) {
@@ -845,7 +863,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     /**
      * Whether {@code countValues} contains a {@code count_values} aggregation and {@code other} is a vector without a
-     * concrete label set. Such an operator translates as a join, which matches operands on their label columns.
+     * concrete label set. Without the time series metadata functions such an operator translates as a join, which matches
+     * operands on their label columns. With them it matches on the operands' time series metadata.
      */
     private static boolean pairsCountValuesWithRawOperand(LogicalPlan countValues, LogicalPlan other) {
         return CountValuesAggregate.usesCountValues(countValues)
@@ -985,8 +1004,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         }
     }
 
-    private static boolean hasSourceBackedExpression(LogicalPlan plan) {
+    /** Whether {@code plan} reads the source, rather than computing from constants alone. */
+    public static boolean hasSourceBackedExpression(LogicalPlan plan) {
         return plan.anyMatch(p -> p instanceof Selector && (p instanceof LiteralSelector) == false);
+    }
+
+    /** A scalar reading no source: a literal, {@code time()}, {@code pi()}, or arithmetic over those. */
+    public static boolean isConstantScalar(LogicalPlan plan) {
+        return PromqlPlan.returnsScalar(plan) && hasSourceBackedExpression(plan) == false;
     }
 
     /**
@@ -1017,6 +1042,15 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         return plan.anyMatch(p -> p instanceof AbsentFunction);
     }
 
+    /**
+     * Whether a match pairs or copies series by the metric name: {@code on (...)}, {@code group_left (...)} or
+     * {@code group_right (...)} listing {@code __name__}. {@code ignoring (__name__)} only drops it from the signature.
+     */
+    private static boolean matchesOnMetricName(VectorMatch match) {
+        return (match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME))
+            || match.groupingLabels().contains(LabelMatcher.NAME);
+    }
+
     private static boolean containsVectorMatch(LogicalPlan plan) {
         return plan.anyMatch(
             p -> p instanceof VectorBinaryOperator op && (p instanceof VectorBinarySet) == false && op.match() != VectorMatch.NONE
@@ -1024,44 +1058,49 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Verifies the operands of a binary operator whose both sides read source data.
+     * The limit the operands of a binary operator whose both sides read source data run into, as a message pattern taking
+     * the operator's source text, or null where there is none.
      * <p>
      * An arithmetic or comparison operator without {@code on}/{@code ignoring} is fused: both operands are computed in one
      * shared aggregation, which only works for operands aggregated alike - both per series, or both one level across series,
      * where {@code topk}/{@code bottomk}/{@code limitk}/{@code limit_ratio} and {@code scalar()} count as a level too. Any other
      * operator computes each operand on its own; there, only a {@code sum}-like aggregate nested inside another is unsupported.
      */
-    private static void verifySourceBackedOperands(Failures failures, VectorBinaryOperator binaryOperator) {
+    private static String sourceBackedLimit(VectorBinaryOperator binaryOperator) {
         LogicalPlan left = binaryOperator.left();
         LogicalPlan right = binaryOperator.right();
-        String text = binaryOperator.sourceText();
         boolean fused = binaryOperator instanceof VectorBinarySet == false && binaryOperator.match() == VectorMatch.NONE;
         Predicate<LogicalPlan> isAggregation = fused ? PromqlCommand::isAcrossSeries : AcrossSeriesAggregate.class::isInstance;
         if (fused && (scalarOfVector(left) && hasLabels(right) || scalarOfVector(right) && hasLabels(left))) {
-            failures.add(
-                fail(
-                    binaryOperator,
-                    "binary operations between scalar() of a vector and a vector with labels are not supported at this time [{}]",
-                    text
-                )
-            );
+            return "binary operations between scalar() of a vector and a vector with labels are not supported at this time [{}]";
         } else if (usesNestedAggregation(left, isAggregation) || usesNestedAggregation(right, isAggregation)) {
             // TODO: Support nested aggregations in binary operator operands.
             // https://github.com/elastic/elasticsearch/issues/158183
-            failures.add(fail(binaryOperator, "binary expressions with nested aggregations are not supported at this time [{}]", text));
+            return "binary expressions with nested aggregations are not supported at this time [{}]";
         } else if (fused && (usesReduction(left) || usesReduction(right))) {
-            failures.add(
-                fail(
-                    binaryOperator,
-                    "binary operations over topk, bottomk, limitk or limit_ratio are not supported at this time [{}]",
-                    text
-                )
-            );
+            return "binary operations over topk, bottomk, limitk or limit_ratio are not supported at this time [{}]";
         } else if (fused && aggregatesAcrossSeries(left) != aggregatesAcrossSeries(right)) {
-            failures.add(
-                fail(binaryOperator, "binary operations between an aggregated and a raw vector are not supported at this time [{}]", text)
-            );
+            return "binary operations between an aggregated and a raw vector are not supported at this time [{}]";
         }
+        return null;
+    }
+
+    /**
+     * Whether an arithmetic or comparison operator without vector matching computes both operands in one shared aggregate
+     * where every node predates the time series metadata functions, that is, where the verifier accepts it without them.
+     * With them every other such operator joins its operands as pipelines of their own: no operands fold into one aggregate
+     * that would not without them.
+     */
+    public static boolean sharesAggregate(VectorBinaryOperator binaryOperator) {
+        LogicalPlan left = binaryOperator.left();
+        LogicalPlan right = binaryOperator.right();
+        if (usesWithoutGrouping(left) || usesWithoutGrouping(right)) {
+            return false;
+        }
+        if (hasSourceBackedExpression(left) && hasSourceBackedExpression(right)) {
+            return sourceBackedLimit(binaryOperator) == null && collectAllOffsetsForBranch(binaryOperator).size() <= 1;
+        }
+        return pairsCountValuesWithRawOperand(left, right) == false && pairsCountValuesWithRawOperand(right, left) == false;
     }
 
     private static boolean usesReduction(LogicalPlan plan) {
@@ -1135,7 +1174,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * carry no data window and are excluded. More than one distinct value within a merged binary operator is
      * unsupported (see the verifier guard).
      */
-    private static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
+    public static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
         Set<Duration> offsets = new HashSet<>();
         for (Selector selector : plan.collect(Selector.class)) {
             if (selector instanceof LiteralSelector == false && selector.evaluation() != null) {
@@ -1166,7 +1205,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * Instant queries extend that window to at least the Prometheus lookback delta.
      */
     public Duration sourceFilterWindow() {
-        Duration window = maxRangeSelectorWindow();
+        return sourceFilterWindow(promqlPlan());
+    }
+
+    /** Returns the source-side timestamp lookback window of one {@code branch}, see {@link #sourceFilterWindow()}. */
+    public Duration sourceFilterWindow(LogicalPlan branch) {
+        Duration window = maxRangeSelectorWindow(branch);
         if (isInstantQuery() && DEFAULT_LOOKBACK.compareTo(window) > 0) {
             window = DEFAULT_LOOKBACK;
         }
@@ -1201,7 +1245,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * DEFAULT_LOOKBACK.
      */
     public Duration resolveInstantQueryWindow() {
-        Duration window = maxRangeSelectorWindow();
+        return resolveInstantQueryWindow(promqlPlan());
+    }
+
+    /** Returns the TSTEP bucket step of one {@code branch} of an instant query, see {@link #resolveInstantQueryWindow()}. */
+    public Duration resolveInstantQueryWindow(LogicalPlan branch) {
+        Duration window = maxRangeSelectorWindow(branch);
         return window.isZero() ? DEFAULT_LOOKBACK : window;
     }
 
@@ -1230,9 +1279,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         return Literal.timeDuration(source(), DEFAULT_LOOKBACK);
     }
 
-    private Duration maxRangeSelectorWindow() {
+    private Duration maxRangeSelectorWindow(LogicalPlan plan) {
         Duration window = Duration.ZERO;
-        for (var selector : promqlPlan().collect(RangeSelector.class)) {
+        for (var selector : plan.collect(RangeSelector.class)) {
             var r = selector.range();
             Duration local;
             if (isImplicitRangePlaceholder(r)) {

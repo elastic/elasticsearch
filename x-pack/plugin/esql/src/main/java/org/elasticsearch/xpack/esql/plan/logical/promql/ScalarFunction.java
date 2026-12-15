@@ -113,7 +113,7 @@ public final class ScalarFunction extends LeafPlan implements PromqlPlan {
     @Override
     public IntermediateResult translate(TranslationContext context) {
         var function = buildEsqlFunction(
-            new PromqlContext(context.cmd().timestamp(), null, context.cmd().stepAttribute(), context.configuration())
+            new PromqlContext(context.cmd().timestamp(), null, context.evaluationStep(), context.configuration())
         );
         return new IntermediateResult(context.cmd().child(), TranslationSchema.EMPTY, function, context.stepAttr());
     }

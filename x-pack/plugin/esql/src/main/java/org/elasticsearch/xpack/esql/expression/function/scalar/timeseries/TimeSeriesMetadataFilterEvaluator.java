@@ -85,7 +85,7 @@ final class TimeSeriesMetadataFilterEvaluator extends AbstractTimeSeriesMetadata
                 copy(parser, object + ".", labelPrefix(object, label + name, roots), writer);
                 writer.endObject();
             } else if (keySet.contains(label + name) != exclude) {
-                writer.field(name).copyCurrentStructure(parser);
+                copyAsText(parser, writer.field(name));
             } else {
                 parser.skipChildren();
             }

@@ -158,8 +158,9 @@ public class SchemaInternerTests extends ESTestCase {
         PlainActionFuture<Void> done = new PlainActionFuture<>();
         ActionListener<Void> session = ActionListener.releaseBefore(reservation, done);
         interner.intern(canonical);
-        assertThat(reservation.queryHeld(), equalTo(64L));
-        assertThat(breaker.getUsed(), equalTo(baseline + 64L));
+        long oneColumnSchema = 64L + 16L;
+        assertThat(reservation.queryHeld(), equalTo(oneColumnSchema));
+        assertThat(breaker.getUsed(), equalTo(baseline + oneColumnSchema));
 
         session.onResponse(null);
         done.actionGet();

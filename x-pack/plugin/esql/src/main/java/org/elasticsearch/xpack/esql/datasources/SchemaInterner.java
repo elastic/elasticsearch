@@ -42,8 +42,9 @@ public final class SchemaInterner {
     private static final long MAPPING_INDEX_SLOT_BYTES = 4L;
     private static final long MAPPING_CAST_SLOT_BYTES = 8L;
 
-    /** First time an {@link ExternalSchema} is kept for a shape list. */
-    private static final long SCHEMA_BYTES = 64L;
+    /** First time an {@link ExternalSchema} is kept for a shape list: shell plus its name-to-type index. */
+    private static final long SCHEMA_BASE_BYTES = 64L;
+    private static final long SCHEMA_INDEX_BYTES_PER_COLUMN = 16L;
 
     @Nullable
     private final ExternalPlanningReservation reservation;
@@ -146,7 +147,7 @@ public final class SchemaInterner {
             return existing;
         }
         ExternalSchema candidate = new ExternalSchema(canonicalList);
-        retain(SCHEMA_BYTES);
+        retain(SCHEMA_BASE_BYTES + SCHEMA_INDEX_BYTES_PER_COLUMN * canonicalList.size());
         schemas.put(canonicalList, candidate);
         return candidate;
     }

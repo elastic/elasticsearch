@@ -19,11 +19,28 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class ExternalSchemaTests extends ESTestCase {
+
+    public void testTypesByNameIndexesEveryField() {
+        ExternalSchema s = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, true))
+        );
+        assertEquals(Map.of("id", DataType.LONG, "name", DataType.KEYWORD), s.typesByName());
+        assertSame("one index per schema", s.typesByName(), s.typesByName());
+        expectThrows(UnsupportedOperationException.class, () -> s.typesByName().put("other", DataType.INTEGER));
+    }
+
+    public void testTypesByNameKeepsTheLastTypeForARepeatedName() {
+        ExternalSchema s = new ExternalSchema(List.of(datasetColumn("v", DataType.INTEGER, true), datasetColumn("v", DataType.LONG, true)));
+        assertEquals(Map.of("v", DataType.LONG), s.typesByName());
+        assertEquals(Set.of("v"), s.names());
+        assertEquals(2, s.size());
+    }
 
     public void testNamesCacheMirrorsAttributes() {
         ExternalSchema s = schema("name", "age", "city");

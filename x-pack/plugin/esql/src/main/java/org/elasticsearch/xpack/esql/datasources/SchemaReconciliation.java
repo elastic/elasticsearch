@@ -611,7 +611,7 @@ public final class SchemaReconciliation {
                     // harvested at the narrower read type but the cache identity is read-schema-blind, so they must
                     // safe-miss rather than fold a stale count/extremum.
                     // The fan-out already interned the inferred shape, so files of one shape share one inferred schema
-                    // and its name-to-type index. The pinned list is a second shape charge.
+                    // and its name-to-type index, charged once. The pinned list is a second shape charge.
                     // That extra charge is not refunded.
                     inferredSchema = interner.intern(interner.canonicalize(prePin));
                 }

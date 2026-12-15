@@ -1511,6 +1511,23 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.perFileInfo().get(parquet).inferredSchema(), nullValue());
     }
 
+    /** Two pinned files of one inferred shape hold the same inferred schema, and so one name-to-type index. */
+    public void testUnionByNamePinnedFilesOfOneShapeShareTheInferredSchema() {
+        StoragePath csvA = path("s3://b/a.csv");
+        StoragePath csvB = path("s3://b/b.csv");
+        StoragePath parquet = path("s3://b/c.parquet");
+
+        Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+        metadata.put(csvA, meta(List.of(attr("val", DataType.INTEGER)), "csv"));
+        metadata.put(csvB, meta(List.of(attr("val", DataType.INTEGER)), "csv"));
+        metadata.put(parquet, meta(List.of(attr("val", DataType.LONG)), "parquet"));
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        ExternalSchema inferredA = result.perFileInfo().get(csvA).inferredSchema();
+        assertThat(inferredA.typesByName(), equalTo(Map.of("val", DataType.INTEGER)));
+        assertSame(inferredA, result.perFileInfo().get(csvB).inferredSchema());
+    }
+
     // === Warning helpers ===
     //
     // Reconciliation hands every notice to the caller's sink; tests collect them in a list. assertNoResponseWarnings

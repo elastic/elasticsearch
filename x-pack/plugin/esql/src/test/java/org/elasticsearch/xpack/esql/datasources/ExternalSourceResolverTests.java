@@ -1916,23 +1916,30 @@ public class ExternalSourceResolverTests extends ESTestCase {
     public void testFirstFileWinsPopulatesPerFileInferredTypes() throws Exception {
         String anchorPath = "s3://bucket/data/a.parquet";
         String driftPath = "s3://bucket/data/b.parquet";
+        String secondDriftPath = "s3://bucket/data/c.parquet";
         Map<String, List<DatasetField>> schemasByPath = new HashMap<>();
         schemasByPath.put(anchorPath, List.of(attr("x", DataType.INTEGER)));
         schemasByPath.put(driftPath, List.of(attr("x", DataType.LONG)));
-        Map<String, Long> rowCounts = Map.of(anchorPath, 2L, driftPath, 2L);
+        schemasByPath.put(secondDriftPath, List.of(attr("x", DataType.LONG)));
+        Map<String, Long> rowCounts = Map.of(anchorPath, 2L, driftPath, 2L, secondDriftPath, 2L);
 
         ExternalSourceResolution resolution = resolveMultiFileWithStats(
             "s3://bucket/data/*.parquet",
             schemasByPath,
             rowCounts,
-            List.of(entry(anchorPath, 100), entry(driftPath, 200)),
+            List.of(entry(anchorPath, 100), entry(driftPath, 200), entry(secondDriftPath, 300)),
             configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS)
         );
 
         ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(resolution, "s3://bucket/data/*.parquet");
         assertNotNull(resolved);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = resolved.schemaMap();
-        assertEquals(2, schemaMap.size());
+        assertEquals(3, schemaMap.size());
+        assertSame(
+            "files of one inferred shape share one schema, and so one name-to-type index",
+            schemaMap.get(StoragePath.of(driftPath)).inferredSchema(),
+            schemaMap.get(StoragePath.of(secondDriftPath)).inferredSchema()
+        );
 
         SchemaReconciliation.FileSchemaInfo anchorInfo = schemaMap.get(StoragePath.of(anchorPath));
         assertNotNull(anchorInfo);

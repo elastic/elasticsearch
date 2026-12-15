@@ -9,31 +9,50 @@
 
 package org.elasticsearch.index.query.bitmapterms;
 
-import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.NumericUtils;
 import org.apache.lucene.util.RamUsageEstimator;
-import org.roaringbitmap.longlong.PeekableLongIterator;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.ArrayContainer;
+import org.roaringbitmap.BitmapContainer;
+import org.roaringbitmap.Container;
+import org.roaringbitmap.ContainerPointer;
+import org.roaringbitmap.PeekableIntIterator;
+import org.roaringbitmap.RoaringArray;
+import org.roaringbitmap.RoaringBitmap;
+import org.roaringbitmap.RunContainer;
 
-import java.io.DataInput;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
- * This wraps {@link Roaring64Bitmap} to make a 64-bit roaring bitmap safe to hand to a
- * {@link org.apache.lucene.search.Query}, which must be immutable because it is shared across
- * concurrent per-segment search threads and cached. Only read methods are exposed.
+ * A 64-bit roaring bitmap that is safe to hand to a {@link org.apache.lucene.search.Query}, which
+ * must be immutable because it is shared across concurrent per-segment search threads and cached.
+ * <p>
+ * Values are held as the portable wire format groups them: one 32-bit {@link RoaringBitmap} of low
+ * halves per distinct high half, with the high halves in a sorted array. Holding the buckets
+ * directly, rather than behind {@code Roaring64NavigableMap}, is what lets the iterator seek: that
+ * class exposes neither a positioned iterator nor its buckets.
  * <p>
  * Values are ordered as unsigned longs, matching the wire format read by
  * {@link #deserializePortable}. Callers comparing them against signed longs from the index must
  * therefore reject bitmaps containing negative values; see {@link #hasNegativeValues()}.
  */
+// TODO: back this with RoaringBitmap's Roaring64Bitmap once the library can seek past the last container,
+// report the heap a sparse bitmap retains, and decode it without allocating more than Roaring64NavigableMap.
 public final class LongBitmap implements BitmapValues {
 
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(LongBitmap.class);
+    private static final long BUCKET_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RoaringBitmap.class) + RamUsageEstimator
+        .shallowSizeOfInstance(RoaringArray.class);
+    private static final long ARRAY_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(ArrayContainer.class);
+    private static final long BITMAP_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(BitmapContainer.class);
+    private static final long RUN_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RunContainer.class);
 
     // From the RoaringBitmap format spec; the library keeps these private.
     private static final int SERIAL_COOKIE_NO_RUNCONTAINER = 12346;
@@ -42,11 +61,14 @@ public final class LongBitmap implements BitmapValues {
     private static final int ARRAY_CONTAINER_MAX_SIZE = 4096;
     private static final int BITMAP_CONTAINER_BYTES = 8192;
 
-    private final Roaring64Bitmap bitmap;
+    /** High 32 bits of each bucket, ascending in unsigned order. */
+    private final int[] highs;
+    /** Low 32 bits of the values sharing {@code highs[i]}; never empty. */
+    private final RoaringBitmap[] buckets;
 
     /*
-     * Derived values are frozen at construction: they are O(containers) per call on a structure the
-     * query cache probes repeatedly.
+     * Derived values are frozen at construction: they are O(buckets) or worse per call on a
+     * structure the query cache probes repeatedly.
      */
     private final long cardinality;
     private final long first;
@@ -54,20 +76,91 @@ public final class LongBitmap implements BitmapValues {
     private final long ramBytesUsed;
     private final int hashCode;
 
-    private LongBitmap(Roaring64Bitmap bitmap) {
-        this.bitmap = bitmap;
-        this.cardinality = bitmap.getLongCardinality();
+    private LongBitmap(SortedMap<Integer, RoaringBitmap> bucketsByHigh) {
+        // The portable bytes may legally contain a bucket whose 32-bit bitmap is empty.
+        bucketsByHigh.values().removeIf(RoaringBitmap::isEmpty);
+        this.highs = new int[bucketsByHigh.size()];
+        this.buckets = new RoaringBitmap[highs.length];
+        long cardinality = 0;
+        long bucketBytes = 0;
+        int hashCode = 0;
+        int i = 0;
+        for (Map.Entry<Integer, RoaringBitmap> bucket : bucketsByHigh.entrySet()) {
+            highs[i] = bucket.getKey();
+            buckets[i++] = bucket.getValue();
+            cardinality += bucket.getValue().getLongCardinality();
+            bucketBytes += ramBytesUsed(bucket.getValue());
+            hashCode = 31 * hashCode + hash(bucket.getKey(), bucket.getValue());
+        }
+        this.cardinality = cardinality;
         if (cardinality == 0) {
             this.first = 0;
             this.last = 0;
         } else {
-            this.first = bitmap.first();
-            this.last = bitmap.last();
+            this.first = longFromHalves(highs[0], buckets[0].first());
+            this.last = longFromHalves(highs[highs.length - 1], buckets[highs.length - 1].last());
         }
-        this.ramBytesUsed = SHALLOW_SIZE + bitmap.getLongSizeInBytes();
-        // Hashes every container. The query cache hashes its keys on every probe, so pay this once
-        // rather than per lookup.
-        this.hashCode = bitmap.hashCode();
+        this.ramBytesUsed = SHALLOW_SIZE + RamUsageEstimator.sizeOf(highs) + RamUsageEstimator.shallowSizeOf(buckets) + bucketBytes;
+        // The query cache hashes its keys on every probe, so pay this once rather than per lookup.
+        this.hashCode = hashCode;
+    }
+
+    /**
+     * The heap one bucket retains: the bitmap, its container index and every container with its
+     * backing array. {@link RoaringBitmap#getLongSizeInBytes()} counts only the payload, which in a
+     * sparse bucket of a few values per container is a small part of the total. Assumes arrays sized
+     * to their contents, as deserialization and {@link RoaringBitmap#trim()} leave them.
+     */
+    // TODO: use the library's figure once RoaringBitmap#getLongSizeInBytes() counts containers and their arrays.
+    private static long ramBytesUsed(RoaringBitmap bucket) {
+        int containers = bucket.getContainerCount();
+        long bytes = BUCKET_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * containers) + arrayBytes(
+            (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * containers
+        );
+        for (ContainerPointer pointer = bucket.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
+            if (pointer.isBitmapContainer()) {
+                bytes += BITMAP_CONTAINER_SHALLOW_SIZE + arrayBytes(BitmapContainer.MAX_CAPACITY / Byte.SIZE);
+            } else if (pointer.isRunContainer()) {
+                // getArraySizeInBytes includes the run count, which the array does not hold.
+                bytes += RUN_CONTAINER_SHALLOW_SIZE + arrayBytes(pointer.getContainer().getArraySizeInBytes() - Character.BYTES);
+            } else {
+                bytes += ARRAY_CONTAINER_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * pointer.getCardinality());
+            }
+        }
+        return bytes;
+    }
+
+    private static long arrayBytes(long payload) {
+        return RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + payload);
+    }
+
+    /**
+     * Hashes a bucket by each container's key, cardinality, and first and last value.
+     * {@link RoaringBitmap#hashCode()} differs between the array, bitmap and run encodings of the
+     * same values, which {@link RoaringBitmap#equals} treats as equal. The values matter too: Lucene's
+     * caching policy counts uses by hash, so if distinct small bitmaps collided, one-off filters would
+     * look frequent. Each container's bounds are cheap to read, so this costs a few steps per
+     * container, not one per value.
+     */
+    // TODO: use RoaringBitmap#hashCode() once it agrees across the array, bitmap and run encodings.
+    private static int hash(int high, RoaringBitmap bucket) {
+        int hash = high;
+        for (ContainerPointer pointer = bucket.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
+            Container container = pointer.getContainer();
+            hash = 31 * hash + pointer.key();
+            hash = 31 * hash + pointer.getCardinality();
+            hash = 31 * hash + container.first();
+            hash = 31 * hash + container.last();
+        }
+        return hash;
+    }
+
+    private static SortedMap<Integer, RoaringBitmap> newBuckets() {
+        return new TreeMap<>(Integer::compareUnsigned);
+    }
+
+    private static long longFromHalves(int high, int low) {
+        return ((long) high << 32) | (low & 0xFFFFFFFFL);
     }
 
     /**
@@ -76,10 +169,9 @@ public final class LongBitmap implements BitmapValues {
      * an 8-byte little-endian bucket count, then per bucket a 4-byte little-endian key holding the
      * high 32 bits followed by a standard 32-bit RoaringBitmap serialization of the low 32 bits.
      * <p>
-     * {@code Roaring64NavigableMap#serializePortable}, {@code Roaring64Bitmap#serializePortable},
-     * CRoaring's {@code roaring64_bitmap_portable_serialize}, Go's {@code roaring64.Bitmap#WriteTo}
-     * and pyroaring's {@code BitMap64#serialize} all emit these bytes, with bucket keys in ascending
-     * order, which is the only order accepted here. Java's plain
+     * {@code Roaring64NavigableMap#serializePortable}, CRoaring's
+     * {@code roaring64_bitmap_portable_serialize}, Go's {@code roaring64.Bitmap#WriteTo} and
+     * pyroaring's {@code BitMap64#serialize} all emit these bytes. Java's plain
      * {@code Roaring64NavigableMap#serialize} does <em>not</em>: it writes a legacy layout unless the
      * class-wide static {@code SERIALIZATION_MODE} has been flipped, so Java clients must call
      * {@code serializePortable}.
@@ -98,179 +190,49 @@ public final class LongBitmap implements BitmapValues {
      * materialising the rest. Buckets holding negative values are always kept, so
      * {@link #hasNegativeValues()} reports them whatever the range.
      * <p>
-     * Whatever the range, every bucket is checked for: a key above the previous one, a known cookie,
-     * a container count from 0 to 65,536, container keys in ascending order, a run count of at least
-     * one in every run container, and bytes for every container its headers declare, with nothing
-     * left over. Like the library's own reader, it does not check container contents: that values are
-     * sorted and unique, that a bitmap container's bits match its declared cardinality, or that runs
-     * do not overlap. Such contents can match differently, or fail, on shards that keep the bucket.
+     * Whatever the range, every bucket is checked for: a known cookie, a container count from 0 to
+     * 65,536, a run count of at least one in every run container, and bytes for every container its
+     * headers declare, with nothing left over. Like the library's own reader, it does not check
+     * container contents: that values are sorted and unique, that a bitmap container's bits match
+     * its declared cardinality, or that runs do not overlap. Such contents can match differently, or
+     * fail, on shards that keep the bucket.
      *
      * @throws IOException if the bytes are truncated or are not a valid serialized bitmap
      * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
      */
     public static LongBitmap deserializePortable(byte[] bytes, int minHigh, int maxHigh) throws IOException {
-        ByteBuffer kept = keptBuckets(bytes, minHigh, maxHigh);
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        try {
-            // deserializePortable, never deserialize: the latter reads Roaring64Bitmap's own layout, not
-            // the cross-language format clients send.
-            bitmap.deserializePortable(new ByteBufferDataInput(kept));
-        } catch (BufferUnderflowException e) {
-            EOFException eof = new EOFException("truncated or malformed 64-bit RoaringBitmap");
-            eof.initCause(e);
-            throw eof;
-        }
-        return new LongBitmap(bitmap);
-    }
-
-    /**
-     * Validates the whole of {@code bytes} and returns them in the same portable format, holding only
-     * the buckets {@link #keepsBucket} keeps. The library's reader then builds just those, and has no
-     * means of its own to step over a bucket without decoding it.
-     */
-    private static ByteBuffer keptBuckets(byte[] bytes, int minHigh, int maxHigh) throws IOException {
         ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        // Start and end offsets of each kept bucket, key included, so the copy can be sized exactly.
-        int[] keptRanges = new int[16];
-        int keptBytes = 0;
-        long keptCount = 0;
-        long bucketCount;
+        SortedMap<Integer, RoaringBitmap> bucketsByHigh = newBuckets();
         try {
-            bucketCount = buffer.getLong();
-            if (bucketCount < 0 || bucketCount > 0xFFFFFFFFL) {
-                throw new IOException("invalid bucket count " + bucketCount);
-            }
-            long previousHigh = -1;
+            long bucketCount = buffer.getLong();
+            // As lenient as Roaring64NavigableMap: keys may arrive in any order, and a repeated key replaces
+            // the bucket read before it.
             for (long i = 0; i < bucketCount; i++) {
-                int start = buffer.position();
                 int high = buffer.getInt();
-                if (Integer.toUnsignedLong(high) <= previousHigh) {
-                    throw new IOException("bucket keys must be strictly increasing");
-                }
-                previousHigh = Integer.toUnsignedLong(high);
-                // Walked whether kept or not, so a kept bucket passes the same checks, and fails the same
-                // way, as a skipped one.
+                int start = buffer.position();
+                // Walked before decoding, so a kept bucket passes the same checks, and fails the same way,
+                // as a skipped one.
                 skipSerializedBitmap(buffer);
                 if (keepsBucket(high, minHigh, maxHigh)) {
-                    keptRanges = ArrayUtil.grow(keptRanges, 2 * (int) keptCount + 2);
-                    keptRanges[2 * (int) keptCount] = start;
-                    keptRanges[2 * (int) keptCount + 1] = buffer.position();
-                    keptBytes += buffer.position() - start;
-                    keptCount++;
+                    RoaringBitmap lows = new RoaringBitmap();
+                    lows.deserialize(buffer.slice(start, buffer.position() - start));
+                    bucketsByHigh.put(high, lows);
                 }
             }
         } catch (BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException e) {
-            // ByteBuffer reports reading past the end as any of these.
+            // ByteBuffer reports reading past the end as any of these; the library's own reader surfaces several.
             EOFException eof = new EOFException("truncated or malformed 64-bit RoaringBitmap");
             eof.initCause(e);
             throw eof;
         }
-        // The library's reader stops at the end of the bitmap and ignores anything after it. These bytes
-        // come from a search request, so reject leftovers instead of silently accepting bitmap + garbage.
+        // The reader stops at the end of the bitmap and ignores anything after it. These bytes come
+        // from a search request, so reject leftovers instead of silently accepting bitmap + garbage.
         if (buffer.hasRemaining()) {
             throw new IllegalArgumentException(
                 "found " + buffer.remaining() + " trailing byte(s) after a valid 64-bit RoaringBitmap; the value is malformed"
             );
         }
-        if (keptCount == bucketCount) {
-            return ByteBuffer.wrap(bytes);
-        }
-        ByteBuffer kept = ByteBuffer.allocate(Long.BYTES + keptBytes).order(ByteOrder.LITTLE_ENDIAN).putLong(keptCount);
-        for (int i = 0; i < keptCount; i++) {
-            int start = keptRanges[2 * i];
-            kept.put(bytes, start, keptRanges[2 * i + 1] - start);
-        }
-        return kept.flip();
-    }
-
-    /**
-     * Feeds {@link Roaring64Bitmap#deserializePortable}, which only reads a {@link DataInput}, straight
-     * from memory. Through a {@code DataInputStream} every 16-bit value costs a {@code readFully} call,
-     * which made decoding several times slower. Reads big-endian, as {@link DataInput} specifies.
-     */
-    private static final class ByteBufferDataInput implements DataInput {
-        private final ByteBuffer buffer;
-
-        ByteBufferDataInput(ByteBuffer buffer) {
-            this.buffer = buffer.duplicate().order(ByteOrder.BIG_ENDIAN);
-        }
-
-        @Override
-        public void readFully(byte[] b) {
-            buffer.get(b);
-        }
-
-        @Override
-        public void readFully(byte[] b, int off, int len) {
-            buffer.get(b, off, len);
-        }
-
-        @Override
-        public int skipBytes(int n) {
-            int skipped = Math.min(Math.max(n, 0), buffer.remaining());
-            buffer.position(buffer.position() + skipped);
-            return skipped;
-        }
-
-        @Override
-        public boolean readBoolean() {
-            return buffer.get() != 0;
-        }
-
-        @Override
-        public byte readByte() {
-            return buffer.get();
-        }
-
-        @Override
-        public int readUnsignedByte() {
-            return Byte.toUnsignedInt(buffer.get());
-        }
-
-        @Override
-        public short readShort() {
-            return buffer.getShort();
-        }
-
-        @Override
-        public int readUnsignedShort() {
-            return Short.toUnsignedInt(buffer.getShort());
-        }
-
-        @Override
-        public char readChar() {
-            return buffer.getChar();
-        }
-
-        @Override
-        public int readInt() {
-            return buffer.getInt();
-        }
-
-        @Override
-        public long readLong() {
-            return buffer.getLong();
-        }
-
-        @Override
-        public float readFloat() {
-            return buffer.getFloat();
-        }
-
-        @Override
-        public double readDouble() {
-            return buffer.getDouble();
-        }
-
-        @Override
-        public String readLine() {
-            throw new UnsupportedOperationException("the portable format holds no text");
-        }
-
-        @Override
-        public String readUTF() {
-            throw new UnsupportedOperationException("the portable format holds no text");
-        }
+        return new LongBitmap(bucketsByHigh);
     }
 
     /**
@@ -287,11 +249,11 @@ public final class LongBitmap implements BitmapValues {
      * counts. Walks the containers the way the library's deserializer does rather than trusting the
      * optional offset table, so a skipped bucket is held to the same structural checks as a decoded one.
      * <p>
-     * The library has no equivalent: {@link org.roaringbitmap.RoaringBitmap#deserialize(ByteBuffer)}
-     * leaves the buffer's position unchanged, and {@code ImmutableRoaringBitmap} finds the end through
-     * the offset table, which the deserializer ignores, so crafted bytes could be read differently by
-     * the two.
+     * The library has no equivalent: {@link RoaringBitmap#deserialize(ByteBuffer)} leaves the buffer's
+     * position unchanged, and {@code ImmutableRoaringBitmap} finds the end through the offset table,
+     * which the deserializer ignores, so crafted bytes could be read differently by the two.
      */
+    // TODO: use the library once it can step over a serialized bitmap, or decode only a range of high 32 bits.
     private static void skipSerializedBitmap(ByteBuffer buffer) throws IOException {
         int cookie = buffer.getInt();
         boolean hasRuns = (cookie & 0xFFFF) == SERIAL_COOKIE;
@@ -308,23 +270,14 @@ public final class LongBitmap implements BitmapValues {
         }
         int descriptors = buffer.position();
         skip(buffer, 4 * containers);
-        int previousKey = -1;
-        for (int k = 0; k < containers; k++) {
-            int key = buffer.getChar(descriptors + 4 * k);
-            // The library's 64-bit reader rejects these, but only in the buckets it is given.
-            if (key <= previousKey) {
-                throw new IOException("container keys must be strictly increasing");
-            }
-            previousKey = key;
-        }
         if (hasRuns == false || containers >= NO_OFFSET_THRESHOLD) {
             skip(buffer, 4 * containers);
         }
         for (int k = 0; k < containers; k++) {
             if (hasRuns && (buffer.get(runFlags + k / 8) & (1 << (k % 8))) != 0) {
                 int runs = buffer.getChar();
-                // No client writes a run container without runs. The library would silently drop it, but
-                // it signals corrupt bytes, so it is rejected, alike on every shard.
+                // The library reads an empty run container, but its first and last values then fail
+                // later, and only on shards that keep the bucket.
                 if (runs == 0) {
                     throw new IOException("run container without runs");
                 }
@@ -345,8 +298,13 @@ public final class LongBitmap implements BitmapValues {
 
     /** Builds a bitmap holding {@code values}. */
     public static LongBitmap bitmapOf(long... values) {
-        Roaring64Bitmap bitmap = Roaring64Bitmap.bitmapOf(values);
-        return new LongBitmap(bitmap);
+        SortedMap<Integer, RoaringBitmap> bucketsByHigh = newBuckets();
+        for (long value : values) {
+            bucketsByHigh.computeIfAbsent((int) (value >>> 32), high -> new RoaringBitmap()).add((int) value);
+        }
+        // Growth leaves spare capacity that the size estimate does not count.
+        bucketsByHigh.values().forEach(RoaringBitmap::trim);
+        return new LongBitmap(bucketsByHigh);
     }
 
     @Override
@@ -401,70 +359,98 @@ public final class LongBitmap implements BitmapValues {
     }
 
     /**
-     * Always declines, which {@link BitmapValues#coversRange} permits, because {@link Roaring64Bitmap}
-     * exposes no range-containment method.
+     * Always declines, which {@link BitmapValues#coversRange} permits.
      */
     @Override
     public boolean coversRange(long min, long max) {
         return false;
     }
 
-    /** @return a iterator over the values, in ascending unsigned order */
+    /** @return an iterator over the values, in ascending unsigned order */
     @Override
     public PeekableIterator iterator() {
-        return new LongValuesIterator(bitmap.getLongIterator(), hasNegativeValues());
+        return new LongValuesIterator();
     }
 
-    /** A forward-only iterator over a {@link LongBitmap}'s values in ascending unsigned order. */
-    private static final class LongValuesIterator implements PeekableIterator {
+    /** A forward-only iterator over the values in ascending unsigned order. */
+    private final class LongValuesIterator implements PeekableIterator {
 
-        private final PeekableLongIterator values;
-        private final boolean hasNegativeValues;
+        private int bucket = -1;
+        private PeekableIntIterator lows;
+        private long next;
+        private boolean hasNext;
 
-        LongValuesIterator(PeekableLongIterator values, boolean hasNegativeValues) {
-            this.values = values;
-            this.hasNegativeValues = hasNegativeValues;
+        LongValuesIterator() {
+            fetch();
         }
 
         @Override
         public boolean hasNext() {
-            return values.hasNext();
+            return hasNext;
         }
 
         @Override
         public long peek() {
-            return values.peekNext();
+            return next;
         }
 
         @Override
         public void encodePeek(byte[] dest) {
-            NumericUtils.longToSortableBytes(values.peekNext(), dest, 0);
+            NumericUtils.longToSortableBytes(next, dest, 0);
         }
 
         @Override
         public long next() {
-            return values.next();
+            long value = next;
+            fetch();
+            return value;
         }
 
         /**
-         * The library seeks in unsigned order, which only agrees with the signed order of the index
-         * when every value is non-negative &mdash; callers must have rejected bitmaps failing
+         * Compares as signed, which is only equivalent to the bitmap's unsigned order when every
+         * value is non-negative — callers must have rejected bitmaps failing
          * {@link LongBitmap#hasNegativeValues()}. Under that precondition a negative {@code target}
-         * is below every remaining value and must advance nothing, where the library would read it
-         * as a huge unsigned value and exhaust the iterator.
+         * is below every remaining value and correctly advances nothing.
+         * <p>
+         * Costs a binary search over the buckets plus a seek within one, however many values lie in
+         * between; the seek within a bucket still passes over that bucket's intervening 16-bit
+         * containers one by one. That matters when a large bitmap is matched against a segment holding
+         * a narrow, high slice of the value space — the shape monotonically increasing ids produce.
          */
         @Override
         public void advanceTo(long target) {
-            assert hasNegativeValues == false : "seeking requires a bitmap without negative values";
-            if (target > 0) {
-                values.advanceIfNeeded(target);
-                // RoaringBitmap (up to at least 1.6.32) leaves the iterator in place when the target lies
-                // past its last container. Only that container's values can remain below the target, so
-                // stepping over them finishes the seek, and costs nothing when the library got it right.
-                while (values.hasNext() && values.peekNext() < target) {
-                    values.next();
-                }
+            assert hasNegativeValues() == false : "seeking compares signed, so a bitmap with negative values must be rejected first";
+            if (hasNext == false || next >= target) {
+                return;
             }
+            int targetHigh = (int) (target >>> 32);
+            if (highs[bucket] != targetHigh) {
+                // The non-negative-value precondition makes signed and unsigned high-half ordering identical.
+                int found = Arrays.binarySearch(highs, bucket + 1, highs.length, targetHigh);
+                if (found < 0) {
+                    // No bucket for the target: resume at the start of the first one above it.
+                    bucket = -found - 2;
+                    lows = null;
+                    fetch();
+                    return;
+                }
+                bucket = found;
+                lows = buckets[bucket].getIntIterator();
+            }
+            lows.advanceIfNeeded((int) target);
+            fetch();
+        }
+
+        private void fetch() {
+            while (lows == null || lows.hasNext() == false) {
+                if (++bucket >= highs.length) {
+                    hasNext = false;
+                    return;
+                }
+                lows = buckets[bucket].getIntIterator();
+            }
+            hasNext = true;
+            next = longFromHalves(highs[bucket], lows.next());
         }
     }
 
@@ -488,7 +474,7 @@ public final class LongBitmap implements BitmapValues {
             if (cardinality != other.cardinality || first != other.first || last != other.last) {
                 return false;
             }
-            return bitmap.equals(other.bitmap);
+            return Arrays.equals(highs, other.highs) && Arrays.equals(buckets, other.buckets);
         }
         return false;
     }

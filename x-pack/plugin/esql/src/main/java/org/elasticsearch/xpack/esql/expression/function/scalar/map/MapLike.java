@@ -16,12 +16,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  * A data type whose value has children, as a {@code flattened} field has its keys. {@code flattened} is the only such type.
  * A column of such a type is a column like any other.
  * <p>
- * A child is read from the value of the column, by a {@link MapValueRead}. A row whose map is {@code null} or does not hold the
+ * A child is read from the value of the column, by a {@link ChildRead}. A row whose map is {@code null} or does not hold the
  * child has a {@code null} child. Where the column is a field of an index, reading the child from the index is an optimization
  * of this, and not another meaning.
  * <p>
  * This is all that a type has to say for its children to be read: which children it has and how one is read from a value.
- * {@link MapValueRead} asks the type and knows no type itself. A type never resolves a name, so that two map-like types cannot
+ * {@link ChildRead} asks the type and knows no type itself. A type never resolves a name, so that two map-like types cannot
  * resolve names differently.
  */
 public interface MapLike {

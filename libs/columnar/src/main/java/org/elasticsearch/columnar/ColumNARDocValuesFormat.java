@@ -199,6 +199,11 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
         this.blockWindowSize = blockWindowSize;
     }
 
+    /** Documents in a block window of the segments this format writes. */
+    public int blockWindowSize() {
+        return blockWindowSize;
+    }
+
     @Override
     public DocValuesConsumer fieldsConsumer(SegmentWriteState state) throws IOException {
         return new ColumNARDocValuesConsumer(

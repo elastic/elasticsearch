@@ -276,6 +276,26 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         }
     }
 
+    public void testMergeMissesBoundsOneSegmentWouldKeep() throws IOException {
+        final int perSegment = 16 * VALUES_PER_BLOCK;
+        final BytesRef[][] docSlots = new BytesRef[2 * perSegment][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            final int segment = doc / perSegment;
+            docSlots[doc] = new BytesRef[] {
+                new BytesRef(String.format(java.util.Locale.ROOT, "%d-%08d", segment, between(0, 99_999_999))) };
+        }
+        final BytesRef[] pool = sample(docSlots);
+        try (Directory flushedThenMerged = newDirectory(); Directory writtenTogether = newDirectory()) {
+            final int[] starts = writeSegments(flushedThenMerged, docSlots, 2, List.of(oneChunkPerBlock()), FormatVersion.CURRENT);
+            assertSkippers(flushedThenMerged, docSlots, starts, pool, StringColumnMetadata.Plain.Skipper.REJECTED);
+            merge(flushedThenMerged, oneChunkPerBlock(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertSkippers(flushedThenMerged, docSlots, new int[] { 0 }, pool, StringColumnMetadata.Plain.Skipper.REJECTED);
+
+            writeSegments(writtenTogether, docSlots, 1, List.of(oneChunkPerBlock()), FormatVersion.CURRENT);
+            assertSkippers(writtenTogether, docSlots, new int[] { 0 }, pool, ChunkRangeSkip.ID);
+        }
+    }
+
     private static StringColumnOptions oneChunkPerBlock() {
         return adaptive().withSizes(PlainStringColumnSkipperTests.sizes(VALUES_PER_BLOCK, 1024));
     }

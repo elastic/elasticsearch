@@ -98,6 +98,24 @@ public class ExternalParquetUnionByNameKindConflictIT extends AbstractExternalDa
         assertRows("FROM " + dataset + " | STATS n = COUNT(*), m = MAX(id)", List.of(row(6L, 12L)));
     }
 
+    /** The statistics of the file that has the column as a number count its values, but every row reads as null. */
+    public void testStatisticsOfTheConflictingColumnAreNotUsed() {
+        assertRows("FROM " + dataset + " | STATS c = COUNT(x), n = COUNT(*)", List.of(row(0L, 6L)));
+        assertRows("FROM " + dataset + " | WHERE id >= 1 | STATS c = COUNT(x)", List.of(row(0L)));
+        assertRows("FROM " + dataset + " | WHERE x IS NULL | STATS n = COUNT(*)", List.of(row(6L)));
+        assertRows("FROM " + dataset + " | WHERE x IS NOT NULL | STATS n = COUNT(*)", List.of(row(0L)));
+        assertRows("FROM " + dataset + " | STATS n = COUNT(*) WHERE x IS NULL", List.of(row(6L)));
+    }
+
+    /** A null check on the conflicting column must not skip the file that has it as a number. */
+    public void testNullCheckOnTheConflictingColumnSkipsNoFile() {
+        List<List<Object>> all = List.of(row(0L), row(1L), row(2L), row(10L), row(11L), row(12L));
+        assertRows("FROM " + dataset + " | WHERE x IS NULL | SORT id | KEEP id", all);
+        assertRows("FROM " + dataset + " | WHERE NOT (x IS NOT NULL) | SORT id | KEEP id", all);
+        assertRows("FROM " + dataset + " | WHERE x IS NULL AND id >= 2 | SORT id | KEEP id", all.subList(2, 6));
+        assertRows("FROM " + dataset + " | WHERE x IS NOT NULL | KEEP id", List.of());
+    }
+
     private static List<Object> row(Object... values) {
         return Arrays.asList(values);
     }

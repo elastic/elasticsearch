@@ -99,7 +99,7 @@ public interface QueryLogging {
     }
 
     /**
-     * Adds the Kibana screen, widget and object a query comes from to its log message.
+     * Adds where in Kibana a query comes from to its log message.
      */
     static void addKibanaContext(ESLogMessage msg, KibanaExecutionContext kibana) {
         msg.field(ActivityLogProducer.KIBANA_SCREEN_NAME_FIELD, kibana.screenName());

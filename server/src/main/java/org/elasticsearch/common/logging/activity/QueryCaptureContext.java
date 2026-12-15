@@ -86,7 +86,7 @@ public abstract class QueryCaptureContext {
     }
 
     /**
-     * The Kibana screen and widget the query comes from, read from its opaque id, if Kibana set one.
+     * Where in Kibana the query comes from, if Kibana set it in the opaque id.
      */
     public Optional<KibanaExecutionContext> getKibanaContext() {
         if (kibanaContext == null) {

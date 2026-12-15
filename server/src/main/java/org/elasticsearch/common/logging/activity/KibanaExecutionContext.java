@@ -13,37 +13,33 @@ import org.elasticsearch.core.Nullable;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 /**
- * The execution context Kibana appends to the {@code X-Opaque-Id} of its requests, which tells the app, dashboard, panel or
- * control a query comes from. Kibana writes {@code <request id>;kibana:<type>:<name>:<id>;<type>:<name>:<id>...}, outermost
- * context first, with each part URI encoded, and cuts the contexts at {@link #MAX_LENGTH} characters.
- * <p>
- * Only two contexts are read: the {@link #screen}, the outermost context, which Kibana names after the app for requests from
- * the browser, and the {@link #widget}, the innermost context, which wraps the call that ran the query. Parsing is lenient
- * after the {@code ;kibana:} marker, so that contexts Kibana adds later are read as well.
+ * The execution context Kibana appends to the {@code X-Opaque-Id} of its requests: {@code <request id>;kibana:<type>:<name>:<id>;...},
+ * outermost context first, each part URI encoded, cut at {@link #MAX_LENGTH} characters. Parsing is lenient, so that contexts
+ * Kibana adds later are read too.
  *
- * @param screen the outermost context
- * @param widget the innermost context, {@code null} if it is the screen itself or Kibana cut it
+ * @param screen the outermost context, such as the app
+ * @param widget the innermost context, such as a panel, or {@code null} if there is none or Kibana cut it
+ * @param object the innermost dashboard or alerting rule with an id, or {@code null}
  */
-public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
+public record KibanaExecutionContext(Context screen, @Nullable Context widget, @Nullable Context object) {
 
     /**
-     * One context, such as {@code application:dashboards:<id>} or {@code lens:lnsXY:<id>}. A part is {@code null} when Kibana
-     * leaves it empty.
+     * One context, such as {@code lens:lnsXY:<id>}. A part Kibana leaves empty is {@code null}.
      */
     public record Context(@Nullable String type, @Nullable String name, @Nullable String id) {}
 
-    /** The context types that point to a Kibana object, named as the type of that object: dashboards, and alerting rules. */
-    static final Set<String> OBJECT_TYPES = Set.of("dashboard", "alert");
+    /** The context types that name a Kibana object. */
+    static final List<String> OBJECT_TYPES = List.of("dashboard", "alert");
 
     static final String MARKER = ";kibana:";
     static final int MAX_LENGTH = 1024;
 
     /**
-     * The name of the screen: the app, or the type if the context has no name.
+     * The app, or the type if the screen has no name.
      */
     @Nullable
     public String screenName() {
@@ -51,23 +47,7 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
     }
 
     /**
-     * The Kibana object the query comes from, such as a dashboard or an alerting rule: the innermost of the two contexts that
-     * points to an object with its id, or {@code null} if none does.
-     */
-    @Nullable
-    public Context object() {
-        if (widget != null && isObject(widget)) {
-            return widget;
-        }
-        return isObject(screen) ? screen : null;
-    }
-
-    private static boolean isObject(Context context) {
-        return context.id() != null && OBJECT_TYPES.contains(context.type());
-    }
-
-    /**
-     * The kind of the widget, its type and name, such as {@code lens:lnsXY} or {@code control:optionsList}.
+     * The type and name of the widget, such as {@code lens:lnsXY}.
      */
     @Nullable
     public String widgetName() {
@@ -87,7 +67,7 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
         if (opaqueId == null) {
             return Optional.empty();
         }
-        // Kibana appends its context last, after a request id that can come from its own caller.
+        // The request id can come from Kibana's caller, Kibana's own context is the last one.
         int marker = opaqueId.lastIndexOf(MARKER);
         if (marker < 0) {
             return Optional.empty();
@@ -97,24 +77,45 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
         if (contexts.length == 0 || contexts[0].isEmpty()) {
             return Optional.empty();
         }
-        Context screen = context(contexts[0]);
+        // When Kibana cuts the contexts, the last one is partial.
+        boolean cut = encoded.length() >= MAX_LENGTH;
+        int last = contexts.length - 1;
+        Context screen = context(contexts[0], cut && last == 0);
         Context widget = null;
-        // When Kibana cuts the contexts the last one is partial, so the widget is unknown.
-        if (contexts.length > 1 && encoded.length() < MAX_LENGTH) {
-            widget = context(contexts[contexts.length - 1]);
-            // Kibana's search route repeats the context it received, so a query without a widget sends its screen twice.
+        if (last > 0 && cut == false) {
+            widget = context(contexts[last], false);
+            // Kibana's search route repeats the screen when there is no widget.
             if (widget.equals(screen)) {
                 widget = null;
             }
         }
-        return Optional.of(new KibanaExecutionContext(screen, widget));
+        Context object = null;
+        for (int i = cut ? last - 1 : last; i >= 0 && object == null; i--) {
+            if (isObject(contexts[i])) {
+                Context context = context(contexts[i], false);
+                object = context.id() == null ? null : context;
+            }
+        }
+        return Optional.of(new KibanaExecutionContext(screen, widget, object));
+    }
+
+    private static boolean isObject(String context) {
+        for (String type : OBJECT_TYPES) {
+            if (context.startsWith(type) && context.length() > type.length() && context.charAt(type.length()) == ':') {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * Reads {@code type:name:id}. Missing parts are {@code null} and the id keeps any further colon.
+     * Reads {@code type:name:id}, the id keeps any further colon. The last part of a {@code cut} context is left out.
      */
-    private static Context context(String context) {
+    private static Context context(String context, boolean cut) {
         String[] parts = context.split(":", 3);
+        if (cut) {
+            parts[parts.length - 1] = "";
+        }
         return new Context(decode(parts[0]), parts.length > 1 ? decode(parts[1]) : null, parts.length > 2 ? decode(parts[2]) : null);
     }
 

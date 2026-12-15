@@ -39,6 +39,9 @@ public class KibanaExecutionContextTests extends ESTestCase {
                 assertNotNull(kibana.screen());
                 kibana.screenName();
                 kibana.widgetName();
+                if (kibana.object() != null) {
+                    assertNotNull(kibana.object().id());
+                }
             });
         }
     }
@@ -108,6 +111,16 @@ public class KibanaExecutionContextTests extends ESTestCase {
         assertThat(parse("req;kibana:application:discover:").object(), nullValue());
         assertThat(parse("req;kibana:application:dashboards:d;lens:lnsXY:p").object(), nullValue());
         assertThat(parse("req;kibana:dashboard:dashboards:").object(), nullValue());
+        assertThat(parse("req;kibana:dashboards:x:y").object(), nullValue());
+        assertThat(parse("req;kibana:application:dashboards:d;::p").object(), nullValue());
+    }
+
+    public void testObjectBetweenScreenAndWidget() {
+        KibanaExecutionContext kibana = parse("req;kibana:application:dashboards:d;dashboard::d;lens:lnsXY:p");
+        assertThat(kibana.object(), equalTo(new Context("dashboard", null, "d")));
+        // The innermost object wins.
+        kibana = parse("req;kibana:dashboard:dashboards:d1;dashboard:dashboards:d2;lens:lnsXY:p");
+        assertThat(kibana.object(), equalTo(new Context("dashboard", "dashboards", "d2")));
     }
 
     public void testBackgroundTask() {
@@ -168,6 +181,21 @@ public class KibanaExecutionContextTests extends ESTestCase {
         KibanaExecutionContext kibana = parse("req;kibana:" + (root + leaf).substring(0, MAX_LENGTH));
         assertThat(kibana.screen(), equalTo(new Context("application", "dashboards", "d")));
         assertThat("a cut context leaves the widget unknown", kibana.widget(), nullValue());
+    }
+
+    public void testTruncatedScreen() {
+        // The screen alone reaches the limit, so its id is partial.
+        KibanaExecutionContext kibana = parse("req;kibana:" + ("dashboard:dashboards:" + "x".repeat(MAX_LENGTH)).substring(0, MAX_LENGTH));
+        assertThat(kibana.screen(), equalTo(new Context("dashboard", "dashboards", null)));
+        assertThat(kibana.widget(), nullValue());
+        assertThat(kibana.object(), nullValue());
+    }
+
+    public void testTruncatedObject() {
+        // A cut context has a partial id.
+        String opaqueId = "req;kibana:"
+            + ("application:dashboards:;alert:execute%20.es-query:" + "x".repeat(MAX_LENGTH)).substring(0, MAX_LENGTH);
+        assertThat(parse(opaqueId).object(), nullValue());
     }
 
     public void testShorterThanTheLimitIsNotTruncated() {

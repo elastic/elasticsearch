@@ -64,6 +64,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_SCREEN_ID_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_SCREEN_NAME_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_WIDGET_ID_FIELD;
@@ -179,6 +181,8 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         assertThat(message.get(KIBANA_SCREEN_ID_FIELD), equalTo("d"));
         assertThat(message.get(KIBANA_WIDGET_NAME_FIELD), equalTo("lens:lnsXY"));
         assertThat(message.get(KIBANA_WIDGET_ID_FIELD), equalTo("panel"));
+        assertThat(message.get(KIBANA_OBJECT_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_OBJECT_ID_FIELD), equalTo("d"));
     }
 
     public void testAnalyzeOnlyIsNotLogged() throws Exception {

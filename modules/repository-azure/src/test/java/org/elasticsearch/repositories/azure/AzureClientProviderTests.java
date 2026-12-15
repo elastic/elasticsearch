@@ -20,6 +20,7 @@ import reactor.netty.transport.TransportConfig;
 
 import com.azure.storage.common.policy.RequestRetryOptions;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.settings.MockSecureSettings;
@@ -364,6 +365,23 @@ public class AzureClientProviderTests extends ESTestCase {
             ),
             toEvictAll
         );
+    }
+
+    public void testPartnerAttributionUserAgent() {
+        final String prefix = AzureClientProvider.APN_USER_AGENT_PREFIX;
+        assertEquals("APN/1.0 Elastic/1.0 Elasticsearch/" + Build.current().version(), prefix);
+
+        // no user agent set yet
+        assertEquals(prefix, AzureClientProvider.withPartnerAttribution(null));
+        assertEquals(prefix, AzureClientProvider.withPartnerAttribution(""));
+
+        // the APN tokens are prepended to the Azure SDK's own user agent
+        final String sdkUserAgent = "azsdk-java-azure-storage-blob/12.0.0 (17.0.1; Linux 5.15)";
+        final String tagged = AzureClientProvider.withPartnerAttribution(sdkUserAgent);
+        assertEquals(prefix + " " + sdkUserAgent, tagged);
+
+        // applying it again (e.g. on a retried request) does not add the tokens twice
+        assertEquals(tagged, AzureClientProvider.withPartnerAttribution(tagged));
     }
 
     private AzureStorageSettings createStorageSettings(String clientName, String account, Settings.Builder builder) {

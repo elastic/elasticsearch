@@ -20,6 +20,8 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
 
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -50,6 +52,68 @@ public final class NodeSearchLoadCalculator {
      */
     public Map<String, NodeLoad> calculate() {
         return new IncrementalRoutingNodeSearchLoadCalculation(allocation).calculation();
+    }
+
+    /**
+     * Returns search load related metrics.
+     * Counts:
+     * <ol>
+     *     <li>Search nodes that have not reported capacity</li>
+     *     <li>Search copies charged from their own demand or, when this doesn't exist, an average share</li>
+     *     <li>Shards that have not reported any demand</li>
+     *     <li>For each search node with at least one copy that has reported its own demand, it also records how far that demand
+     *     sits from an equal split</li>
+     * </ol>
+     * A relocating search copy is counted on the node it is leaving.
+     */
+    public InputCoverage inputCoverage() {
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = allocation.clusterInfo().getSearchCopyDemands();
+        final Map<String, NodeSearchCapacity> nodeSearchCapacities = allocation.clusterInfo().getNodeSearchCapacities();
+        final Map<ShardId, SearchCopyDemand> perShardDemands = allocation.clusterInfo().getPerShardDemands();
+        int nodesMissingCapacity = 0;
+        int copiesChargedMeasurement = 0;
+        int copiesChargedEqualShare = 0;
+        final Set<ShardId> shardsMissingDemand = new HashSet<>();
+        final Map<String, ArsDeflectionSum> deflection = new HashMap<>();
+
+        for (RoutingNode routingNode : allocation.routingNodes()) {
+            if (isSearchNode(routingNode) == false) {
+                continue;
+            }
+            if (nodeSearchCapacities.containsKey(routingNode.nodeId()) == false) {
+                nodesMissingCapacity++;
+            }
+            for (ShardRouting shardRouting : routingNode) {
+                if (shardRouting.active() == false || shardRouting.role() != ShardRouting.Role.SEARCH_ONLY) {
+                    continue;
+                }
+                final ShardId shardId = shardRouting.shardId();
+                // A shard that has not reported demand is counted once, however many search copies it has.
+                if (perShardDemands.containsKey(shardId) == false) {
+                    shardsMissingDemand.add(shardId);
+                }
+                final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(routingNode.nodeId(), shardId));
+                if (measured == null) {
+                    copiesChargedEqualShare++;
+                    continue;
+                }
+                copiesChargedMeasurement++;
+                deflection.computeIfAbsent(routingNode.nodeId(), ignored -> new ArsDeflectionSum())
+                    .add(allocation.perReplicaDemand(shardId), measured);
+            }
+        }
+
+        final Map<String, ArsDeflection> arsDeflection = Maps.newHashMapWithExpectedSize(deflection.size());
+        for (var entry : deflection.entrySet()) {
+            arsDeflection.put(entry.getKey(), entry.getValue().toDeflection());
+        }
+        return new InputCoverage(
+            nodesMissingCapacity,
+            copiesChargedMeasurement,
+            copiesChargedEqualShare,
+            shardsMissingDemand.size(),
+            arsDeflection
+        );
     }
 
     /**
@@ -157,12 +221,6 @@ public final class NodeSearchLoadCalculator {
             return allocation.perReplicaDemand(shardId);
         }
 
-        /** A node with the search role. A routing node whose discovery node is missing is not one. */
-        private static boolean isSearchNode(RoutingNode routingNode) {
-            final DiscoveryNode discoveryNode = routingNode.node();
-            return discoveryNode != null && discoveryNode.getRoles().contains(DiscoveryNodeRole.SEARCH_ROLE);
-        }
-
         private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {
             final NodeSearchCapacity capacity = nodeSearchCapacities.get(nodeId);
             if (capacity == null) {
@@ -209,6 +267,70 @@ public final class NodeSearchLoadCalculator {
 
         private double threadCharge() {
             return threadCharge;
+        }
+    }
+
+    private static boolean isSearchNode(RoutingNode routingNode) {
+        final DiscoveryNode discoveryNode = routingNode.node();
+        return discoveryNode != null && discoveryNode.getRoles().contains(DiscoveryNodeRole.SEARCH_ROLE);
+    }
+
+    /** How far the copies that have reported demand on one node currently sit from an equal split. */
+    private static final class ArsDeflectionSum {
+        private double cpu;
+        private double threads;
+
+        private void add(SearchCopyDemand share, SearchCopyDemand measured) {
+            cpu += share.cpuDemand() - measured.cpuDemand();
+            threads += share.threadDemand() - measured.threadDemand();
+        }
+
+        private ArsDeflection toDeflection() {
+            return new ArsDeflection(cpu, threads);
+        }
+    }
+
+    /**
+     * How completely search demand and capacity were reported, and how far each search node that has reported demand sits from an
+     * equal split.
+     *
+     * @param nodesMissingCapacity     search nodes that have not reported their capacity
+     * @param copiesChargedMeasurement active search copies that have reported their own demand, so each is charged that measurement
+     * @param copiesChargedEqualShare  active search copies that have not reported their own demand, so each is charged an equal share
+     *                                 of its shard
+     * @param shardsMissingDemand      shards that have a started search copy and have not reported any demand, so those copies are
+     *                                 charged zero
+     * @param arsDeflection            deflection by node, for nodes with at least one measured copy
+     */
+    public record InputCoverage(
+        int nodesMissingCapacity,
+        int copiesChargedMeasurement,
+        int copiesChargedEqualShare,
+        int shardsMissingDemand,
+        Map<String, ArsDeflection> arsDeflection
+    ) {
+        public InputCoverage {
+            assert nodesMissingCapacity >= 0 : "nodesMissingCapacity must be non-negative: " + nodesMissingCapacity;
+            assert copiesChargedMeasurement >= 0 : "copiesChargedMeasurement must be non-negative: " + copiesChargedMeasurement;
+            assert copiesChargedEqualShare >= 0 : "copiesChargedEqualShare must be non-negative: " + copiesChargedEqualShare;
+            assert shardsMissingDemand >= 0 : "shardsMissingDemand must be non-negative: " + shardsMissingDemand;
+            arsDeflection = Map.copyOf(arsDeflection);
+        }
+    }
+
+    /**
+     * How far one search node's measured demand is from an equal split of each shard. A positive value means adaptive replica
+     * selection is sending this node less than an equal share. Copies that have not reported their own demand are left out.
+     *
+     * @param cpu     how far this search node's measured CPU demand is from an equal split of each shard. Positive means adaptive
+     *                replica selection is sending this node less CPU than an equal share
+     * @param threads how far this search node's measured thread demand is from an equal split of each shard. Positive means
+     *                adaptive replica selection is sending this node fewer threads than an equal share
+     */
+    public record ArsDeflection(double cpu, double threads) {
+        public ArsDeflection {
+            assert Double.isFinite(cpu) : "cpu deflection must be finite: " + cpu;
+            assert Double.isFinite(threads) : "thread deflection must be finite: " + threads;
         }
     }
 

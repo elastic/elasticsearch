@@ -33,6 +33,7 @@ import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -145,6 +146,7 @@ import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrima
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationPrewarmAction.PREWARM_RELOCATION_ACTION_NAME;
 import static org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PREWARM_WAIT_OUTCOME_ATTRIBUTE_KEY;
 import static org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.RELOCATION_SOURCE_PREWARM_WAIT_TIME_METRIC_IN_SECONDS;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -1586,7 +1588,17 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
     }
 
-    public void testEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked() throws Exception {
+    public void testEarlyEngineOpenDuringRelocationProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked() throws Exception {
+        assertEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked(true);
+    }
+
+    public void testEarlyEngineOpenDuringInitialRecoveryProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked()
+        throws Exception {
+        assertEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked(false);
+    }
+
+    private void assertEarlyEngineOpenProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked(boolean relocation)
+        throws Exception {
         final var nodeSettings = Settings.builder()
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
@@ -1616,14 +1628,17 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         indexDocs(indexName, initialDocs);
         flushAndRefresh(indexName);
         ensureGreen(indexName);
-        // Open a PIT against the initial commit to verify PIT handoff still sees the original commit after early commits are applied.
-        assertHitCount(client(sourceSearchNode).prepareSearch(indexName).setSize(0), initialDocs);
-        final var pitId = safeGet(
-            client(sourceSearchNode).execute(
-                TransportOpenPointInTimeAction.TYPE,
-                new OpenPointInTimeRequest(indexName).keepAlive(TimeValue.timeValueMinutes(5))
-            )
-        ).getPointInTimeId();
+        BytesReference pitId = null;
+        if (relocation) {
+            // Open a PIT against the initial commit to verify PIT handoff still sees the original commit after early commits are applied.
+            assertHitCount(client(sourceSearchNode).prepareSearch(indexName).setSize(0), initialDocs);
+            pitId = safeGet(
+                client(sourceSearchNode).execute(
+                    TransportOpenPointInTimeAction.TYPE,
+                    new OpenPointInTimeRequest(indexName).keepAlive(TimeValue.timeValueMinutes(5))
+                )
+            ).getPointInTimeId();
+        }
 
         final var targetSearchNode = startSearchNode(nodeSettings);
         ensureStableCluster(3);
@@ -1637,7 +1652,11 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             }
         }, offlineWarmingCompleted::onFailure));
         try {
-            updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceSearchNode), indexName);
+            if (relocation) {
+                updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceSearchNode), indexName);
+            } else {
+                setReplicaCount(2, indexName);
+            }
 
             final var index = resolveIndex(indexName);
             final var targetShardRef = new AtomicReference<IndexShard>();
@@ -1680,28 +1699,36 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
             assertFalse("searchReadyGate must still be closed before offline warming finishes", searchReady.isDone());
 
-            // Release offline warming and verify cutover completes cleanly: normal search sees all docs and the relocated PIT
-            // still sees only the original commit from before relocation.
+            // Release offline warming and verify cutover completes cleanly: normal search sees all docs and, for relocation,
+            // the relocated PIT still sees only the original commit from before relocation.
             warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
             ensureGreen(indexName);
             safeGet(searchReady);
-            assertHitCount(client(targetSearchNode).prepareSearch(indexName).setSize(0), initialDocs + docsDuringWarming);
-            assertResponse(client(targetSearchNode).prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)).setSize(0), pitResp -> {
-                assertHitCount(pitResp, initialDocs);
-                safeGet(
-                    client(targetSearchNode).execute(
-                        TransportClosePointInTimeAction.TYPE,
-                        new ClosePointInTimeRequest(pitResp.pointInTimeId())
-                    )
+            assertHitCount(
+                client(targetSearchNode).prepareSearch(indexName).setPreference("_local").setSize(0),
+                initialDocs + docsDuringWarming
+            );
+            if (pitId != null) {
+                assertResponse(
+                    client(targetSearchNode).prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)).setSize(0),
+                    pitResp -> {
+                        assertHitCount(pitResp, initialDocs);
+                        safeGet(
+                            client(targetSearchNode).execute(
+                                TransportClosePointInTimeAction.TYPE,
+                                new ClosePointInTimeRequest(pitResp.pointInTimeId())
+                            )
+                        );
+                    }
                 );
-            });
+            }
         } finally {
             warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
         }
     }
 
     // TODO: remove once the setting is enabled by default
-    public void testOpenEngineDuringWarmingDisabledWaitsForOfflineWarming() throws Exception {
+    public void testOpenEngineDuringWarmingDisabledWaitsForOfflineWarming() {
         final var nodeSettings = Settings.builder()
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
@@ -1744,9 +1771,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 "with open_engine_during_warming disabled, SearchEngine must not open before offline warming finishes",
                 targetShard.getEngineOrNull()
             );
-            assertTrue(
+            assertThat(
                 "with open_engine_during_warming disabled, pendingOfflineWarmings must stay empty",
-                warmingServiceOnTargetNode.pendingOfflineWarmings.isEmpty()
+                warmingServiceOnTargetNode.pendingOfflineWarmings,
+                anEmptyMap()
             );
 
             // With open_engine_during_warming disabled, waitForEngineOrClosedShard must also stay pending until postRecovery

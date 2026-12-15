@@ -19,6 +19,7 @@ import org.apache.http.impl.nio.reactor.IOReactorConfig;
 import org.apache.http.message.BasicHeader;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
@@ -43,6 +44,7 @@ import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.BackoffPolicy;
@@ -102,10 +104,12 @@ import org.elasticsearch.xcontent.XContentType;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -831,13 +835,39 @@ public class Reindexer {
                 l.onFailure(cancelled);
                 return;
             }
-            transportService.sendRequest(
-                nodeToRelocateToNode,
-                ResumeReindexAction.NAME,
-                resumeRequest,
-                new ActionListenerResponseHandler<>(relocationListener, ResumeBulkByPaginatedSearchResponse::new, threadPool.generic())
-            );
+            sendResume(nodeToRelocateToNode, resumeRequest, new HashSet<>(), relocationListener);
         });
+    }
+
+    private void sendResume(
+        DiscoveryNode target,
+        ResumeBulkByPaginatedSearchRequest request,
+        Set<String> rejected,
+        ActionListener<ResumeBulkByPaginatedSearchResponse> listener
+    ) {
+        // Only a rejection before registration proves that another attempt cannot start a duplicate task.
+        var attempt = listener.delegateResponse((next, failure) -> {
+            if (AbstractResumeBulkByPaginatedSearchAction.rejectedBeforeResume(ExceptionsHelper.unwrapCause(failure), target.getId())) {
+                rejected.add(target.getId());
+                ClusterState state = clusterService.state();
+                var candidates = DiscoveryNodes.builder(state.nodes());
+                rejected.forEach(candidates::remove);
+                var alternative = relocationNodePicker.pickNode(candidates.build(), state.metadata().nodeShutdowns())
+                    .filter(id -> rejected.contains(id) == false)
+                    .map(state.nodes()::get);
+                if (alternative.isPresent()) {
+                    sendResume(alternative.get(), request, rejected, next);
+                    return;
+                }
+            }
+            next.onFailure(failure);
+        });
+        transportService.sendRequest(
+            target,
+            ResumeReindexAction.NAME,
+            request,
+            new ActionListenerResponseHandler<>(attempt, ResumeBulkByPaginatedSearchResponse::new, threadPool.generic())
+        );
     }
 
     private void initTaskForRelocationIfEnabled(final BulkByPaginatedSearchTask task) {

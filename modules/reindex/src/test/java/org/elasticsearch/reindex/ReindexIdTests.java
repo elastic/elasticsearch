@@ -28,7 +28,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.AbstractAsyncBulkByPaginatedSearchActionTestCase;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ReindexRequest;
@@ -112,7 +111,6 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
      * of a data stream that is marked for lazy rollover, and not the template.
      */
     public void testDataStreamAwaitingLazyRolloverUsesWriteIndexSliceSetting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         for (boolean lazyRollover : new boolean[] { true, false }) {
             IndexRequest kept = copySliceMetadata(stateWithDataStream(sliceSettings(true), sliceSettings(false), lazyRollover));
             assertThat(kept.routing(), equalTo("tenant-a"));

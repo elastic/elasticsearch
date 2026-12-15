@@ -375,11 +375,10 @@ final class ParquetColumnDecoding {
         warnTimestampOutOfRange(descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath()), warningSink);
     }
 
-    /** {@link #warnTimestampOutOfRange(ColumnInfo, Consumer)} naming {@code column} rather than the leaf's schema path. */
+    /** As above, for a column whose name is not its path in the file. */
     static void warnTimestampOutOfRange(String column, @Nullable Consumer<String> warningSink) {
         // The outcome is the same in every error_mode: no caller charges the budget or drops the row. A scalar is
-        // nulled; a LIST element is dropped, and the list is null only when every element is out of range; an element's
-        // field is null in that element.
+        // nulled; a LIST element is dropped, and the list is null only when every element is out of range.
         String warning = "column [" + column + "]: timestamps outside the [date_nanos] range (1677-09-21 to 2262-04-11); returning null";
         if (warningSink != null) {
             warningSink.accept(warning);

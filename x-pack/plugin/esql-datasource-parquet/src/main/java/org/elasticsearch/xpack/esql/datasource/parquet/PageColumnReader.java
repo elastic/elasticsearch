@@ -60,7 +60,8 @@ import java.util.function.IntConsumer;
  *   <li>Assembles into ESQL {@link Block}s</li>
  * </ol>
  *
- * <p>Only handles flat columns (maxRepLevel == 0). List columns must use the row-at-a-time path.
+ * <p>Handles flat columns, and a child of an expanded list through {@link ChildPageReader}, whose rows are then the list's
+ * entries and which is read without {@link RowRanges}. Other list columns must use the row-at-a-time path.
  *
  * <p>When {@link RowRanges} are provided, pages whose row span does not overlap the selected
  * ranges are skipped entirely in {@link #loadNextPage()}. This is a safety net for the
@@ -112,6 +113,8 @@ final class PageColumnReader implements Releasable {
     private final PageReader pageReader;
     private final ColumnDescriptor descriptor;
     private final ColumnInfo info;
+    /** The column's name in warnings and failures. */
+    private final String name;
     private final RowRanges rowRanges;
     /** Set by the latest {@link #readSurvivors}: the bulk arm ran. */
     private boolean lastReadWasBulk;
@@ -215,9 +218,23 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
+        this(pageReader, descriptor, info, String.join(".", descriptor.getPath()), rowRanges, coercionWarnings, informationalWarningSink);
+    }
+
+    /** As above, naming the column {@code name} rather than by its path in the file. */
+    PageColumnReader(
+        PageReader pageReader,
+        ColumnDescriptor descriptor,
+        ColumnInfo info,
+        String name,
+        @Nullable RowRanges rowRanges,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink
+    ) {
         this.pageReader = pageReader;
         this.descriptor = descriptor;
         this.info = info;
+        this.name = name;
         this.rowRanges = rowRanges;
         this.coercionWarnings = coercionWarnings;
         this.informationalWarningSink = informationalWarningSink;
@@ -286,7 +303,7 @@ final class PageColumnReader implements Releasable {
                     declared,
                     info.dateFormatter(),
                     blockFactory,
-                    String.join(".", descriptor.getPath()),
+                    name,
                     coercionWarnings,
                     failedPositionSink
                 );
@@ -604,7 +621,7 @@ final class PageColumnReader implements Releasable {
                 declared,
                 info.dateFormatter(),
                 blockFactory,
-                String.join(".", descriptor.getPath()),
+                name,
                 coercionWarnings,
                 failedPositionSink
             );
@@ -743,7 +760,7 @@ final class PageColumnReader implements Releasable {
                 declared,
                 info.dateFormatter(),
                 blockFactory,
-                String.join(".", descriptor.getPath()),
+                name,
                 coercionWarnings,
                 failedPositionSink
             );
@@ -965,6 +982,16 @@ final class PageColumnReader implements Releasable {
                 throw ParquetReadFailures.wrap(e, "Failed to init fallback decoder for encoding " + currentEncoding);
             }
         }
+    }
+
+    /** How many positions are left in the current page, loading the next one when it is used up; 0 after the last. */
+    int entriesLeftInPage() {
+        while (ensurePage()) {
+            if (availableInPage() > 0) {
+                return availableInPage();
+            }
+        }
+        return 0;
     }
 
     private int availableInPage() {
@@ -2466,7 +2493,7 @@ final class PageColumnReader implements Releasable {
                     bytes,
                     info.dateFormatter(),
                     blockFactory,
-                    String.join(".", descriptor.getPath()),
+                    name,
                     coercionWarnings,
                     failedPositionSink
                 );
@@ -2582,7 +2609,7 @@ final class PageColumnReader implements Releasable {
                 if (needsShrinking(produced, maxRows)) values = Arrays.copyOf(values, produced);
                 return blockFactory.newLongArrayVector(values, produced).asBlock();
             }
-            ParquetColumnDecoding.warnTimestampOutOfRange(info, informationalWarningSink);
+            ParquetColumnDecoding.warnTimestampOutOfRange(name, informationalWarningSink);
             Block allNull = ConstantBlockDetection.tryAllNull(overflow.toBitSet(), produced, blockFactory);
             if (allNull != null) {
                 return allNull;
@@ -2611,7 +2638,7 @@ final class PageColumnReader implements Releasable {
         }
         boolean anyOverflow = scaleDateNanosMasked(values, produced, micros, nulls);
         if (anyOverflow) {
-            ParquetColumnDecoding.warnTimestampOutOfRange(info, informationalWarningSink);
+            ParquetColumnDecoding.warnTimestampOutOfRange(name, informationalWarningSink);
         }
         if (nulls.isEmpty()) {
             Block constant = ConstantBlockDetection.tryConstantLong(values, produced, blockFactory);

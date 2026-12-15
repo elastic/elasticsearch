@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.AbstractStringPattern;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -2957,6 +2958,7 @@ public class FileSplitProvider implements SplitProvider {
      * {@link LayeredPartitionMap}. No {@link FileTask}.
      */
     private SurvivorBatch buildSurvivors(SplitDiscoveryContext context, long requestedStrideBytes) {
+        List<Expression> hivePruningHints = context.fileList().fileCount() == 0 ? List.of() : eligibleHivePruningHints(context);
         FileList fileList = context.fileList();
         PartitionMetadata partitionInfo = context.partitionInfo();
         Map<String, Object> config = context.config();
@@ -2983,7 +2985,7 @@ public class FileSplitProvider implements SplitProvider {
         // Survivor maps never store path, name, or directory. A bound filter still reads them from the
         // scratch. Directory BytesRefs are interned for that scan only, one per parent, and die with this
         // method. Full path URIs are never interned.
-        boolean knownProjectionWithoutFilter = retainedPartitionKeys != null && filterHints.isEmpty();
+        boolean knownProjectionWithoutFilter = retainedPartitionKeys != null && filterHints.isEmpty() && hivePruningHints.isEmpty();
         Map<String, Integer> hiveColumnIndex = hiveColumnIndex(partitionInfo);
         Map<String, Map<String, Object>> directoryTuples = new HashMap<>();
         LinkedHashMap<String, Object> scratch = new LinkedHashMap<>();
@@ -3025,6 +3027,12 @@ public class FileSplitProvider implements SplitProvider {
                 if (partitionInfo != null && partitionInfo.isEmpty() == false) {
                     // Copy references only. Do not mutate the listing arrays.
                     partitionInfo.putValues(i, filePath, scratch);
+                }
+                // Matches shipped literal partition-pruning semantics: files excluded by a pruning
+                // condition are not read, so read or parse errors inside them are not reported.
+                if (hivePruningHints.isEmpty() == false && matchesPartitionFilters(scratch, hivePruningHints, regexAutomata) == false) {
+                    certifiedSkips++;
+                    continue;
                 }
                 long modifiedMillis = fileList.lastModifiedMillis(i);
                 Instant modified = modifiedMillis == 0L ? null : Instant.ofEpochMilli(modifiedMillis);
@@ -6372,6 +6380,53 @@ public class FileSplitProvider implements SplitProvider {
             return extractColumnName(rlike.field());
         }
         return null;
+    }
+
+    private List<Expression> eligibleHivePruningHints(SplitDiscoveryContext context) {
+        List<Expression> rawHints = context.filePruningHints();
+        PartitionMetadata partitionInfo = context.partitionInfo();
+        if (rawHints.isEmpty() || partitionInfo == null || partitionInfo.isEmpty()) {
+            return List.of();
+        }
+        Map<String, DataType> partitionCols = partitionInfo.partitionColumns();
+        Set<String> metadataNames = context.metadataColumnNames();
+        Set<String> renamedCols = context.declaredReadSpec().renames().keySet();
+        List<Expression> eligible = new ArrayList<>();
+        for (Expression hint : rawHints) {
+            for (Expression conjunct : Predicates.splitAnd(hint)) {
+                if (conjunct.references().isEmpty() == false
+                    && conjunct.references()
+                        .stream()
+                        .allMatch(ref -> isEligibleHivePartitionRef(ref, partitionCols, metadataNames, renamedCols))) {
+                    eligible.add(conjunct);
+                }
+            }
+        }
+        return eligible;
+    }
+
+    private static boolean isEligibleHivePartitionRef(
+        Attribute ref,
+        Map<String, DataType> partitionCols,
+        Set<String> metadataNames,
+        Set<String> renamedCols
+    ) {
+        final String fieldName;
+        if (ref.getClass() == ReferenceAttribute.class) {
+            fieldName = ref.name();
+        } else if (ref.getClass() == FieldAttribute.class) {
+            FieldAttribute fa = (FieldAttribute) ref;
+            if (fa.parentName() != null) {
+                return false;
+            }
+            fieldName = fa.fieldName().string();
+        } else {
+            return false;
+        }
+        return ref.synthetic() == false
+            && partitionCols.get(fieldName) == ref.dataType()
+            && metadataNames.contains(fieldName) == false
+            && renamedCols.contains(fieldName) == false;
     }
 
     static boolean matchesPartitionFilters(Map<String, Object> partitionValues, List<Expression> filters) {

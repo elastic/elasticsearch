@@ -160,6 +160,32 @@ public class DatasetRewriterTests extends ESTestCase {
         assertThat(out.config(), hasKey(ExternalSourceResolver.DATASET_CONTEXT_KEY));
     }
 
+    /**
+     * The dataset context names the dataset only when there is one to name, and names the data source either way: a
+     * read with no dataset name is recognised as a dataset read by that data source, everywhere it has to be.
+     */
+    public void testDatasetContextNamesTheDatasetOnlyWhenThereIsOne() {
+        DataSource parent = dataSource("s3_parent", Map.of("endpoint", new DataSourceSetting("https://s3.example", false)));
+        Dataset dataset = new Dataset(
+            "logs",
+            new DataSourceReference("s3_parent"),
+            "s3://logs/*.parquet",
+            null,
+            Map.of("format", "parquet")
+        );
+
+        Map<?, ?> named = (Map<?, ?>) DatasetRewriter.datasetConfig(parent, dataset).get(ExternalSourceResolver.DATASET_CONTEXT_KEY);
+        assertThat(named.get("dataset"), equalTo("logs"));
+        assertThat(named.get("datasource"), equalTo("s3_parent"));
+        assertThat(named.get("type"), equalTo(parent.type()));
+
+        Map<?, ?> unnamed = (Map<?, ?>) DatasetRewriter.datasetConfig(parent, dataset, null)
+            .get(ExternalSourceResolver.DATASET_CONTEXT_KEY);
+        assertThat(unnamed, not(hasKey("dataset")));
+        assertThat(unnamed.get("datasource"), equalTo("s3_parent"));
+        assertThat(unnamed.get("type"), equalTo(parent.type()));
+    }
+
     public void testStoredFirstFileWinsIsNotHydratedToUnionByName() {
         DataSource parent = dataSource("s3_parent", Map.of("region", new DataSourceSetting("us-east-1", false)));
         Dataset dataset = new Dataset(

@@ -25,7 +25,11 @@ import org.junit.Before;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.stream.Stream;
+
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasSize;
 
 public class LeakTrackerTests extends ESTestCase {
 
@@ -69,6 +73,36 @@ public class LeakTrackerTests extends ESTestCase {
         // Close before letting it go out of scope
         trackedObjectLifecycle.createAndTrack(reachabilityChecker).close();
         reachabilityChecker.ensureUnreachable();
+    }
+
+    public void testUntrackResourcesOfStoppedOwner() throws IOException {
+        final var window = LeakTracker.newWindow();
+        final var owner = new Object();
+        final var ownedResources = new ArrayList<Closeable>();
+        final var otherOwnerResources = new ArrayList<Closeable>();
+        LeakTracker.runAsOwner(owner, () -> {
+            LeakTracker.runAsOwner(
+                new Object(),
+                () -> otherOwnerResources.add(trackedObjectLifecycle.createAndTrack(new ReachabilityChecker()))
+            );
+            ownedResources.add(trackedObjectLifecycle.createAndTrack(reachabilityChecker));
+        });
+        try (var unownedResource = trackedObjectLifecycle.createAndTrack(new ReachabilityChecker())) {
+            final var unreleased = LeakTracker.unreleasedResourcesOf(owner);
+            assertThat(unreleased, hasSize(1));
+            final var resource = unreleased.getFirst();
+            assertTrue(resource.createdIn(trackedObjectLifecycle.getClass().getName(), "createAndTrack"));
+            assertFalse(resource.createdIn(trackedObjectLifecycle.getClass().getName(), "toString"));
+            assertFalse(resource.createdIn(LeakTrackerTests.class.getName(), "createAndTrack"));
+
+            resource.untrack();
+            assertThat(LeakTracker.unreleasedResourcesOf(owner), empty());
+            assertFalse(resource.createdIn(trackedObjectLifecycle.getClass().getName(), "createAndTrack"));
+        }
+        otherOwnerResources.getFirst().close();
+        window.assertNoLeaks();
+        // Releasing a resource after untrack() is harmless.
+        ownedResources.getFirst().close();
     }
 
     /**

@@ -2262,6 +2262,13 @@ public class SnapshotResiliencyTests extends ESTestCase {
     }
 
     protected void startCluster() {
+        // A master stopped during a snapshot deletion never finishes it, so the deletion's list of blobs to delete stays open.
+        // The leak report starts its stack one frame below BlobsToDelete.<init>, at SnapshotsDeletion.<init>.
+        testClusterNodes.allowLeakOnStop(
+            "org.elasticsearch.repositories.blobstore.BlobStoreRepository$BlobsToDelete",
+            "<init>",
+            "https://github.com/elastic/elasticsearch/issues/94930"
+        );
         final ClusterState initialClusterState = new ClusterState.Builder(ClusterName.DEFAULT).nodes(testClusterNodes.discoveryNodes())
             .build();
         testClusterNodes.nodes().values().forEach(testClusterNode -> testClusterNode.start(initialClusterState));

@@ -149,6 +149,17 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
         assertThat(QuerySettings.PARAM_ANY_VALUE.get(old.resolvedSettings()), equalTo("__ANY__"));
     }
 
+    /**
+     * Only the coordinator analyzes a query, so {@code unlimitedResults} stays off the wire and a node that reads a configuration
+     * never returns unlimited results.
+     */
+    public void testUnlimitedResultsIsNotSerialized() throws IOException {
+        Configuration configuration = randomConfiguration().withUnlimitedResults(true);
+        assertThat(configuration.unlimitedResults(), is(true));
+        assertThat(copyInstance(configuration, TransportVersion.current()).unlimitedResults(), is(false));
+        assertThat(configuration.withUnlimitedResults(false).unlimitedResults(), is(false));
+    }
+
     public void testFlattenedKeys() throws IOException {
         Configuration configuration = randomConfiguration().withFlattenedKeys(true);
         assertThat(copyInstance(configuration, TransportVersion.current()).flattenedKeys(), is(true));

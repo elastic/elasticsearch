@@ -15,12 +15,35 @@ Serverless has its own collector, and two meters would meter every Data Federati
    no-op accumulator, and one ERROR `usage-reporting inactive: ... reason="stateless"` is logged per node start, whether or not
    reporting is enabled. The message carries no setting value other than the deployment id.
 
+## Where the usage goes (the sink rule)
+
+When the plugin is enabled it chooses one destination, once, at startup, after the stateless guard, and never uses both:
+
+1. **A complete Usage API configuration** (`url`, the client certificate and the four identity values): the Usage API. The local
+   store is not even looked for.
+2. **Otherwise, with none of those settings set, a local usage store if the node has one** (self-managed: a plain installation, ECE and ECK): the store of the
+   cluster. Its records carry the node id only, because the store stamps the cluster's own identity. The store has no exemption
+   field, so with this sink `report_exempt` has no effect: failed and cancelled queries are never accumulated and no exempt record is built.
+3. **Otherwise nothing:** one WARN `usage-reporting no-sink:` when none of the settings is set and there is no store, and the plugin
+   stays inactive.
+
+A configuration that is set in part (some of the Usage API settings, not all) is a hosted node whose Cloud injection is broken, so the
+local store is never used there (it has no compaction and the first write creates its index): one ERROR `usage-reporting inactive:`
+with `reason="configuration"` names what is missing and the usage is not reported. Any non-empty `ssl.*` value of this plugin (a lone `ssl.verification_mode`, say) counts as a Usage API setting too. Only a node with none of the Usage API settings
+is a candidate for the local store. One INFO line, `usage-reporting sink-selected: deployment="..." sink="usage_api"` or `"local_store"`, says what was
+chosen; no line carries a setting value.
+
+`enabled` keeps its meaning and its default (`false`): this rule changes no behaviour for a node that has not enabled the plugin.
+Known gap: a hosted node whose Cloud injection failed completely (no setting of the Usage API at all) is indistinguishable from a self-managed one, so the real `LocalSinkFactory` must itself refuse to report a store on a hosted deployment.
+
+The publisher for the store exists but is not wired yet (`LocalSinkFactory` has no real implementation), so for now no node finds a store and rule 3 applies.
+
 ## Activation
 
 Disabled by default: with default settings a node behaves exactly as without the plugin. Cloud enables it with
 `xpack.esql.usage_reporting.enabled: true` and the settings below. If it is enabled but `url` is missing or is not an absolute
 `https` URL without credentials, an identity value is missing, or (for an `https` url) there is no client certificate (`ssl.certificate` and `ssl.key`,
-or `ssl.keystore.path`), the node still starts, logs one ERROR listing the problems, and the plugin stays inactive: a node that does
+or `ssl.keystore.path`), the node still starts and logs one ERROR listing the problems; the plugin stays inactive (a configuration with none of these settings at all logs the `no-sink` WARN instead, or uses the local store if there is one): a node that does
 not start for a reporting reason is worse than a node that does not report. Snapshot builds also accept an `http` url, for tests.
 An invalid value of a setting that only tests change (for example a period that does not divide an hour) fails the startup.
 
@@ -36,9 +59,9 @@ All node scoped and not dynamic. Names and defaults are tentative.
 | `batch_size` | `100` | records per request, 1 to 1000 |
 | `request_timeout` | `30s` | timeout of one request |
 | `pending_max` | `1000` | bound of the records built but not yet accepted |
-| `report_exempt` | `false` | also send non-success outcomes, as exempt records that are not counted |
+| `report_exempt` | `false` | also send non-success outcomes, as exempt records that are not counted; no effect with the local store sink |
 | `deployment_id`, `cluster_id`, `provider`, `region` | none | identity injected by Cloud, required when enabled |
-| `ssl.*` | none | client certificate profile for the mutual TLS connection (an `SslProfileExtension`); validated by x-pack-core at startup, so a partial PEM configuration fails the node there |
+| `ssl.*` | none | client certificate profile for the mutual TLS connection (an `SslProfileExtension`); any non-empty value counts as a Usage API setting for the sink rule; validated by x-pack-core at startup, so a partial PEM configuration fails the node there |
 
 ## Monitoring
 
@@ -89,7 +112,9 @@ and the first ten ids (then `,+N more`), never one line per record. Loss lines h
 | `cycle-error` | WARN | a stage of the cycle threw (the next cycle covers the same records or windows) | `stage`, `detail` |
 | `schedule-failed` | ERROR | the next cycle could not be scheduled, usually a node that is shutting down | `detail` |
 | `identity-incomplete` | ERROR | the identity is missing a part, so nothing can be attributed: the usage of the drain is dropped (every drain is logged) | `missing`, `quantity_ms`, `detail` |
-| `inactive` | ERROR | enabled but the configuration is incomplete or invalid (`reason="configuration"`), or the plugin failed to start (`startup_failure`), or it is loaded on a stateless node, enabled or not (`stateless`: a double metering risk, not a configuration problem) | `reason`, `detail` |
+| `sink-selected` | INFO | once at startup, naming the chosen sink (`usage_api` or `local_store`) | `sink` |
+| `no-sink` | WARN | enabled, but there is neither a Usage API configuration nor a local store: nothing is reported | `detail` |
+| `inactive` | ERROR | enabled, and some Usage API settings are set but not all or invalid (`reason="configuration"`), or the plugin failed to start (`startup_failure`), or it is loaded on a stateless node, enabled or not (`stateless`: a double metering risk, not a configuration problem) | `reason`, `detail` |
 | `summary` | INFO | once an hour per enabled node, by the first cycle in a later hour of the wall clock | `node interval_s records_sent records_pending oldest_pending_age_ms records_dropped failed_cycles last_cycle usage_recorded_ms usage_sent_ms` |
 
 The refusal, the held batch and the failing line are logged **once per change**: they last until someone acts, so they are written

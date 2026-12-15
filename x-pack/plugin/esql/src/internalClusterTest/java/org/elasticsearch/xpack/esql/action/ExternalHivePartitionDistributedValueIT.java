@@ -42,7 +42,9 @@ import static org.hamcrest.Matchers.instanceOf;
  * ({@code external_distribution=round_robin} over a &gt;1-split dataset with {@code ensureAtLeastNumDataNodes(2)}) and
  * asserts via the profile that the {@code ExternalDataSource} scan ran on at least two distinct data nodes.
  *
- * <p>Why {@code STATS COUNT(*) BY <partition>}: grouping on the partition column collapses every row into a single
+ * <p>Why {@code STATS COUNT(id) BY <partition>}: {@code COUNT(*)} by only partition columns is answered from the
+ * listing and never scans. {@code id} is on every row, so the counts stay the row counts, and grouping on the
+ * partition column collapses every row into a single
  * {@code null} group if the value fails to attach on the data node, and into a single group if the per-file values
  * cross-contaminate. Getting back the two distinct groups with their real counts proves the per-file partition values
  * reach the data-node read intact.
@@ -112,13 +114,13 @@ public class ExternalHivePartitionDistributedValueIT extends AbstractExternalDat
         assertThat(countByPartition, equalTo(Map.of(1, 3L, 2, 2L)));
     }
 
-    /** Runs {@code STATS COUNT(*) BY p} distributed and asserts the two real string groups {@code {a=3, b=2}}. */
+    /** Runs {@code STATS COUNT(id) BY p} distributed and asserts the two real string groups {@code {a=3, b=2}}. */
     private void assertStringPartitionGroups(String dataset) {
         assertThat(runDistributedStatsByPartition(dataset, "p"), equalTo(Map.of("a", 3L, "b", 2L)));
     }
 
     /**
-     * Forces distribution across data nodes, runs {@code STATS c = COUNT(*) BY <partitionCol>}, and returns the
+     * Forces distribution across data nodes, runs {@code STATS c = COUNT(id) BY <partitionCol>}, and returns the
      * per-partition counts keyed by the partition value <em>as the engine typed it</em> (so a String key never equals
      * an expected {@code Integer} key). Asserts along the way that the external scan ran on &gt;=2 distinct data nodes
      * (so the distributed leg is genuinely exercised, not a coordinator-local short-circuit that would resolve values
@@ -132,7 +134,10 @@ public class ExternalHivePartitionDistributedValueIT extends AbstractExternalDat
         // coordinator FileList is UNRESOLVED and partition names must come from the serialized _partition.columns stamp.
         QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
 
-        String query = "FROM " + dataset + " | STATS c = COUNT(*) BY " + partitionCol;
+        // COUNT(id), not COUNT(*): COUNT(*) BY a partition column is answered from the listing and
+        // never opens a scan. id is present on every row, so the counts stay the row counts, and the
+        // scan still has to attach the partition value on each data node.
+        String query = "FROM " + dataset + " | STATS c = COUNT(id) BY " + partitionCol;
         var request = syncEsqlQueryRequest(query);
         request.pragmas(pragmas);
         request.acceptedPragmaRisks(true); // pragmas are rejected on non-snapshot builds without this

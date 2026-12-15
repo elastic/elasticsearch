@@ -2088,7 +2088,18 @@ public final class IndexSettings {
         scopedSettings.addSettingsUpdateConsumer(INDEX_MAPPING_ARRAY_OBJECTS_LIMIT_SETTING, this::setMappingArrayObjectsLimit);
         scopedSettings.addSettingsUpdateConsumer(
             INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING,
-            this::setIgnoreDynamicFieldsBeyondLimit
+            this::setIgnoreDynamicFieldsBeyondLimit,
+            value -> {
+                // Update-only validator: creation trims the setting instead,
+                // but this setting is updatable and we need to prohibit setting ignore_dynamic_beyond_limit to true via index settings api.
+                if (value && MapperService.isIgnoreDynamicBeyondLimitIgnored(mode, version)) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey()
+                            + "] can't be set to [true] on a columnar index, because fields beyond the limit can't be kept in _source"
+                    );
+                }
+            }
         );
         scopedSettings.addSettingsUpdateConsumer(
             updated -> this.combineDynamicMappingUpdates = resolveCombineDynamicMappingUpdates(updated),

@@ -285,11 +285,11 @@ public class FileSplitTests extends ESTestCase {
         String schemaBytes = "01" // a read schema follows
             + "03" // of three columns
             + "0161076b6579776f726401" // a, keyword, nullable
-            + "00" // no children
+            + "0000" // not repeated, no children
             + "0162046c6f6e6700" // b, long, not nullable
-            + "00" // no children
+            + "0000" // not repeated, no children
             + "016306646f75626c6501" // c, double, nullable
-            + "00"; // no children
+            + "0000"; // not repeated, no children
         assertReadSchemaWireBytes(TransportVersion.current(), schemaBytes);
     }
 
@@ -435,15 +435,13 @@ public class FileSplitTests extends ESTestCase {
     }
 
     private static List<DatasetField> readSchemaWithChildren() {
-        DatasetField dims = new DatasetField(
+        DatasetField dims = DatasetField.listOfStructs(
             "dims",
-            DataType.UNSUPPORTED,
             true,
             Map.of("w", datasetColumn("w", DataType.DOUBLE, true), "h", datasetColumn("h", DataType.DOUBLE, false))
         );
-        DatasetField items = new DatasetField(
+        DatasetField items = DatasetField.listOfStructs(
             "items",
-            DataType.UNSUPPORTED,
             true,
             Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true), "dims", dims)
         );

@@ -482,19 +482,17 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     }
 
     private static ExternalRelation relationWithChildren() {
-        DatasetField dims = new DatasetField(
+        DatasetField dims = DatasetField.listOfStructs(
             "dims",
-            DataType.UNSUPPORTED,
             true,
             Map.of("w", datasetColumn("w", DataType.DOUBLE, true), "h", datasetColumn("h", DataType.DOUBLE, false))
         );
-        DatasetField items = new DatasetField(
+        DatasetField items = DatasetField.listOfStructs(
             "items",
-            DataType.UNSUPPORTED,
             true,
             Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true), "dims", dims)
         );
-        DatasetField tags = new DatasetField("tags", DataType.UNSUPPORTED, true, Map.of("v", datasetColumn("v", DataType.KEYWORD, true)));
+        DatasetField tags = DatasetField.listOfStructs("tags", true, Map.of("v", datasetColumn("v", DataType.KEYWORD, true)));
         List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), items, tags);
         List<Attribute> output = List.of(referenceAttribute("id", DataType.LONG), referenceAttribute("items", DataType.KEYWORD));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(

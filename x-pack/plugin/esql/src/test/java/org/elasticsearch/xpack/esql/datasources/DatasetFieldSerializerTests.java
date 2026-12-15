@@ -30,9 +30,8 @@ public class DatasetFieldSerializerTests extends ESTestCase {
     }
 
     public void testOneLevel() throws IOException {
-        DatasetField items = new DatasetField(
+        DatasetField items = DatasetField.listOfStructs(
             "items",
-            DataType.UNSUPPORTED,
             true,
             Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "qty", DatasetField.value("qty", DataType.LONG, false))
         );
@@ -40,15 +39,13 @@ public class DatasetFieldSerializerTests extends ESTestCase {
     }
 
     public void testTwoLevels() throws IOException {
-        DatasetField dims = new DatasetField(
+        DatasetField dims = DatasetField.listOfStructs(
             "dims",
-            DataType.UNSUPPORTED,
             true,
             Map.of("w", DatasetField.value("w", DataType.DOUBLE, true), "h", DatasetField.value("h", DataType.DOUBLE, false))
         );
-        DatasetField items = new DatasetField(
+        DatasetField items = DatasetField.listOfStructs(
             "items",
-            DataType.UNSUPPORTED,
             false,
             Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "dims", dims)
         );
@@ -101,6 +98,7 @@ public class DatasetFieldSerializerTests extends ESTestCase {
             out.writeString(child.name());
             out.writeString(child.dataType().typeName());
             out.writeBoolean(child.nullable());
+            out.writeBoolean(child.repeated());
             writeUnchecked(out, child);
         }
     }
@@ -140,6 +138,24 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
     }
 
+    /** A stream holding a field that is none of the things a field can be, here a value with children, is refused. */
+    public void testFieldOfNoKnownShapeIsRefused() throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.writeString("f");
+        out.writeString(DataType.KEYWORD.typeName());
+        out.writeBoolean(true);
+        out.writeBoolean(false);
+        out.writeVInt(1);
+        DatasetFieldSerializer.writeField(out, DatasetField.value("c", DataType.LONG, true), true);
+        StreamInput in = out.bytes().streamInput();
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readField(in, true));
+        assertEquals(
+            "dataset field [f] is not a field a schema can hold: field [f] of type [KEYWORD] has children, which only a struct or a "
+                + "list of structs has",
+            e.getMessage()
+        );
+    }
+
     /** Children are keyed by name, so a stream naming one twice is refused rather than read as the later of the two. */
     public void testRepeatedChildNameIsRefused() throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
@@ -155,7 +171,7 @@ public class DatasetFieldSerializerTests extends ESTestCase {
     private static DatasetField nested(int levels) {
         DatasetField field = DatasetField.value("leaf", DataType.KEYWORD, true);
         for (int i = 0; i < levels; i++) {
-            field = new DatasetField("level" + i, DataType.UNSUPPORTED, true, Map.of(field.name(), field));
+            field = DatasetField.struct("level" + i, true, Map.of(field.name(), field));
         }
         return field;
     }
@@ -173,7 +189,8 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         BytesStreamOutput without = new BytesStreamOutput();
         DatasetFieldSerializer.writeField(without, field, false);
         StreamInput withoutIn = without.bytes().streamInput();
-        assertEquals(DatasetField.value("f", DataType.KEYWORD, field.nullable()), DatasetFieldSerializer.readField(withoutIn, false));
+        // A peer that carries no structure reads the list as the one column it is to a query.
+        assertEquals(DatasetField.value("f", DataType.UNSUPPORTED, field.nullable()), DatasetFieldSerializer.readField(withoutIn, false));
         assertEquals(-1, withoutIn.read());
     }
 
@@ -182,7 +199,7 @@ public class DatasetFieldSerializerTests extends ESTestCase {
      * covers recursion as well as a single level.
      */
     public static DatasetField randomWithChildren(DatasetField field) {
-        return new DatasetField(field.name(), field.dataType(), field.nullable(), randomChildren(2));
+        return DatasetField.listOfStructs(field.name(), field.nullable(), randomChildren(2));
     }
 
     /** Fields of {@code fields}, some given random children. */
@@ -205,7 +222,12 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         for (int i = 0; i < count; i++) {
             String name = "c" + i + randomAlphaOfLength(3);
             if (depth > 1 && randomBoolean()) {
-                children.put(name, new DatasetField(name, DataType.UNSUPPORTED, randomBoolean(), randomChildren(depth - 1)));
+                children.put(
+                    name,
+                    randomBoolean()
+                        ? DatasetField.listOfStructs(name, randomBoolean(), randomChildren(depth - 1))
+                        : DatasetField.struct(name, randomBoolean(), randomChildren(depth - 1))
+                );
             } else {
                 children.put(name, DatasetField.value(name, randomFrom(DataType.KEYWORD, DataType.LONG, DataType.DOUBLE), randomBoolean()));
             }

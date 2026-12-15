@@ -21,7 +21,7 @@ import java.util.Map;
 
 /**
  * The wire encoding of a {@link DatasetField}: (name, type name, nullable), then, toward a peer that reads them,
- * its children as a count followed by each child encoded the same way.
+ * whether it is repeated and its children, as a count followed by each child encoded the same way.
  * Child order is not carried; children are looked up by name.
  */
 public final class DatasetFieldSerializer {
@@ -52,6 +52,7 @@ public final class DatasetFieldSerializer {
         out.writeString(type.typeName());
         out.writeBoolean(field.nullable());
         if (withChildren) {
+            out.writeBoolean(field.repeated());
             writeChildren(out, field, depth + 1);
         }
     }
@@ -66,8 +67,17 @@ public final class DatasetFieldSerializer {
         // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
         DataType type = DataType.readFrom(in.readString());
         boolean nullable = in.readBoolean();
-        Map<String, DatasetField> children = withChildren ? readChildren(in, depth + 1) : Map.of();
-        return new DatasetField(name, type, nullable, children);
+        if (withChildren == false) {
+            // A peer that carries no structure sends each field as a value, as before.
+            return DatasetField.value(name, type, nullable);
+        }
+        boolean repeated = in.readBoolean();
+        Map<String, DatasetField> children = readChildren(in, depth + 1);
+        try {
+            return new DatasetField(name, type, nullable, repeated, children);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("dataset field [" + name + "] is not a field a schema can hold: " + e.getMessage(), e);
+        }
     }
 
     /** Writes {@code field} with its children. */

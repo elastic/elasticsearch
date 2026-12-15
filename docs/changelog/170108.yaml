@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170108
+summary: Remove the fetch phase feature flag
+type: enhancement

@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 163678
-summary: Disable node-reduce for time-series queries
-type: bug

@@ -51,6 +51,7 @@ tasks.named("yamlRestTest").configure {
     '^ml/datafeed_cat_apis/*',
     '^ml/datafeeds_crud/*',
     '^ml/datafeeds_esql_validation/*',
+    '^ml/datafeeds_esql_update/*',
     '^ml/delete_expired_data/*',
     '^ml/delete_job_force/*',
     '^ml/explain_data_frame_analytics/*',

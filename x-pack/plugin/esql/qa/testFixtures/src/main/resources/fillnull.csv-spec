@@ -1326,6 +1326,76 @@ d:datetime | a:ip | i:integer
 null       | null | 0
 ;
 
+fillNullAllColumnsReportsColumnWithConflictingTypes
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+// The two indices map languages to different types, so no value can fill it and it is reported; the cast emp_no is filled as usual.
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, x = TO_INTEGER(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, x
+| FILLNULL DEFAULT ON *
+;
+warning:Line 5:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [languages]; provide an explicit value
+
+emp_no:long | languages:unsupported | x:integer
+10001       | null                  | 0
+10001       | null                  | 0
+;
+
+fillNullAllColumnsReportsColumnWithConflictingTypesWithOtherUnfillableColumns
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, d = TO_DATETIME(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, d
+| FILLNULL 7 ON *
+;
+warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [languages, d]
+
+emp_no:long | languages:unsupported | d:datetime
+10001       | null                  | null
+10001       | null                  | null
+;
+
+fillNullAllColumnsFillsColumnWithConflictingTypesOnceCast
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, languages = languages::integer
+| WHERE emp_no == 10001
+| KEEP emp_no, languages
+| EVAL languages = CASE(languages > 0, null, languages)
+| FILLNULL 9 ON *
+;
+
+emp_no:long | languages:integer
+10001       | 9
+10001       | 9
+;
+
+fillNullAllColumnsReportsColumnWithConflictingTypesInSubqueries
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+required_capability: subquery_in_from_command
+
+// ROWs only: the multi-cluster tests put a subquery that reads an index on one line, which would move the position in the warning.
+FROM (ROW id = 1, x = 1),
+     (ROW id = 2, x = "a")
+| FILLNULL 0 ON *
+| SORT id
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [x]
+
+id:integer | x:unsupported
+1          | null
+2          | null
+;
+
 fillNullExplicitValueForUnsignedLong
 required_capability: fillnull
 
@@ -1338,18 +1408,100 @@ ul:unsigned_long
 18446744073709551615
 ;
 
-fillNullIntegerValueForUnsignedLongSkippedForAllFields
+fillNullIntegerValueForUnsignedLongForAllFields
 required_capability: fillnull
+required_capability: fillnull_whole_number_into_unsigned_long
 
-// An integer value cannot be applied to an unsigned_long column, so the column is left unchanged and reported.
+// A whole-number value fills an unsigned_long column, as it fills a long or an integer one.
 ROW ul = null, i = null
 | EVAL ul = ul::unsigned_long, i = i::integer
 | FILLNULL 7 ON *
 ;
-warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [ul]
 
 ul:unsigned_long | i:integer
-null             | 7
+7                | 7
+;
+
+fillNullZeroForUnsignedLong
+required_capability: fillnull
+required_capability: fillnull_whole_number_into_unsigned_long
+
+ROW ul = null
+| EVAL ul = ul::unsigned_long
+| FILLNULL 0 ON ul
+;
+
+ul:unsigned_long
+0
+;
+
+fillNullLongValueForUnsignedLong
+required_capability: fillnull
+required_capability: fillnull_whole_number_into_unsigned_long
+
+ROW ul = null
+| EVAL ul = ul::unsigned_long
+| FILLNULL 9223372036854775807 ON ul
+;
+
+ul:unsigned_long
+9223372036854775807
+;
+
+fillNullNegativeValueForUnsignedLongSkipped
+required_capability: fillnull
+
+// A negative value does not fit unsigned_long, so the column is left unchanged and reported.
+ROW ul = null
+| EVAL ul = ul::unsigned_long
+| FILLNULL -1 ON ul
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [ul]
+
+ul:unsigned_long
+null
+;
+
+fillNullFractionalValueForUnsignedLongSkipped
+required_capability: fillnull
+
+// A fractional value does not convert to unsigned_long exactly, so the column is left unchanged and reported.
+ROW ul = null
+| EVAL ul = ul::unsigned_long
+| FILLNULL 0.5 ON ul
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [ul]
+
+ul:unsigned_long
+null
+;
+
+fillNullUnsignedLongValueTooBigForLongSkipped
+required_capability: fillnull
+
+// 18446744073709551615 does not fit a long column, so the column is left unchanged and reported.
+ROW l = null
+| EVAL l = l::long
+| FILLNULL 18446744073709551615 ON l
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [l]
+
+l:long
+null
+;
+
+fillNullStringValueForIntegerSkipped
+required_capability: fillnull
+
+// ES|QL never implicitly converts a string to a number, so the column is left unchanged and reported.
+ROW i = null
+| EVAL i = i::integer
+| FILLNULL "0" ON i
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [i]
+
+i:integer
+null
 ;
 
 fillNullThenInlineStatsGroupsByTheFilledColumn
@@ -1682,7 +1834,7 @@ FROM employees
 | EVAL _score = gender
 | FILLNULL "x" ON *
 ;
-warningRegex:Line 5:3: \[FILLNULL\] the fill value could not be applied to the following fields, which were left unchanged: \[emp_no\]
+warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [emp_no]
 warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 emp_no:integer | gender:keyword | _score:keyword

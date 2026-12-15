@@ -30,6 +30,7 @@ import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.RerouteService;
+import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.RoutingTable;
@@ -144,12 +145,34 @@ public class AllocationService {
         MeterRegistry meterRegistry,
         ClusterSettings clusterSettings
     ) {
+        this(
+            allocationDeciders,
+            shardsAllocator,
+            clusterInfoService,
+            snapshotsInfoService,
+            shardRoutingRoleStrategy,
+            meterRegistry,
+            clusterSettings,
+            ShardMovementListener.NOOP
+        );
+    }
+
+    public AllocationService(
+        AllocationDeciders allocationDeciders,
+        ShardsAllocator shardsAllocator,
+        ClusterInfoService clusterInfoService,
+        SnapshotsInfoService snapshotsInfoService,
+        ShardRoutingRoleStrategy shardRoutingRoleStrategy,
+        MeterRegistry meterRegistry,
+        ClusterSettings clusterSettings,
+        ShardMovementListener shardMovementListener
+    ) {
         this.allocationDeciders = allocationDeciders;
         this.shardsAllocator = shardsAllocator;
         this.clusterInfoService = clusterInfoService;
         this.snapshotsInfoService = snapshotsInfoService;
         this.shardRoutingRoleStrategy = shardRoutingRoleStrategy;
-        this.shardChangesObserver = new ShardChangesObserver(meterRegistry);
+        this.shardChangesObserver = new ShardChangesObserver(meterRegistry, shardMovementListener);
         clusterSettings.initializeAndWatch(PRESERVE_DECISION_LABELS_SETTING, value -> this.preserveDecisionLabels = value);
     }
 
@@ -365,7 +388,12 @@ public class AllocationService {
         Metadata.Builder metadataBuilder = null;
         for (var entry : clusterState.metadata().projects().entrySet()) {
             var projectId = entry.getKey();
-            var tuple = adaptAutoExpandReplicas(entry.getValue(), clusterState.routingTable(projectId), allocationSupplier);
+            var tuple = adaptAutoExpandReplicas(
+                entry.getValue(),
+                clusterState.routingTable(projectId),
+                allocationSupplier,
+                clusterState.metadata().nodeShutdowns()::isNodeRemovedWithoutReplacement
+            );
             if (tuple != null) {
                 if (metadataBuilder == null) {
                     metadataBuilder = Metadata.builder(clusterState.metadata());
@@ -403,7 +431,8 @@ public class AllocationService {
     private Tuple<ProjectMetadata.Builder, RoutingTable.Builder> adaptAutoExpandReplicas(
         ProjectMetadata project,
         RoutingTable projectRoutingTable,
-        Supplier<RoutingAllocation> allocationSupplier
+        Supplier<RoutingAllocation> allocationSupplier,
+        Predicate<String> leaving
     ) {
         final Map<Integer, List<String>> autoExpandReplicaChanges = AutoExpandReplicas.getAutoExpandReplicaChanges(
             project,
@@ -420,7 +449,7 @@ public class AllocationService {
             final String[] indices = entry.getValue().toArray(Strings.EMPTY_ARRAY);
             // we do *not* update the in sync allocation ids as they will be removed upon the first index
             // operation which make these copies stale
-            routingTableBuilder.updateNumberOfReplicas(numberOfReplicas, indices);
+            routingTableBuilder.updateNumberOfReplicas(numberOfReplicas, indices, leaving);
             projectBuilder.updateNumberOfReplicas(numberOfReplicas, indices);
             // update settings version for each index
             for (final String index : indices) {
@@ -468,7 +497,12 @@ public class AllocationService {
         boolean dryRun,
         ActionListener<Void> reroute
     ) {
-        RoutingAllocation allocation = createMutableRoutingAllocation(clusterState, currentNanoTime());
+        RoutingAllocation allocation = createMutableRoutingAllocation(
+            clusterState,
+            currentNanoTime(),
+            // a dry run must not publish movements (events or metrics) that never happen
+            dryRun ? RoutingChangesObserver.NOOP : shardChangesObserver
+        );
         var explanations = shardsAllocator.execute(allocation, commands, explain, retryFailed);
         // the assumption is that commands will move / act on shards (or fail through exceptions)
         // so, there will always be shard "movements", so no need to check on reroute
@@ -840,6 +874,14 @@ public class AllocationService {
     }
 
     private RoutingAllocation createMutableRoutingAllocation(ClusterState clusterState, long currentNanoTime) {
+        return createMutableRoutingAllocation(clusterState, currentNanoTime, shardChangesObserver);
+    }
+
+    private RoutingAllocation createMutableRoutingAllocation(
+        ClusterState clusterState,
+        long currentNanoTime,
+        RoutingChangesObserver observer
+    ) {
         return new MutableRoutingAllocation(
             allocationDeciders,
             clusterState.mutableRoutingNodes(),
@@ -848,7 +890,7 @@ public class AllocationService {
             snapshotsInfoService.snapshotShardSizes(),
             currentNanoTime,
             false,
-            shardChangesObserver,
+            observer,
             preserveDecisionLabels
         );
     }

@@ -9,8 +9,11 @@
 
 package org.elasticsearch.cluster.routing;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.LeafSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncoder;
 import org.elasticsearch.xcontent.XContentString;
@@ -38,11 +41,24 @@ public abstract class RoutingExtractor implements LeafSink {
 
     private FixedBitSet evaluated = new FixedBitSet(64);
     private FixedBitSet matched = new FixedBitSet(64);
+    /** Holds a value of a matched column while {@link #handleTextPrimitive} reads it. */
+    private byte[] textScratch;
 
     @Override
     public final void onTextPrimitive(int columnIndex, String dottedPath, byte type, XContentString.UTF8Bytes textBytes) {
         if (isMatchedColumn(columnIndex, dottedPath)) {
             handleTextPrimitive(dottedPath, type, textBytes);
+        }
+    }
+
+    @Override
+    public final void onTextPrimitive(int columnIndex, String dottedPath, byte type, Utf8Value value) {
+        if (isMatchedColumn(columnIndex, dottedPath)) {
+            final int reserve = value.maxLength() + SimdJsonSupport.DESTINATION_PADDING;
+            if (textScratch == null || textScratch.length < reserve) {
+                textScratch = new byte[ArrayUtil.oversize(reserve, Byte.BYTES)];
+            }
+            handleTextPrimitive(dottedPath, type, new XContentString.UTF8Bytes(textScratch, 0, value.copyTo(textScratch, 0)));
         }
     }
 

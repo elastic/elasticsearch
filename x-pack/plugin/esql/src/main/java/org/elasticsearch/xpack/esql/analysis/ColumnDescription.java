@@ -9,10 +9,8 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -68,14 +66,12 @@ public record ColumnDescription(
         FoldContext foldContext
     ) {
         Map<NameId, FieldSemantics> semantics = ColumnSemantics.collect(plan, resolutions);
-        Map<NameId, Attribute> datasetColumns = ColumnSemantics.datasetColumns(plan);
-        Set<NameId> timeColumns = ColumnSemantics.timeColumns(plan, semantics, datasetColumns);
+        Set<NameId> timeColumns = ColumnSemantics.timeColumns(plan, semantics);
         Map<NameId, List<String>> units = ColumnUnits.collect(plan, semantics);
         Map<NameId, ColumnIntervals.Interval> intervals = ColumnIntervals.collect(plan, foldContext);
         Map<NameId, ColumnDescription> descriptions = new HashMap<>();
         for (Attribute column : plan.output()) {
             FieldSemantics field = semantics.get(column.id());
-            Attribute datasetColumn = datasetColumns.get(column.id());
             ColumnIntervals.Interval interval = intervals.get(column.id());
             List<String> originalTypes = originalTypes(column);
             DataType suggestedCast = originalTypes.isEmpty() ? null : DataType.suggestedCastOfTypeNames(originalTypes);
@@ -83,8 +79,8 @@ public record ColumnDescription(
                 column.id(),
                 new ColumnDescription(
                     role(column, field, timeColumns),
-                    field != null ? field.field() : datasetColumn != null ? datasetColumn.name() : null,
-                    origin(column, field, datasetColumn),
+                    field == null ? null : field.field(),
+                    origin(column, field),
                     field == null ? null : field.metricType(),
                     units.getOrDefault(column.id(), List.of()),
                     interval == null ? null : interval.interval(),
@@ -152,8 +148,8 @@ public record ColumnDescription(
         return sorted;
     }
 
-    private static String origin(Attribute column, @Nullable FieldSemantics field, @Nullable Attribute datasetColumn) {
-        if (isMetadata(column)) {
+    private static String origin(Attribute column, @Nullable FieldSemantics field) {
+        if (ColumnSemantics.isMetadata(column)) {
             return "metadata";
         }
         if (column instanceof UnsupportedAttribute) {
@@ -162,14 +158,11 @@ public record ColumnDescription(
         if (column instanceof FieldAttribute) {
             return field == null ? "unmapped" : "mapped";
         }
-        // A column of a merge of branches is not the field itself, but keeps its name unless it was renamed.
-        if (datasetColumn != null) {
-            return datasetColumn.name().equals(column.name()) ? "dataset" : "renamed";
-        }
         if (field == null) {
             return "computed";
         }
-        return field.field().equals(column.name()) ? "mapped" : "renamed";
+        // A column of a merge of branches is not the field itself, but keeps its name unless it was renamed.
+        return field.field().equals(column.name()) ? field.origin().label() : "renamed";
     }
 
     @Nullable
@@ -177,16 +170,12 @@ public record ColumnDescription(
         if (field != null) {
             return field.role();
         }
-        if (isMetadata(column)) {
+        if (ColumnSemantics.isMetadata(column)) {
             return FieldSemantics.Role.METADATA;
         }
         if (timeColumns.contains(column.id())) {
             return FieldSemantics.Role.TIME;
         }
         return null;
-    }
-
-    private static boolean isMetadata(Attribute column) {
-        return column instanceof MetadataAttribute || column instanceof ExternalMetadataAttribute;
     }
 }

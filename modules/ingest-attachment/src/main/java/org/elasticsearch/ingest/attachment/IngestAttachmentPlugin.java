@@ -10,6 +10,7 @@
 package org.elasticsearch.ingest.attachment;
 
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.ingest.Processor;
 import org.elasticsearch.plugins.IngestPlugin;
@@ -23,6 +24,8 @@ import java.util.Map;
 public class IngestAttachmentPlugin extends Plugin implements IngestPlugin {
 
     private final SetOnce<AttachmentIngestMetrics> attachmentMetrics = new SetOnce<>();
+    // set in createComponents, which runs after the processor factories are created
+    private final SetOnce<CircuitBreaker> requestBreaker = new SetOnce<>();
 
     @Override
     public List<Setting<?>> getSettings() {
@@ -32,11 +35,15 @@ public class IngestAttachmentPlugin extends Plugin implements IngestPlugin {
     @Override
     public Collection<?> createComponents(PluginServices services) {
         attachmentMetrics.set(new AttachmentIngestMetrics(services.telemetryProvider().getMeterRegistry()));
+        requestBreaker.set(services.indicesService().getCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST));
         return super.createComponents(services);
     }
 
     @Override
     public Map<String, Processor.Factory> getProcessors(Processor.Parameters parameters) {
-        return Map.of(AttachmentProcessor.TYPE, new AttachmentProcessor.Factory(parameters.env.settings(), attachmentMetrics));
+        return Map.of(
+            AttachmentProcessor.TYPE,
+            new AttachmentProcessor.Factory(parameters.env.settings(), attachmentMetrics, requestBreaker)
+        );
     }
 }

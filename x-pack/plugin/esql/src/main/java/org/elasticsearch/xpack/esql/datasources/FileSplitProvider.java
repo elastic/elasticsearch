@@ -1597,7 +1597,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Negative {@code residentUnclaimed}: count {@code keptSoFar} toward {@code max_discovered_files}
-     * (eager listing and paged LIMIT). Non-negative: streamed reducers, resident unclaimed files.
+     * (paged LIMIT). Non-negative: streamed reducers, resident unclaimed files. Applies only to
+     * the file-count cap; listing memory is page-scoped for every paged scan.
      */
     static final int CUMULATIVE_DISCOVERED_CAP = -1;
 
@@ -1612,8 +1613,9 @@ public class FileSplitProvider implements SplitProvider {
     /**
      * {@code residentUnclaimed} is files still sitting in the slice queue (page N remainder plus
      * an in-flight refill page once appended). Streamed reducers pass that count toward
-     * {@code max_discovered_files}. Eager and paged LIMIT pass {@link #CUMULATIVE_DISCOVERED_CAP}
-     * and keep the cumulative {@code keptSoFar} from the resume.
+     * {@code max_discovered_files}. Paged LIMIT passes {@link #CUMULATIVE_DISCOVERED_CAP} and
+     * keeps the cumulative {@code keptSoFar} from the resume for the file-count cap; listing
+     * memory is always page-scoped via {@link PageScopedListingMemory}.
      */
     ListedPage listListingPage(SplitDiscoveryContext handedContext, int residentUnclaimed, BooleanSupplier abortBeforeList)
         throws Exception {
@@ -1667,7 +1669,7 @@ public class FileSplitProvider implements SplitProvider {
             ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
             boolean streamedResidentCap = residentUnclaimed >= 0;
             int discoveredCapPrior = streamedResidentCap ? residentUnclaimed : Math.toIntExact(keptSoFar);
-            pageListing = streamedResidentCap ? new PageScopedListingMemory(scanMemory(handedContext)) : null;
+            pageListing = new PageScopedListingMemory(scanMemory(handedContext));
             GlobExpander.FilteredListing filtered = GlobExpander.filterListingPage(
                 page,
                 prefix,
@@ -1675,7 +1677,7 @@ public class FileSplitProvider implements SplitProvider {
                 listing.narrowing(),
                 partitionConfig,
                 nameFilter,
-                pageListing != null ? pageListing : scanMemory(handedContext),
+                pageListing,
                 listCancelled,
                 ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
                 ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
@@ -1714,15 +1716,7 @@ public class FileSplitProvider implements SplitProvider {
                 && FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT)
                     ? new ExternalSliceQueue.EofPromotion(prefixKey, filtered.listed(), startGen, token, chainId)
                     : null;
-            ListedPage listed = new ListedPage(
-                pageFiles,
-                nextResume,
-                warnings,
-                pageListing == null ? null : pageListing.take(),
-                prefixKey,
-                startGen,
-                eof
-            );
+            ListedPage listed = new ListedPage(pageFiles, nextResume, warnings, pageListing.take(), prefixKey, startGen, eof);
             handedOff = true;
             return listed;
         } finally {
@@ -1759,9 +1753,9 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * Streamed reducers: listing-floor bytes are page-scoped because the queue does not keep the
-     * page {@link FileList}. {@link #reserve} would pin {@code LISTING_BYTES_PER_ENTRY} for every
-     * file a long STATS listed.
+     * Every paged scan (streamed reducers and paged LIMIT): listing-floor bytes are page-scoped
+     * because the queue does not keep the page {@link FileList}. {@link #reserve} would pin
+     * {@code LISTING_BYTES_PER_ENTRY} for every entry retained during filtering until {@code Run.close()}.
      */
     private static final class PageScopedListingMemory implements PlanningMemory {
         private final PlanningMemory inner;

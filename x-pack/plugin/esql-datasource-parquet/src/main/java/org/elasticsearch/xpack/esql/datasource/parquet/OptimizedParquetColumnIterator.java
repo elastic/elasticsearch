@@ -75,7 +75,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -413,10 +412,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * (e.g. on the two-phase "all rows filtered, try next row group" retry path) cannot
      * leak entries into a different row group's evaluation.
      *
+     * <p>It also carries the {@link IntegerDictionaryIds} of the batch's integer predicate
+     * blocks, registered as {@link #readColumnBlock} decodes them.
+     *
      * <p>{@code null} when late materialization is off; in that case no dictionary fast path
      * runs and the map would be pure overhead.
      */
-    private final Map<Expression, boolean[]> dictionaryBitmaps;
+    private final IntegerDictionaryIds.RowGroupMemo dictionaryBitmaps;
     private int dictionaryBitmapsRowGroup = -1;
     private long rowsEliminatedByLateMaterialization;
 
@@ -620,7 +622,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             rowDropHelper != null
         );
         this.survivorMask = lateMaterialization ? new WordMask() : null;
-        this.dictionaryBitmaps = lateMaterialization ? new IdentityHashMap<>() : null;
+        this.dictionaryBitmaps = lateMaterialization ? new IntegerDictionaryIds.RowGroupMemo() : null;
         // Caller supplies null when late materialization is off; defensively also drop it here so
         // the trivially-passes check is gated by a single condition below.
         this.triviallyPassesPredicate = lateMaterialization ? triviallyPassesPredicate : null;
@@ -2244,7 +2246,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * it as predicates are evaluated and reads them on subsequent batches within the same
      * row group. Returns {@code null} when late materialization is off.
      */
-    private Map<Expression, boolean[]> dictionaryBitmapsForCurrentRowGroup() {
+    private IntegerDictionaryIds.RowGroupMemo dictionaryBitmapsForCurrentRowGroup() {
         if (dictionaryBitmaps == null) {
             return null;
         }
@@ -3760,6 +3762,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
                 pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], null, coercionWarnings(), warningSink);
+                pageColumnReaders[i].recordDictionaryIds();
             }
         }
         // Sink intentionally not armed: see Javadoc above.
@@ -3868,6 +3871,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
                 pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], currentRowRanges, coercionWarnings(), warningSink);
+                if (lateMaterialization && isPredicateColumn[i]) {
+                    pageColumnReaders[i].recordDictionaryIds();
+                }
             }
         }
         // Arm the sink only when this batch will be processed by nextStandard, which is the only
@@ -5069,7 +5075,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (info.maxRepLevel() != 0) {
                 throw new IllegalStateException("PageColumnReader path expects maxRepLevel == 0 for [" + info + "]");
             }
-            return pageColumnReaders[colIndex].readBatch(rowsToRead, blockFactory);
+            Block block = pageColumnReaders[colIndex].readBatch(rowsToRead, blockFactory);
+            if (lateMaterialization && isPredicateColumn[colIndex]) {
+                dictionaryBitmapsForCurrentRowGroup().putIds(colIndex, pageColumnReaders[colIndex].dictionaryIds(block));
+            }
+            return block;
         }
         ColumnReader cr = columnReaders != null ? columnReaders[colIndex] : null;
         if (cr == null) {

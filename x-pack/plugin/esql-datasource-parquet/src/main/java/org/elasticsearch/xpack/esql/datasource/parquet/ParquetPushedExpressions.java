@@ -81,6 +81,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
@@ -2340,6 +2341,8 @@ final class ParquetPushedExpressions {
      *
      * <p>A {@code null} cache is permitted and preserves the original per-batch behavior;
      * this matters for callers that do not know the row-group lifecycle (e.g. unit tests).
+     * An {@link IntegerDictionaryIds.RowGroupMemo} also lets integer leaves be tested per
+     * dictionary entry.
      */
     WordMask evaluateFilter(
         Map<String, Block> predicateBlocks,
@@ -2483,11 +2486,7 @@ final class ParquetPushedExpressions {
             if (block == null) {
                 return null;
             }
-            // No dictionary cache threaded here: evaluateRange currently only handles numeric
-            // blocks (Int/Long/Double), which are not dictionary-encoded. If ever extended to
-            // BytesRef ranges over OrdinalBytesRefBlock, the cache would need to be wired in
-            // alongside the other dictionary-aware predicate evaluators.
-            return evaluateRange(range, block, rowCount);
+            return evaluateRange(range, range, block, rowCount, dictCache);
         }
         // ---- multivalue comparison functions ----------------------------------------------------
         // Each form is an any-value existential, and each is answered by the arm of its scalar sibling. That is exact
@@ -2540,7 +2539,7 @@ final class ParquetPushedExpressions {
                 return null;
             }
             Range exact = new Range(mv.source(), mv.field(), mv.lower(), mv.includeLower(), mv.upper(), mv.includeUpper(), null);
-            return evaluateRange(exact, block, rowCount);
+            return evaluateRange(mv, exact, block, rowCount, dictCache);
         }
         if (expr instanceof MvGreater mv) {
             Block block = singleValuedBlock(mv.field(), blocks);
@@ -2877,6 +2876,9 @@ final class ParquetPushedExpressions {
         }
         if (block instanceof IntBlock ib) {
             int val = ((Number) literal).intValue();
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Integer.compare(ib.getInt(block.getFirstValueIndex(i)), val), bc)) {
@@ -2896,6 +2898,9 @@ final class ParquetPushedExpressions {
                 return null;
             }
             long val = boxed;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Long.compare(lb.getLong(block.getFirstValueIndex(i)), val), bc)) {
@@ -3104,6 +3109,9 @@ final class ParquetPushedExpressions {
             for (Object v : values) {
                 intSet.add(((Number) v).intValue());
             }
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> intSet.contains((int) v), false, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && intSet.contains(ib.getInt(block.getFirstValueIndex(i)))) {
@@ -3121,6 +3129,9 @@ final class ParquetPushedExpressions {
             Set<Long> longSet = new HashSet<>();
             for (Object v : values) {
                 longSet.add(((Number) v).longValue());
+            }
+            if (evaluateOnDictionary(dictCache, cacheKey, block, longSet::contains, false, mask, rowCount)) {
+                return mask;
             }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -3203,7 +3214,14 @@ final class ParquetPushedExpressions {
         return mask;
     }
 
-    private static WordMask evaluateRange(Range range, Block block, int rowCount) {
+    /** {@code cacheKey} keys the dictionary matches, as in {@link #evaluateComparison}. */
+    private static WordMask evaluateRange(
+        Expression cacheKey,
+        Range range,
+        Block block,
+        int rowCount,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
         Object lower = literalValueOf(range.lower());
         Object upper = literalValueOf(range.upper());
         if (lower == null && upper == null) {
@@ -3221,6 +3239,9 @@ final class ParquetPushedExpressions {
             boolean hasHi = upper != null;
             int lo = hasLo ? ((Number) lower).intValue() : 0;
             int hi = hasHi ? ((Number) upper).intValue() : 0;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, inRange(hasLo, lo, incLo, hasHi, hi, incHi), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1) {
@@ -3245,6 +3266,9 @@ final class ParquetPushedExpressions {
             boolean hasHi = upper != null;
             long lo = hasLo ? ((Number) lower).longValue() : 0;
             long hi = hasHi ? ((Number) upper).longValue() : 0;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, inRange(hasLo, lo, incLo, hasHi, hi, incHi), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1) {
@@ -3297,6 +3321,10 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static LongPredicate inRange(boolean hasLo, long lo, boolean incLo, boolean hasHi, long hi, boolean incHi) {
+        return v -> (hasLo == false || (incLo ? v >= lo : v > lo)) && (hasHi == false || (incHi ? v <= hi : v < hi));
     }
 
     private static <T extends Comparable<T>> boolean inRange(T val, T lower, T upper, boolean includeLower, boolean includeUpper) {
@@ -3717,6 +3745,49 @@ final class ParquetPushedExpressions {
         synchronized (automatonCache) {
             return automatonCache.size();
         }
+    }
+
+    /**
+     * Tests {@code test} once per dictionary entry of an integer predicate block decoded from dictionary pages and sets
+     * {@code mask} from each row's id; rows read off PLAIN pages are tested on their value. Returns {@code false},
+     * leaving the mask untouched, when the block has no {@link IntegerDictionaryIds} or its dictionary is not worth
+     * testing (see {@link IntegerDictionaryIds.ChunkDictionary#matches}). {@code test} must be exactly the caller's
+     * per-row predicate. A {@code cheapTest} (a comparison) costs about what an id lookup does, so it only takes the
+     * dictionary path when every entry, or none, matches and the rows need not be looked at.
+     */
+    private static boolean evaluateOnDictionary(
+        @Nullable Map<Expression, boolean[]> dictCache,
+        Expression cacheKey,
+        Block block,
+        LongPredicate test,
+        boolean cheapTest,
+        WordMask mask,
+        int rowCount
+    ) {
+        IntegerDictionaryIds ids = dictCache instanceof IntegerDictionaryIds.RowGroupMemo memo ? memo.idsOf(block) : null;
+        boolean[] matches = ids == null ? null : ids.dictionary().matches(cacheKey, test, rowCount);
+        if (matches == null) {
+            return false;
+        }
+        assert block.getPositionCount() == rowCount && block.mayHaveMultivaluedFields() == false : "flat batch of " + rowCount;
+        DictionaryMatchShape shape = ids.hasPlainRows() ? DictionaryMatchShape.MIXED : classifyDictionaryMatches(matches);
+        if (shape == DictionaryMatchShape.NONE) {
+            return true;
+        }
+        if (shape == DictionaryMatchShape.ALL) {
+            maskNonNullRowsInto(block, rowCount, mask);
+            return true;
+        }
+        if (cheapTest) {
+            return false;
+        }
+        int[] rowIds = ids.ids();
+        for (int i = 0; i < rowCount; i++) {
+            if (block.isNull(i) == false && (rowIds[i] >= 0 ? matches[rowIds[i]] : test.test(ids.value(i)))) {
+                mask.set(i);
+            }
+        }
+        return true;
     }
 
     /**

@@ -96,8 +96,10 @@ public class ShardChangesObserverTests extends ESAllocationTestCase {
             .build();
 
         final var listener = new ShardMovementListenerTests.RecordingListener();
+        final var preserveLabels = randomBoolean();
+        final var settings = Settings.builder().put(AllocationService.PRESERVE_DECISION_LABELS_SETTING.getKey(), preserveLabels).build();
         assertThatLogger(
-            () -> applyStartedShardsUntilNoChange(clusterState, createAllocationService(Settings.EMPTY, listener)),
+            () -> applyStartedShardsUntilNoChange(clusterState, createAllocationService(settings, listener)),
             ShardChangesObserver.class,
             new MockLog.SeenEventExpectation(
                 "Should log shard moving",
@@ -117,7 +119,7 @@ public class ShardChangesObserverTests extends ESAllocationTestCase {
         final var relocation = listener.events.stream().filter(e -> e.getFirst().equals("relocationStarted")).findFirst().orElseThrow();
         assertThat(((ShardRouting) relocation.get(1)).currentNodeId(), equalTo("node-1"));
         assertThat(((ShardRouting) relocation.get(2)).currentNodeId(), equalTo("node-2"));
-        assertThat(((MoveReason) relocation.get(3)).type(), equalTo(MoveType.CANNOT_REMAIN));
+        assertThat(relocation.get(3), equalTo(new MoveReason(MoveType.CANNOT_REMAIN, preserveLabels ? "filter" : null)));
         assertThat(listener.events.getLast().getFirst(), equalTo("relocationCompleted"));
     }
 

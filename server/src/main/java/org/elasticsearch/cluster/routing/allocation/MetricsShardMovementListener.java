@@ -25,7 +25,7 @@ import java.util.stream.Collectors;
  * Publishes the aggregated APM metrics of the allocator's shard movements: how long shards spend unassigned, how many are initialized
  * and how many relocations are started, by reason.
  */
-public class MetricsShardMovementListener implements ShardMovementListener {
+public final class MetricsShardMovementListener implements ShardMovementListener {
 
     static final String UNASSIGNED_TO_INITIALIZING_METRIC = "es.allocator.shards.unassigned_to_initializing.duration.histogram";
     static final String UNASSIGNED_TO_STARTED_METRIC = "es.allocator.shards.unassigned_to_started.duration.histogram";

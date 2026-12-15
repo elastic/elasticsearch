@@ -9,16 +9,20 @@
 
 package org.elasticsearch.cluster.routing.allocation;
 
+import org.elasticsearch.cluster.routing.MoveType;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 
 import java.util.Collection;
 
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
@@ -38,7 +42,13 @@ public class MetricsShardMovementListenerIT extends ESIntegTestCase {
             .filterPlugins(TestTelemetryPlugin.class)
             .findFirst()
             .orElseThrow();
-        assertThat(telemetryPlugin.getLongCounterMeasurement(MetricsShardMovementListener.SHARD_INITIALIZING_METRIC), not(empty()));
+        assertThat(
+            telemetryPlugin.getLongCounterMeasurement(MetricsShardMovementListener.SHARD_INITIALIZING_METRIC)
+                .stream()
+                .mapToLong(Measurement::getLong)
+                .sum(),
+            equalTo(1L)
+        );
         assertThat(
             telemetryPlugin.getLongHistogramMeasurement(MetricsShardMovementListener.UNASSIGNED_TO_INITIALIZING_METRIC),
             not(empty())
@@ -54,11 +64,10 @@ public class MetricsShardMovementListenerIT extends ESIntegTestCase {
         final var state = internalCluster().clusterService().state();
         final var nodeName = state.nodes().get(state.routingTable().index("test").shard(0).primaryShard().currentNodeId()).getName();
         updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", nodeName), "test");
-        assertBusy(
-            () -> assertThat(
-                telemetryPlugin.getLongCounterMeasurement(MetricsShardMovementListener.RELOCATION_STARTED_METRIC),
-                not(empty())
-            )
-        );
+        assertBusy(() -> {
+            final var relocations = telemetryPlugin.getLongCounterMeasurement(MetricsShardMovementListener.RELOCATION_STARTED_METRIC);
+            assertThat(relocations, hasSize(1));
+            assertThat(relocations.getFirst().attributes().get("es_relocation_reason"), equalTo(MoveType.CANNOT_REMAIN.reason()));
+        });
     }
 }

@@ -275,17 +275,12 @@ public class ReplicationSplitHelper<
                 @Override
                 public void tryAction(ActionListener<Response> listener) {
                     final ClusterState clusterState = clusterStateSupplier.get();
+                    final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(targetShardId.getIndex());
                     final ShardRouting target = clusterState.routingTable(projectId).shardRoutingTable(targetShardId).primaryShard();
                     if (target.assignedToNode() == false) {
                         // The target primary is transiently unassigned (e.g. its node was lost due to a disruption).
                         // Treat this as a retriable condition: the allocator will assign it to a new node shortly.
                         listener.onFailure(new UnavailableShardsException(targetShardId, "target primary shard is not assigned to a node"));
-                        return;
-                    }
-                    final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(targetShardId.getIndex());
-                    if (indexMetadata == null) {
-                        // The index was deleted while we were retrying. IndexNotFoundException is not retriable, so this ends the loop.
-                        listener.onFailure(new IndexNotFoundException(targetShardId.getIndex()));
                         return;
                     }
                     final DiscoveryNode targetNode = clusterState.nodes().get(target.currentNodeId());

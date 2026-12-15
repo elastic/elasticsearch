@@ -2040,6 +2040,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             List<ExprCols> newNoNewCast = new ArrayList<>();
             List<ExprCols> newNonIpCast = new ArrayList<>();
             List<ExprCols> newIpCast = new ArrayList<>();
+            List<ExprCols> newCidrCast = new ArrayList<>();
             for (ExprCols entry : newExprs) {
                 boolean introducesCast = false;
                 boolean introducesIp = false;
@@ -2055,6 +2056,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     newNoNewCast.add(entry);
                 } else if (introducesIp == false) {
                     newNonIpCast.add(entry);
+                } else if (ParquetFilterPushdownSupport.isRootCidrStructure(entry.expr())) {
+                    newCidrCast.add(entry);
                 } else {
                     newIpCast.add(entry);
                 }
@@ -2063,6 +2066,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             newOrdered.addAll(newNoNewCast);
             newOrdered.addAll(newNonIpCast);
             newOrdered.addAll(newIpCast);
+            newOrdered.addAll(newCidrCast);
             appendCastStages(newOrdered, decoded, eagerCols, stages);
         }
         return stages;

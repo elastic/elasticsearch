@@ -1,8 +1,14 @@
 area: Ingest Node
+breaking:
+  area: Ingest Node
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  notable: false
+  title: Configure Grok watchdog for redact processor
 issues:
  - 162787
 pr: 162786
-summary: >-
-  Enforce the Grok watchdog timeout for the Redact processor. Slow patterns that
-  previously completed can now time out. See the [upgrade guidance](/release-notes/breaking-changes/redact-watchdog.md).
-type: bug
+summary: "Enforce the Grok watchdog timeout for the Redact processor. Slow patterns\
+  \ that previously completed can now time out. See the [upgrade guidance](/release-notes/breaking-changes/redact-watchdog.md)."
+type: "breaking, bug"

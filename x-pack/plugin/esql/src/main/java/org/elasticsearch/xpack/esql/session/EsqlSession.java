@@ -78,6 +78,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
@@ -313,6 +314,10 @@ public class EsqlSession {
      * in the analysis {@code onFailure} when a CCS query ends with an empty result.
      */
     private final PlanningCpuTracker planningCpu = new PlanningCpuTracker();
+
+    PlanningCpuTracker planningCpu() {
+        return planningCpu;
+    }
 
     private final EsqlParser parser;
     private final PreAnalyzer preAnalyzer;
@@ -864,7 +869,8 @@ public class EsqlSession {
             analyzerSettings.timeseriesResultTruncationDefaultSize(),
             resolved,
             viewResolution.viewQueries()
-        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled());
+        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled())
+            .withUnlimitedResults(request.unlimitedResults());
 
         // Pre-analysis pass over the uncompacted plan from ViewResolver: reshape user-written
         // Subquery/UnionAll structures into BranchPlan. ViewShadowRelation siblings and nested
@@ -1041,6 +1047,7 @@ public class EsqlSession {
                                 executionConfiguration,
                                 foldContext,
                                 new Holder<ApproximationDriver>(),
+                                logicalPlanOptimizer.context(),
                                 physicalPlanOptimizer,
                                 planTimeProfile,
                                 l
@@ -1111,6 +1118,7 @@ public class EsqlSession {
         Configuration configuration,
         FoldContext foldContext,
         Holder<ApproximationDriver> approximation,
+        LogicalOptimizerContext logicalOptimizerContext,
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile,
         ActionListener<Result> listener
@@ -1127,6 +1135,15 @@ public class EsqlSession {
         EsqlCCSUtils.updateExecutionInfoAtEndOfPlanning(executionInfo);
         assert planningCpu.isMeteringCurrentThread() : "planning reached its end on a thread without an open planning CPU measurement";
         executionInfo.queryProfile().planningCpuNanos(planningCpu.finish());
+        // Layer 1 of the cap on the CPU time of a query: planning alone can exceed it, and then nothing is run
+        long cpuCapNanos = executionInfo.cpuCapNanos();
+        long baselineNanos = executionInfo.externalSource() && cpuCapNanos > 0 ? executionInfo.cpuBaselineNanos() : 0L;
+        if (cpuCapNanos > 0 && baselineNanos > cpuCapNanos) {
+            Exception exceeded = QueryCpuCap.exceeded(cpuCapNanos, baselineNanos);
+            executionInfo.recordCpuCapExceeded(exceeded);
+            listener.onFailure(exceeded);
+            return;
+        }
 
         // In explain mode, wrap the listener to transform results into EXPLAIN table format.
         // We use the same execution path as normal queries to ensure accuracy.
@@ -1155,6 +1172,7 @@ public class EsqlSession {
             executionRunner,
             executionInfo,
             request,
+            logicalOptimizerContext,
             physicalPlanOptimizer,
             planTimeProfile,
             listener
@@ -1390,7 +1408,7 @@ public class EsqlSession {
         planRunner.run(PlanRunner.Role.OUTPUT, resultPlan, configuration, foldContext, planTimeProfile, null, listener);
     }
 
-    private void executeSubPlans(
+    void executeSubPlans(
         LogicalPlan optimizedPlan,
         Configuration configuration,
         FoldContext foldContext,
@@ -1398,6 +1416,7 @@ public class EsqlSession {
         PlanRunner runner,
         EsqlExecutionInfo executionInfo,
         EsqlQueryRequest request,
+        LogicalOptimizerContext logicalOptimizerContext,
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile,
         ActionListener<Result> listener
@@ -1425,8 +1444,10 @@ public class EsqlSession {
                 runner,
                 request,
                 subPlans,
+                logicalOptimizerContext,
                 physicalPlanOptimizer,
                 planTimeProfile,
+                false,
                 // Ensure we don't have subplan flag stuck in there on failure
                 ActionListener.runAfter(listener.delegateResponse((l, e) -> {
                     // The sub-plans that completed before the failure did work that only the accumulator holds, and that the failed
@@ -1729,6 +1750,28 @@ public class EsqlSession {
         return subPlanAndCallback;
     }
 
+    LogicalPlan optimizePostSubstitution(LogicalPlan plan, LogicalOptimizerContext logicalOptimizerContext) {
+        return LogicalPlanOptimizer.optimizePostSubstitution(plan, logicalOptimizerContext);
+    }
+
+    private LogicalPlan runPostSubstitutionOptimization(
+        LogicalPlan plan,
+        LogicalOptimizerContext logicalOptimizerContext,
+        EsqlExecutionInfo executionInfo,
+        PlanTimeProfile planTimeProfile
+    ) {
+        PlanningCpuTracker tracker = planningCpu();
+        long start = planTimeProfile == null ? 0L : System.nanoTime();
+        try {
+            return tracker.meterPostFinish(() -> optimizePostSubstitution(plan, logicalOptimizerContext));
+        } finally {
+            if (planTimeProfile != null) {
+                planTimeProfile.addLogicalOptimizationPlanTime(System.nanoTime() - start);
+            }
+            executionInfo.queryProfile().planningCpuNanos(tracker.cpuNanos());
+        }
+    }
+
     private void executeSubPlan(
         DriverCompletionInfo.Accumulator completionInfoAccumulator,
         Map<String, PinnedColumns> pinnedReads,
@@ -1740,17 +1783,26 @@ public class EsqlSession {
         PlanRunner runner,
         EsqlQueryRequest request,
         SubPlans subPlans,
+        LogicalOptimizerContext logicalOptimizerContext,
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile,
+        boolean hasSubstitutedSubPlan,
         ActionListener<Result> listener
     ) {
-        LOGGER.debug("Executing subplan:\n{}", subPlan.subPlan);
+        // Invoke postSubstitutionFilterPushdown on nested intermediate plans that underwent sub-plan substitution
+        // once all their dependencies have completed and the plan is holder-free and runnable; leave dependency-free
+        // sub-plans and approximation calibration plans untouched.
+        LogicalPlan effectiveSubPlan = subPlan.isApproximationCalibration() == false
+            && subPlans.dependencies().getOrDefault(subPlan.phaseId(), Set.of()).isEmpty() == false
+                ? runPostSubstitutionOptimization(subPlan.subPlan, logicalOptimizerContext, executionInfo, planTimeProfile)
+                : subPlan.subPlan;
+        LOGGER.debug("Executing subplan:\n{}", effectiveSubPlan);
         // The phase is named after the holder the result goes to, in the log, in EXPLAIN and in PROFILE, so they can be matched up
         String phase = "subplan-" + subPlan.phaseId();
         PlanJsonLog.phase(phase, subPlan.kind(), subPlan.origin());
-        PlanJsonLog.debug(PlanJsonLog.Stage.LOGICAL, phase, subPlan.subPlan);
+        PlanJsonLog.debug(PlanJsonLog.Stage.LOGICAL, phase, effectiveSubPlan);
         // Create a physical plan out of the logical sub-plan
-        var physicalSubPlan = logicalPlanToPhysicalPlan(subPlan.subPlan, phase, request, physicalPlanOptimizer, planTimeProfile);
+        var physicalSubPlan = logicalPlanToPhysicalPlan(effectiveSubPlan, phase, request, physicalPlanOptimizer, planTimeProfile);
         // An IN subquery may not have a pipeline breaker inside it, and mapper does not receive the SemiJoin node because only the right
         // hand side plans are sent to mapper. Ensure there is an ExchangeExec on top of it, so that the intermediate results can be sent
         // back to the coordinator
@@ -1759,7 +1811,7 @@ public class EsqlSession {
         }
 
         if (explainContext != null) {
-            recordExplainSubPlan(phase, subPlan.subPlan, physicalSubPlan);
+            recordExplainSubPlan(phase, effectiveSubPlan, physicalSubPlan);
         }
 
         executionInfo.startSubPlans(subPlan.isSubqueryJoinSubPlan());
@@ -1783,23 +1835,27 @@ public class EsqlSession {
                 try {
                     var releasingNext = ActionListener.runAfter(next, subPlan.cleanup);
                     subPlan.onResult.accept(result);
+                    boolean nextSubstituted = hasSubstitutedSubPlan || subPlan.isApproximationCalibration() == false;
                     LogicalPlan newMainPlan = subPlans.mainPlan();
                     LOGGER.debug("New main plan after subplan execution:\n{}", newMainPlan);
 
                     // Pins for this subplan are only consumed at the final reconcile. Collect after
                     // execution so they are not live through this subplan's discovery.
-                    collectPinnedReads(subPlan.subPlan, pinnedReads);
+                    collectPinnedReads(effectiveSubPlan, pinnedReads);
 
                     // look for the next inlinejoin plan
                     var newSubPlan = firstSubPlan(subPlans, configuration, approximation);
                     LOGGER.debug("Next subplan: {}", newSubPlan != null ? newSubPlan.subPlan() : "null");
 
                     if (newSubPlan == null) {
+                        LogicalPlan completedMainPlan = nextSubstituted
+                            ? runPostSubstitutionOptimization(newMainPlan, logicalOptimizerContext, executionInfo, planTimeProfile)
+                            : newMainPlan;
                         executionInfo.finishSubPlans();
                         PlanJsonLog.phase(MAIN_PHASE, "main", null);
-                        PlanJsonLog.debug(PlanJsonLog.Stage.LOGICAL, MAIN_PHASE, newMainPlan);
+                        PlanJsonLog.debug(PlanJsonLog.Stage.LOGICAL, MAIN_PHASE, completedMainPlan);
                         var newPhysicalPlan = logicalPlanToPhysicalPlan(
-                            newMainPlan,
+                            completedMainPlan,
                             MAIN_PHASE,
                             request,
                             physicalPlanOptimizer,
@@ -1821,7 +1877,7 @@ public class EsqlSession {
                             releasingNext.delegateFailureAndWrap((finalListener, finalResult) -> {
                                 completionInfoAccumulator.accumulate(finalResult.completionInfo().withPhase(MAIN_PHASE, "main"));
                                 DriverCompletionInfo merged = completionInfoAccumulator.finish();
-                                collectPinnedReads(newMainPlan, pinnedReads);
+                                collectPinnedReads(completedMainPlan, pinnedReads);
                                 reconcileCapturedSourceStats(merged, pinnedReads);
                                 EsqlCCSUtils.finalizeSubPlanOnlyRemoteClusters(executionInfo);
                                 finalListener.onResponse(
@@ -1841,8 +1897,10 @@ public class EsqlSession {
                             runner,
                             request,
                             subPlans,
+                            logicalOptimizerContext,
                             physicalPlanOptimizer,
                             planTimeProfile,
+                            nextSubstituted,
                             releasingNext
                         );
                     }
@@ -3872,7 +3930,13 @@ public class EsqlSession {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
             // metrics it aggregates; that query is analyzed in turn to resolve its fields.
             plan = analyzer.analyze(
-                ExemplarsRewriter.exemplarsQuery(plan, r.indexResolution().values(), r.exemplarsResolution(), exemplarsSettings)
+                ExemplarsRewriter.exemplarsQuery(
+                    plan,
+                    r.indexResolution().values(),
+                    r.exemplarsResolution(),
+                    exemplarsSettings,
+                    configuration.unlimitedResults()
+                )
             );
         }
         plan.setAnalyzed();
@@ -4040,9 +4104,15 @@ public class EsqlSession {
         PlanTimeProfile planTimeProfile
     ) {
         long start = planTimeProfile == null ? 0L : System.nanoTime();
-        var plan = physicalPlanOptimizer.optimize(
-            physicalPlan(new Versioned<>(optimizedPlan, physicalPlanOptimizer.context().minimumVersion()), phase)
-        );
+        PhysicalPlan mapped = physicalPlan(new Versioned<>(optimizedPlan, physicalPlanOptimizer.context().minimumVersion()), phase);
+        if (physicalPlanOptimizer.context().configuration().unlimitedResults()) {
+            // No implicit Limit was added, so a plan without a pipeline breaker maps to a bare FragmentExec. Give it the exchange
+            // that a Limit would have made, so that it still splits into a coordinator plan and a data node plan. This must happen
+            // before optimization: ProjectAwayColumns only puts the fragment's output into a fragment under an exchange, and without
+            // it the data node loads only the fields its plan references, which can leave out columns of the output.
+            mapped = Mapper.ensureExchangeForSubPlan(mapped);
+        }
+        var plan = physicalPlanOptimizer.optimize(mapped);
         if (planTimeProfile != null) {
             planTimeProfile.addPhysicalOptimizationPlanTime(System.nanoTime() - start);
         }

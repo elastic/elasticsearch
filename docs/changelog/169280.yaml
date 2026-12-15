@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 169200
 pr: 169280
-summary: Wire `SubscribableListener` chains before starting to preserve Warning headers
+summary: Fix warnings occasionally missing from responses
 type: bug

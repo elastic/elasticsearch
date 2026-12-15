@@ -61,10 +61,7 @@ public enum BinaryRangeUtil {
         return encodeLongRangesInOrder(sortedRanges);
     }
 
-    /**
-     * Encodes the ranges in the order given, keeping duplicates, where {@link #encodeLongRanges} sorts them. Strict
-     * columnar indices use it to keep source order.
-     */
+    /** Encodes the ranges in the order given, keeping duplicates, where {@link #encodeLongRanges} sorts them. */
     static BytesRef encodeLongRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput(5 + (9 * 2) * ranges.size());
         out.writeVInt(ranges.size());

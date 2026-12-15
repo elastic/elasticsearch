@@ -366,17 +366,23 @@ public class SnapshotResiliencyTestHelper {
          *
          * @param className  the binary name of the class, such as {@code Outer$Inner}
          * @param methodName the method name, or {@code <init>} for a constructor
-         * @param issue      the issue that explains why the stopped node does not release the resource
+         * @param reason     why the stopped node does not release the resource, with an issue link when one exists
          */
-        private record KnownLeakOnStop(String className, String methodName, String issue) {}
+        private record KnownLeakOnStop(String className, String methodName, String reason) {
+            private KnownLeakOnStop {
+                if (reason == null || reason.isBlank()) {
+                    throw new IllegalArgumentException("a known leak on stop needs a reason");
+                }
+            }
+        }
 
         private final List<KnownLeakOnStop> knownLeaksOnStop = new ArrayList<>();
 
         /**
          * Lets a node that the test stops or restarts leave unreleased resources created in the given method. Each one is still logged.
          */
-        public void allowLeakOnStop(String className, String methodName, String issue) {
-            knownLeaksOnStop.add(new KnownLeakOnStop(className, methodName, issue));
+        public void allowLeakOnStop(String className, String methodName, String reason) {
+            knownLeaksOnStop.add(new KnownLeakOnStop(className, methodName, reason));
         }
 
         /**
@@ -390,9 +396,9 @@ public class SnapshotResiliencyTestHelper {
                     .findFirst();
                 if (knownLeak.isPresent()) {
                     logger.warn(
-                        "node [{}] stopped with a known leak, see {}:{}",
+                        "node [{}] stopped with a known leak, {}:{}",
                         stoppedNode.node.getName(),
-                        knownLeak.get().issue(),
+                        knownLeak.get().reason(),
                         resource
                     );
                     resource.untrack();

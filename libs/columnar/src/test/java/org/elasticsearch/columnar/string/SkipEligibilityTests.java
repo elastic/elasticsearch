@@ -12,6 +12,7 @@ import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.test.ESTestCase;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class SkipEligibilityTests extends ESTestCase {
 
@@ -108,6 +109,65 @@ public class SkipEligibilityTests extends ESTestCase {
         assertEquals(Long.MAX_VALUE, SkipEligibility.maxEntries(Long.MAX_VALUE, Integer.MAX_VALUE, new ChunkBounds(1, 1), 1));
     }
 
+    public void testExamples() {
+        assertExample(
+            new int[] { 100, 200, 300, 400, 500, 600, 700, 800 },
+            new int[] { 199, 299, 399, 499, 599, 699, 799, 899 },
+            new int[] { 150, 250, 350, 450, 550, 650, 750, 850 },
+            0.125,
+            SkipEligibility.Verdict.KEEP
+        );
+        assertExample(
+            new int[] { 100, 190, 280, 370, 460, 550, 640, 730 },
+            new int[] { 300, 390, 480, 570, 660, 750, 840, 930 },
+            new int[] { 200, 290, 380, 470, 560, 650, 740, 830 },
+            22.0 / 64,
+            SkipEligibility.Verdict.KEEP
+        );
+        assertExample(
+            new int[] { 100, 110, 120, 130, 140, 150, 160, 170 },
+            new int[] { 900, 910, 920, 930, 940, 950, 960, 970 },
+            new int[] { 500, 501, 502, 503, 504, 505, 506, 507 },
+            1.0,
+            SkipEligibility.Verdict.REJECT
+        );
+    }
+
+    public void testEndsAreInclusive() {
+        final byte[][] lowers = { number(100), number(200) };
+        final byte[][] uppers = { number(200), number(300) };
+        final byte[][] probes = { number(200), number(250) };
+        assertEquals(0.75, SkipEligibility.DEFAULT.score(lowers, uppers, probes, 2), 0);
+    }
+
+    public void testBytesCompareUnsigned() {
+        final byte[][] lowers = { { 0x10 }, { (byte) 0x80 } };
+        final byte[][] uppers = { { (byte) 0xFF }, { (byte) 0x9F } };
+        final byte[][] probes = { { 0x40 }, { (byte) 0x90 } };
+        assertEquals(0.75, SkipEligibility.DEFAULT.score(lowers, uppers, probes, 2), 0);
+    }
+
+    public void testMoreEntriesThanAreScored() {
+        final int entries = between(SkipEligibility.MAX_SCORED_ENTRIES + 1, 5000);
+        final byte[][] lowers = new byte[entries][];
+        final byte[][] uppers = new byte[entries][];
+        final byte[][] probes = new byte[entries][];
+        for (int e = 0; e < entries; e++) {
+            lowers[e] = bytes(0, "a");
+            uppers[e] = bytes(0, "c");
+            probes[e] = bytes(0, "b");
+        }
+        assertEquals(1.0, SkipEligibility.DEFAULT.score(lowers, uppers, probes, entries), 0);
+        for (int e = 0; e < entries; e++) {
+            lowers[e] = bytes(e, "a");
+            uppers[e] = bytes(e, "c");
+            probes[e] = bytes(e, "b");
+        }
+        final double apart = SkipEligibility.DEFAULT.score(lowers, uppers, probes, entries);
+        assertThat(apart, lessThanOrEqualTo(1.0 / SkipEligibility.MAX_SCORED_ENTRIES));
+        assertEquals(apart, SkipEligibility.DEFAULT.score(lowers, uppers, probes, entries), 0);
+    }
+
     public void testSettingsOutsideTheirRangesAreRejected() {
         final SkipEligibility d = SkipEligibility.DEFAULT;
         assertRejected(
@@ -147,6 +207,26 @@ public class SkipEligibilityTests extends ESTestCase {
 
     private static void assertRejected(String message, ThrowingRunnable construct) {
         assertEquals(message, expectThrows(IllegalArgumentException.class, construct).getMessage());
+    }
+
+    private static void assertExample(int[] lowers, int[] uppers, int[] probes, double score, SkipEligibility.Verdict verdict) {
+        final byte[][] lower = numbers(lowers);
+        final byte[][] upper = numbers(uppers);
+        final byte[][] probe = numbers(probes);
+        assertEquals(score, SkipEligibility.DEFAULT.score(lower, upper, probe, lowers.length), 0);
+        assertEquals(verdict, SkipEligibility.DEFAULT.assess(lowers.length, lower, upper, probe));
+    }
+
+    private static byte[][] numbers(int... values) {
+        final byte[][] bytes = new byte[values.length][];
+        for (int i = 0; i < values.length; i++) {
+            bytes[i] = number(values[i]);
+        }
+        return bytes;
+    }
+
+    private static byte[] number(int value) {
+        return Integer.toString(value).getBytes(UTF_8);
     }
 
     private static byte[] bytes(int group, String suffix) {

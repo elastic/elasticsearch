@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.FloatStatistics;
+import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
@@ -19,6 +20,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.ColumnOrder;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 
 import java.util.HashMap;
@@ -289,6 +291,13 @@ final class TriviallyPassesChecker {
             return rules != null && rules.greaterThanOrEqual(value);
         }
 
+        /**
+         * Maximum {@code max - min} span proved by {@link #isContiguousSignedIntInCovered}.
+         * A span of {@code 4096} covers {@code 4097} inclusive integer values; wider spans fall
+         * back to ordinary late-materialization filtering without probing the literal set.
+         */
+        private static final int MAX_CONTIGUOUS_IN_SPAN = 4096;
+
         @Override
         @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
@@ -298,12 +307,34 @@ final class TriviallyPassesChecker {
             }
             // In(col, set) where the set already includes null is treated like
             // Eq(col, null) || In(col, set\{null}) — handled conservatively here.
+            ColumnChunkMetaData chunk = column(in.getColumn());
             NonNullableMinMax rules = rulesForValue(in.getColumn());
             if (rules == null) {
                 return false;
             }
-            // Conservative: trivially passes only if the column has a single distinct value
-            // (min == max) and that value is in the set.
+            Statistics<?> stats = chunk.getStatistics();
+            Class<T> colType = in.getColumn().getColumnType();
+            if ((stats instanceof IntStatistics && colType != Integer.class)
+                || (stats instanceof LongStatistics && colType != Long.class)) {
+                return false;
+            }
+            if (stats instanceof IntStatistics intStats) {
+                int min = intStats.getMin();
+                int max = intStats.getMax();
+                if (min == max) {
+                    return values.contains(min);
+                }
+                return isContiguousSignedIntInCovered(chunk, stats, values);
+            }
+            if (stats instanceof LongStatistics longStats) {
+                long min = longStats.getMin();
+                long max = longStats.getMax();
+                if (min == max) {
+                    return values.contains(min);
+                }
+                return isContiguousSignedIntInCovered(chunk, stats, values);
+            }
+            // Fast singleton check for non-integer stats: min == max and that single value is in the set.
             for (T candidate : values) {
                 if (candidate == null || isFloatingZeroOrNaN(candidate)) {
                     continue;
@@ -311,6 +342,77 @@ final class TriviallyPassesChecker {
                 if (rules.equal(candidate)) {
                     return true;
                 }
+            }
+            return false;
+        }
+
+        /**
+         * Proves all-match for a flat signed {@code INT32}/{@code INT64} column when every
+         * integer in the row group's trusted {@code [min, max]} interval is present in
+         * {@code values}.
+         *
+         * <p>The proof operates on physical integer values and therefore requires signed
+         * statistics ordering ({@code min <= max} in signed order). Unsigned integer logical
+         * annotations break signed ordering and are rejected; temporal and decimal annotations
+         * are also conservatively rejected here even though their pushed sets use raw units.
+         * Combined with {@code numNulls == 0} from {@link NonNullableMinMax#of},
+         * {@code chunk.getValueCount() == rowGroup.getRowCount()} guarantees every row holds
+         * exactly one non-null scalar value.
+         */
+        private boolean isContiguousSignedIntInCovered(ColumnChunkMetaData chunk, Statistics<?> stats, Set<?> values) {
+            if (chunk.getValueCount() != rowGroup.getRowCount()) {
+                return false;
+            }
+            PrimitiveType ptype = chunk.getPrimitiveType();
+            LogicalTypeAnnotation logical = ptype.getLogicalTypeAnnotation();
+            if (logical != null) {
+                if (logical instanceof LogicalTypeAnnotation.IntLogicalTypeAnnotation intLogical) {
+                    if (intLogical.isSigned() == false) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            if (stats instanceof IntStatistics intStats && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32) {
+                int min = intStats.getMin();
+                int max = intStats.getMax();
+                if (min >= max) {
+                    return false;
+                }
+                long span = (long) max - (long) min;
+                if (span > MAX_CONTIGUOUS_IN_SPAN || span >= values.size()) {
+                    return false;
+                }
+                if (values.contains(min) == false || values.contains(max) == false) {
+                    return false;
+                }
+                for (long v = (long) min + 1; v < max; v++) {
+                    if (values.contains((int) v) == false) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (stats instanceof LongStatistics longStats && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT64) {
+                long min = longStats.getMin();
+                long max = longStats.getMax();
+                if (min >= max) {
+                    return false;
+                }
+                long diff = max - min;
+                if (diff < 0 || diff > MAX_CONTIGUOUS_IN_SPAN || diff >= values.size()) {
+                    return false;
+                }
+                if (values.contains(min) == false || values.contains(max) == false) {
+                    return false;
+                }
+                for (long v = min + 1; v < max; v++) {
+                    if (values.contains(v) == false) {
+                        return false;
+                    }
+                }
+                return true;
             }
             return false;
         }

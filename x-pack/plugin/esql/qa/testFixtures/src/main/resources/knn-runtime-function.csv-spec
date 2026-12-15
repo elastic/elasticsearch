@@ -390,3 +390,23 @@ id:integer
 3
 4
 ;
+
+// The query vector has two dimensions and the vectors three, so knn warns and has no score for any row. The rows the
+// other side of the OR keeps get nothing from knn.
+knnRuntimeDimensionMismatchUnderOrWithScore
+required_capability: knn_runtime_field
+required_capability: fn_knn_inline_dense_vector_conversion_fix
+required_capability: fix_score_and_or_null_side
+
+FROM knn_hex_vectors METADATA _score
+| WHERE knn(to_dense_vector(emb_hex), [64, 0]) OR id < 2
+| SORT id ASC
+| KEEP id, _score
+;
+warning:Line 2:9: evaluation of [knn(to_dense_vector(emb_hex), [64, 0])] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 2:9: java.lang.IllegalArgumentException: dense_vector dimensions do not match
+
+id:integer | _score:double
+0          | 0.0
+1          | 0.0
+;

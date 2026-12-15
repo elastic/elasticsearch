@@ -496,12 +496,12 @@ public class SharedBlobCacheWarmingService {
     /// Shards whose search recovery is waiting for its warming (see [#searchRecoveryWarmingListener]), with that wait.
     /// Closing the shard ([#onShardClosing]) or a request to cancel its recovery ([#onRecoveryCancellationRequested]) ends the wait.
     ///
-    /// A cancelled recovery makes the warming stop early, but only for shards in this map, that is, while the recovery is still waiting
-    /// (see [#isRecoveryCancelledWhileAwaitingWarming]). Once the recovery has resumed, it may not notice a cancellation and start the
+    /// A cancelled recovery makes the warming stop early, but only while the shard is in this map (see
+    /// [#isRecoveryCancelledWhileAwaitingWarming]). Once the recovery has resumed, it may not notice a cancellation and start the
     /// shard anyway, so the warming must carry on.
     ///
     /// An entry is removed when the wait ends. The exception is a cancellation ([SearchRecoveryWaitOutcome#RECOVERY_CANCELLED]): the
-    /// recovery will fail, so the entry stays until the warming has finished, to ensure it stops early.
+    /// recovery will fail, so the entry stays until the warming has finished (or the shard closes), to ensure it stops early.
     ///
     /// Held in the service rather than passed down so as not to change the signatures of the many
     /// `warmCacheForShardOpen`/`warmSearchCacheOffline` overrides.
@@ -1181,9 +1181,10 @@ public class SharedBlobCacheWarmingService {
         // the warming has finished (see the end of this method).
         shardsAwaitingRecoveryWarming.put(indexShard, recoveryWait);
         recoveryWait.addListener(ActionListener.wrap(outcome -> {
-            // RECOVERY_CANCELLED is followed by ensureRecoveryNotCancelled() (see TransportStatelessUnpromotableRelocationAction), so
-            // the recovery will fail and its warming may keep stopping early. After any other outcome the recovery has resumed
-            // and may no longer notice a cancellation, so a late one must not stop warming for a shard that goes on to start.
+            // After RECOVERY_CANCELLED the recovery fails in ensureRecoveryNotCancelled()
+            // (see TransportStatelessUnpromotableRelocationAction), so keep the entry: the warming goes on stopping early.
+            // After any other outcome the recovery has moved on and may not check for cancellation again, so remove the entry: a late
+            // cancellation must not stop the warming.
             if (outcome != SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
                 shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait);
             }

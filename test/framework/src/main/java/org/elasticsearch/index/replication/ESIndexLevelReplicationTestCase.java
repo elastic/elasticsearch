@@ -712,11 +712,6 @@ public abstract class ESIndexLevelReplicationTestCase extends IndexShardTestCase
             }
 
             @Override
-            public boolean isClosed() {
-                return getPrimaryShard().state() == IndexShardState.CLOSED;
-            }
-
-            @Override
             public void failShard(String message, Exception exception) {
                 throw new UnsupportedOperationException("failing a primary isn't supported. failure: " + message, exception);
             }

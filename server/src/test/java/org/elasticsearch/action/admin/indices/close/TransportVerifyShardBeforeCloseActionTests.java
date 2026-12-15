@@ -367,11 +367,6 @@ public class TransportVerifyShardBeforeCloseActionTests extends ESTestCase {
             }
 
             @Override
-            public boolean isClosed() {
-                return false;
-            }
-
-            @Override
             public void failShard(String message, Exception exception) {
 
             }

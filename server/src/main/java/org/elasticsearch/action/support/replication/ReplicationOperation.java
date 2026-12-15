@@ -315,8 +315,9 @@ public class ReplicationOperation<
                         ),
                         replicaException
                     );
-                    // Closing cancels in-flight replica requests, which isn't the replica's fault, so retry rather than mark it stale.
-                    if (primary.isClosed()) {
+                    // Closing the primary cancels in-flight replica requests, which isn't the replica's fault, so retry rather than mark it
+                    // stale.
+                    if (replicaException instanceof PendingReplicationActions.PrimaryClosedException) {
                         replicationPendingActionListener.onFailure(
                             new RetryOnPrimaryException(
                                 shard.shardId(),
@@ -656,13 +657,6 @@ public class ReplicationOperation<
          * @return the pending replication actions
          */
         PendingReplicationActions getPendingReplicationActions();
-
-        /**
-         * Returns whether the primary shard has been closed.
-         *
-         * @return true if the primary shard is closed
-         */
-        boolean isClosed();
     }
 
     /**

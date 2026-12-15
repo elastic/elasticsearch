@@ -23,13 +23,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
+/**
+ * Tracks the in-flight replica requests of a primary so they can be cancelled promptly. Requests to a replica that leaves the replication
+ * group fail with an {@link IndexShardClosedException}. Once the primary itself is closed they fail with a {@link PrimaryClosedException}
+ * instead, so the replication operation can tell the two apart from the exception alone.
+ */
 public class PendingReplicationActions implements Consumer<ReplicationGroup>, Releasable {
 
     private final Map<String, Set<RetryableAction<?>>> onGoingReplicationActions = ConcurrentCollections.newConcurrentMap();
     private final ShardId shardId;
     private final ThreadPool threadPool;
     private volatile long replicationGroupVersion = -1;
+    private volatile boolean closed;
 
     public PendingReplicationActions(ShardId shardId, ThreadPool threadPool) {
         this.shardId = shardId;
@@ -41,21 +48,25 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
         if (ongoingActionsOnNode != null) {
             ongoingActionsOnNode.add(replicationAction);
             if (onGoingReplicationActions.containsKey(allocationId) == false) {
-                replicationAction.cancel(
-                    new IndexShardClosedException(
-                        shardId,
-                        "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
-                    )
-                );
+                replicationAction.cancel(replicaUnavailable());
             }
         } else {
-            replicationAction.cancel(
-                new IndexShardClosedException(
-                    shardId,
-                    "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
-                )
-            );
+            replicationAction.cancel(replicaUnavailable());
         }
+    }
+
+    private Exception replicaUnavailable() {
+        if (closed) {
+            return primaryClosed();
+        }
+        return new IndexShardClosedException(
+            shardId,
+            "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
+        );
+    }
+
+    private Exception primaryClosed() {
+        return new PrimaryClosedException(shardId);
     }
 
     public void removeReplicationAction(String allocationId, RetryableAction<?> action) {
@@ -94,21 +105,34 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
             }
         }
 
-        cancelActions(toCancel, "Replica left ReplicationGroup");
+        cancelActions(toCancel, () -> new IndexShardClosedException(shardId, "Replica left ReplicationGroup"));
     }
 
     @Override
     public synchronized void close() {
+        // Set before the map is cleared, so an addPendingAction that finds its entry gone also sees the close.
+        closed = true;
         final List<RetryableAction<?>> toCancel = onGoingReplicationActions.values().stream().flatMap(Collection::stream).toList();
         onGoingReplicationActions.clear();
 
-        cancelActions(toCancel, "Primary closed.");
+        cancelActions(toCancel, this::primaryClosed);
     }
 
-    private void cancelActions(List<RetryableAction<?>> toCancel, String message) {
+    private void cancelActions(List<RetryableAction<?>> toCancel, Supplier<Exception> cancellation) {
         if (toCancel.isEmpty() == false) {
-            threadPool.executor(ThreadPool.Names.GENERIC)
-                .execute(() -> toCancel.forEach(action -> action.cancel(new IndexShardClosedException(shardId, message))));
+            threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> toCancel.forEach(action -> action.cancel(cancellation.get())));
+        }
+    }
+
+    /**
+     * The failure of a replica request that was cancelled because its primary closed. It only ever travels from the cancellation to the
+     * listener of the replication operation on the primary, which turns it into a retryable failure. It is deliberately not an
+     * {@code ElasticsearchException}, so it needs no entry in the exception registry and can never be mistaken for a failure that came
+     * back from a replica.
+     */
+    static final class PrimaryClosedException extends Exception {
+        PrimaryClosedException(ShardId shardId) {
+            super("Primary closed [" + shardId + "]");
         }
     }
 }

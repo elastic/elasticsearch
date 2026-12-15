@@ -55,7 +55,6 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardClosedException;
-import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ReplicationGroup;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
@@ -1363,11 +1362,6 @@ public abstract class TransportReplicationAction<
         @Override
         public PendingReplicationActions getPendingReplicationActions() {
             return indexShard.getPendingReplicationActions();
-        }
-
-        @Override
-        public boolean isClosed() {
-            return indexShard.state() == IndexShardState.CLOSED;
         }
     }
 

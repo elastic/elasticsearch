@@ -77,7 +77,6 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
-import static org.hamcrest.Matchers.sameInstance;
 
 public class ReplicationOperationTests extends ESTestCase {
 
@@ -674,45 +673,45 @@ public class ReplicationOperationTests extends ESTestCase {
     }
 
     /**
-     * Assert the operation fails retryably and reports no replica as failed when the primary is closed, whether the close cancelled the
-     * replica requests or a replica failed on its own. The operation is never acknowledged, even when some replicas succeeded.
+     * Assert the operation fails retryably and reports no replica as failed when the primary closes and cancels its replica requests.
+     * The operation is never acknowledged, even when some replicas succeeded.
      */
-    public void testClosedPrimaryFailsRetryablyWithoutFailingReplicas() throws Exception {
+    public void testPrimaryCloseCancellingReplicaRequestsFailsRetryablyWithoutFailingReplicas() throws Exception {
         final int replicas = between(1, 4);
         final int held = between(1, replicas);
         final ReplicationScenario scenario = new ReplicationScenario(replicas, held);
-        final boolean cancelledByClose = randomBoolean();
-        final boolean closedBeforeExecute = cancelledByClose && randomBoolean();
-        final Exception replicaFailure = randomFrom(
-            new CorruptIndexException("simulated", (String) null),
-            new IndexShardNotStartedException(scenario.shardId, IndexShardState.RECOVERING),
-            new IndexShardClosedException(scenario.shardId),
-            new RuntimeException("simulated")
-        );
+        final boolean closedBeforeExecute = randomBoolean();
 
         if (closedBeforeExecute) {
             // Registers the replication group so the close sticks instead of the group being tracked afresh on execute.
             scenario.primary.getPendingReplicationActions();
             scenario.primary.pendingReplicationActions.close();
-            scenario.primary.closed = true;
             scenario.op.execute();
         } else {
             scenario.op.execute();
             assertThat(scenario.replicasProxy.heldListeners.keySet(), equalTo(scenario.heldReplicas));
-            scenario.primary.closed = true;
-            if (cancelledByClose) {
-                scenario.primary.pendingReplicationActions.close();
-            } else {
-                scenario.replicasProxy.heldListeners.values().forEach(l -> l.onFailure(replicaFailure));
-            }
+            scenario.primary.pendingReplicationActions.close();
         }
 
-        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(
-            cancelledByClose ? instanceOf(IndexShardClosedException.class) : sameInstance((Throwable) replicaFailure)
-        );
+        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(instanceOf(PendingReplicationActions.PrimaryClosedException.class));
         if (closedBeforeExecute == false) {
             assertThat(scenario.replicasProxy.generatedLocalCheckpoints.size(), equalTo(replicas - held));
         }
+    }
+
+    /**
+     * Assert a replica that fails with a RetryOnPrimaryException of its own is reported as failed and the operation succeeds, because
+     * only the primary's close cancelling the request makes the operation retry.
+     */
+    public void testReplicaRetryOnPrimaryExceptionStillFailsReplica() throws Exception {
+        final ReplicationScenario scenario = new ReplicationScenario(between(1, 3), 0);
+        final ShardRouting failing = randomFrom(scenario.allReplicas);
+        scenario.failingReplicas.put(failing, new ReplicationOperation.RetryOnPrimaryException(scenario.shardId, "simulated"));
+        scenario.op.execute();
+
+        final TestPrimary.Result result = safeAwait(l -> scenario.listener.addListener(l));
+        assertThat(scenario.replicasProxy.failedReplicas, equalTo(Set.of(failing)));
+        assertThat(result.getShardInfo().getTotal(), equalTo(1 + scenario.allReplicas.size()));
     }
 
     /**
@@ -867,7 +866,6 @@ public class ReplicationOperationTests extends ESTestCase {
         final PendingReplicationActions pendingReplicationActions;
         final Map<String, Long> knownLocalCheckpoints = Collections.synchronizedMap(new HashMap<>());
         final Map<String, Long> knownGlobalCheckpoints = Collections.synchronizedMap(new HashMap<>());
-        volatile boolean closed = false;
 
         TestPrimary(ShardRouting routing, Supplier<ReplicationGroup> replicationGroupSupplier, ThreadPool threadPool) {
             this.routing = routing;
@@ -881,11 +879,6 @@ public class ReplicationOperationTests extends ESTestCase {
         @Override
         public ShardRouting routingEntry() {
             return routing;
-        }
-
-        @Override
-        public boolean isClosed() {
-            return closed;
         }
 
         @Override

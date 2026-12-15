@@ -43,7 +43,8 @@ import java.util.function.LongSupplier;
  *   <li>read a batch of pages from the stream index with a {@link SystemIndexStreamReader};</li>
  *   <li>decode the pages, add them, and wait again.</li>
  * </ol>
- * The stream ends when no more pages are stored, at {@code max_rows}, when the client cancels, or on a failure.
+ * The stream ends at the end of the result, at {@code max_rows} or {@code max_bytes}, at the first read that finds no pages after
+ * {@code wait_timeout}, when the client cancels, or on a failure.
  * <p>
  * The caller reads the metadata and checks the owner before the producer starts. The producer reads the metadata again only for a
  * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, when
@@ -112,7 +113,7 @@ public class StoredStreamPageProducer {
         this.maxBatchRows = maxBatchRows;
         this.maxBatchBytes = maxBatchBytes;
         this.relativeTimeInMillis = relativeTimeInMillis;
-        this.waitDeadlineMillis = relativeTimeInMillis.getAsLong() + Math.max(0, request.waitTimeout().millis());
+        this.waitDeadlineMillis = relativeTimeInMillis.getAsLong() + request.waitTimeout().millis();
         this.task = task;
         this.request = request;
         this.latest = metadata;

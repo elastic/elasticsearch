@@ -102,6 +102,14 @@ public class GetStreamResultRequestTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, containsString("[max_bytes]"), () -> request(NO_LIMIT, negative));
     }
 
+    public void testNegativeWaitTimeoutIsRejected() {
+        expectThrows(
+            IllegalArgumentException.class,
+            containsString("[wait_timeout] must be greater than or equal to 0"),
+            () -> new GetStreamResultRequest("id", 0, 1, 1, TimeValue.MINUS_ONE)
+        );
+    }
+
     public void testWaitTimeoutUpperLimit() {
         GetStreamResultRequest atLimit = new GetStreamResultRequest("id", 0, 1, 1, MAX_WAIT_TIMEOUT);
         assertThat(atLimit.waitTimeout(), equalTo(MAX_WAIT_TIMEOUT));

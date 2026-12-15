@@ -26,9 +26,9 @@ import java.util.function.BooleanSupplier;
 
 /**
  * Reads the pages of a stream that may still be running. The stream index is not refreshed while a stream runs, so a read of the
- * current view can find nothing for a stream that has pages. When it does, and the result has not ended, this refreshes the shard and
- * reads again. A reader with wait time registers for the writes of the stream before that refresh, so a write that the read misses
- * still wakes the reader, which then refreshes and reads again.
+ * current view can find nothing for a stream that has pages. When it does, the result has not ended, and the caller allows it, this
+ * refreshes the shard and reads again. A reader with wait time registers for the writes of the stream before that refresh, so a write
+ * that the read misses still wakes the reader, which then refreshes and reads again.
  * <p>
  * A read answers only if it finds pages or the end of the result. An empty read after a wake does not end the wait. When the wait time
  * is over, the answer is what the last read finds, which may be nothing. The client then asks again.

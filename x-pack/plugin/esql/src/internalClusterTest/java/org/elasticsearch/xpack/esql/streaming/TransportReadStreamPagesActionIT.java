@@ -196,8 +196,8 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     }
 
     /**
-     * The stream index is not refreshed while a stream runs. A read that finds nothing refreshes the shard, so the pages of a running
-     * stream are read without anybody refreshing the index.
+     * The stream index is not refreshed while a stream runs. A read that finds nothing and allows a refresh refreshes the shard, so the
+     * pages of a running stream are read without anybody refreshing the index.
      */
     public void testReadOfRunningStreamRefreshesToFindPages() {
         String streamId = randomIdentifier();

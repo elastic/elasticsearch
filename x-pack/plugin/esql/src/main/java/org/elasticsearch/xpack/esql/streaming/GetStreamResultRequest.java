@@ -64,9 +64,7 @@ public class GetStreamResultRequest extends UntypedActionRequest {
      * @param maxRows     stop after this many rows, {@code >= 0}, or {@link #NO_LIMIT}. {@code 0} returns the status only.
      * @param maxBytes    stop after about this many bytes of rows, {@code >= 0}, or {@link #NO_LIMIT}. {@code 0} returns the status only.
      * @param waitTimeout how long to wait for rows that are not stored yet, until {@code maxRows} or {@code maxBytes} is reached.
-     *                    {@code null} means {@link #DEFAULT_WAIT_TIMEOUT}. Zero or negative means do not wait.
-     *                    Over REST the only negative value that can be sent is {@code -1}, with or without a unit such as
-     *                    {@code -1s}, because the time parser rejects every other negative duration. Must not exceed
+     *                    {@code null} means {@link #DEFAULT_WAIT_TIMEOUT}. Zero means do not wait. Must be between zero and
      *                    {@link #MAX_WAIT_TIMEOUT}.
      */
     public GetStreamResultRequest(String streamId, long offset, long maxRows, long maxBytes, TimeValue waitTimeout) {
@@ -94,6 +92,9 @@ public class GetStreamResultRequest extends UntypedActionRequest {
         }
         if (maxBytes < 0 && maxBytes != NO_LIMIT) {
             throw new IllegalArgumentException("[max_bytes] must be greater than or equal to 0 but was [" + maxBytes + "]");
+        }
+        if (waitTimeout != null && waitTimeout.millis() < 0) {
+            throw new IllegalArgumentException("[wait_timeout] must be greater than or equal to 0 but was [" + waitTimeout + "]");
         }
         if (waitTimeout != null && waitTimeout.compareTo(MAX_WAIT_TIMEOUT) > 0) {
             throw new IllegalArgumentException(

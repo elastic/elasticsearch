@@ -3044,16 +3044,16 @@ public class NdJsonPageDecoder implements Closeable {
             return rest.add(name);
         }
 
-        /**
-         * Forgets the object's names and keeps the emptied set unless it grew too large. Called when an object
-         * closes normally, so its names do not outlive it, and again before the next name recorded here for another
-         * object, which is what cleans up after an object an exception abandoned.
-         */
         /** How many names the scope holds. */
         int size() {
             return (first == null ? 0 : 1) + (second == null ? 0 : 1) + (rest == null ? 0 : rest.size());
         }
 
+        /**
+         * Forgets the object's names and keeps the emptied set unless it grew too large. Called when an object
+         * closes normally, so its names do not outlive it, and again before the next name recorded here for another
+         * object, which is what cleans up after an object an exception abandoned.
+         */
         void reset() {
             first = null;
             second = null;

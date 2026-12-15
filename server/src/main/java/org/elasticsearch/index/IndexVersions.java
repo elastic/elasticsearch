@@ -318,6 +318,8 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_IP_FIELD = def(9_143_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_VALUES_LENGTH = def(9_144_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion DISK_BBQ_ES970_FORMAT = def(9_145_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_ID_FIELD = def(9_146_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_NO_NULL_SLOTS = def(9_147_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

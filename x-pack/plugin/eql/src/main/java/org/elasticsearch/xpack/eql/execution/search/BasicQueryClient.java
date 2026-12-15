@@ -133,12 +133,17 @@ public class BasicQueryClient implements QueryClient {
                     clustersConsumer.accept(item.getResponse().getClusters());
                 }
             }
+            onMultiSearchResponse(search, response);
             delegate.onResponse(response);
         }));
     }
 
+    // runs before a failed item, or a shard failure when partial results are not allowed, fails the multi-search
+    protected void onMultiSearchResponse(MultiSearchRequest request, MultiSearchResponse response) {}
+
     @Override
     public void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener) {
+        assert usesExternalPointInTime() == false : "the documents of an external point in time are referenced, not fetched";
         int innerListSize = 0;
 
         Map<String, IdsQueryBuilder> queries = new HashMap<>();

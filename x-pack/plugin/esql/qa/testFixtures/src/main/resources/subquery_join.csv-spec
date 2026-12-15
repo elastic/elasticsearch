@@ -916,3 +916,178 @@ test3                 | third text
 test6                 | sixth text
 test8                 | eighth text
 ;
+
+// The short forms: LEFT JOIN is LEFT OUTER JOIN, JOIN is INNER JOIN, and a bare name is a subquery that only reads it, as FROM does.
+
+leftJoinIndex
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT JOIN languages_lookup ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10005          | 1                     | English
+;
+
+leftOuterJoinIndex
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT OUTER JOIN languages_lookup ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10005          | 1                     | English
+;
+
+leftJoinSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT JOIN (FROM languages_lookup | WHERE language_code > 1) ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10005          | 1                     | null
+;
+
+joinIndex
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| JOIN languages_lookup ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+10005          | 1                     | English
+;
+
+innerJoinIndex
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| INNER JOIN languages_lookup ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+10005          | 1                     | English
+;
+
+joinSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| JOIN (FROM languages_lookup | WHERE language_code > 1) ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+;
+
+leftJoinNamedSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: named_subquery_let
+
+LET langs = (FROM languages | WHERE language_code > 1)\;
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT JOIN langs ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10005          | 1                     | null
+;
+
+joinNamedSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: named_subquery_let
+
+LET langs = (FROM languages | WHERE language_code > 1)\;
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| JOIN langs ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+;
+
+// A named subquery shadows the index of the same name, after JOIN as after FROM.
+joinNamedSubqueryShadowsIndex
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: named_subquery_let
+
+LET languages_lookup = (ROW language_code = 2, language_name = "Shadowed")\;
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| JOIN languages_lookup ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | Shadowed
+;

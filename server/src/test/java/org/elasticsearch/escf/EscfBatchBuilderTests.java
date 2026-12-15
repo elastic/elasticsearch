@@ -150,8 +150,9 @@ public class EscfBatchBuilderTests extends ESTestCase {
             a.addLong(1L);
             a.addAbsent();
             a.addLongArray(new long[] { 2L, 3L }, 2);
-            // "b" stops after its first row: the others are absent
-            builder.column(0, "b").addString(utf8("hello"));
+            EscfColumnBuilder b = builder.column(0, "b");
+            b.addString(utf8("hello"));
+            b.addAbsents(2);
             assertEquals(0, builder.commitRows(0, 3));
             assertEquals(3, builder.docCount(0));
 
@@ -209,6 +210,46 @@ public class EscfBatchBuilderTests extends ESTestCase {
                 assertEquals(2, reconstruct(batch, 1).get("a"));
                 assertEquals(41, reconstruct(batch, 1).size());
                 assertEquals(asMap("{\"a\":3,\"c39\":7}"), reconstruct(batch, 2));
+            }
+        }
+    }
+
+    /** A row that is skipped, and not written as absent, leaves the values after it one row early. */
+    public void testColumnWithFewerRowsThanCommittedTripsAnAssertion() {
+        try (EscfBatchBuilder builder = newBuilder()) {
+            EscfColumnBuilder a = builder.column(0, "a");
+            a.addLong(1L);
+            a.addLong(3L);
+            AssertionError e = expectThrows(AssertionError.class, () -> builder.commitRows(0, 3));
+            assertEquals("column [a] was given [2] values for [3] rows", e.getMessage());
+        }
+    }
+
+    public void testRowStagedWhileColumnsAreNotCommittedTripsAnAssertion() {
+        try (EscfBatchBuilder builder = newBuilder()) {
+            builder.column(0, "a").addLong(1L);
+            AssertionError e = expectThrows(AssertionError.class, builder::beginRow);
+            assertEquals("row staged while the columns of partition [0] are not committed", e.getMessage());
+            builder.commitRows(0, 1);
+            builder.beginRow();
+        }
+    }
+
+    public void testSparseColumnUnderAnObjectIsAbsentInTheRowsItIsNotWrittenFor() throws IOException {
+        try (EscfBatchBuilder builder = newBuilder()) {
+            int object = builder.object(EscfBatchBuilder.ROOT, "o");
+            EscfColumnBuilder x = builder.sparseColumn(0, object, "x");
+            x.addAbsent();
+            x.addLong(2L);
+            // The rows after the last value are not written
+            builder.sparseColumn(0, object, "y").addBoolean(true);
+            builder.commitRows(0, 3);
+
+            try (EscfBatch batch = builder.buildPartition(0)) {
+                assertEquals(3, batch.docCount());
+                assertEquals(asMap("{\"o\":{\"y\":true}}"), reconstruct(batch, 0));
+                assertEquals(asMap("{\"o\":{\"x\":2}}"), reconstruct(batch, 1));
+                assertEquals(asMap("{}"), reconstruct(batch, 2));
             }
         }
     }

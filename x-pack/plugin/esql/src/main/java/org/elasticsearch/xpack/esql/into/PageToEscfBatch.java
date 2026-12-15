@@ -488,7 +488,7 @@ final class PageToEscfBatch {
         EscfColumnBuilder field(String field) {
             EscfColumnBuilder column = columns.get(field);
             if (column == null) {
-                column = batch.column(0, object(), field);
+                column = batch.sparseColumn(0, object(), field);
                 columns.put(field, column);
             }
             return at(column);
@@ -496,13 +496,13 @@ final class PageToEscfBatch {
 
         /** The column of the field {@code field} of the object {@code parent}, which is below the object, at {@link #row}. */
         EscfColumnBuilder field(int parent, String field) {
-            return parent == object() ? field(field) : at(batch.column(0, parent, field));
+            return parent == object() ? field(field) : at(batch.sparseColumn(0, parent, field));
         }
 
         /** The column of a value that is written whole: an array of objects, an object that has no column form, or strings. */
         EscfColumnBuilder whole() {
             if (whole == null) {
-                whole = batch.column(0, name);
+                whole = batch.sparseColumn(0, EscfBatchBuilder.ROOT, name);
             }
             return at(whole);
         }

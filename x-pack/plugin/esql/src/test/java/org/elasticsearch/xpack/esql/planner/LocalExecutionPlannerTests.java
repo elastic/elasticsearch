@@ -1955,7 +1955,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlannerSettings.DEFAULTS.tsInfoSampleMinRows(),
             PlannerSettings.DEFAULTS.tsInfoSampleLimitMultiplier(),
             PlannerSettings.DEFAULTS.tsInfoPartialEmitThreshold(),
-            PlannerSettings.DEFAULTS.minSourcePageSize()
+            PlannerSettings.DEFAULTS.wideRowPageSize()
         );
         LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
             "test",
@@ -2209,7 +2209,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     private Matcher<Integer> maxPageSizeMatcher(boolean estimatedRowSizeIsHuge, int estimatedRowSize) {
         int byTarget = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
         long byJumbo = PlannerSettings.DEFAULTS.valuesLoadingJumboSize().getBytes() / estimatedRowSize;
-        int floor = (int) Math.min(PlannerSettings.DEFAULTS.minSourcePageSize(), byJumbo);
+        int floor = (int) Math.min(PlannerSettings.DEFAULTS.wideRowPageSize(), byJumbo);
         if (estimatedRowSizeIsHuge) {
             // Huge rows get no more than MIN_TARGET_PAGE_SIZE rows from the target size alone
             return equalTo(Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor));
@@ -2255,18 +2255,15 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     public void testSourcePageSizeNeverBelowTarget() {
         int estimatedRowSize = between(1, Integer.MAX_VALUE);
-        int minSourcePageSize = between(0, 10_000);
+        int wideRowPageSize = between(0, 10_000);
         long jumboBytes = randomLongBetween(0, ByteSizeValue.ofGb(1).getBytes());
-        int pageSize = LocalExecutionPlanner.sourcePageSize(estimatedRowSize, jumboBytes, minSourcePageSize);
+        int pageSize = LocalExecutionPlanner.sourcePageSize(estimatedRowSize, jumboBytes, wideRowPageSize);
         assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
         assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize));
         assertThat(
             pageSize,
             lessThanOrEqualTo(
-                Math.max(
-                    SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize,
-                    Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minSourcePageSize)
-                )
+                Math.max(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize, Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize))
             )
         );
     }
@@ -3238,9 +3235,9 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
-     * {@link PlannerSettings#MIN_SOURCE_PAGE_SIZE} applies only to the Lucene source. TopN output keeps the target page size.
+     * {@link PlannerSettings#WIDE_ROW_PAGE_SIZE} applies only to the Lucene source. TopN output keeps the target page size.
      */
-    public void testTopNOutputIgnoresMinSourcePageSize() throws IOException {
+    public void testTopNOutputIgnoresWideRowPageSize() throws IOException {
         Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
         FieldAttribute ts = new FieldAttribute(
             Source.EMPTY,
@@ -3260,7 +3257,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         LocalExecutionPlanner.LocalExecutionPlan plan = planner(null, true, null, neverCalled).plan(
             "test",
             FoldContext.small(),
-            PlannerSettings.DEFAULTS.minSourcePageSize(between(SourceOperator.MIN_TARGET_PAGE_SIZE + 1, 10_000)),
+            PlannerSettings.DEFAULTS.wideRowPageSize(between(SourceOperator.MIN_TARGET_PAGE_SIZE + 1, 10_000)),
             topN,
             ConstantShardContextIndexedByShardId.INSTANCE,
             false

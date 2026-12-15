@@ -4158,7 +4158,7 @@ public class LocalExecutionPlanner {
                 return sourcePageSize(
                     estimatedRowSize,
                     plannerSettings.valuesLoadingJumboSize().getBytes(),
-                    plannerSettings.minSourcePageSize()
+                    plannerSettings.wideRowPageSize()
                 );
             } else {
                 return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
@@ -4168,16 +4168,16 @@ public class LocalExecutionPlanner {
 
     /**
      * Rows per Lucene source page: enough for {@link SourceOperator#TARGET_PAGE_SIZE} bytes, but at least
-     * {@code minSourcePageSize} rows while the page stays below {@code maxPageSizeInBytes},
+     * {@code wideRowPageSize} rows while the page stays below {@code maxPageSizeInBytes},
      * and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. Uses estimated sizes.
      */
-    static int sourcePageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int minSourcePageSize) {
+    static int sourcePageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int wideRowPageSize) {
         int byTarget = Math.toIntExact(SourceOperator.TARGET_PAGE_SIZE / estimateRowSizeInBytes);
         long byMaxPageSize = maxPageSizeInBytes / estimateRowSizeInBytes;
         int floor = Math.clamp(
             byMaxPageSize,
             SourceOperator.MIN_TARGET_PAGE_SIZE,
-            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minSourcePageSize)
+            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize)
         );
         return Math.max(byTarget, floor);
     }

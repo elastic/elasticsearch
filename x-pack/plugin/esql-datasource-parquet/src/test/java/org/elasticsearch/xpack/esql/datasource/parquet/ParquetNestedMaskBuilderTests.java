@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
@@ -227,7 +228,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         );
         NestedPredicate predicate = new NestedPredicate(Source.EMPTY, "answers", body, List.of(type), List.of("type"), null, TEST_CFG);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.RECHECK));
+        assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(translation.filter(), driverContext)) {
             List<Boolean> kept = new ArrayList<>();
             for (boolean survivor : mask(builder, translation.filter(), rows())) {
@@ -268,7 +269,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
 
     private static ParquetNestedQuery translated(NestedPredicate predicate, boolean negated) {
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, negated);
-        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
+        assertThat(translation.pushability(), equalTo(Pushability.YES));
         return translation.filter();
     }
 

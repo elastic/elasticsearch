@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 
@@ -32,16 +33,6 @@ import java.util.Set;
  */
 record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conjuncts, boolean negated) {
     record Field(String path, Attribute attribute) {}
-
-    /** How well a filter stands for the predicate it translates. */
-    enum Pushability {
-        /** The rows it keeps are exactly those the predicate keeps. */
-        YES,
-        /** It keeps every row the predicate keeps, and maybe more, so the predicate is still evaluated. */
-        RECHECK,
-        /** The reader cannot run any of the predicate. */
-        NO
-    }
 
     /** The filter is {@code null} when the pushability is {@link Pushability#NO}. */
     record Translation(Pushability pushability, ParquetNestedQuery filter) {

@@ -75,7 +75,8 @@ public class FlattenedValueWriterIndexParityTests extends MapperServiceTestCase 
         assertThat(
             writer,
             equalTo(
-                "{\"a.b\":[\"y\",\"x\",\"y\",null],\"a.c\":\"dotted\",\"a.z\":\"deep\",\"n\":null,\"one\":\"solo\",\"s\":\"q\\\"b\\\\c\\u0001é😀\"}"
+                "{\"a.b\":[\"y\",\"x\",\"y\",null],\"a.c\":\"dotted\",\"a.z\":\"deep\",\"n\":null,"
+                    + "\"one\":\"solo\",\"s\":\"q\\\"b\\\\c\\u0001é😀\"}"
             )
         );
         assertThat(writer, equalTo(indexExactSource(source)));

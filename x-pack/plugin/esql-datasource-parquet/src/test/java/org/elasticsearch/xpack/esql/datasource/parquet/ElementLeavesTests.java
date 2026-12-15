@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -406,7 +407,7 @@ public class ElementLeavesTests extends ESTestCase {
         assertEquals("Cannot read element field [items.qty] in [" + FILE + "]: it is requested twice", message);
     }
 
-    /** Inference describes no fields for such an element, so a request can only come from another file's schema. */
+    /** Inference keeps the two fields apart, but a request names both by one dotted path, so reading them is refused. */
     public void testFlattenedNameCollisionIsRefused() throws IOException {
         Type items = Types.optionalList()
             .optionalGroupElement()
@@ -419,7 +420,7 @@ public class ElementLeavesTests extends ESTestCase {
             .named("items");
         MessageType schema = new MessageType("m", items);
         assertNull(ElementLeaves.elementFields(ParquetFormatReader.structListElement(items.asGroupType()), 1));
-        assertEquals(Map.of(), describedChildren(schema, "items"));
+        assertEquals(Map.of("a.b", value("a.b", DataType.LONG)), describedChildren(schema, "items"));
         String message = expectThrows(
             IllegalArgumentException.class,
             () -> ElementLeaves.resolve(schema, new ElementRead("items", List.of(value("a.b", DataType.LONG))), FILE)
@@ -517,7 +518,10 @@ public class ElementLeavesTests extends ESTestCase {
         return out.toString();
     }
 
-    /** The children inference describes for {@code column}, from a file written with {@code schema}. */
+    /**
+     * The fields inference describes under {@code column}, from a file written with {@code schema}, each under the dotted
+     * path a request names it by: inference keeps a struct's fields under the struct, and a request names a leaf by its path.
+     */
     private static Map<String, DatasetField> describedChildren(MessageType schema, String column) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (
@@ -531,7 +535,20 @@ public class ElementLeavesTests extends ESTestCase {
         }
         BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         List<DatasetField> fields = new ParquetFormatReader(blockFactory).metadata(storageObject(bytes.toByteArray())).schema();
-        return fields.stream().filter(f -> f.name().equals(column)).findFirst().orElseThrow().children();
+        Map<String, DatasetField> byPath = new HashMap<>();
+        collectByPath("", fields.stream().filter(f -> f.name().equals(column)).findFirst().orElseThrow().children(), byPath);
+        return byPath;
+    }
+
+    private static void collectByPath(String prefix, Map<String, DatasetField> fields, Map<String, DatasetField> out) {
+        for (DatasetField field : fields.values()) {
+            String path = prefix + field.name();
+            if (field.children().isEmpty()) {
+                out.put(path, DatasetField.value(path, field.dataType(), field.nullable()));
+            } else {
+                collectByPath(path + ".", field.children(), out);
+            }
+        }
     }
 
     private static AbstractTestStorageObject storageObject(byte[] data) {

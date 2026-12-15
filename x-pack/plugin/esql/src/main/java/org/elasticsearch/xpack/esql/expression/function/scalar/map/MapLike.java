@@ -85,7 +85,7 @@ public interface MapLike {
      * Whether {@code type} is map-like, so that {@link #of} knows it.
      */
     static boolean isMapLike(DataType type) {
-        return type == DataType.FLATTENED;
+        return find(type) != null;
     }
 
     /**
@@ -94,9 +94,18 @@ public interface MapLike {
      * @throws EsqlIllegalArgumentException when {@code type} is not map-like, see {@link #isMapLike}
      */
     static MapLike of(DataType type) {
-        return switch (type) {
-            case FLATTENED -> FlattenedMapLike.INSTANCE;
-            default -> throw new EsqlIllegalArgumentException("type [" + type.typeName() + "] is not map-like");
-        };
+        MapLike mapLike = find(type);
+        if (mapLike == null) {
+            throw new EsqlIllegalArgumentException("type [" + type.typeName() + "] is not map-like");
+        }
+        return mapLike;
+    }
+
+    /**
+     * The one place that says which types are map-like: the map-like type that {@code type} is, or {@code null}.
+     */
+    @Nullable
+    private static MapLike find(DataType type) {
+        return type == DataType.FLATTENED ? FlattenedMapLike.INSTANCE : null;
     }
 }

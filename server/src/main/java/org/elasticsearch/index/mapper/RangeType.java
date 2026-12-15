@@ -996,7 +996,7 @@ public enum RangeType {
     );
 
     public final Mapper.TypeParser parser() {
-        return new FieldMapper.TypeParser((n, c) -> new RangeFieldMapper.Builder(n, this, c.getSettings(), c.indexVersionCreated()));
+        return new FieldMapper.TypeParser((n, c) -> new RangeFieldMapper.Builder(n, this, c.getIndexSettings()));
     }
 
     NumberFieldMapper.NumberType numberType() {

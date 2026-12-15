@@ -20,13 +20,12 @@ import org.elasticsearch.common.Explicit;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Setting;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.time.DateMathParser;
 import org.elasticsearch.common.util.LocaleUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
@@ -100,16 +99,16 @@ public class RangeFieldMapper extends FieldMapper {
         private final Parameter<Map<String, String>> meta = Parameter.metaParam();
 
         private final RangeType type;
-        private final IndexVersion indexCreatedVersion;
+        private final boolean keepArrayOrder;
 
-        public Builder(String name, RangeType type, Settings settings, IndexVersion indexCreatedVersion) {
-            this(name, type, COERCE_SETTING.get(settings), indexCreatedVersion);
+        public Builder(String name, RangeType type, IndexSettings indexSettings) {
+            this(name, type, COERCE_SETTING.get(indexSettings.getSettings()), keepsArrayOrder(indexSettings));
         }
 
-        public Builder(String name, RangeType type, boolean coerceByDefault, IndexVersion indexCreatedVersion) {
+        public Builder(String name, RangeType type, boolean coerceByDefault, boolean keepArrayOrder) {
             super(name);
             this.type = type;
-            this.indexCreatedVersion = indexCreatedVersion;
+            this.keepArrayOrder = keepArrayOrder;
             this.coerce = Parameter.explicitBoolParam("coerce", true, coerceByDefault);
             if (this.type != RangeType.DATE) {
                 format.neverSerialize();
@@ -181,9 +180,17 @@ public class RangeFieldMapper extends FieldMapper {
         @Override
         public RangeFieldMapper build(MapperBuilderContext context) {
             RangeFieldType ft = setupFieldType(context);
-            boolean keepArrayOrder = context.isStrictColumnar() && indexCreatedVersion.onOrAfter(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER);
             return new RangeFieldMapper(leafName(), ft, builderParams(this, context), type, this, keepArrayOrder);
         }
+    }
+
+    /**
+     * Strict columnar indices keep a document's ranges in source order. This reads the index settings rather than
+     * {@link MapperBuilderContext#isStrictColumnar()}, which is false inside nested objects.
+     */
+    static boolean keepsArrayOrder(IndexSettings indexSettings) {
+        return indexSettings.getMode().isStrictColumnar()
+            && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER);
     }
 
     public static final class RangeFieldType extends MappedFieldType {

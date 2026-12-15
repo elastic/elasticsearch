@@ -9,8 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.elasticsearch.index.IndexVersion;
-
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -18,7 +16,7 @@ import java.util.Map;
 public class IpRangeFieldTypeTests extends FieldTypeTestCase {
 
     public void testFetchSourceValue() throws IOException {
-        RangeFieldMapper mapper = new RangeFieldMapper.Builder("field", RangeType.IP, true, IndexVersion.current()).build(
+        RangeFieldMapper mapper = new RangeFieldMapper.Builder("field", RangeType.IP, true, false).build(
             MapperBuilderContext.root(false, false)
         );
         Map<String, Object> range = Map.of("gte", "2001:db8:0:0:0:0:2:1");

@@ -82,9 +82,12 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
         );
     }
 
-    /** An exclusive bound comes back inclusive, as it is stored, but in its place in the array. */
+    /**
+     * In a strict columnar index the ranges come back in source order, duplicates included. An exclusive bound comes back inclusive,
+     * as it is stored.
+     */
     public void testColumnarKeepsArrayOrder() throws IOException {
-        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER);
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping));
         assertThat(
             syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
             equalTo("{\"field\":[{\"gte\":10,\"lte\":20},{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}")
@@ -95,9 +98,28 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
         );
     }
 
+    /** A range field inside a nested object keeps its order too, although nested mapper contexts don't carry the index mode. */
+    public void testColumnarKeepsArrayOrderInNested() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, mapping(b -> {
+            b.startObject("nested").field("type", "nested").startObject("properties").startObject("field");
+            minimalMapping(b);
+            b.endObject().endObject().endObject();
+        }));
+        assertThat(
+            syntheticSource(
+                mapperService.documentMapper(),
+                b -> b.startArray("nested").startObject().array("field", COLUMNAR_RANGES).endObject().endArray()
+            ),
+            equalTo("{\"nested\":{\"field\":[{\"gte\":10,\"lte\":20},{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}}")
+        );
+    }
+
     /** An index created before {@link IndexVersions#COLUMNAR_RANGE_ARRAY_ORDER} keeps returning the ranges sorted and deduplicated. */
     public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        MapperService mapperService = columnarMapperService(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER));
+        MapperService mapperService = columnarMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER),
+            fieldMapping(this::minimalMapping)
+        );
         assertThat(
             syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
             equalTo("{\"field\":[{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}")
@@ -109,9 +131,9 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
         Map.of("gt", 1, "lt", 5),
         Map.of("gte", 10, "lte", 20) };
 
-    private MapperService columnarMapperService(IndexVersion version) throws IOException {
+    private MapperService columnarMapperService(IndexVersion version, XContentBuilder mapping) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(version, settings, fieldMapping(this::minimalMapping));
+        return createMapperService(version, settings, mapping);
     }
 
     @Override

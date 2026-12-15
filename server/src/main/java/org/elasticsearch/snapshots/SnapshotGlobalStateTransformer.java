@@ -57,7 +57,7 @@ public interface SnapshotGlobalStateTransformer {
      */
     record RestoreTransformation(Metadata metadata, Consumer<ClusterState> validator) {
         public static RestoreTransformation unchanged(Metadata metadata) {
-            return new RestoreTransformation(metadata, _ -> {});
+            return new RestoreTransformation(metadata, state -> {});
         }
     }
 

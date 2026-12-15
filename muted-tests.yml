@@ -62,9 +62,6 @@ tests:
 #  - class: "org.elasticsearch.xpack.esql.**"
 #    method: "test {union_types.MultiIndexIpStringStatsInline *}"
 #    issue: "https://github.com/elastic/elasticsearch/..."
-- class: org.elasticsearch.xpack.stateless.cache.StatelessOnlinePrewarmingIT
-  method: testShardPrewarming
-  issue: https://github.com/elastic/elasticsearch/issues/147838
 - class: org.elasticsearch.xpack.stateless.objectstore.AzureMultiProjectObjectStoreIT
   method: testObjectStoreSeparation
   issue: https://github.com/elastic/elasticsearch-serverless/issues/6311
@@ -404,8 +401,39 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
   method: test {feature:METRICS}
   issue: https://github.com/elastic/elasticsearch/issues/159827
-- class: org.elasticsearch.xpack.esql.action.FromDatasetIT
+- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test {feature:METRICS}
+  issue: https://github.com/elastic/elasticsearch/issues/159827
+- class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
+  tasks:
+  - :x-pack:qa:rolling-upgrade:v8.19.27#bwcTest
+  - :x-pack:qa:rolling-upgrade:v9.1.9#bwcTest
+  method: testMappingsUpgrade {upgradedNodes=3}
+  issue: https://github.com/elastic/elasticsearch/issues/159043
+- class: org.elasticsearch.xpack.esql.action.FileSourceSecretDecryptionAcrossNodesIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: testWildcardSpanningIndexAndDatasetSucceeds
-  issue: https://github.com/elastic/elasticsearch/issues/170235
+  method: testJoinedDataNodeDecryptsTheSecret
+  issue: https://github.com/elastic/elasticsearch/issues/170285
+- class: org.elasticsearch.xpack.esql.CsvFlattenedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:k8s-timeseries.firstAndLastWithNullSort}
+  issue: https://github.com/elastic/elasticsearch/issues/170291
+- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
+  method: test {feature:BASELINE}
+  issue: https://github.com/elastic/elasticsearch/issues/158881
+- class: org.elasticsearch.xpack.stateless.engine.translog.StatelessTranslogIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testTranslogMasterFailureOnlyStressRecoveryTest
+  issue: https://github.com/elastic/elasticsearch/issues/165089
+- class: org.elasticsearch.xpack.esql.CsvIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:k8s-timeseries.firstAndLastWithNullSort}
+  issue: https://github.com/elastic/elasticsearch/issues/170303

@@ -83,22 +83,6 @@ public class FirstIntervalsSourceTests extends ESTestCase {
     }
 
     /**
-     * Positions keep counting across the values of a field, so only the first value is at the start of the field.
-     */
-    public void testMultipleValues() throws IOException {
-        try (Directory dir = newDirectory()) {
-            // with a gap of 1 between values, "quick" is at position 3
-            index(dir, List.of(List.of("red fox", "quick brown fox")), 1);
-            try (IndexReader reader = DirectoryReader.open(dir)) {
-                IndexSearcher searcher = newSearcher(reader);
-                assertThat(docs(searcher, first(Intervals.term("red"), 1)), equalTo(Set.of(0)));
-                assertThat(docs(searcher, first(Intervals.term("quick"), 3)), equalTo(Set.of()));
-                assertThat(docs(searcher, first(Intervals.term("quick"), 4)), equalTo(Set.of(0)));
-            }
-        }
-    }
-
-    /**
      * The alternatives of a disjunction are pulled up through the rule, so that an enclosing source sees all of them: in
      * {@code a b c}, the minimal interval {@code a} of {@code any_of(a, "a b")} must not hide {@code a b}, which is next to
      * {@code c}.

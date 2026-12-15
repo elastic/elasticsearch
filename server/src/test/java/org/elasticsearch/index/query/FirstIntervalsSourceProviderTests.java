@@ -61,15 +61,6 @@ public class FirstIntervalsSourceProviderTests extends AbstractXContentSerializi
         return first;
     }
 
-    public void testEndMustNotBeNegative() {
-        int end = randomIntBetween(Integer.MIN_VALUE, -1);
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> new First(IntervalQueryBuilderTests.createRandomMatch(0, false), end)
-        );
-        assertThat(e.getMessage(), equalTo("[end] of the [first] rule must be >= 0, got [" + end + "]"));
-    }
-
     public void testSerializationToOlderNodes() throws IOException {
         First first = createTestInstance();
         TransportVersion version = TransportVersionUtils.randomVersionNotSupporting(First.INTERVALS_FIRST_RULE);

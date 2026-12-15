@@ -64,6 +64,11 @@ public class MlLifeCycleService {
      * so that stuck jobs free their slots and the drain continues before the nodes are reported safe to shut down.
      */
     static final Duration VACATE_IN_FLIGHT_TIMEOUT = Duration.of(5, ChronoUnit.MINUTES);
+    /**
+     * How long a shutting down node can keep the same number of jobs before it stops sharing the free slots. This is longer
+     * than {@link #VACATE_IN_FLIGHT_TIMEOUT}, so that slots released by that timeout are still shared between all nodes.
+     */
+    static final Duration VACATE_NODE_STALE_TIMEOUT = VACATE_IN_FLIGHT_TIMEOUT.multipliedBy(2);
 
     static final TimeValue VACATE_RECHECK_INTERVAL = TimeValue.timeValueSeconds(30);
 
@@ -235,6 +240,9 @@ public class MlLifeCycleService {
         String localNodeId = state.nodes().getLocalNodeId();
         PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
         int share = vacateShare(limit - countJobsInFlight(tasks, shutdownNodeIds, localNodeId, now), state, shutdownNodeIds, now);
+        // A datafeed that was still starting when its job was vacated is not known to the runner yet, and the callback below
+        // runs only once per job. Without this repeat it stays started here after its job opens on another node.
+        datafeedRunner.vacateDatafeedsOfJobs(vacateTracker.vacatedJobIds(), reason);
         if (share > 0) {
             // The datafeed must stop before its job's process closes, so it does not send data to a closed process.
             List<String> vacated = autodetectProcessManager.vacateOpenJobsOnThisNode(
@@ -291,7 +299,7 @@ public class MlLifeCycleService {
     /**
      * Splits the free slots between the shutting down nodes that still have jobs, so that nodes looking at the same
      * cluster state vacate disjoint shares. Lower ranks take the remainder. A node whose job count has not changed for
-     * {@link #VACATE_IN_FLIGHT_TIMEOUT} does not take part, so that a node stuck on jobs it already vacates cannot hold
+     * {@link #VACATE_NODE_STALE_TIMEOUT} does not take part, so that a node stuck on jobs it already vacates cannot hold
      * the slots of the nodes behind it until the shutdown times out. The local node always takes part.
      */
     private int vacateShare(int freeSlots, ClusterState state, Collection<String> shutdownNodeIds, Instant now) {
@@ -417,6 +425,7 @@ public class MlLifeCycleService {
 
         private final Map<String, InFlightJob> jobs = new HashMap<>();
         private final Map<String, NodeJobCount> jobCountSince = new HashMap<>();
+        private final Set<String> vacatedJobIds = new HashSet<>();
         private long lastAppliedVersion = -1;
 
         boolean isOlderThanApplied(ClusterState state) {
@@ -428,6 +437,7 @@ public class MlLifeCycleService {
         }
 
         void markVacated(Collection<String> jobIds, Instant now) {
+            vacatedJobIds.addAll(jobIds);
             for (String jobId : jobIds) {
                 InFlightJob existing = jobs.get(jobId);
                 jobs.put(jobId, new InFlightJob(existing == null ? now : existing.since(), true, existing != null && existing.timedOut()));
@@ -472,7 +482,7 @@ public class MlLifeCycleService {
         }
 
         /**
-         * Returns the nodes with jobs whose job count changed within {@link #VACATE_IN_FLIGHT_TIMEOUT}, plus the local node.
+         * Returns the nodes with jobs whose job count changed within {@link #VACATE_NODE_STALE_TIMEOUT}, plus the local node.
          */
         Set<String> nodesMakingProgress(Map<String, Integer> jobsByNode, String localNodeId, Instant now) {
             jobCountSince.keySet().retainAll(jobsByNode.keySet());
@@ -483,14 +493,22 @@ public class MlLifeCycleService {
                     ? previous
                     : new NodeJobCount(entry.getValue(), now);
                 jobCountSince.put(entry.getKey(), current);
-                if (entry.getKey().equals(localNodeId) || current.since().plus(VACATE_IN_FLIGHT_TIMEOUT).isAfter(now)) {
+                if (entry.getKey().equals(localNodeId) || current.since().plus(VACATE_NODE_STALE_TIMEOUT).isAfter(now)) {
                     progressing.add(entry.getKey());
                 }
             }
             return progressing;
         }
 
+        /**
+         * The jobs this node vacated since it started to shut down, including those that already left it.
+         */
+        Set<String> vacatedJobIds() {
+            return Set.copyOf(vacatedJobIds);
+        }
+
         void clear() {
+            vacatedJobIds.clear();
             jobs.clear();
             jobCountSince.clear();
         }

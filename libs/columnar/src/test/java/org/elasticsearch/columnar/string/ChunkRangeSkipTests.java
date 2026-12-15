@@ -91,6 +91,73 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testBoundsHoldValues() throws IOException {
+        for (int round = 0; round < 20; round++) {
+            assertBoundsHold(clusteredColumn());
+        }
+        boundBytes = between(AdaptivePlainSkip.MIN_BOUND_BYTES, 32);
+        final byte[] shared = new byte[ChunkRangeSkip.MAX_SHARED_BYTES + 44];
+        random().nextBytes(shared);
+        assertBoundsHold(descendingChunks(12, (chunk, i) -> randomValue(shared, 30 - chunk)));
+    }
+
+    public void testLongestBound() throws IOException {
+        boundBytes = AdaptivePlainSkip.MAX_BOUND_BYTES;
+        final byte[] shared = new byte[ChunkRangeSkip.MAX_SHARED_BYTES + 44];
+        random().nextBytes(shared);
+        final Column column = descendingChunks(12, (chunk, i) -> {
+            final byte[] tail = new byte[300];
+            random().nextBytes(tail);
+            final byte[] value = Arrays.copyOf(shared, shared.length + 1 + tail.length);
+            value[shared.length] = (byte) (200 - chunk);
+            System.arraycopy(tail, 0, value, shared.length + 1, tail.length);
+            return new BytesRef(value);
+        });
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            assertEquals(ChunkRangeSkip.ID, skipper.kind());
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                final PlainSkipQuery term = PlainSkipQuery.terms(new TreeSet<>(List.of(column.values[0])));
+                assertFalse(reader.excludes(0, term));
+                assertTrue(reader.excludes(1, term));
+            }
+        }
+    }
+
+    public void testARegionPastTheEndOfTheSkipIndexIsCorrupt() throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            final List<StringColumnMetadata.Plain.Skipper> bad = List.of(
+                new StringColumnMetadata.Plain.Skipper(
+                    skipper.kind(),
+                    skipper.dataOffset() + 1,
+                    skipper.entryCount(),
+                    skipper.payloadLength()
+                ),
+                new StringColumnMetadata.Plain.Skipper(
+                    skipper.kind(),
+                    skipper.dataOffset(),
+                    skipper.entryCount() + 1,
+                    skipper.payloadLength()
+                ),
+                new StringColumnMetadata.Plain.Skipper(
+                    skipper.kind(),
+                    skipper.dataOffset(),
+                    skipper.entryCount(),
+                    skipper.payloadLength() + 1
+                ),
+                new StringColumnMetadata.Plain.Skipper(skipper.kind(), -1, skipper.entryCount(), skipper.payloadLength())
+            );
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                for (StringColumnMetadata.Plain.Skipper region : bad) {
+                    expectThrows(CorruptIndexException.class, () -> ChunkRangeSkip.INSTANCE.newReader(region, column.values.length, in));
+                }
+            }
+        }
+    }
+
     public void testEntriesTileTheSlotsExactly() throws IOException {
         final Column column = clusteredColumn();
         try (Directory directory = newDirectory()) {
@@ -128,6 +195,13 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 assertFalse(reader.excludes(0, PlainSkipQuery.range(largest, true, largest, true)));
                 assertFalse(reader.excludes(0, PlainSkipQuery.range(largest, true, null, false)));
                 assertTrue(reader.excludes(1, PlainSkipQuery.range(largest, true, null, false)));
+
+                final PlainSkipQuery term = PlainSkipQuery.terms(new TreeSet<>(List.of(largest)));
+                assertFalse(reader.excludes(0, term));
+                assertTrue(reader.excludes(1, term));
+                final PlainSkipQuery prefix = PlainSkipQuery.prefix(new BytesRef(new byte[] { (byte) 0xFF }));
+                assertFalse(reader.excludes(0, prefix));
+                assertTrue(reader.excludes(1, prefix));
             }
         }
     }
@@ -361,9 +435,15 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
+        return write(directory, column, SkipEligibility.DEFAULT);
+    }
+
+    private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column, SkipEligibility eligibility) throws IOException {
         final ChunkRangeWriter writer = new ChunkRangeWriter(
             column.values.length,
-            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(boundBytes))
+            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(
+                AdaptivePlainSkip.DEFAULT.withBoundBytes(boundBytes).withEligibility(eligibility)
+            )
         );
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {
@@ -390,15 +470,15 @@ public class ChunkRangeSkipTests extends ESTestCase {
         return chunks;
     }
 
-    /** Reads an entry the way the format documents it, without the reader, and compares it with the values of its chunk. */
-    private void assertStoredBounds(IndexInput in, StringColumnMetadata.Plain.Skipper skipper, int entry, List<BytesRef> values)
-        throws IOException {
+    private record Stored(byte flags, byte[] lower, byte[] upper) {}
+
+    /** Reads an entry the way the format documents it, without the reader. */
+    private static Stored readStored(IndexInput in, StringColumnMetadata.Plain.Skipper skipper, int entry) throws IOException {
         final long at = skipper.dataOffset() + (long) entry * ChunkRangeSkip.ENTRY_BYTES;
         in.seek(at + ChunkRangeSkip.FLAGS_FIELD);
         final byte flags = in.readByte();
-        if (values.isEmpty()) {
-            assertEquals(ChunkRangeSkip.NO_VALUES, flags);
-            return;
+        if (flags == ChunkRangeSkip.NO_VALUES) {
+            return new Stored(flags, null, null);
         }
         final int shared = in.readShort();
         final int lowerRest = in.readShort();
@@ -410,6 +490,40 @@ public class ChunkRangeSkipTests extends ESTestCase {
         final byte[] lower = Arrays.copyOf(payload, shared + lowerRest);
         final byte[] upper = Arrays.copyOf(payload, shared + upperRest);
         System.arraycopy(payload, shared + lowerRest, upper, shared, upperRest);
+        return new Stored(flags, lower, upper);
+    }
+
+    private void assertBoundsHold(Column column) throws IOException {
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column, new SkipEligibility(1, 1, 1, 1, 1));
+            assertEquals(ChunkRangeSkip.ID, skipper.kind());
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final List<List<BytesRef>> chunks = valuesByChunk(column);
+                for (int entry = 0; entry < chunks.size(); entry++) {
+                    final Stored stored = readStored(in, skipper, entry);
+                    for (BytesRef value : chunks.get(entry)) {
+                        final byte[] bytes = copy(value);
+                        assertTrue("lower above a value of entry " + entry, Arrays.compareUnsigned(stored.lower, bytes) <= 0);
+                        if (stored.flags != ChunkRangeSkip.UNBOUNDED_ABOVE) {
+                            assertTrue("upper below a value of entry " + entry, Arrays.compareUnsigned(bytes, stored.upper) <= 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Compares an entry with the values of its chunk. */
+    private void assertStoredBounds(IndexInput in, StringColumnMetadata.Plain.Skipper skipper, int entry, List<BytesRef> values)
+        throws IOException {
+        final Stored stored = readStored(in, skipper, entry);
+        final byte flags = stored.flags;
+        if (values.isEmpty()) {
+            assertEquals(ChunkRangeSkip.NO_VALUES, flags);
+            return;
+        }
+        final byte[] lower = stored.lower;
+        final byte[] upper = stored.upper;
 
         final byte[] min = copy(Collections.min(values));
         final byte[] max = copy(Collections.max(values));

@@ -327,6 +327,22 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
+    public void testABadEntryCountIsCorrupt() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final int entries = randomFrom(0, -1, docValues.length + 1);
+            final StringColumnMetadata with = plainOf(column).withSkipper(
+                new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, entries, 1)
+            );
+            final byte[] current = written(with, FormatVersion.CURRENT);
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
+            );
+            assertThat(e.getMessage(), containsString("invalid plain skipper"));
+        });
+    }
+
     public void testAnOlderLayoutHoldsNeitherChunkRangesNorARejection() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {

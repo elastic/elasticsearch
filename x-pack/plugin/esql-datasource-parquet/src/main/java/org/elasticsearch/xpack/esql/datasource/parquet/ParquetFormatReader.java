@@ -4862,7 +4862,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * UNSUPPORTED attribute gives a clear unsupported answer instead of leaking encoding fields.
      *
      * <p>Recursion is bounded by {@link DatasetField#MAX_DEPTH}; groups deeper than the cap
-     * are emitted as a single UNSUPPORTED attribute and a DEBUG log line is recorded.
+     * are emitted as a single UNSUPPORTED attribute; a column past the cap also logs a DEBUG line.
      *
      * <p>Resolution rule for dotted projected names (see {@link #buildColumnInfos}): exact
      * top-level match against the file schema is attempted first, then dotted-path traversal.

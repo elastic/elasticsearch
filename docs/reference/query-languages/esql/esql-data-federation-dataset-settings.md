@@ -614,9 +614,9 @@ Parquet is self-describing, so it has a single dataset setting.
 $$$parquet-schema-max-fields$$$
 
 `schema_max_fields` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview`
-:   The maximum number of columns a file's schema can have, counting each nested field as a column once groups are flattened.
+:   The maximum number of fields a file's schema can have. A column counts as one field, and so does every field inside a list, map, or struct column: a list counts its element, and a map its key and its value.
 
     - **Default:** `1000`, or the value of the `esql.external.schema_max_fields` [cluster setting](esql-data-federation-cluster-settings.md)
     - **Valid values:** An integer from `1` through `100000`
 
-    If the file has more columns, the query fails with an HTTP 400 error. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, although a file wider than 100,000 columns can still be refused because the planner reads its footer at that limit to check the declared types. With `dynamic: true`, the file's inferred schema is held to the limit as well.
+    If the file has more fields, the query fails with an HTTP 400 error. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, although a file with more than 100,000 fields can still be refused because the planner reads its footer at that limit to check the declared types. With `dynamic: true`, the file's inferred schema is held to the limit as well.

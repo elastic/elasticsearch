@@ -7,7 +7,6 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -20,18 +19,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class ExternalSchemaTests extends ESTestCase {
-
-    public void testStructIsNotAColumn() {
-        DatasetField struct = DatasetField.struct("addr", true, Map.of("city", DatasetField.value("city", DataType.KEYWORD, true)));
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> Analyzer.datasetFieldAsAttribute(Source.EMPTY, struct));
-        assertEquals("field [addr] is a struct, which is not a column", e.getMessage());
-    }
 
     public void testNamesCacheMirrorsAttributes() {
         ExternalSchema s = schema("name", "age", "city");

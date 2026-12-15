@@ -37,7 +37,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         MAP
     }
 
-    /** How deep a schema is described, a column being at depth one. One level further is unsupported, with no children. */
+    /** How deep a source's schema is described, counted from its top-level fields. One level further is unsupported. */
     public static final int MAX_DEPTH = 64;
 
     /** The names of a list's one child, and of a map's two. */

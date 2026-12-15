@@ -791,9 +791,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
-        if (field.kind() == DatasetField.Kind.STRUCT) {
-            throw new IllegalStateException("field [" + field.name() + "] is a struct, which is not a column");
-        }
         // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
         return new ReferenceAttribute(source, null, field.name(), field.dataType(), datasetFieldNullability(field), null, false);
     }

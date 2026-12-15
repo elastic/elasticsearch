@@ -1,6 +1,6 @@
 area: Search
 issues: []
-pr: 158570
+pr: 170440
 summary: >-
   Charge regex automaton builds to the circuit breaker. A regex in a `regexp` query, in the `include` or `exclude` of an
   aggregation, or in a PromQL label matcher that is too complex to build is now rejected with an HTTP 400 error, and one

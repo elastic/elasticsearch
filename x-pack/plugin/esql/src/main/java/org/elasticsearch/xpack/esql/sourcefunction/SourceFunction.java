@@ -94,9 +94,9 @@ public interface SourceFunction {
      * inherits that answer.
      * <p>
      * A function that materializes its rows builds the page on a block factory whose breaker is a no-op, such as
-     * {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, and the facility refuses any other. The page is built while the query is still being planned rather than by the
-     * operator that will read it, so an accounted one could outlive anything that would release its circuit-breaker
-     * reservation.
+     * {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, and the facility refuses any other. The page is built while
+     * the query is still being planned rather than by the operator that will read it, so an accounted one could
+     * outlive anything that would release its circuit-breaker reservation.
      *
      * @param metadataFields the names from the user's {@code METADATA} clause, threaded to every leaf in the source
      *                       list. A leaf that binds its own metadata consumes them; one that does not may ignore

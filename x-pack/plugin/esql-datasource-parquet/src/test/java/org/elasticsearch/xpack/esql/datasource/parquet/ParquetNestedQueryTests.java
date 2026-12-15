@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPred
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -154,6 +155,34 @@ public class ParquetNestedQueryTests extends ESTestCase {
             assertThat(dataType.typeName(), translation.pushability(), not(equalTo(Pushability.NO)));
             assertThat(dataType.typeName(), translation.filter().conjuncts().size(), equalTo(1));
         }
+    }
+
+    public void testConstantBodiesThatAreNotTrueAreNotTranslated() {
+        for (Literal constant : List.of(Literal.FALSE, Literal.NULL)) {
+            ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(constant), false);
+            assertThat(translation.pushability(), equalTo(Pushability.NO));
+            assertThat(translation.filter(), nullValue());
+        }
+    }
+
+    public void testNegationInsideTheBodyFollowsPushdown() {
+        ParquetNestedQuery.Translation exact = ParquetNestedQuery.translate(predicate(new Not(Source.EMPTY, startsWithC()), type), false);
+        assertThat(exact.pushability(), equalTo(Pushability.YES));
+        ParquetNestedQuery.Translation recheck = ParquetNestedQuery.translate(predicate(new Not(Source.EMPTY, isCname()), type), false);
+        assertThat(recheck.pushability(), equalTo(Pushability.RECHECK));
+        assertThat(
+            ParquetNestedQuery.translate(predicate(new Not(Source.EMPTY, isCname()), type), true).pushability(),
+            equalTo(Pushability.NO)
+        );
+    }
+
+    public void testConjunctThatMixesElementAndOuterColumnsIsLeftOut() {
+        Expression sameAsQuestion = new Equals(Source.EMPTY, type, question, null);
+        NestedPredicate predicate = predicate(and(startsWithC(), sameAsQuestion), type);
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
+        assertThat(translation.filter().conjuncts(), equalTo(List.of(startsWithC())));
+        assertThat(ParquetNestedQuery.translate(predicate(sameAsQuestion, type), false).pushability(), equalTo(Pushability.NO));
     }
 
     public void testInputsWithoutPathsAreNotTranslated() {

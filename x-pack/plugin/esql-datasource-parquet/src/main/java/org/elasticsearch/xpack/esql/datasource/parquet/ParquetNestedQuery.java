@@ -27,7 +27,7 @@ import java.util.Set;
  *
  * @param path the list, as a dotted path from the root of the file
  * @param fields the element fields the conjuncts read, each by its path inside the element
- * @param conjuncts the child conjuncts the reader evaluates, over the attributes of {@code fields}
+ * @param conjuncts the child conjuncts the reader takes, over the attributes of {@code fields}
  * @param negated whether the rows kept are those with no matching element, and no unknown one
  */
 record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conjuncts, boolean negated) {

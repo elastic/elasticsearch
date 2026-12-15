@@ -2425,7 +2425,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         if (setEfConstruction) {
             indexOptions.put("ef_construction", efConstruction);
         }
-        int dims = DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 512);
+        int dims = DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 64, 512);
         if (type.equals("int4_hnsw")) {
             dims = dims % 2 == 0 ? dims : dims + 1;
         }
@@ -2448,7 +2448,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     ) throws IOException {
         assertHnswParams(
             elementType,
-            DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 512),
+            DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 64, 512),
             indexOptions,
             expectedFormatName,
             expectedMaxConn,

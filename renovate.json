@@ -3,7 +3,7 @@
   "description": [
     "Family onboarding checklist for third-party dependencies managed via gradle/libs.versions.toml:",
     "1. Migrate the family into the catalog (one family per PR, backported to every active branch). Hardcoded duplicates are absorbed by the migration.",
-    "2. Add a package rule AFTER the shared catalog defaults with enabled: true, matchFileNames [gradle/libs.versions.toml], matchPackageNames for the family and groupName set to the family name (one PR per family per branch).",
+    "2. Add a package rule BETWEEN the shared catalog defaults and the release-branch disable rules (the last two rules in packageRules, which must stay last because later rules win) with enabled: true, matchFileNames [gradle/libs.versions.toml], matchPackageNames for the family and groupName set to the family name (one PR per family, update type and branch).",
     "3. Restrict matchBaseBranches to the branches where the migration merged.",
     "4. Decide versioning semantics: caps via allowedVersions (e.g. Netty < 4.2), treat selected minor bumps as patch via matchUpdateTypes/overrides, group related artifacts (e.g. Jackson incl. annotations), and disable certified artifacts (e.g. BC FIPS).",
     "5. Add excludes for artifacts that must not move together with the family.",
@@ -131,19 +131,21 @@
         ":Delivery/Build",
         "Team:Core/Infra",
         "auto-merge-without-approval"
-      ]
+      ],
+      "separateMinorPatch": true
     },
     {
-      "description": "Catalog patch updates: one PR per branch, merged without approval by elasticsearchmachine (label-driven, so Renovate automerge stays off).",
+      "description": "Catalog patch updates: one PR per branch, merged without approval by elasticsearchmachine (label-driven, so Renovate automerge stays off). Own branch prefix keeps patch updates out of grouped PRs of other update types, so labels never mix.",
       "matchFileNames": [
         "gradle/libs.versions.toml"
       ],
       "matchUpdateTypes": [
         "patch"
-      ]
+      ],
+      "additionalBranchPrefix": "catalog-patch-"
     },
     {
-      "description": "Catalog minor updates: raised on main with auto-backport and owner approval; release branches only receive patch updates.",
+      "description": "Catalog minor updates: raised on main with auto-backport and owner approval; release branches only receive patch updates. Own branch prefix keeps minor updates out of grouped PRs of other update types, so labels never mix.",
       "matchFileNames": [
         "gradle/libs.versions.toml"
       ],
@@ -155,10 +157,27 @@
         ":Delivery/Build",
         "Team:Core/Infra",
         "auto-backport"
-      ]
+      ],
+      "additionalBranchPrefix": "catalog-minor-"
     },
     {
-      "description": "Catalog minor updates are disabled on release branches.",
+      "description": "Catalog major updates: main only, require approval via the Dependency Dashboard, no auto-backport or auto-merge. Own branch prefix keeps major updates out of grouped PRs of other update types, so labels never mix.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true,
+      "labels": [
+        ">non-issue",
+        ":Delivery/Build",
+        "Team:Core/Infra"
+      ],
+      "additionalBranchPrefix": "catalog-major-"
+    },
+    {
+      "description": "Catalog minor updates are disabled on release branches. Must stay the last catalog rules so family rules cannot re-enable these updates.",
       "matchFileNames": [
         "gradle/libs.versions.toml"
       ],
@@ -171,22 +190,7 @@
       "enabled": false
     },
     {
-      "description": "Catalog major updates: main only, require approval via the Dependency Dashboard, no auto-backport or auto-merge.",
-      "matchFileNames": [
-        "gradle/libs.versions.toml"
-      ],
-      "matchUpdateTypes": [
-        "major"
-      ],
-      "dependencyDashboardApproval": true,
-      "labels": [
-        ">non-issue",
-        ":Delivery/Build",
-        "Team:Core/Infra"
-      ]
-    },
-    {
-      "description": "Catalog major updates are disabled on release branches.",
+      "description": "Catalog major updates are disabled on release branches. Must stay the last catalog rules so family rules cannot re-enable these updates.",
       "matchFileNames": [
         "gradle/libs.versions.toml"
       ],

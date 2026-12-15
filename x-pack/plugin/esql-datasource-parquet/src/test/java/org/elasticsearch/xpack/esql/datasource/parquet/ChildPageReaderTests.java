@@ -1,0 +1,268 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.parquet;
+
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.Encoding;
+import org.apache.parquet.column.ParquetProperties.WriterVersion;
+import org.apache.parquet.column.page.DataPage;
+import org.apache.parquet.column.page.DataPageV1;
+import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.NanoTime;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.function.IntFunction;
+
+import static org.hamcrest.Matchers.containsString;
+
+/** One child of a list, read by itself: a value per list entry, and which entries start a row or hold no element. */
+public class ChildPageReaderTests extends ListReadTestCase {
+
+    /** The file of the worked example: the entries of {@code qty}, and what each of them is. */
+    public void testOneEntryPerElementAndPerEmptyList() throws IOException {
+        File file = file(
+            "optional int64 qty;",
+            List.of(Map.of("qty", 1L), Map.of("qty", 2L)),
+            List.of(),
+            null,
+            List.of(Map.of()),
+            Arrays.asList(null, Map.of("qty", 4L))
+        );
+        assertEquals(Arrays.asList(1L, 2L, null, null, null, null, 4L), readChild(file, value("qty", DataType.LONG)));
+        assertEquals(
+            List.of("row", "", "row none", "row none", "row", "row none null", ""),
+            entries(file, plan(file, value("qty", DataType.LONG)))
+        );
+    }
+
+    /** Levels are decoded in chunks and words; a page larger than both, and small ones, mark the same entries. */
+    public void testMarksEntriesOfLongPages() throws IOException {
+        Object[] rows = new Object[between(2000, 3000)];
+        List<String> expected = new ArrayList<>();
+        for (int r = 0; r < rows.length; r++) {
+            if (between(0, 9) == 0) {
+                rows[r] = randomBoolean() ? null : List.of();
+                expected.add("row none");
+                continue;
+            }
+            List<Object> row = new ArrayList<>();
+            for (int e = between(1, 6); e > 0; e--) {
+                boolean nullElement = between(0, 9) == 0;
+                expected.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none null" : ""));
+                row.add(nullElement ? null : Map.of("qty", 1L));
+            }
+            rows[r] = row;
+        }
+        assertTrue("longer than a chunk", expected.size() > 4096);
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 qty;"));
+        for (WriterVersion version : WriterVersion.values()) {
+            for (int pageSize : new int[] { 512, 1 << 20 }) {
+                File file = new File(schema, write(schema, version, randomBoolean(), pageSize, 1 << 20, groups(schema, rows)));
+                assertEquals(expected, entries(file, plan(file, value("qty", DataType.LONG))));
+            }
+        }
+    }
+
+    /** In a list inside the element, only the first entry of each element is one of the outer list. */
+    public void testEntriesOfAnInnerListAreNotElements() throws IOException {
+        File file = file(
+            TAGS,
+            List.of(Map.of("tags", List.of("a", "b")), Map.of(), Map.of("tags", List.of())),
+            List.of(Map.of("tags", List.of("x", "y", "z"))),
+            Arrays.asList((Object) null),
+            null
+        );
+        assertEquals(List.of("row", "", "", "row", "row none null", "row none"), entries(file, plan(file)));
+    }
+
+    /** A child of every type reads as a top-level column of the same values does, from each page version and encoding. */
+    public void testChildReadsAsTheFlatColumn() throws IOException {
+        IntFunction<Object> int32 = k -> k * 7919 - 50_000;
+        Map<String, IntFunction<Object>> cases = Map.ofEntries(
+            Map.entry("int32 v", int32),
+            Map.entry("int32 v (INTEGER(8,true))", k -> k - 100),
+            Map.entry("int32 v (INTEGER(32,false))", k -> 0xF000_0000 + k),
+            Map.entry("int32 v (DECIMAL(9,2))", k -> k * 101 - 7),
+            Map.entry("int64 v", k -> k * 1_000_000_007L - 5),
+            Map.entry("int64 v (INTEGER(64,false))", k -> Long.MIN_VALUE + k),
+            Map.entry("float v", k -> k * 1.25f - 3),
+            Map.entry("double v", k -> k * 3.5 - 7),
+            Map.entry("boolean v", k -> k % 2 == 0),
+            Map.entry("binary v (STRING)", k -> "s" + k + "é"),
+            Map.entry("fixed_len_byte_array(2) v (FLOAT16)", k -> Binary.fromConstantByteArray(new byte[] { (byte) k, 0x3c })),
+            Map.entry("fixed_len_byte_array(16) v (UUID)", k -> {
+                byte[] bytes = new byte[16];
+                Arrays.fill(bytes, (byte) (k * 31 + 1));
+                return Binary.fromConstantByteArray(bytes);
+            }),
+            Map.entry("int32 v (DATE)", k -> k * 3 - 100),
+            Map.entry("int32 v (TIME(MILLIS,true))", k -> k * 1000),
+            Map.entry("int64 v (TIME(MICROS,true))", k -> k * 7L),
+            Map.entry("int64 v (TIMESTAMP(MILLIS,true))", k -> k * 86_400_123L),
+            Map.entry("int64 v (TIMESTAMP(MICROS,true))", k -> k * 86_400_123_457L),
+            Map.entry("int64 v (TIMESTAMP(NANOS,true))", k -> k * 86_400_123_456_789L),
+            Map.entry("int96 v", k -> new NanoTime(2_451_545 + k, k * 1_000_000_007L))
+        );
+        for (WriterVersion version : WriterVersion.values()) {
+            for (boolean dictionary : new boolean[] { false, true }) {
+                for (Map.Entry<String, IntFunction<Object>> c : cases.entrySet()) {
+                    assertReadsAsFlat(c.getKey(), null, c.getValue(), version, dictionary);
+                }
+                // A child one file holds as int32 is read as the long another file holds it as.
+                assertReadsAsFlat("int32 v", DataType.LONG, int32, version, dictionary);
+            }
+        }
+    }
+
+    private void assertReadsAsFlat(String type, DataType requested, IntFunction<Object> value, WriterVersion version, boolean dictionary)
+        throws IOException {
+        String desc = type + " " + version + (dictionary ? " dictionary" : " plain");
+        String list = items("optional " + type + ";").substring("message m { ".length());
+        MessageType schema = MessageTypeParser.parseMessageType("message m { optional " + type + "; " + list);
+        SimpleGroupFactory groups = new SimpleGroupFactory(schema);
+        List<Group> rows = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            Group row = groups.newGroup();
+            Group element = row.addGroup("items").addGroup("list").addGroup("element");
+            if (i % 5 != 4) {
+                Object v = value.apply(dictionary ? i % 3 : i);
+                append(row, "v", v);
+                append(element, "v", v);
+            }
+            rows.add(row);
+        }
+        File file = new File(schema, write(schema, version, dictionary, 1 << 20, 1 << 20, rows));
+        List<Object> flat = new ArrayList<>();
+        FormatReadContext context = FormatReadContext.builder().projectedColumns(List.of("v")).batchSize(1024).build();
+        try (
+            CloseableIterator<Page> pages = new ParquetFormatReader(blockFactory).read(
+                ElementLeavesTests.storageObject(file.data()),
+                context
+            )
+        ) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                try {
+                    flat.addAll(values(page.getBlock(0)));
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        if (requested != null) {
+            flat.replaceAll(s -> s instanceof Integer i ? Long.valueOf(i) : s);
+        }
+        assertEquals(desc, 12, flat.size());
+        assertNotNull(desc, flat.get(0));
+        DataType read = requested == null ? ParquetFormatReader.convertParquetTypeToEsql(schema.getType("v")) : requested;
+        assertEquals(desc, flat, readChild(file, value("v", read)));
+    }
+
+    public void testWarningsNameTheChildAsTheQueryDoes() throws IOException {
+        File file = file(
+            "optional int64 ts (TIMESTAMP(MICROS,true));",
+            List.of(Map.of("ts", Long.MAX_VALUE), Map.of("ts", 1_000L)),
+            List.of(Map.of("ts", Long.MIN_VALUE))
+        );
+        assertEquals(Arrays.asList(null, 1_000_000L, null), readChild(file, value("ts", DataType.DATE_NANOS)));
+        assertFalse(warnings.isEmpty());
+        for (String warning : warnings) {
+            assertThat(warning, containsString("column [items.ts]: timestamps outside the [date_nanos] range"));
+        }
+    }
+
+    public void testBitPackedRepetitionLevelsAreRefused() {
+        DataPageV1 page = v1(reps(0), defs(4), 1);
+        DataPage bitPacked = new DataPageV1(
+            page.getBytes(),
+            1,
+            page.getUncompressedSize(),
+            statistics(),
+            Encoding.BIT_PACKED,
+            Encoding.RLE,
+            Encoding.PLAIN
+        );
+        ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", null);
+        String message = expectThrows(IllegalArgumentException.class, x::readPage).getMessage();
+        x.close();
+        assertEquals(
+            "Cannot read [items.x] in file [" + FILE + "]: its repetition levels use the unsupported encoding [BIT_PACKED]",
+            message
+        );
+    }
+
+    private Plan plan(File file, DatasetField... read) {
+        return ElementLeaves.resolve(file.schema(), request(read), FILE, warnings::add);
+    }
+
+    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, Plan referenceOf) {
+        return new ChildPageReader(pages, leaf, name, FILE, breaker, referenceOf);
+    }
+
+    /** Every value of one child, decoded by the reader of flat columns. */
+    private List<Object> readChild(File file, DatasetField child) throws IOException {
+        ColumnInfo info = plan(file, child).fields().get(0).info();
+        ColumnDescriptor leaf = info.descriptor();
+        String name = "items." + child.name();
+        return onRowGroup(file.data(), rowGroup -> {
+            List<Object> out = new ArrayList<>();
+            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, null);
+            try (pages; PageColumnReader values = new PageColumnReader(pages, leaf, info, name, null, null, warnings::add)) {
+                for (int count = values.entriesLeftInPage(); count > 0; count = values.entriesLeftInPage()) {
+                    try (Block block = values.readBatch(count, blockFactory)) {
+                        out.addAll(values(block));
+                    }
+                }
+            }
+            return out;
+        });
+    }
+
+    /** What each entry of the reference is: {@code row} starts a row, {@code none} is no element, {@code null} a null one. */
+    private List<String> entries(File file, Plan plan) throws IOException {
+        ColumnDescriptor leaf = plan.reference().descriptor();
+        return onRowGroup(file.data(), rowGroup -> {
+            try (ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", plan)) {
+                while (pages.allPagesRead() == false) {
+                    pages.readPage();
+                }
+                List<String> out = new ArrayList<>();
+                for (int i = 0; i < pages.rowStarts().size(); i++) {
+                    List<String> marks = new ArrayList<>();
+                    if (pages.rowStarts().get(i)) {
+                        marks.add("row");
+                    }
+                    if (pages.noElement().get(i)) {
+                        marks.add("none");
+                    }
+                    if (pages.nullElement().get(i)) {
+                        marks.add("null");
+                    }
+                    out.add(String.join(" ", marks));
+                }
+                return out;
+            }
+        });
+    }
+}

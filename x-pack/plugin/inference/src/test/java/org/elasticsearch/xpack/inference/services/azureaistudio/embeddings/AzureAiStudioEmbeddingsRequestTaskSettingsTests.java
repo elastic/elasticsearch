@@ -24,6 +24,11 @@ public class AzureAiStudioEmbeddingsRequestTaskSettingsTests extends ESTestCase 
         assertThat(settings, is(AzureAiStudioEmbeddingsRequestTaskSettings.EMPTY_SETTINGS));
     }
 
+    public void testFromMap_ReturnsEmptySettings_WhenTheMapIsNull() {
+        var settings = AzureAiStudioEmbeddingsRequestTaskSettings.fromMap(null);
+        assertThat(settings, is(AzureAiStudioEmbeddingsRequestTaskSettings.EMPTY_SETTINGS));
+    }
+
     public void testFromMap_ReturnsEmptySettings_WhenTheMapDoesNotContainTheFields() {
         var settings = AzureAiStudioEmbeddingsRequestTaskSettings.fromMap(new HashMap<>(Map.of("key", "model")));
         assertNull(settings.user());

@@ -42,8 +42,8 @@ public abstract class OpenAiTaskSettings<T extends OpenAiTaskSettings<T>> implem
         }
     }
 
-    private static Settings fromMap(Map<String, Object> map) {
-        if (map.isEmpty()) {
+    private static Settings fromMap(@Nullable Map<String, Object> map) {
+        if (map == null || map.isEmpty()) {
             return EMPTY_SETTINGS;
         }
 

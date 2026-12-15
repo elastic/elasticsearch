@@ -27,7 +27,13 @@ import static org.elasticsearch.xpack.inference.services.azureaistudio.AzureAiSt
 public class AzureAiStudioEmbeddingsTaskSettings implements TaskSettings {
     public static final String NAME = "azure_ai_studio_embeddings_task_settings";
 
-    public static AzureAiStudioEmbeddingsTaskSettings fromMap(Map<String, Object> map) {
+    public static final AzureAiStudioEmbeddingsTaskSettings EMPTY_SETTINGS = new AzureAiStudioEmbeddingsTaskSettings((String) null);
+
+    public static AzureAiStudioEmbeddingsTaskSettings fromMap(@Nullable Map<String, Object> map) {
+        if (map == null || map.isEmpty()) {
+            return EMPTY_SETTINGS;
+        }
+
         ValidationException validationException = new ValidationException();
 
         String user = extractOptionalString(map, USER_FIELD, TASK_SETTINGS, validationException);

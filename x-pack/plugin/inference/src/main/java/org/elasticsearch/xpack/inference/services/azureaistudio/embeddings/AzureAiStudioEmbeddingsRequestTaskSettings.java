@@ -33,7 +33,7 @@ public record AzureAiStudioEmbeddingsRequestTaskSettings(@Nullable String user) 
      * @return a {@link AzureAiStudioEmbeddingsRequestTaskSettings}
      */
     public static AzureAiStudioEmbeddingsRequestTaskSettings fromMap(Map<String, Object> map) {
-        if (map.isEmpty()) {
+        if (map == null || map.isEmpty()) {
             return AzureAiStudioEmbeddingsRequestTaskSettings.EMPTY_SETTINGS;
         }
 

@@ -34,7 +34,7 @@ public record OpenAiEmbeddingsRequestTaskSettings(@Nullable String user) {
      * @return a {@link OpenAiEmbeddingsRequestTaskSettings}
      */
     public static OpenAiEmbeddingsRequestTaskSettings fromMap(Map<String, Object> map) {
-        if (map.isEmpty()) {
+        if (map == null || map.isEmpty()) {
             return OpenAiEmbeddingsRequestTaskSettings.EMPTY_SETTINGS;
         }
 

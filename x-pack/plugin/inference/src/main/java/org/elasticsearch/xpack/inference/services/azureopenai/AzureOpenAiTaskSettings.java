@@ -123,7 +123,7 @@ public abstract class AzureOpenAiTaskSettings<T extends AzureOpenAiTaskSettings<
         ConfigurationParseContext configurationParseContext,
         Factory<T> factory
     ) {
-        if (map.isEmpty()) {
+        if (map == null || map.isEmpty()) {
             return factory.emptySettings();
         }
 

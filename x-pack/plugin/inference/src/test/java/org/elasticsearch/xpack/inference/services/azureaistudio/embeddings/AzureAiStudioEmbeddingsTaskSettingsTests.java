@@ -68,6 +68,14 @@ public class AzureAiStudioEmbeddingsTaskSettingsTests extends AbstractBWCWireSer
         );
     }
 
+    public void testFromMap_ReturnsEmptySettings_WhenTheMapIsNull() {
+        assertThat(AzureAiStudioEmbeddingsTaskSettings.fromMap(null), is(AzureAiStudioEmbeddingsTaskSettings.EMPTY_SETTINGS));
+    }
+
+    public void testFromMap_ReturnsEmptySettings_WhenTheMapIsEmpty() {
+        assertThat(AzureAiStudioEmbeddingsTaskSettings.fromMap(new HashMap<>()), is(AzureAiStudioEmbeddingsTaskSettings.EMPTY_SETTINGS));
+    }
+
     public void testFromMap_MissingUser_DoesNotThrowException() {
         var taskSettings = AzureAiStudioEmbeddingsTaskSettings.fromMap(new HashMap<>());
         assertNull(taskSettings.user());

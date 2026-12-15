@@ -307,6 +307,14 @@ public abstract class AzureOpenAiTaskSettingsTests<T extends AzureOpenAiTaskSett
         assertThat(settings, sameInstance(emptySettings()));
     }
 
+    public void testFromMap_WithRequestContext_ReturnsEmptySettings_WhenMapIsNull() {
+        assertThat(createFromMap(null, ConfigurationParseContext.REQUEST), sameInstance(emptySettings()));
+    }
+
+    public void testFromMap_WithPersistentContext_ReturnsEmptySettings_WhenMapIsNull() {
+        assertThat(createFromMap(null, ConfigurationParseContext.PERSISTENT), sameInstance(emptySettings()));
+    }
+
     public void testUpdatedTaskSettings_KeepsOriginalValues_WhenOverridesAreEmpty() {
         var taskSettings = createFromMap(
             new HashMap<>(Map.of(AzureOpenAiServiceFields.USER, USER, Headers.HEADERS_FIELD, HEADERS_MAP)),

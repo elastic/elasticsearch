@@ -27,6 +27,11 @@ public class OpenAiEmbeddingsRequestTaskSettingsTests extends ESTestCase {
         assertNull(settings.user());
     }
 
+    public void testFromMap_ReturnsEmptySettings_WhenTheMapIsNull() {
+        var settings = OpenAiEmbeddingsRequestTaskSettings.fromMap(null);
+        assertNull(settings.user());
+    }
+
     public void testFromMap_ReturnsEmptySettings_WhenTheMapDoesNotContainTheFields() {
         var settings = OpenAiEmbeddingsRequestTaskSettings.fromMap(new HashMap<>(Map.of("key", "model")));
         assertNull(settings.user());

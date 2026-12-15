@@ -53,6 +53,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptType;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.AbstractSearchCancellationTestCase;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -69,6 +70,10 @@ import java.util.Map;
 
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS;
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS_GTE;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_NAME_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
@@ -240,6 +245,21 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
         assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThan(0));
         assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), equalTo(0));
         assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "failed")), greaterThan(0));
+    }
+
+    public void testKibanaContext() {
+        setupIndex();
+
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "req;kibana:application:dashboards:d;control:optionsList:c"))
+            .prepareSearch(INDEX_NAME)
+            .setQuery(matchQuery("field1", "quick"))
+            .get()
+            .decRef();
+        Map<String, String> message = getMessageData(appender.getLastEventAndReset());
+        assertThat(message.get(APP_SCREEN_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(APP_SCREEN_ID_FIELD), equalTo("d"));
+        assertThat(message.get(APP_WIDGET_NAME_FIELD), equalTo("control:optionsList"));
+        assertThat(message.get(APP_WIDGET_ID_FIELD), equalTo("c"));
     }
 
     public void testIndicesFieldIsArray() {

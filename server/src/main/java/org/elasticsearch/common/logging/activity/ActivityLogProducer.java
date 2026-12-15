@@ -35,6 +35,16 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     String TASK_ID_FIELD = "elasticsearch.task.id";
     String PARENT_TASK_ID_FIELD = "elasticsearch.parent.task.id";
     String PARENT_NODE_ID_FIELD = "elasticsearch.parent.node.id";
+    /**
+     * The screen and the widget the query comes from, as the OpenTelemetry {@code app} attributes. Only set for Kibana,
+     * see {@link KibanaExecutionContext}: the screen is the app, such as {@code dashboards}, with the id of what it shows,
+     * or the background work, such as an alerting rule, and the widget is the panel or control, named by its kind, such as
+     * {@code lens:lnsXY}.
+     */
+    String APP_SCREEN_NAME_FIELD = "app.screen.name";
+    String APP_SCREEN_ID_FIELD = "app.screen.id";
+    String APP_WIDGET_NAME_FIELD = "app.widget.name";
+    String APP_WIDGET_ID_FIELD = "app.widget.id";
 
     /**
      * Produces a {@link ESLogMessage} if the producer decides to log, or nothing otherwise.
@@ -54,7 +64,9 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     default ESLogMessage produceCommon(Context context, String prefix, ActionLoggingFields additionalFields) {
         var fields = new ESLogMessage();
         fields.withFields(additionalFields.logFields());
-        fields.field(X_OPAQUE_ID_FIELD, context.getOpaqueId());
+        String opaqueId = context.getOpaqueId();
+        fields.field(X_OPAQUE_ID_FIELD, opaqueId);
+        KibanaExecutionContext.parse(opaqueId).ifPresent(kibana -> QueryLogging.addKibanaContext(fields, kibana));
         fields.field(TRACE_ID_FIELD, context.getTraceId());
         long tookInNanos = context.getTookInNanos();
         fields.field(EVENT_DURATION_FIELD, tookInNanos);

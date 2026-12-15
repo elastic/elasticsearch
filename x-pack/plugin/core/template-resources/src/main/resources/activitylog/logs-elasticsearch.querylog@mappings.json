@@ -64,6 +64,30 @@
             }
           }
         },
+        "app": {
+          "properties": {
+            "screen": {
+              "properties": {
+                "id": {
+                  "type": "keyword"
+                },
+                "name": {
+                  "type": "keyword"
+                }
+              }
+            },
+            "widget": {
+              "properties": {
+                "id": {
+                  "type": "keyword"
+                },
+                "name": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
         "elasticsearch": {
           "properties": {
             "task": {

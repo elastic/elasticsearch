@@ -20,6 +20,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_NAME_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_ACTION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_DURATION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
@@ -126,5 +130,30 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         assertThat(message.get(TASK_ID_FIELD), equalTo("45678"));
         assertNull(message.get(PARENT_TASK_ID_FIELD));
         assertNull(message.get(PARENT_NODE_ID_FIELD));
+    }
+
+    public void testKibanaContext() {
+        QueryCaptureContext context = makeSuccessContext();
+        when(context.getOpaqueId()).thenReturn("req;kibana:dashboard:dashboards:d;control:optionsList:c");
+        ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();
+
+        assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("req;kibana:dashboard:dashboards:d;control:optionsList:c"));
+        assertThat(message.get(APP_SCREEN_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(APP_SCREEN_ID_FIELD), equalTo("d"));
+        assertThat(message.get(APP_WIDGET_NAME_FIELD), equalTo("control:optionsList"));
+        assertThat(message.get(APP_WIDGET_ID_FIELD), equalTo("c"));
+    }
+
+    public void testNoKibanaContext() {
+        for (String opaqueId : new String[] { "test_task", "my-app;job:42", "req;kibana:not-kibana" }) {
+            QueryCaptureContext context = makeSuccessContext();
+            when(context.getOpaqueId()).thenReturn(opaqueId);
+            ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();
+            assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo(opaqueId));
+            assertNull(message.get(APP_SCREEN_NAME_FIELD));
+            assertNull(message.get(APP_SCREEN_ID_FIELD));
+            assertNull(message.get(APP_WIDGET_NAME_FIELD));
+            assertNull(message.get(APP_WIDGET_ID_FIELD));
+        }
     }
 }

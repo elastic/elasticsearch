@@ -489,7 +489,7 @@ public final class SchemaReconciliation {
             DatasetField refChild = refAttr.children().get(childName);
             DatasetField fileChild = fileAttr.children().get(childName);
             switch (refAttr.kind()) {
-                case VALUE -> throw new IllegalStateException("a value has no children");
+                case VALUE -> throw new AssertionError("a value has no children");
                 case STRUCT -> {
                     String fieldPath = withField(path, childName);
                     // Only a struct can have a field the other lacks.

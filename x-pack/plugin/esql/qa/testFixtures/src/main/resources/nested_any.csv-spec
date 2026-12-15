@@ -1167,6 +1167,7 @@ id:keyword | hit:boolean
 ;
 
 anyAfterAFilterOnAnAliasTheSameEvalAssignsAfterFork
+skip_flattened_rewrite: rewrite_wraps_a_keyword_name_the_same_eval_assigns_a_collection
 required_capability: fn_nested_any
 required_capability: nested_collection_column
 required_capability: fork_v9

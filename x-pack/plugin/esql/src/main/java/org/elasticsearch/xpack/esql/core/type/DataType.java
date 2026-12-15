@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.stream.Collectors.toMap;
@@ -468,7 +469,7 @@ public enum DataType implements Writeable {
     NESTED(
         builder().esType("nested")
             .estimatedSize(0)
-            .underFeatureFlag(EsqlPlugin.NESTED_FEATURE_FLAG, TransportVersion.fromName("esql_nested_data_type"))
+            .underFeatureFlag(() -> EsqlPlugin.NESTED_FEATURE_FLAG, TransportVersion.fromName("esql_nested_data_type"))
     ),
     PARTIAL_AGG(
         builder().esType("partial_agg")
@@ -1359,10 +1360,10 @@ public enum DataType implements Writeable {
         }
 
         /**
-         * Marks a type that is not supported in production yet, but is supported in snapshot builds
-         * starting with the given version.
+         * Marks a type that is usable only where {@code flag} is on, starting with the given version. The flag is looked up
+         * lazily, so that loading {@link DataType} does not load the class that defines the flag.
          */
-        Builder underFeatureFlag(FeatureFlag flag, TransportVersion createdVersion) {
+        Builder underFeatureFlag(Supplier<FeatureFlag> flag, TransportVersion createdVersion) {
             this.supportedVersion = SupportedVersion.underFeatureFlag(flag, createdVersion);
             return this;
         }

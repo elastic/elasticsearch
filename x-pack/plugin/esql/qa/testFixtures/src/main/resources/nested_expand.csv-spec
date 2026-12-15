@@ -1094,6 +1094,7 @@ items.sku    | keyword
 ;
 
 fillnullOnAllColumnsAfterNestedExpandLeavesTheCollectionColumnsAlone
+skip_flattened_rewrite: fillnull_cannot_fill_flattened_keyword
 required_capability: nested_expand
 required_capability: nested_collection_column
 required_capability: fillnull

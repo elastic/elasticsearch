@@ -11,6 +11,8 @@ import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.util.FeatureFlag;
 
+import java.util.function.Supplier;
+
 public interface SupportedVersion {
     boolean supportedOn(TransportVersion version, boolean currentBuildIsSnapshot);
 
@@ -81,18 +83,18 @@ public interface SupportedVersion {
 
     /**
      * Types that are {@link #underConstruction} but usable wherever {@code flag} is on, in a release build as in a snapshot
-     * build, from the version they were created on.
+     * build, from the version they were created on. {@code flag} is read only when support is checked.
      */
-    static SupportedVersion underFeatureFlag(FeatureFlag flag, TransportVersion createdVersion) {
+    static SupportedVersion underFeatureFlag(Supplier<FeatureFlag> flag, TransportVersion createdVersion) {
         return new SupportedVersion() {
             @Override
             public boolean supportedOn(TransportVersion version, boolean currentBuildIsSnapshot) {
-                return flag.isEnabled() && version.supports(createdVersion);
+                return flag.get().isEnabled() && version.supports(createdVersion);
             }
 
             @Override
             public String toString() {
-                return "UnderFeatureFlag[" + flag + "]";
+                return "UnderFeatureFlag[" + flag.get() + "]";
             }
 
             @Override

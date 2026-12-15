@@ -278,7 +278,8 @@ public class ExternalSourceCacheService implements Closeable {
             k -> listingPartitionOf(datasetId(k)),
             PlanningCpuTracker::inheritMeteredCpu,
             prefixListingStore::invalidate,
-            pred -> prefixListingStore.cache().removeIf(pred)
+            pred -> prefixListingStore.cache().removeIf(pred),
+            () -> enabled
         );
 
         logger.info(

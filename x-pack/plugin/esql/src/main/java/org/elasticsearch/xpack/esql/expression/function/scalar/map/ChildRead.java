@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -50,30 +51,39 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * For a {@code flattened} value the child is parsed out of the value. Where the map is a field of an index, the node that holds
  * the index reads the child from the index instead, without the rest of the map, and makes a comparison with the child a query,
  * as it does for a {@code FIELD_EXTRACT}: see {@link FlattenedKeyExpression}, which both implement. That is an optimization of
- * this expression and has to give the same result.
+ * this expression and not another meaning.
+ * <p>
+ * The type of the child is part of the expression and is not asked of the map again. For {@code flattened} that is redundant,
+ * because every child is a {@code keyword}. It is there for the types whose children differ in type, like {@code nested} or a
+ * map of a Parquet file: the type of such a child is known where the name is resolved, from the schema of the field, and a node
+ * that only gets the expression cannot find it out again, for instance when the map is a reference to the result of a
+ * {@code STATS}.
  */
-public class MapValueRead extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
+public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
-        "MapValueRead",
-        MapValueRead::new
+        "ChildRead",
+        ChildRead::new
     );
 
     private final Expression map;
     private final String path;
+    private final DataType dataType;
 
     /**
-     * @param map  the map-like column, or an expression of a map-like type
-     * @param path the name of the child below the map: {@code host.name} for {@code attrs.host.name} read from {@code attrs}
+     * @param map      the map-like column, or an expression of a map-like type
+     * @param path     the name of the child below the map: {@code host.name} for {@code attrs.host.name} read from {@code attrs}
+     * @param dataType the type of the child, see {@link MapLike#childType}
      */
-    public MapValueRead(Source source, Expression map, String path) {
+    public ChildRead(Source source, Expression map, String path, DataType dataType) {
         super(source, List.of(map));
         this.map = map;
         this.path = Objects.requireNonNull(path);
+        this.dataType = Objects.requireNonNull(dataType);
     }
 
-    private MapValueRead(StreamInput in) throws IOException {
-        this(Source.readFrom((PlanStreamInput) in), in.readNamedWriteable(Expression.class), in.readString());
+    private ChildRead(StreamInput in) throws IOException {
+        this(Source.readFrom((PlanStreamInput) in), in.readNamedWriteable(Expression.class), in.readString(), DataType.readFrom(in));
     }
 
     @Override
@@ -81,6 +91,8 @@ public class MapValueRead extends EsqlScalarFunction implements FlattenedKeyExpr
         source().writeTo(out);
         out.writeNamedWriteable(map);
         out.writeString(path);
+        // Redundant for flattened, whose children are all keywords, and needed for a type whose children differ in type
+        dataType.writeTo(out);
     }
 
     @Override
@@ -98,10 +110,7 @@ public class MapValueRead extends EsqlScalarFunction implements FlattenedKeyExpr
 
     @Override
     public DataType dataType() {
-        MapLike type = MapLike.of(map.dataType());
-        DataType child = type == null ? null : type.childType(path);
-        // Only a map of the null type gets here once the type is resolved, and its child is of the null type, too
-        return child == null ? DataType.NULL : child;
+        return dataType;
     }
 
     @Override
@@ -112,11 +121,15 @@ public class MapValueRead extends EsqlScalarFunction implements FlattenedKeyExpr
         return isType(
             map,
             // isType accepts the null type by itself
-            t -> MapLike.of(t) != null && MapLike.of(t).childType(path) != null,
+            t -> hasChild(MapLike.of(t)),
             sourceText(),
             DEFAULT,
             "a map with a child [" + path + "]"
         );
+    }
+
+    private boolean hasChild(@Nullable MapLike type) {
+        return type != null && type.childType(path) != null;
     }
 
     @Override
@@ -163,25 +176,25 @@ public class MapValueRead extends EsqlScalarFunction implements FlattenedKeyExpr
 
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
-        return new MapValueRead(source(), newChildren.get(0), path);
+        return new ChildRead(source(), newChildren.get(0), path, dataType);
     }
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, MapValueRead::new, map, path);
+        return NodeInfo.create(this, ChildRead::new, map, path, dataType);
     }
 
     /**
-     * The path is not a child, so the equality of a function, which compares the children, does not see it.
+     * The path and the type are no children, so the equality of a function, which compares the children, does not see them.
      */
     @Override
     public boolean equals(Object obj) {
-        return super.equals(obj) && path.equals(((MapValueRead) obj).path);
+        return super.equals(obj) && path.equals(((ChildRead) obj).path) && dataType == ((ChildRead) obj).dataType;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path);
+        return Objects.hash(super.hashCode(), path, dataType);
     }
 
     @Override

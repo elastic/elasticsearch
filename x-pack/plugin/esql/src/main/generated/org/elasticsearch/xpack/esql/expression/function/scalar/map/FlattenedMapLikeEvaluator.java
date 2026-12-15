@@ -7,6 +7,9 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
+import java.util.List;
+import java.util.function.Function;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -30,15 +33,21 @@ public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
 
   private final String path;
 
+  private final BytesRef scratch;
+
+  private final List<BytesRef> values;
+
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
   public FlattenedMapLikeEvaluator(Source source, ExpressionEvaluator maps, String path,
-      DriverContext driverContext) {
+      BytesRef scratch, List<BytesRef> values, DriverContext driverContext) {
     this.source = source;
     this.maps = maps;
     this.path = path;
+    this.scratch = scratch;
+    this.values = values;
     this.driverContext = driverContext;
   }
 
@@ -68,7 +77,7 @@ public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
           continue position;
         }
         try {
-          FlattenedMapLike.process(result, p, mapsBlock, this.path);
+          FlattenedMapLike.process(result, p, mapsBlock, this.path, this.scratch, this.values);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -102,15 +111,22 @@ public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
 
     private final String path;
 
-    public Factory(Source source, ExpressionEvaluator.Factory maps, String path) {
+    private final Function<DriverContext, BytesRef> scratch;
+
+    private final Function<DriverContext, List<BytesRef>> values;
+
+    public Factory(Source source, ExpressionEvaluator.Factory maps, String path,
+        Function<DriverContext, BytesRef> scratch, Function<DriverContext, List<BytesRef>> values) {
       this.source = source;
       this.maps = maps;
       this.path = path;
+      this.scratch = scratch;
+      this.values = values;
     }
 
     @Override
     public FlattenedMapLikeEvaluator get(DriverContext context) {
-      return new FlattenedMapLikeEvaluator(source, maps.get(context), path, context);
+      return new FlattenedMapLikeEvaluator(source, maps.get(context), path, scratch.apply(context), values.apply(context), context);
     }
 
     @Override

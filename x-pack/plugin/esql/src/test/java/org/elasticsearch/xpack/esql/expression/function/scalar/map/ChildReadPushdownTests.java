@@ -44,7 +44,7 @@ import static org.hamcrest.Matchers.sameInstance;
  * What the node that holds an index does with the read of a key from a {@code flattened} field: the same as for a
  * {@code FIELD_EXTRACT} of that key, because both go through the same code.
  */
-public class MapValueReadPushdownTests extends ESTestCase {
+public class ChildReadPushdownTests extends ESTestCase {
 
     private static final LucenePushdownPredicates PREDICATES = LucenePushdownPredicates.from(
         new EsqlTestUtils.TestSearchStats(),
@@ -101,9 +101,9 @@ public class MapValueReadPushdownTests extends ESTestCase {
      */
     public void testAMapThatIsNoFieldIsNotPushed() {
         SearchStats stats = new EsqlTestUtils.TestSearchStats();
-        MapValueRead overLiteral = read(new Literal(Source.EMPTY, new BytesRef("{\"host\":\"a\"}"), DataType.FLATTENED), "host");
-        MapValueRead overReference = read(new ReferenceAttribute(Source.EMPTY, "attrs", DataType.FLATTENED), "host");
-        for (MapValueRead read : List.of(overLiteral, overReference)) {
+        ChildRead overLiteral = read(new Literal(Source.EMPTY, new BytesRef("{\"host\":\"a\"}"), DataType.FLATTENED), "host");
+        ChildRead overReference = read(new ReferenceAttribute(Source.EMPTY, "attrs", DataType.FLATTENED), "host");
+        for (ChildRead read : List.of(overLiteral, overReference)) {
             assertThat(read.tryPushToFieldLoading(stats), nullValue());
             Equals equals = new Equals(Source.EMPTY, read, keyword("a"));
             assertThat(equals.translatable(PREDICATES), equalTo(TranslationAware.Translatable.NO));
@@ -114,7 +114,7 @@ public class MapValueReadPushdownTests extends ESTestCase {
      * A name that {@code FIELD_EXTRACT} does not take as a key is read from the value.
      */
     public void testAKeyThatFieldExtractDoesNotTakeIsNotPushed() {
-        MapValueRead brackets = read(field("attrs"), "a[0]");
+        ChildRead brackets = read(field("attrs"), "a[0]");
         assertThat(brackets.tryPushToFieldLoading(new EsqlTestUtils.TestSearchStats()), nullValue());
         Equals equals = new Equals(Source.EMPTY, brackets, keyword("a"));
         assertThat(equals.translatable(PREDICATES), equalTo(TranslationAware.Translatable.NO));
@@ -124,8 +124,8 @@ public class MapValueReadPushdownTests extends ESTestCase {
         return Literal.keyword(Source.EMPTY, value);
     }
 
-    private static MapValueRead read(Expression map, String path) {
-        return new MapValueRead(Source.EMPTY, map, path);
+    private static ChildRead read(Expression map, String path) {
+        return new ChildRead(Source.EMPTY, map, path, DataType.KEYWORD);
     }
 
     private static FieldAttribute field(String name) {

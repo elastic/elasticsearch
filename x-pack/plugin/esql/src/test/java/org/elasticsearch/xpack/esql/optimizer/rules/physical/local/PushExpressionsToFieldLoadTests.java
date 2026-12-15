@@ -26,12 +26,13 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
-import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Length;
 import org.elasticsearch.xpack.esql.expression.function.vector.DotProduct;
@@ -872,9 +873,9 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         );
     }
 
-    // ---- the read of a key from a flattened field (MapValueRead), which is loaded and queried like a field_extract ----
+    // ---- the read of a key from a flattened field (ChildRead), which is loaded and queried like a field_extract ----
 
-    public void testMapValueReadInEvalIsLoadedAsAKey() {
+    public void testChildReadInEvalIsLoadedAsAKey() {
         assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
         PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
             FROM test
@@ -882,36 +883,36 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             | SORT id
             | LIMIT 10
             | KEEP h
-            """, PushExpressionsToFieldLoadTests::asMapValueReads, EsqlTestUtils.TEST_SEARCH_STATS);
+            """, PushExpressionsToFieldLoadTests::asChildReads, EsqlTestUtils.TEST_SEARCH_STATS);
 
         List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
         assertThat("the read of a key should be loaded as the key, without the rest of the field", pushed, hasSize(1));
-        assertNoMapValueRead(plan);
+        assertNoChildRead(plan);
         assertResolved(plan);
     }
 
-    public void testMapValueReadInWhereIsLoadedAsAKey() {
+    public void testChildReadInWhereIsLoadedAsAKey() {
         assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
         // LENGTH has no query, so the filter stays in the compute engine and reads the key
         PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
             FROM test
             | WHERE LENGTH(field_extract(data, "host.name")) > 1
             | KEEP id
-            """, PushExpressionsToFieldLoadTests::asMapValueReads, EsqlTestUtils.TEST_SEARCH_STATS);
+            """, PushExpressionsToFieldLoadTests::asChildReads, EsqlTestUtils.TEST_SEARCH_STATS);
 
         List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
         assertThat(pushed, hasSize(1));
         assertNotNull("the filter stays in the compute engine", findFirst(plan, FilterExec.class));
-        assertNoMapValueRead(plan);
+        assertNoChildRead(plan);
     }
 
-    public void testComparisonWithMapValueReadIsPushedToLucene() {
+    public void testComparisonWithChildReadIsPushedToLucene() {
         assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
         PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
             FROM test
             | WHERE field_extract(data, "host.name") == "a"
             | KEEP id
-            """, PushExpressionsToFieldLoadTests::asMapValueReads, EsqlTestUtils.TEST_SEARCH_STATS);
+            """, PushExpressionsToFieldLoadTests::asChildReads, EsqlTestUtils.TEST_SEARCH_STATS);
 
         EsQueryExec query = findFirst(plan, EsQueryExec.class);
         assertNotNull("Should find an EsQueryExec", query);
@@ -923,23 +924,24 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     }
 
     /**
-     * The analyzed plan with every {@code field_extract} replaced by the {@link MapValueRead} of the same key, which no query
+     * The analyzed plan with every {@code field_extract} replaced by the {@link ChildRead} of the same key, which no query
      * can write.
      */
-    private static LogicalPlan asMapValueReads(LogicalPlan analyzed) {
+    private static LogicalPlan asChildReads(LogicalPlan analyzed) {
         return analyzed.transformExpressionsDown(
             FieldExtract.class,
-            extract -> new MapValueRead(
+            extract -> new ChildRead(
                 extract.source(),
                 extract.children().get(0),
-                BytesRefs.toString(as(extract.children().get(1), Literal.class).value())
+                BytesRefs.toString(as(extract.children().get(1), Literal.class).value()),
+                DataType.KEYWORD
             )
         );
     }
 
-    private static void assertNoMapValueRead(PhysicalPlan plan) {
+    private static void assertNoChildRead(PhysicalPlan plan) {
         List<Expression> reads = new ArrayList<>();
-        plan.forEachExpressionDown(MapValueRead.class, reads::add);
+        plan.forEachExpressionDown(ChildRead.class, reads::add);
         plan.forEachExpressionDown(FieldExtract.class, reads::add);
         assertThat("the read should be part of the field load", reads, hasSize(0));
     }

@@ -45,7 +45,6 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ParquetColumnDecoding.Lis
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetListCorruptionTests.FakeColumnReader;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
@@ -55,6 +54,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -182,19 +182,19 @@ public class ElementDecoderTests extends ESTestCase {
             value("missing", DataType.LONG),
             value("payload", DataType.UNSUPPORTED)
         );
-        try (Block block = decodeFile(data, new ElementRead("items", fields), blockFactory, 0, 5).get(0)) {
+        try (Block block = decodeFile(data, request(fields.toArray(DatasetField[]::new)), blockFactory, 0, 5).get(0)) {
             assertEquals(
                 List.of(
-                    "[[a, 1, 1.5, null, null], [b, null, 2.5, null, null]]",
+                    "[[null, null, 1.5, 1, a], [null, null, 2.5, null, b]]",
                     "[]",
                     "[]",
                     "[[null, null, null, null, null]]",
-                    "[[c, 3, null, null, null]]"
+                    "[[null, null, null, 3, c]]"
                 ),
                 render(block)
             );
             ElementType[] types = { ElementType.DOUBLE, ElementType.BYTES_REF };
-            try (NestedElements.Elements subset = NestedElements.unpack(block, types, new int[] { 2, 0 }, blockFactory)) {
+            try (NestedElements.Elements subset = NestedElements.unpack(block, types, new int[] { 2, 4 }, blockFactory)) {
                 assertEquals(Arrays.asList(1.5, 2.5, null, null), values(subset.fields()[0]));
                 assertEquals(Arrays.asList("a", "b", null, "c"), values(subset.fields()[1]));
             }
@@ -212,7 +212,7 @@ public class ElementDecoderTests extends ESTestCase {
             List.of(),
             null
         );
-        ElementRead payloadOnly = new ElementRead("items", List.of(value("payload", DataType.UNSUPPORTED)));
+        DatasetField payloadOnly = request(value("payload", DataType.UNSUPPORTED));
         try (Block block = decodeFile(data, payloadOnly, blockFactory, 0, 5).get(0)) {
             assertEquals(List.of(3, 2, 1, 0, 0), counts(block));
         }
@@ -223,13 +223,13 @@ public class ElementDecoderTests extends ESTestCase {
             Arrays.asList((Object) null),
             null
         );
-        try (Block block = decodeFile(data, new ElementRead("items", List.of()), blockFactory, 0, 4).get(0)) {
+        try (Block block = decodeFile(data, request(), blockFactory, 0, 4).get(0)) {
             assertEquals(List.of(3, 1, 0, 0), counts(block));
         }
     }
 
     /**
-     * An element field decodes to exactly what the top-level scalar read of the same column produces, for every type
+     * An child decodes to exactly what the top-level scalar read of the same column produces, for every type
      * the decoder reads, from plain and from dictionary-encoded pages, whose getters are different classes.
      */
     public void testFieldDecodesAsTheScalarColumn() throws IOException {
@@ -300,7 +300,7 @@ public class ElementDecoderTests extends ESTestCase {
         if (requested != null) {
             scalars.replaceAll(s -> s instanceof Integer i ? Long.valueOf(i) : s);
         }
-        ElementRead read = new ElementRead("items", List.of(value("v", requested == null ? fileType : requested)));
+        DatasetField read = request(value("v", requested == null ? fileType : requested));
         try (Block block = decodeFile(data, read, blockFactory, 0, rows.size()).get(0)) {
             assertTrue(desc + ": dictionary pages", dictionaryLeaves == dictionary || fileType == DataType.BOOLEAN);
             ElementType[] types = { ((CompositeBlock) block).getBlock(1).elementType() };
@@ -319,7 +319,7 @@ public class ElementDecoderTests extends ESTestCase {
             List.of(Map.of("ts", Long.MAX_VALUE), Map.of("ts", 1_000L)),
             List.of(Map.of("ts", Long.MIN_VALUE))
         );
-        ElementRead read = new ElementRead("items", List.of(value("ts", DataType.DATE_NANOS)));
+        DatasetField read = request(value("ts", DataType.DATE_NANOS));
         try (Block block = decodeFile(data, read, blockFactory, 0, 2).get(0)) {
             assertEquals(List.of("[null, 1000000]", "[null]"), render(block));
         }
@@ -338,7 +338,7 @@ public class ElementDecoderTests extends ESTestCase {
             rows[r] = elements;
         }
         byte[] data = writeRows(items("optional binary sku (STRING); optional int64 qty;"), rows);
-        ElementRead read = new ElementRead("items", List.of(value("qty", DataType.LONG), value("sku", DataType.KEYWORD)));
+        DatasetField read = request(value("qty", DataType.LONG), value("sku", DataType.KEYWORD));
         List<String> whole = renderAll(decodeFile(data, read, blockFactory, 0, 6));
         assertEquals(whole, renderAll(decodeFile(data, read, blockFactory, 0, 2, 4)));
         assertEquals(whole.subList(2, 6), renderAll(decodeFile(data, read, blockFactory, 2, 4)));
@@ -359,7 +359,7 @@ public class ElementDecoderTests extends ESTestCase {
             List.of(),
             null
         );
-        ElementRead payloadOnly = new ElementRead("items", List.of(value("payload", DataType.UNSUPPORTED)));
+        DatasetField payloadOnly = request(value("payload", DataType.UNSUPPORTED));
         try (Block block = decodeFile(data, payloadOnly, blockFactory, 2, 3).get(0)) {
             assertEquals(List.of(1, 0, 0), counts(block));
         }
@@ -370,7 +370,7 @@ public class ElementDecoderTests extends ESTestCase {
             Arrays.asList((Object) null),
             null
         );
-        try (Block block = decodeFile(data, new ElementRead("items", List.of()), blockFactory, 1, 3).get(0)) {
+        try (Block block = decodeFile(data, request(), blockFactory, 1, 3).get(0)) {
             assertEquals(List.of(1, 0, 0), counts(block));
         }
     }
@@ -385,7 +385,7 @@ public class ElementDecoderTests extends ESTestCase {
             List.of(Map.of(), Map.of("s", Map.of()), Map.of("s", Map.of("v", 7L))),
             List.of(Map.of("s", Map.of()), Map.of("s", Map.of("v", 8L)), Map.of())
         );
-        ElementRead read = new ElementRead("items", List.of(value("s.v", DataType.LONG)));
+        DatasetField read = request(value("s.v", DataType.LONG));
         try (Block block = decodeFile(data, read, blockFactory, 0, 2).get(0)) {
             assertEquals(List.of("[null, null, 7]", "[null, 8, null]"), render(block));
         }
@@ -401,7 +401,7 @@ public class ElementDecoderTests extends ESTestCase {
             rows[r] = List.of(Map.of("sku", "sku-" + r, "qty", 1L), Map.of("sku", "a", "qty", 2L), Map.of("sku", "b"));
         }
         byte[] data = writeRows(items("optional binary sku (STRING); optional int64 qty;"), rows);
-        ElementRead read = new ElementRead("items", List.of(value("sku", DataType.KEYWORD), value("qty", DataType.LONG)));
+        DatasetField read = request(value("sku", DataType.KEYWORD), value("qty", DataType.LONG));
         int tripped = 0;
         for (long limit = 64; true; limit += limit / 4) {
             assertTrue("the read must succeed under 64mb", limit < ByteSizeValue.ofMb(64).getBytes());
@@ -428,7 +428,7 @@ public class ElementDecoderTests extends ESTestCase {
     }
 
     private Plan plan(String text, DatasetField... fields) {
-        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), new ElementRead("items", List.of(fields)), FILE);
+        return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), request(fields), FILE);
     }
 
     /** Decodes {@code rows} rows from fake leaves, bound to the plan's decoded fields in order, or to its count leaf. */
@@ -454,7 +454,7 @@ public class ElementDecoderTests extends ESTestCase {
     }
 
     /** Skips {@code skipFirst} rows of the file's only row group, then decodes one block per batch. */
-    private List<Block> decodeFile(byte[] data, ElementRead read, BlockFactory factory, int skipFirst, int... batches) throws IOException {
+    private List<Block> decodeFile(byte[] data, DatasetField read, BlockFactory factory, int skipFirst, int... batches) throws IOException {
         List<Block> blocks = new ArrayList<>();
         boolean success = false;
         FooterByteCache footers = FooterByteCache.fromSettings(Settings.EMPTY);
@@ -557,6 +557,15 @@ public class ElementDecoderTests extends ESTestCase {
             }
             default -> throw new AssertionError(value);
         }
+    }
+
+    /** The {@code items} list pruned to the given children, each named by its path below the element. */
+    private static DatasetField request(DatasetField... children) {
+        Map<String, DatasetField> byName = new HashMap<>();
+        for (DatasetField child : children) {
+            byName.put(child.name(), child);
+        }
+        return DatasetField.list("items", true, DatasetField.struct("element", true, byName));
     }
 
     private static DatasetField value(String name, DataType type) {

@@ -33,7 +33,7 @@ import java.util.BitSet;
 import java.util.function.Consumer;
 
 /**
- * Decodes the element fields of a list-of-structs column into the block {@link NestedElements#pack} defines, one leaf
+ * Decodes the children of a list-of-structs column into the block {@link NestedElements#pack} defines, one leaf
  * at a time. An entry is an element when it starts a list entry ({@code rep <= listRepLevel}) and is defined at least
  * down to the element ({@code def >= elementDefLevel}): a null or empty list has no elements, a null entry in the list
  * is not an element, and an element whose field is null, or that has no field set, is one. Every leaf must have the
@@ -324,7 +324,7 @@ final class ElementDecoder {
         }
 
         private static IllegalStateException unreachable(ColumnInfo info, String name) {
-            return new IllegalStateException("cannot decode element field [" + name + "] as [" + info.esqlType().typeName() + "]");
+            return new IllegalStateException("cannot decode child [" + name + "] as [" + info.esqlType().typeName() + "]");
         }
 
         void nullOrdinal(int ordinal) {

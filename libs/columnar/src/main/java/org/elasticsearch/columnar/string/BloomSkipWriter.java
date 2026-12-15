@@ -76,12 +76,12 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             startEntry(address, doc);
             ownerChunk = chunk;
         }
-        if (value == null) {
-            // A null is no term, and a column holding one is not in order.
-            unorder();
-            return;
-        }
         if (repeat == false) {
+            if (value == null) {
+                // A null is no term, and a column holding one is not in order.
+                unorder();
+                return;
+            }
             lastHash = Hash64.ofBytes(value);
             lastAdded = false;
             if (ordered && escapes == false) {

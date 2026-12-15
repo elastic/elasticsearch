@@ -270,8 +270,7 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
                 if (column.synthetic() || column.name().equals(prefix) == false) {
                     continue;
                 }
-                MapLike type = MapLike.of(column.dataType());
-                if (type != null && type.childType(path) != null) {
+                if (MapLike.isMapLike(column.dataType()) && MapLike.of(column.dataType()).childType(path) != null) {
                     return column;
                 }
             }

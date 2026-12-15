@@ -41,7 +41,9 @@ ENRICH [mode:]policy [ON match_field] [WITH [new_name1 = ]field1, [new_name2 = ]
 
 `fieldX`
 :   The enrich fields from the enrich index that are added to the result as new
-    columns. If a column with the same name as the enrich field already exists, the
+    columns. Each field must be a leaf field listed in the enrich policy. Refer to
+    [Limitations](#esql-enrich-limitations).
+    If a column with the same name as the enrich field already exists, the
     existing column will be replaced by the new column. If not specified, each of
     the enrich fields defined in the policy is added.
     A column with the same name as the enrich field will be dropped unless the
@@ -70,6 +72,14 @@ Before you can use `ENRICH`, you need to [create and execute an enrich policy](/
 ::::
 
 In case of name collisions, the newly created columns will override existing columns.
+
+## Limitations [esql-enrich-limitations]
+
+A mapped field is either an [object field](/reference/elasticsearch/mapping-reference/object.md) or a *leaf field*, not both. An object field is a container: it has `properties` (subfields) and no value of its own. A leaf field is a subfield that holds a value and has a mapping `type`, such as `keyword` or `long`.
+
+`ENRICH` adds a column only for each leaf field. If the policy lists an object field and you run `ENRICH ... WITH` that field, the query fails with a `verification_exception` that the enrich field is not found in the policy. List each leaf field in the policy instead. The ingest enrich processor can copy an object field as a whole, including its leaf fields.
+
+An enrich policy cannot traverse a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field. {{esql}} also does not support the `nested` field type. Refer to [{{esql}} limitations](/reference/query-languages/esql/limitations.md#_unsupported_types).
 
 ## Examples
 

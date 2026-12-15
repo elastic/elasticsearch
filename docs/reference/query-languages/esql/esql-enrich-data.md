@@ -112,6 +112,8 @@ You also can set up [{{beats}}](beats://reference/index.md), such as a [{{filebe
 
 After adding enrich data to your source indices, use the [create enrich policy API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-put-policy) or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to create an enrich policy.
 
+When you set enrich fields for use with `ENRICH`, list leaf fields rather than object fields. Refer to [`ENRICH` limitations](/reference/query-languages/esql/commands/enrich.md#esql-enrich-limitations).
+
 ::::{warning}
 Once created, you can't update or change an enrich policy. See [Update an enrich policy](docs-content://manage-data/ingest/transform-enrich/set-up-an-enrich-processor.md#update-enrich-policies).
 ::::

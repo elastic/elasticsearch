@@ -29,12 +29,14 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     private final long numValues;
     private final long filtersBase;
     private final long filtersLength;
+    private final boolean escapes;
     private PlainSkipQuery probedQuery;
     private MembershipProbe probe;
 
     BloomSkipReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         this.entryCount = skipper.entryCount();
         this.numValues = numValues;
+        this.escapes = skipper.kind() == BloomSkip.ESCAPES_ID;
         final long room = skipIndex.length() - skipper.dataOffset();
         this.filtersBase = (long) entryCount * BloomSkip.ENTRY_BYTES;
         this.filtersLength = skipper.payloadLength();
@@ -132,12 +134,14 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
      * they pay for. A probe reads a bucket a term in each entry, and the more terms there are the likelier an entry holds
      * one. Terms that are all held keep about {@code 1 - (1 - 1/e)^n} of {@code e} entries, so the filters pay while the
      * terms are no more than the entries, which measured about even at twice that, and are capped where the probes alone
-     * cost too much.
+     * cost too much. The escapes are asked about by interval, not for every entry, so only the cap holds them back.
      */
     private MembershipProbe probeOf(PlainSkipQuery query) {
         if (query != probedQuery) {
             final var terms = query.terms();
-            if (terms == null || terms.isEmpty() || terms.size() > Math.min(entryCount, BloomSkip.ANY_OF_MAX_TERMS)) {
+            if (terms == null
+                || terms.isEmpty()
+                || terms.size() > (escapes ? BloomSkip.ANY_OF_MAX_TERMS : Math.min(entryCount, BloomSkip.ANY_OF_MAX_TERMS))) {
                 probe = null;
             } else {
                 final long[] hashes = new long[terms.size()];

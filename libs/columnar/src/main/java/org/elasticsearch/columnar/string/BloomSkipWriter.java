@@ -35,6 +35,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final String dataName;
     private final long numValues;
     private final int bitsPerValue;
+    private final boolean escapes;
     private final BytesRefBuilder previous = new BytesRefBuilder();
     private long[] hashes = new long[256];
     private int hashCount;
@@ -53,12 +54,13 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private boolean hasPrevious;
     private int direction;
 
-    BloomSkipWriter(Directory directory, IOContext context, String dataName, int bitsPerValue, long numValues) {
+    BloomSkipWriter(Directory directory, IOContext context, String dataName, int bitsPerValue, long numValues, boolean escapes) {
         this.directory = directory;
         this.context = context;
         this.dataName = dataName;
         this.numValues = numValues;
         this.bitsPerValue = bitsPerValue;
+        this.escapes = escapes;
     }
 
     @Override
@@ -82,7 +84,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         if (repeat == false) {
             lastHash = Hash64.ofBytes(value);
             lastAdded = false;
-            if (ordered) {
+            if (ordered && escapes == false) {
                 trackOrder(value);
             }
         }
@@ -100,16 +102,17 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
 
     @Override
     public boolean ascending() {
-        return ordered && direction >= 0;
+        return escapes == false && ordered && direction >= 0;
     }
 
     @Override
     public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
-        if (nextAddress != numValues) {
+        if (numValues != PlainSkipKind.UNKNOWN_VALUES && nextAddress != numValues) {
             throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
         }
         try {
-            if (started < 2 || ascending()) {
+            // The region of a plain column is of no use to a column of one chunk, or one that its bounds serve better.
+            if (started == 0 || (escapes == false && (started < 2 || ascending()))) {
                 return null;
             }
             flush();
@@ -121,7 +124,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             final long offset = skipIndex.getFilePointer();
             append(directoryName, skipIndex);
             append(filtersName, skipIndex);
-            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, offset, written, filtersLength);
+            return new StringColumnMetadata.Plain.Skipper(escapes ? BloomSkip.ESCAPES_ID : BloomSkip.ID, offset, written, filtersLength);
         } finally {
             close();
         }

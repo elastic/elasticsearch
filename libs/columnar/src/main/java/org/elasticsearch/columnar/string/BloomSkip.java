@@ -23,16 +23,29 @@ import java.io.IOException;
  * distinct values of its chunk, so it ends where the next one starts, and the last one at the end of the region. The
  * writer stages both in temporary files and appends the region to the skip index in {@code finish}. The values are in no
  * order, so the entries say nothing about a range or a prefix. A column whose values ascend takes no region.
+ *
+ * <p>The escaped values of a dictionary column take the same region as {@link #ESCAPES_ID}: an entry is
+ * {@link #ESCAPES_PER_ENTRY} of them, and the slots are the escapes. Such a region is always wanted, even of one entry,
+ * and the column's documents say which entries an interval of them reaches.
  */
 final class BloomSkip implements PlainSkipKind {
 
     static final byte ID = 2;
 
+    /** The id of the region of the escaped values of a dictionary column. */
+    static final byte ESCAPES_ID = 3;
+
+    /** Escaped values an entry of the escapes holds. */
+    static final int ESCAPES_PER_ENTRY = 2048;
+
     /** The most terms of a set query that are put to the filters of the chunks, whatever the column holds. */
     static final int ANY_OF_MAX_TERMS = 256;
 
-    /** Reads any region; it has no bits per value, so it cannot write. */
-    static final BloomSkip INSTANCE = new BloomSkip(0);
+    /** Reads any region of a plain column; it has no bits per value, so it cannot write. */
+    static final BloomSkip INSTANCE = new BloomSkip(ID, 0);
+
+    /** Reads any region of escapes; it has no bits per value, so it cannot write. */
+    static final BloomSkip ESCAPES = new BloomSkip(ESCAPES_ID, 0);
 
     /** The first slot, the first document and the offset of the filter. */
     static final int ENTRY_BYTES = Long.BYTES + Integer.BYTES + Long.BYTES;
@@ -41,20 +54,32 @@ final class BloomSkip implements PlainSkipKind {
 
     static final int OFFSET_FIELD = Long.BYTES + Integer.BYTES;
 
+    private final byte id;
     private final int bitsPerValue;
 
-    private BloomSkip(int bitsPerValue) {
+    private BloomSkip(byte id, int bitsPerValue) {
+        this.id = id;
         this.bitsPerValue = bitsPerValue;
+    }
+
+    /** Whether {@code kind} is one of the regions of filters. */
+    static boolean isBloom(byte kind) {
+        return kind == ID || kind == ESCAPES_ID;
     }
 
     /** The kind that writes each filter with {@code bitsPerValue} bits for each distinct value of its entry. */
     static BloomSkip forWriting(int bitsPerValue) {
-        return new BloomSkip(bitsPerValue);
+        return new BloomSkip(ID, bitsPerValue);
+    }
+
+    /** The kind that writes the filters of the escaped values of a dictionary column. */
+    static BloomSkip forWritingEscapes(int bitsPerValue) {
+        return new BloomSkip(ESCAPES_ID, bitsPerValue);
     }
 
     @Override
     public byte id() {
-        return ID;
+        return id;
     }
 
     @Override
@@ -62,7 +87,7 @@ final class BloomSkip implements PlainSkipKind {
         if (bitsPerValue == 0) {
             throw new IllegalStateException("a kind made for reading has no bits per value to write with");
         }
-        return new BloomSkipWriter(directory, context, dataName, bitsPerValue, numValues);
+        return new BloomSkipWriter(directory, context, dataName, bitsPerValue, numValues, id == ESCAPES_ID);
     }
 
     @Override

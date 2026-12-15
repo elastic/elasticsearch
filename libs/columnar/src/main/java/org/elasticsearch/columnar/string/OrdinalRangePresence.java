@@ -10,7 +10,6 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.index.DocValuesSkipper;
-import org.elasticsearch.columnar.membership.MembershipProbe;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 
 import java.io.IOException;
@@ -38,8 +37,8 @@ final class OrdinalRangePresence extends ColumnIterator {
     private final long highOrdinal;
     private final boolean escapesCanMatch;
     private final long escapeOrdinal;
-    private final EscapeFilterReader escapeFilters;
-    private final MembershipProbe probe;
+    private final PlainSkipKind.Reader escapeFilters;
+    private final PlainSkipQuery escapeQuery;
 
     private int intervalLastDoc = -1;
     private int highestExcludedLevel = -1;
@@ -58,7 +57,7 @@ final class OrdinalRangePresence extends ColumnIterator {
      * @param escapesCanMatch whether an escaped value can be one the query is for
      * @param escapeOrdinal   the ordinal that marks an escaped value
      * @param escapeFilters   the filters of the escaped values, or null when the column has none
-     * @param probe           the values the query is for when a filter can tell, or null when any escape can match
+     * @param escapeQuery     what the query asks of the escaped values; a query with no terms is one any escape can match
      */
     OrdinalRangePresence(
         ColumnIterator presence,
@@ -67,8 +66,8 @@ final class OrdinalRangePresence extends ColumnIterator {
         long highOrdinal,
         boolean escapesCanMatch,
         long escapeOrdinal,
-        EscapeFilterReader escapeFilters,
-        MembershipProbe probe
+        PlainSkipKind.Reader escapeFilters,
+        PlainSkipQuery escapeQuery
     ) {
         this.presence = presence;
         this.skipper = skipper;
@@ -77,7 +76,7 @@ final class OrdinalRangePresence extends ColumnIterator {
         this.escapesCanMatch = escapesCanMatch;
         this.escapeOrdinal = escapeOrdinal;
         this.escapeFilters = escapeFilters;
-        this.probe = probe;
+        this.escapeQuery = escapeQuery;
     }
 
     @Override
@@ -155,6 +154,7 @@ final class OrdinalRangePresence extends ColumnIterator {
         if (escapesCanMatch == false || max < escapeOrdinal) {
             return true;
         }
-        return escapeFilters != null && escapeFilters.mayContain(skipper.minDocID(level), skipper.maxDocID(level), probe) == false;
+        return escapeFilters != null
+            && escapeFilters.mayMatchInDocs(skipper.minDocID(level), skipper.maxDocID(level), escapeQuery) == false;
     }
 }

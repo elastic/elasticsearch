@@ -204,7 +204,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
              * filters the payload is the filters themselves, one per entry.
              */
             long regionLength() {
-                if (kind == BloomSkip.ID) {
+                if (BloomSkip.isBloom(kind)) {
                     return (long) BloomSkip.ENTRY_BYTES * entryCount + payloadLength;
                 }
                 return SortedSeparatorsSkip.HEADER_BYTES + (long) SortedSeparatorsSkip.ENTRY_BYTES * entryCount + payloadLength;
@@ -331,7 +331,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         int escapeRankBlockSize,
         int dictionarySize,
         boolean valuesSorted,
-        EscapeFilters escapeFilters,
+        Plain.Skipper escapeFilters,
         Summary summary
     ) implements StringColumnMetadata {
 
@@ -380,7 +380,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         }
 
         /** This column with the Bloom filters of its escaped values, which are at {@code escapeFilters}. */
-        Dictionary withEscapeFilters(EscapeFilters escapeFilters) {
+        Dictionary withEscapeFilters(Plain.Skipper escapeFilters) {
             return new Dictionary(
                 iterator,
                 numDocsWithField,
@@ -526,7 +526,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     dictionary.escapes().addSpans(spans);
                 }
                 if (dictionary.escapeFilters() != null) {
-                    spans.add(DiskSpans.File.SKIP, dictionary.escapeFilters().dataOffset(), dictionary.escapeFilters().regionBytes());
+                    spans.add(DiskSpans.File.SKIP, dictionary.escapeFilters().dataOffset(), dictionary.escapeFilters().regionLength());
                 }
                 spans.add(DiskSpans.File.NAVIGATION, dictionary.escapeRanks());
             }
@@ -632,9 +632,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in, formatVersion);
                 final int escapeRankBlockSize = escapes.numValues() > 0 ? in.readVInt() : 0;
                 final MonotonicWriter.Table escapeRanks = escapes.numValues() > 0 ? readTable(in) : MonotonicWriter.Table.NONE;
-                final EscapeFilters escapeFilters = escapes.numValues() > 0
+                final Plain.Skipper escapeFilters = escapes.numValues() > 0
                     && formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)
-                    && in.readByte() != 0 ? EscapeFilters.readFrom(in) : null;
+                    && in.readByte() != 0 ? Plain.Skipper.readFrom(in, escapes.numValues()) : null;
                 yield dictionary(
                     iterator,
                     numDocsWithField,

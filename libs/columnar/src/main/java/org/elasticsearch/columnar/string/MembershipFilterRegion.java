@@ -19,7 +19,7 @@ public final class MembershipFilterRegion {
             return plain.skipper().regionLength();
         }
         if (metadata instanceof StringColumnMetadata.Dictionary dictionary && dictionary.escapeFilters() != null) {
-            return dictionary.escapeFilters().regionBytes();
+            return dictionary.escapeFilters().regionLength();
         }
         return 0L;
     }

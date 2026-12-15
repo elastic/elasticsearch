@@ -17,8 +17,6 @@ import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.LongValues;
-import org.elasticsearch.columnar.membership.Hash64;
-import org.elasticsearch.columnar.membership.MembershipProbe;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
@@ -56,7 +54,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     private final NumericColumnMetadata.Skipper ordinalSkipperMeta;
     private final IndexInput skipIndex;
     /** The Bloom filters of the escaped values, or null where the column has none. */
-    private final EscapeFilterReader escapeFilters;
+    private final PlainSkipKind.Reader escapeFilters;
     /** Set when any value escaped the dictionary: their bytes, and where each one's is. */
     private final ValueStream.Reader escapes;
     private final LongValues escapeRanks;
@@ -92,7 +90,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         this.skipIndex = skipIndex;
         this.escapeFilters = column.escapeFilters() == null || column.ordinals().skipper() == null
             ? null
-            : new EscapeFilterReader(column.escapeFilters(), skipIndex);
+            : PlainSkipKind.forId(column.escapeFilters().kind()).newReader(column.escapeFilters(), column.escapes().numValues(), skipIndex);
         this.dictionarySize = column.dictionarySize();
         this.escapeOrdinal = column.escapeOrdinal();
         if (column.hasEscapes()) {
@@ -479,8 +477,8 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             windowRanges(lowOrdinal, highOrdinal, escapeOrdinal, escapesCanMatch)
         );
         // Only an exact term can be told from the escapes by a filter; a prefix can be carried by any escape.
-        final MembershipProbe probe = escapesCanMatch && exact != null ? MembershipProbe.of(Hash64.ofBytes(exact)) : null;
-        final Slots candidates = slotsHeld(window, presenceForOrdinalRange(lowOrdinal, highOrdinal - 1L, escapesCanMatch, probe));
+        final PlainSkipQuery escapeQuery = exact != null ? PlainSkipQuery.term(exact) : PlainSkipQuery.prefix(prefix);
+        final Slots candidates = slotsHeld(window, presenceForOrdinalRange(lowOrdinal, highOrdinal - 1L, escapesCanMatch, escapeQuery));
         if (escapesCanMatch == false) {
             return settledBy(candidates);
         }
@@ -662,16 +660,26 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
 
     /**
      * As {@link #presenceForOrdinalRange(long, long)}, and when {@code escapesCanMatch} the documents of an interval
-     * whose escapes may be a match as well: by the Bloom filters when the probe is not null, and the filters can tell.
+     * whose escapes may be a match as well: by the Bloom filters when {@code escapeQuery} holds terms, and the filters can
+     * tell.
      */
-    private ColumnIterator presenceForOrdinalRange(long lowOrdinal, long highOrdinal, boolean escapesCanMatch, MembershipProbe probe)
+    private ColumnIterator presenceForOrdinalRange(long lowOrdinal, long highOrdinal, boolean escapesCanMatch, PlainSkipQuery escapeQuery)
         throws IOException {
         final ColumnIterator presence = iterator();
         if (ordinalSkipperMeta == null) {
             return presence;
         }
         final DocValuesSkipper skipper = SkipIndexCodec.forId(ordinalSkipperMeta.codecId()).reader(ordinalSkipperMeta, skipIndex);
-        return new OrdinalRangePresence(presence, skipper, lowOrdinal, highOrdinal, escapesCanMatch, escapeOrdinal, escapeFilters, probe);
+        return new OrdinalRangePresence(
+            presence,
+            skipper,
+            lowOrdinal,
+            highOrdinal,
+            escapesCanMatch,
+            escapeOrdinal,
+            escapeFilters,
+            escapeQuery
+        );
     }
 
     @Override
@@ -777,9 +785,9 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         // Bounded by the ordinals the terms name; an empty range when none does, so only an escape can be a match.
         final long lowOrdinal = matching.cardinality() == 0 ? 0L : matching.nextSetBit(0);
         final long highOrdinal = matching.cardinality() == 0 ? -1L : matching.prevSetBit(end - 1);
-        final MembershipProbe probe = escapesCanMatch && terms.size() <= BloomSkip.ANY_OF_MAX_TERMS ? probeOf(terms) : null;
+        final PlainSkipQuery escapeQuery = PlainSkipQuery.anyOf(terms);
         // Without escapes that can match, the ordinals are read in blocks over every document, as before.
-        final ColumnIterator presence = escapesCanMatch ? presenceForOrdinalRange(lowOrdinal, highOrdinal, true, probe) : iterator();
+        final ColumnIterator presence = escapesCanMatch ? presenceForOrdinalRange(lowOrdinal, highOrdinal, true, escapeQuery) : iterator();
         final BytesRef value = new BytesRef();
         final OrdinalBlockMask mask = new OrdinalBlockMask(matching, escapesCanMatch);
         final SlotFold fold = new SlotFold();
@@ -821,15 +829,6 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
                 collectFromOrdinals(presence, mask, fold, upTo, bitSet, offset);
             }
         });
-    }
-
-    private static MembershipProbe probeOf(NavigableSet<BytesRef> terms) {
-        final long[] hashes = new long[terms.size()];
-        int at = 0;
-        for (BytesRef term : terms) {
-            hashes[at++] = Hash64.ofBytes(term);
-        }
-        return MembershipProbe.of(hashes);
     }
 
     @Override

@@ -360,12 +360,17 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             (metadata, reader) -> {
                 final StringColumnMetadata.Dictionary dictionary = dictionaryOf(metadata);
                 assertTrue(dictionary.hasEscapes());
-                final EscapeFilters filters = new EscapeFilters(randomLongBetween(0, 1L << 40), between(1, 1000), 32 * between(1, 100));
+                final StringColumnMetadata.Plain.Skipper filters = new StringColumnMetadata.Plain.Skipper(
+                    BloomSkip.ESCAPES_ID,
+                    randomLongBetween(0, 1L << 40),
+                    between(1, (int) dictionary.escapes().numValues()),
+                    32L * between(1, 100)
+                );
                 final StringColumnMetadata.Dictionary with = dictionary.withEscapeFilters(filters);
                 final FormatVersion version = FormatVersion.VERSION_MEMBERSHIP_FILTER;
                 final byte[] without = written(dictionary.withEscapeFilters(null), version);
                 final byte[] filtered = written(with, version);
-                assertThat("a presence byte, and the three fields when it is set", filtered.length, greaterThan(without.length));
+                assertThat("a presence byte, and the skipper when it is set", filtered.length, greaterThan(without.length));
                 final StringColumnMetadata read = StringColumnMetadata.readFrom(
                     new ByteArrayDataInput(filtered),
                     docValues.length,

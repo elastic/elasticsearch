@@ -478,6 +478,7 @@ public final class StringColumnWriter {
         // The escapes' temporary file, once the first value escapes; null until then, and for the common
         // column that none does, so that column creates and deletes no file at all.
         IndexOutput escapeTemp = null;
+        PlainSkipKind.Writer escapeFilters = null;
         String escapeTempName = null;
         try {
             long escapes = 0;
@@ -511,8 +512,9 @@ public final class StringColumnWriter {
             );
             // Escaped values go into Bloom filters in the skip index as they arrive, which lets the ordinal bounds stay
             // with a column that has escapes: a reader finds the escapes of an interval by its filters.
-            final EscapeFilterWriter escapeFilters = skipIndex != null && membershipBitsPerValue > 0
-                ? new EscapeFilterWriter(skipIndex, membershipBitsPerValue)
+            escapeFilters = skipIndex != null && membershipBitsPerValue > 0
+                ? BloomSkip.forWritingEscapes(membershipBitsPerValue)
+                    .newWriter(directory, context, data.getName(), PlainSkipKind.UNKNOWN_VALUES)
                 : null;
             final StringColumnValues values = cursors.get();
             // As in the survey: a column in term order repeats each value, so the ordinal is almost
@@ -590,10 +592,10 @@ public final class StringColumnWriter {
                         }
                         escapeTemp.writeVInt(value.length);
                         escapeTemp.writeBytes(value.bytes, value.offset, value.length);
-                        escapes++;
                         if (escapeFilters != null) {
-                            escapeFilters.add(doc, value);
+                            escapeFilters.add(escapes, doc, Math.toIntExact(escapes / BloomSkip.ESCAPES_PER_ENTRY), value, false);
                         }
+                        escapes++;
                     } else {
                         if (ordinal < previousOrdinalSeen) {
                             sorted = false;
@@ -607,7 +609,7 @@ public final class StringColumnWriter {
             // One past the end, so the escapes in the last block can be counted like any other.
             ranks.add(escapes);
             // Before the ordinals' bounds, which are written after everything else the pass puts in the skip index.
-            final EscapeFilters escapeFilterRegion = escapeFilters == null ? null : escapeFilters.finish();
+            final StringColumnMetadata.Plain.Skipper escapeFilterRegion = escapeFilters == null ? null : escapeFilters.finish(skipIndex);
             if (escapeTemp != null) {
                 escapeTemp.close();
                 escapeTemp = null;
@@ -663,7 +665,7 @@ public final class StringColumnWriter {
             ).withEscapeFilters(skipOrdinals ? escapeFilterRegion : null);
         } finally {
             // Still open only when the pass failed partway; closed before it is deleted either way.
-            IOUtils.closeWhileHandlingException(escapeTemp);
+            IOUtils.closeWhileHandlingException(escapeTemp, escapeFilters);
             if (escapeTempName != null) {
                 IOUtils.deleteFilesIgnoringExceptions(directory, escapeTempName);
             }

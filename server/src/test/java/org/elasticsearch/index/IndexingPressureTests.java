@@ -381,6 +381,29 @@ public class IndexingPressureTests extends ESTestCase {
         assertEquals(0, indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes());
     }
 
+    public void testCoordinatingAddBytes() {
+        IndexingPressure indexingPressure = new IndexingPressure(settings);
+        IndexingPressure.Coordinating coordinating = indexingPressure.createCoordinatingOperation(false);
+        coordinating.addBytes(1024);
+        IndexingPressureStats stats = indexingPressure.stats();
+        assertEquals(1024, stats.getCurrentCoordinatingBytes());
+        assertEquals(1024, stats.getCurrentCombinedCoordinatingAndPrimaryBytes());
+        assertEquals(1024, stats.getTotalCoordinatingBytes());
+        assertEquals(0, stats.getCurrentCoordinatingOps());
+        assertEquals(0, stats.getTotalCoordinatingOps());
+        assertEquals(0, stats.getTotalCoordinatingRequests());
+
+        expectThrows(EsRejectedExecutionException.class, () -> coordinating.addBytes(1024 * 10));
+        assertEquals(1, indexingPressure.stats().getCoordinatingRejections());
+        assertEquals(1024, indexingPressure.stats().getCurrentCoordinatingBytes());
+
+        coordinating.close();
+        stats = indexingPressure.stats();
+        assertEquals(0, stats.getCurrentCoordinatingBytes());
+        assertEquals(0, stats.getCurrentCombinedCoordinatingAndPrimaryBytes());
+        assertEquals(1024, stats.getTotalCoordinatingBytes());
+    }
+
     public void testForceExecutionOnCoordinating() {
         IndexingPressure indexingPressure = new IndexingPressure(settings);
         expectThrows(EsRejectedExecutionException.class, () -> indexingPressure.markCoordinatingOperationStarted(1, 1024 * 11, false));

@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -20,11 +22,13 @@ import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.RestApiVersion;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -40,8 +44,11 @@ import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContext
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamIdTests;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.junit.After;
 import org.junit.Before;
@@ -70,12 +77,13 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
@@ -109,6 +117,41 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 equalTo(enabled)
             );
         }
+    }
+
+    public void testBatchSettingsAndStoredReadsExistOnlyWhenStoredResultsAreEnabled() {
+        boolean enabled = EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        String bytesKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_BYTES_SETTING.getKey();
+        for (ClusterService clusterService : internalCluster().getInstances(ClusterService.class)) {
+            assertThat(rowsKey, clusterService.getClusterSettings().isDynamicSetting(rowsKey), equalTo(enabled));
+            assertThat(bytesKey, clusterService.getClusterSettings().isDynamicSetting(bytesKey), equalTo(enabled));
+        }
+        if (enabled) {
+            // TransportEsqlStreamGetResultsActionIT covers what the settings do
+            return;
+        }
+        for (String key : List.of(rowsKey, bytesKey)) {
+            Exception e = expectThrows(Exception.class, () -> updateClusterSettings(Settings.builder().put(key, "20")));
+            Throwable cause = ExceptionsHelper.unwrapCause(e);
+            assertThat(cause, instanceOf(IllegalArgumentException.class));
+            assertThat(cause.getMessage(), containsString("[" + key + "], not recognized"));
+        }
+        String streamId = StreamIdTests.randomStreamId().encoded();
+        GetStreamResultRequest request = new GetStreamResultRequest(
+            streamId,
+            0,
+            GetStreamResultRequest.NO_LIMIT,
+            GetStreamResultRequest.NO_LIMIT,
+            null
+        );
+        Exception e = expectThrows(
+            Exception.class,
+            () -> client().execute(EsqlStreamGetResultAction.INSTANCE, request).actionGet(TimeValue.timeValueSeconds(30))
+        );
+        ResourceNotFoundException resourceNotFoundException = as(ExceptionsHelper.unwrapCause(e), ResourceNotFoundException.class);
+        assertThat(resourceNotFoundException.getMessage(), containsString(streamId));
+        assertFalse("nothing is stored, and nothing was read", indexExists(INDEX));
     }
 
     public void testStoreNone() throws Exception {
@@ -314,16 +357,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         List<Map<String, Object>> stored = getPageDocuments(streamId);
         assertThat(stored, not(empty()));
 
-        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
         long firstOffset = ((Number) stored.getFirst().get(PAGE_OFFSET_FIELD)).longValue();
         long firstSize = ((Number) stored.getFirst().get(PAGE_SIZE_FIELD)).longValue();
         assertThat("the first stored page must hold the first unsent row", firstOffset, lessThanOrEqualTo((long) maxRows));
         assertThat("the first stored page must hold the first unsent row", firstOffset + firstSize, greaterThan((long) maxRows));
-        assertThat("pages are stored up to the last one", firstSeq + stored.size(), equalTo(pages));
+        assertThat("the metadata counts the stored pages", stored.size(), equalTo(pages));
         long offset = firstOffset;
         for (int i = 0; i < stored.size(); i++) {
             Map<String, Object> page = stored.get(i);
-            assertThat(((Number) page.get(PAGE_SEQ_FIELD)).intValue(), equalTo(firstSeq + i));
+            assertThat(((Number) page.get(PAGE_SEQ_FIELD)).intValue(), equalTo(i));
             assertThat(((Number) page.get(PAGE_OFFSET_FIELD)).longValue(), equalTo(offset));
             assertNotNull(page.get(PAGE_FIELD));
             offset += ((Number) page.get(PAGE_SIZE_FIELD)).intValue();
@@ -332,11 +374,10 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     /**
-     * The pages sent to the client are not stored, so when the limit falls after the first page the stored pages do not start at the
-     * sequence number 0, while the number of pages in the metadata counts the sent ones too. A stream delete has to know this: it should
-     * not delete the sequence numbers that were never stored.
+     * The pages sent to the client are not stored and not counted: the stored pages are numbered from 0, so the number of pages in
+     * the metadata is the number of stored pages.
      */
-    public void testStoreOverflowStartsAfterTheSentPages() throws Exception {
+    public void testStoreOverflowNumbersStoredPagesFromZero() throws Exception {
         int docCount = indexDocs();
         int pageSize = 10;
         // more rows than the first page holds are sent, so the first page is sent and not stored
@@ -358,10 +399,13 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
         List<Map<String, Object>> stored = getPageDocuments(streamId);
         assertThat(stored, not(empty()));
-        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
-        assertThat("the first page was sent and is not stored", firstSeq, greaterThan(0));
-        assertThat("the pages in the metadata count the sent pages too", stored.size(), lessThan(pages));
-        assertThat(firstSeq + stored.size(), equalTo(pages));
+        assertThat(((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue(), equalTo(0));
+        assertThat(
+            "the first page was sent and is not stored",
+            ((Number) stored.getFirst().get(PAGE_OFFSET_FIELD)).longValue(),
+            greaterThan(0L)
+        );
+        assertThat(stored.size(), equalTo(pages));
     }
 
     public void testStoreOverflowWhenResultFitsTheLimit() throws Exception {

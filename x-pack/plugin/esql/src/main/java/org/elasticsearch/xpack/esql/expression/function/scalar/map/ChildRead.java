@@ -7,15 +7,21 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.compute.ann.Evaluator;
+import org.elasticsearch.compute.ann.Fixed;
+import org.elasticsearch.compute.ann.Position;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
@@ -25,34 +31,27 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunctio
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
+import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.DEFAULT;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
 
 /**
- * The read of a child from the value of a map-like column, see {@link MapLike}: the meaning of a name such as {@code attrs.host}
- * when {@code attrs} is a map-like column and no column is named {@code attrs.host}. No query can write it.
- * <p>
- * Its result only depends on the value of the map, whatever produced that value: a field of an index, a {@code LOOKUP JOIN}, an
- * {@code ENRICH}, a {@code STATS}. A map that does not hold the child gives {@code null} without a warning, as a {@code null} map
- * does: a child that some rows lack is not an error. This is what sets it apart from {@code FIELD_EXTRACT}, whose evaluator warns
- * about a missing key.
- * <p>
- * A row that holds several maps, as after {@code STATS a = VALUES(attrs)}, gives the child of every one of them, as one
- * multivalue in the order of the maps: a column with several maps is read like a single map that holds all their children. A
- * value that several maps hold is in the result once for each of them.
- * <p>
- * How the child is read depends on the type of the map, which says so as a {@link MapLike}: this expression knows no type itself.
- * For a {@code flattened} value the child is parsed out of the value. Where the map is a field of an index, the child can be
- * read from the index instead, without the rest of the map. That is an optimization of this expression and not another meaning.
- * <p>
- * The type of the child is part of the expression and is not asked of the map again. For {@code flattened} that is redundant,
- * because every child is a {@code keyword}. It is there for the types whose children differ in type, like {@code nested} or a
- * map of a Parquet file: the type of such a child is known where the name is resolved, from the schema of the field, and a node
- * that only gets the expression cannot find it out again, for instance when the map is a reference to the result of a
- * {@code STATS}.
+ * Reads a child from the value of a map-like column: what a name such as {@code attrs.host} means when {@code attrs} is a
+ * map-like column and no column is named {@code attrs.host}. No query can write it.
+ * <ul>
+ *   <li>A map that lacks the child gives {@code null} without a warning, as a {@code null} map does. A {@code FIELD_EXTRACT}
+ *   warns about a missing key.</li>
+ *   <li>A row with several maps, as after {@code STATS a = VALUES(attrs)}, gives the children of all of them as one multivalue,
+ *   in the order of the maps.</li>
+ *   <li>How one value is read is up to its type, see {@link MapLike}. This expression knows no type.</li>
+ *   <li>The type of the child is part of the expression. That is redundant for {@code flattened}, whose children are all
+ *   {@code keyword}, and needed for types whose children differ in type, like {@code nested} or a Parquet map.</li>
+ * </ul>
  */
 public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -113,7 +112,7 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
         if (childrenResolved() == false) {
             return new TypeResolution("Unresolved children");
         }
-        return isType(
+        TypeResolution resolution = isType(
             map,
             // isType accepts the null type by itself
             t -> hasChild(MapLike.of(t)),
@@ -121,6 +120,24 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
             DEFAULT,
             "a map with a child [" + path + "]"
         );
+        if (resolution.unresolved()) {
+            return resolution;
+        }
+        // The type of this expression is the one it was made with. A map whose type knows the type of the child has to agree
+        MapLike type = MapLike.of(map.dataType());
+        if (type != null && type.childType(path) != dataType) {
+            return new TypeResolution(
+                format(
+                    null,
+                    "[{}] of [{}] is of type [{}], not [{}]",
+                    path,
+                    Expressions.name(map),
+                    type.childType(path).typeName(),
+                    dataType.typeName()
+                )
+            );
+        }
+        return TypeResolution.TYPE_RESOLVED;
     }
 
     private boolean hasChild(@Nullable MapLike type) {
@@ -150,7 +167,51 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
         if (mapLike == null) {
             throw new EsqlIllegalArgumentException("cannot read [" + path + "] from a value of type [" + type.typeName() + "]");
         }
-        return mapLike.childEvaluator(source(), toEvaluator.apply(map), path);
+        return new ChildReadEvaluator.Factory(
+            source(),
+            toEvaluator.apply(map),
+            mapLike.childReader(path),
+            context -> new BytesRef(),
+            context -> new ArrayList<>()
+        );
+    }
+
+    /**
+     * Reads the child from every map of a row and makes one value of what they hold: {@code null} when they hold nothing, and
+     * a multivalue in the order of the maps when they hold several values. This is the same for every map-like type, and only
+     * {@code reader} knows the type.
+     * <p>
+     * This takes the block and not a single value, because a row can hold several maps. The children of all of them are
+     * collected before any is appended, so that a map that cannot be read leaves nothing of the row behind.
+     */
+    @Evaluator(warnExceptions = IllegalArgumentException.class)
+    static void process(
+        BytesRefBlock.Builder builder,
+        @Position int position,
+        BytesRefBlock maps,
+        @Fixed MapLike.ChildReader reader,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) List<BytesRef> children
+    ) {
+        children.clear();
+        int first = maps.getFirstValueIndex(position);
+        int end = first + maps.getValueCount(position);
+        for (int i = first; i < end; i++) {
+            reader.read(maps.getBytesRef(i, scratch), children);
+        }
+        if (children.isEmpty()) {
+            builder.appendNull();
+            return;
+        }
+        if (children.size() == 1) {
+            builder.appendBytesRef(children.get(0));
+            return;
+        }
+        builder.beginPositionEntry();
+        for (BytesRef child : children) {
+            builder.appendBytesRef(child);
+        }
+        builder.endPositionEntry();
     }
 
     @Override

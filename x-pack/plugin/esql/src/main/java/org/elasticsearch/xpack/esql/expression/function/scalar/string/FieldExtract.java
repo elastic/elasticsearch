@@ -239,7 +239,10 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     }
 
     private static void extractTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
-        try (XContentParser parser = jsonParser(str)) {
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, str.bytes, str.offset, str.length)
+        ) {
             if (advanceToTopLevelKey(parser, key) == false) {
                 throw new IllegalArgumentException("path [" + key + "] does not exist");
             }
@@ -250,49 +253,11 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     }
 
     /**
-     * Adds the values that the JSON object {@code str} holds under {@code key} to {@code values}, in the order of the document,
-     * and leaves it to the caller what a row is made of them. A caller that reads one key from several objects into one row
-     * collects from each of them and then calls {@link #appendValues}.
-     * <p>
-     * What is added is what {@link #appendValueAtCurrentToken} emits: one value for a scalar, the scalar leaves of an array,
-     * and nothing for a JSON {@code null} or a JSON object. {@code str} is only read up to the key, so JSON that cannot be
-     * parsed after it goes unnoticed.
-     *
-     * @return {@code false} when {@code str} is no JSON object or does not hold {@code key}
-     * @throws IllegalArgumentException when {@code str} cannot be parsed up to the key
-     */
-    public static boolean collectTopLevelKey(BytesRef str, String key, List<BytesRef> values) {
-        try (XContentParser parser = jsonParser(str)) {
-            if (advanceToTopLevelKey(parser, key) == false) {
-                return false;
-            }
-            XContentParser.Token token = parser.currentToken();
-            switch (token) {
-                case VALUE_STRING, VALUE_NUMBER -> values.add(new BytesRef(parser.text()));
-                case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-                case VALUE_NULL -> {
-                    // no value
-                }
-                case START_OBJECT -> parser.skipChildren();
-                case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, values, key);
-                default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
-            }
-            return true;
-        } catch (IOException | XContentParseException e) {
-            throw new IllegalArgumentException("invalid JSON input");
-        }
-    }
-
-    private static XContentParser jsonParser(BytesRef str) throws IOException {
-        return XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, str.bytes, str.offset, str.length);
-    }
-
-    /**
      * Moves {@code parser}, which is at the start of the input, to the value of the top-level {@code key}.
      *
-     * @return {@code false} when the input is no JSON object or does not hold {@code key}
+     * @return {@code false} when the input does not start as a JSON object or does not hold {@code key}
      */
-    private static boolean advanceToTopLevelKey(XContentParser parser, String key) throws IOException {
+    public static boolean advanceToTopLevelKey(XContentParser parser, String key) throws IOException {
         if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
             return false;
         }
@@ -360,14 +325,6 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     private static void appendArrayAsMultiValue(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
         List<BytesRef> elements = new ArrayList<>();
         collectScalarLeavesFromCurrentArray(parser, elements, key);
-        appendValues(builder, elements);
-    }
-
-    /**
-     * Appends {@code elements} as one position: {@code null} when there is none, a single value when there is one, and a
-     * multivalue otherwise.
-     */
-    public static void appendValues(BytesRefBlock.Builder builder, List<BytesRef> elements) {
         if (elements.isEmpty()) {
             builder.appendNull();
             return;
@@ -392,7 +349,7 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * ({@code key.a}, {@code key.a.b}, ...) and are never indexed at {@code key} itself.
      * Drops JSON nulls, as the caller's multi-value position cannot represent them.
      */
-    private static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
+    public static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
         XContentParser.Token elem;
         while ((elem = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
             switch (elem) {

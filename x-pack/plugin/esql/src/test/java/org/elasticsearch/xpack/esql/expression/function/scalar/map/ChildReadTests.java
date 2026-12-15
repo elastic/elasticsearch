@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -75,10 +76,11 @@ public class ChildReadTests extends ESTestCase {
     }
 
     /**
-     * A value that is no object holds no key, without a warning.
+     * A value that does not start as an object holds no key, without a warning: it is not read further, so it does not matter
+     * whether it is another JSON value, nothing or the start of one.
      */
     public void testAValueThatIsNoObjectHasNoChildren() {
-        for (String json : List.of("\"abc\"", "42", "[1]")) {
+        for (String json : List.of("\"abc\"", "42", "[1]", "", "  ", "[1,")) {
             assertThat(json, read(flattened(json), "host").fold(FoldContext.small()), nullValue());
         }
     }
@@ -269,7 +271,54 @@ public class ChildReadTests extends ESTestCase {
     }
 
     public void testNamesTheMapAndTheChild() {
-        assertThat(read(field("attrs"), "host.name").nodeString(), containsString("host.name"));
+        String string = read(field("attrs"), "host.name").nodeString();
+        assertThat(string, containsString("attrs"));
+        assertThat(string, containsString("host.name"));
+    }
+
+    /**
+     * The expression has the type that it was made with, so that type has to be the one that the type of the map gives the
+     * child. Otherwise what the expression says it is and what it reads differ.
+     */
+    public void testTheTypeMustBeTheTypeOfTheChild() {
+        ChildRead read = new ChildRead(Source.EMPTY, field("attrs"), "host", DataType.LONG);
+        assertThat(read.typeResolved().resolved(), equalTo(false));
+        assertThat(read.typeResolved().message(), equalTo("[host] of [attrs] is of type [keyword], not [long]"));
+    }
+
+    /**
+     * A map that is {@code null} but of a map-like type has a {@code null} child of the type of the child.
+     */
+    public void testANullMapOfAMapLikeTypeHasANullChild() {
+        ChildRead read = read(new Literal(Source.EMPTY, null, DataType.FLATTENED), "host");
+        assertThat(read.typeResolved().resolved(), equalTo(true));
+        assertThat(read.dataType(), equalTo(DataType.KEYWORD));
+        assertThat(read.fold(FoldContext.small()), nullValue());
+    }
+
+    /**
+     * For a key that a value holds, the read gives what {@code FIELD_EXTRACT} gives: they share how the value of a key is read,
+     * and only differ for a key that the value lacks.
+     */
+    public void testReadsWhatFieldExtractReadsForAKeyThatIsThere() {
+        List<String> values = List.of(
+            "\"a\"",
+            "1.50",
+            "1E2",
+            "true",
+            "false",
+            "null",
+            "{\"x\":\"y\"}",
+            "[]",
+            "[\"b\",\"a\",\"a\"]",
+            "[\"only\"]",
+            "[1,[2,[3]],null,{\"x\":4},true]"
+        );
+        for (String value : values) {
+            Literal map = flattened("{\"other\":\"o\",\"host\":" + value + ",\"last\":1}");
+            FieldExtract extract = new FieldExtract(Source.EMPTY, map, Literal.keyword(Source.EMPTY, "host"));
+            assertThat(value, read(map, "host").fold(FoldContext.small()), equalTo(extract.fold(FoldContext.small())));
+        }
     }
 
     private static ChildRead read(Expression map, String path) {

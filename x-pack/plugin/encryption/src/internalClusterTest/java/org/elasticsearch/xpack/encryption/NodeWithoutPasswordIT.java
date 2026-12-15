@@ -9,6 +9,9 @@ package org.elasticsearch.xpack.encryption;
 import org.elasticsearch.cluster.coordination.JoinValidationService;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.health.GetHealthAction;
+import org.elasticsearch.health.HealthIndicatorResult;
+import org.elasticsearch.health.HealthStatus;
 import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.plugins.Plugin;
@@ -23,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * A node that is admitted to a cluster with a key although it can't persist the key leaves the cluster, and joins again once it has a
@@ -66,6 +70,33 @@ public class NodeWithoutPasswordIT extends ESIntegTestCase {
         assertAdmittedWithoutPasswordLeavesUntilItHasOne(elected, node, others, 4);
     }
 
+    /**
+     * While only the elected master has a password, it doesn't create the key, so the other master-eligible nodes never fail to
+     * persist it and stay healthy, and the cluster keeps its master. The key is created once they have a password too.
+     */
+    public void testMostMasterEligibleNodesWithoutPasswordKeepTheMasterUntilTheyHaveOne() throws Exception {
+        internalCluster().setBootstrapMasterNodeIndex(2);
+        List<String> masters = internalCluster().startMasterOnlyNodes(3);
+        ensureStableCluster(3);
+        String elected = internalCluster().getMasterName();
+
+        reload(elected);
+        assertBusy(() -> {
+            HealthIndicatorResult health = encryptionHealth(elected);
+            assertEquals(HealthStatus.YELLOW, health.status());
+            assertEquals(ProjectEncryptionKeyHealthIndicatorService.YELLOW_WAITING_FOR_NODES, health.symptom());
+        }, 30, TimeUnit.SECONDS);
+        assertThat(key(elected), nullValue());
+        ensureStableCluster(3);
+        assertEquals(elected, internalCluster().getMasterName());
+        masters.forEach(NodeWithoutPasswordIT::assertHealthy);
+
+        masters.stream().filter(name -> name.equals(elected) == false).forEach(NodeWithoutPasswordIT::reload);
+        assertBusy(() -> assertThat(key(elected), notNullValue()), 30, TimeUnit.SECONDS);
+        ensureStableCluster(3);
+        masters.forEach(NodeWithoutPasswordIT::assertHealthy);
+    }
+
     private void assertAdmittedWithoutPasswordLeavesUntilItHasOne(
         String master,
         String node,
@@ -104,6 +135,18 @@ public class NodeWithoutPasswordIT extends ESIntegTestCase {
         StatusInfo health = plugin(node).getNodeHealthService().orElseThrow().getHealth();
         assertEquals(StatusInfo.Status.UNHEALTHY, health.getStatus());
         assertThat(health.getInfo(), containsString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY));
+    }
+
+    private static void assertHealthy(String node) {
+        assertEquals(StatusInfo.Status.HEALTHY, plugin(node).getNodeHealthService().orElseThrow().getHealth().getStatus());
+    }
+
+    private static HealthIndicatorResult encryptionHealth(String node) {
+        String name = ProjectEncryptionKeyHealthIndicatorService.NAME;
+        return internalCluster().client(node)
+            .execute(GetHealthAction.INSTANCE, new GetHealthAction.Request(name, true, 10))
+            .actionGet()
+            .findIndicator(name);
     }
 
     private static void reload(String node) {

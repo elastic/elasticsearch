@@ -65,21 +65,20 @@ public class IVFParallelScanTests extends ESTestCase {
     private static final int SKIPPER_INTERVAL = 4096; // docs per interval of Lucene's doc values skipper
     private static final BitSetProducer PARENTS = new QueryBitSetProducer(new TermQuery(new Term("docType", "_parent")));
 
+    // lower than in production (search.vectors.ivf.parallel_scan.min_vectors_to_score_per_part), so that the leaves here can split
+    private static final int MIN_VECTORS_TO_SCORE_PER_PART = 1_000;
+
     private static ExecutorService executor;
-    private static int minVectorsToSplit;
 
     @BeforeClass
     public static void startThreads() {
         executor = Executors.newFixedThreadPool(4);
-        minVectorsToSplit = IVFParallelScan.minVectorsToSplit;
-        IVFParallelScan.minVectorsToSplit = 1; // so that the small leaves of these tests can split
     }
 
     @AfterClass
     public static void stopThreads() {
         terminate(executor);
         executor = null;
-        IVFParallelScan.minVectorsToSplit = minVectorsToSplit;
     }
 
     /** Cases are (vectors to score per leaf, tasks) -> parts per leaf. The vectors are in multiples of the fewest a part may score. */
@@ -95,17 +94,17 @@ public class IVFParallelScanTests extends ESTestCase {
         assertParts(new long[] { 1 }, 8, 1); // no part under the fewest vectors a part may score
         assertParts(new long[] { 5 }, 8, 5);
         assertParts(new long[] { 5, 1 }, 8, 5, 1);
-        long min = IVFParallelScan.MIN_VECTORS_TO_SCORE_PER_PART;
+        long min = MIN_VECTORS_TO_SCORE_PER_PART;
         boolean[] splittable = { true };
-        assertArrayEquals(new int[] { 1 }, IVFParallelScan.partsPerLeaf(new long[] { 2 * min - 1 }, splittable, 8));
-        assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 2 * min }, splittable, 8));
-        assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 3 * min - 1 }, splittable, 8));
+        assertArrayEquals(new int[] { 1 }, IVFParallelScan.partsPerLeaf(new long[] { 2 * min - 1 }, splittable, 8, min));
+        assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 2 * min }, splittable, 8, min));
+        assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 3 * min - 1 }, splittable, 8, min));
         // a leaf on its own holds all of the shard's scoring: ten parts of 10% each, whatever the number of vectors
-        assertArrayEquals(new int[] { 10 }, IVFParallelScan.partsPerLeaf(new long[] { 138_579 }, splittable, 16));
+        assertArrayEquals(new int[] { 10 }, IVFParallelScan.partsPerLeaf(new long[] { 138_579 }, splittable, 16, min));
         // a leaf that cannot be split is searched whole, and leaves the others their share
         assertArrayEquals(
             new int[] { 1, 4 },
-            IVFParallelScan.partsPerLeaf(new long[] { 4 * min, 4 * min }, new boolean[] { false, true }, 8)
+            IVFParallelScan.partsPerLeaf(new long[] { 4 * min, 4 * min }, new boolean[] { false, true }, 8, min)
         );
     }
 
@@ -285,9 +284,9 @@ public class IVFParallelScanTests extends ESTestCase {
         }
     }
 
-    /** The fewest vectors with which a leaf is split in two at this visit ratio. */
+    /** The fewest vectors with which a leaf is split in two at this visit ratio: ten parts' worth, and two parts' to score. */
     private static int vectorsToSplit(float visitRatio) {
-        return (int) Math.ceil(IVFParallelScan.MIN_VECTORS_TO_SCORE_PER_PART / visitRatio);
+        return (int) Math.max(10L * MIN_VECTORS_TO_SCORE_PER_PART, Math.ceil(MIN_VECTORS_TO_SCORE_PER_PART / visitRatio));
     }
 
     private static IndexWriterConfig randomConfig() {
@@ -338,7 +337,7 @@ public class IVFParallelScanTests extends ESTestCase {
             4,
             1
         );
-        searcher.setIvfParallelScanEnabled(parallelScan);
+        searcher.setIvfParallelScan(parallelScan, MIN_VECTORS_TO_SCORE_PER_PART);
         return searcher.search(query, query.k);
     }
 
@@ -348,7 +347,7 @@ public class IVFParallelScanTests extends ESTestCase {
         for (LeafReaderContext leaf : reader.leaves()) {
             inputs.add(new LeafInput(leaf, manager, false));
         }
-        return new IVFParallelScan(query, null, query.providedVisitRatio, inputs, 4).splitsALeaf();
+        return new IVFParallelScan(query, null, query.providedVisitRatio, inputs, 4, MIN_VECTORS_TO_SCORE_PER_PART).splitsALeaf();
     }
 
     /**
@@ -398,12 +397,13 @@ public class IVFParallelScanTests extends ESTestCase {
 
     /** Every leaf can be split. The vectors to score are given in multiples of the fewest a part may score. */
     private static void assertParts(long[] vectorsToScoreInParts, int maxParallelTasks, int... expected) {
-        long[] estimatedVectorsToScore = Arrays.stream(vectorsToScoreInParts)
-            .map(parts -> parts * IVFParallelScan.MIN_VECTORS_TO_SCORE_PER_PART)
-            .toArray();
+        long[] estimatedVectorsToScore = Arrays.stream(vectorsToScoreInParts).map(parts -> parts * MIN_VECTORS_TO_SCORE_PER_PART).toArray();
         boolean[] splittable = new boolean[estimatedVectorsToScore.length];
         Arrays.fill(splittable, true);
-        assertArrayEquals(expected, IVFParallelScan.partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks));
+        assertArrayEquals(
+            expected,
+            IVFParallelScan.partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks, MIN_VECTORS_TO_SCORE_PER_PART)
+        );
     }
 
     private static int[] ones(int n) {

@@ -293,6 +293,17 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Property.Dynamic
     );
 
+    /**
+     * The fewest vectors a part of a DiskBBQ (IVF) segment split by the parallel scan may be expected to score: in benchmarks,
+     * parts with fewer made a query no faster. Only registered in tests, so that their small segments can be split.
+     */
+    public static final Setting<Integer> IVF_PARALLEL_SCAN_MIN_VECTORS_TO_SCORE_PER_PART = Setting.intSetting(
+        "search.vectors.ivf.parallel_scan.min_vectors_to_score_per_part",
+        10_000,
+        1,
+        Property.NodeScope
+    );
+
     public static final Setting<Boolean> FETCH_PHASE_CHUNKED_ENABLED = Setting.boolSetting(
         "search.fetch_phase_chunked_enabled",
         true,
@@ -496,6 +507,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     private volatile Executor searchExecutor;
     private volatile boolean enableQueryPhaseParallelCollection;
     private volatile boolean ivfParallelScanEnabled;
+    private final int ivfParallelScanMinVectorsToScorePerPart;
     private volatile boolean enableFetchPhaseChunked;
     private volatile int fetchPhaseMaxInFlightChunks;
     private volatile int fetchPhaseTargetChunkBytes;
@@ -627,6 +639,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
         enableQueryPhaseParallelCollection = QUERY_PHASE_PARALLEL_COLLECTION_ENABLED.get(settings);
         ivfParallelScanEnabled = IVF_PARALLEL_SCAN_ENABLED.get(settings);
+        ivfParallelScanMinVectorsToScorePerPart = IVF_PARALLEL_SCAN_MIN_VECTORS_TO_SCORE_PER_PART.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(IVF_PARALLEL_SCAN_ENABLED, this::setIvfParallelScanEnabled);
         batchQueryPhase = BATCHED_QUERY_PHASE.get(settings);
         enableFetchPhaseChunked = FETCH_PHASE_CHUNKED_ENABLED.get(settings);
@@ -2382,7 +2395,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 breaker,
                 this::directoryMetricsDelta
             );
-            searchContext.searcher().setIvfParallelScanEnabled(ivfParallelScanEnabled);
+            searchContext.searcher().setIvfParallelScan(ivfParallelScanEnabled, ivfParallelScanMinVectorsToScorePerPart);
             // we clone the query shard context here just for rewriting otherwise we
             // might end up with incorrect state since we are using now() or script services
             // during rewrite and normalized / evaluate templates etc.

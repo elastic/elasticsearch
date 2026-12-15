@@ -39,33 +39,36 @@ import java.util.concurrent.Callable;
  */
 final class IVFParallelScan {
 
-    /** The fewest vectors a part may be expected to score: in benchmarks, parts with fewer made a query no faster. */
-    static final long MIN_VECTORS_TO_SCORE_PER_PART = 10_000;
-
     /**
      * The least share of the shard's scoring a part may have, in percent: the share Elasticsearch asks of a slice
      * ({@link ContextIndexSearcher#MINIMUM_DOCS_PERCENT_PER_SLICE}).
      */
     static final int MIN_SCORING_PCT_PER_PART = (int) Math.round(100 * ContextIndexSearcher.MINIMUM_DOCS_PERCENT_PER_SLICE);
 
-    /** A leaf with fewer vectors is never split: its scan is too short for a split to pay. Not final, so tests can lower it. */
-    static int minVectorsToSplit = 100_000;
-
     private final AbstractIVFKnnVectorQuery query;
     private final Weight filterWeight;
     private final float visitRatio;
+    // a leaf with fewer is never split: its scan is too short for a split to pay
+    private final long minVectorsToSplit;
     private final Leaf[] leaves;
+
+    /**
+     * @param minVectorsToScorePerPart the fewest vectors a part may be expected to score; a leaf holding fewer than ten parts'
+     *                                 worth of vectors is never split
+     */
 
     IVFParallelScan(
         AbstractIVFKnnVectorQuery query,
         Weight filterWeight,
         float visitRatio,
         List<LeafInput> leafInputs,
-        int maxParallelTasks
+        int maxParallelTasks,
+        int minVectorsToScorePerPart
     ) throws IOException {
         this.query = query;
         this.filterWeight = filterWeight;
         this.visitRatio = visitRatio;
+        this.minVectorsToSplit = 10L * minVectorsToScorePerPart;
         long[] estimatedVectorsToScore = new long[leafInputs.size()];
         boolean[] splittable = new boolean[leafInputs.size()];
         for (int i = 0; i < leafInputs.size(); i++) {
@@ -74,7 +77,7 @@ final class IVFParallelScan {
             estimatedVectorsToScore[i] = estimateVectorsToScore(vectors); // what the parts of a leaf can share
             splittable[i] = vectors >= minVectorsToSplit && AbstractIVFKnnVectorQuery.postingListsReader(ctx.reader(), query.field) != null;
         }
-        int[] partsPerLeaf = partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks);
+        int[] partsPerLeaf = partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks, minVectorsToScorePerPart);
         this.leaves = new Leaf[leafInputs.size()];
         for (int i = 0; i < leaves.length; i++) {
             leaves[i] = new Leaf(leafInputs.get(i), estimatedVectorsToScore[i], partsPerLeaf[i]);
@@ -156,10 +159,10 @@ final class IVFParallelScan {
 
     /**
      * Parts per leaf; 1 means searched whole. A leaf expected to score at least one task's worth of vectors gets its share
-     * of the tasks, rounded. No part is expected to score fewer than {@link #MIN_VECTORS_TO_SCORE_PER_PART} vectors, or
+     * of the tasks, rounded. No part is expected to score fewer than {@code minVectorsToScorePerPart} vectors, or
      * less than {@link #MIN_SCORING_PCT_PER_PART} percent of the shard's.
      */
-    static int[] partsPerLeaf(long[] estimatedVectorsToScore, boolean[] splittable, int maxParallelTasks) {
+    static int[] partsPerLeaf(long[] estimatedVectorsToScore, boolean[] splittable, int maxParallelTasks, long minVectorsToScorePerPart) {
         int maxParts = Math.min(maxParallelTasks, 100 / MIN_SCORING_PCT_PER_PART);
         long estimatedTotalVectors = Arrays.stream(estimatedVectorsToScore).sum();
         int[] parts = new int[estimatedVectorsToScore.length];
@@ -180,7 +183,7 @@ final class IVFParallelScan {
             if (splittable[leaf]) {
                 long scoringPct = 100 * vectorsToScore / estimatedTotalVectors;
                 long shareOfTasks = Math.round(vectorsToScore / vectorsPerTask);
-                long mostParts = Math.min(scoringPct / MIN_SCORING_PCT_PER_PART, vectorsToScore / MIN_VECTORS_TO_SCORE_PER_PART);
+                long mostParts = Math.min(scoringPct / MIN_SCORING_PCT_PER_PART, vectorsToScore / minVectorsToScorePerPart);
                 parts[leaf] = (int) Math.max(1, Math.min(Math.min(shareOfTasks, mostParts), partsLeft));
             }
             partsLeft = Math.max(0, partsLeft - parts[leaf]);

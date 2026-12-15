@@ -80,6 +80,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private final ExecutionAccounting executionAccounting;
     private final boolean ownsExecutionAccounting;
     private boolean ivfParallelScanEnabled;
+    private int ivfParallelScanMinVectorsToScorePerPart;
 
     private final MutableQueryTimeout cancellable;
 
@@ -205,13 +206,25 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         executionAccounting.setBreaker(circuitBreaker);
     }
 
-    public void setIvfParallelScanEnabled(boolean ivfParallelScanEnabled) {
-        this.ivfParallelScanEnabled = ivfParallelScanEnabled;
+    /**
+     * Lets DiskBBQ (IVF) kNN queries split large segments into parts searched in parallel, or not.
+     * @param minVectorsToScorePerPart the fewest vectors a part may be expected to score
+     */
+    public void setIvfParallelScan(boolean enabled, int minVectorsToScorePerPart) {
+        assert minVectorsToScorePerPart > 0 : "a part scores at least one vector, got [" + minVectorsToScorePerPart + "]";
+        this.ivfParallelScanEnabled = enabled;
+        this.ivfParallelScanMinVectorsToScorePerPart = minVectorsToScorePerPart;
     }
 
     /** Whether DiskBBQ (IVF) kNN queries on {@code searcher} may split large segments into parts searched in parallel. */
     public static boolean ivfParallelScanEnabled(IndexSearcher searcher) {
         return searcher instanceof ContextIndexSearcher cis && cis.ivfParallelScanEnabled;
+    }
+
+    /** The fewest vectors a part of a split segment may be expected to score. Only for a searcher the parallel scan is enabled on. */
+    public static int ivfParallelScanMinVectorsToScorePerPart(IndexSearcher searcher) {
+        assert ivfParallelScanEnabled(searcher) : "the parallel scan is not enabled on this searcher";
+        return ((ContextIndexSearcher) searcher).ivfParallelScanMinVectorsToScorePerPart;
     }
 
     /** How many tasks a search on {@code searcher} may run in parallel: its maximum number of slices, or 1 without an executor. */

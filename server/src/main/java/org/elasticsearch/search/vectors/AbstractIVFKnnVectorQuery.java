@@ -243,7 +243,14 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         }
 
         final IVFParallelScan parallelScan = maySplit
-            ? new IVFParallelScan(this, filterWeight, visitRatio, leafInputs, maxParallelTasks)
+            ? new IVFParallelScan(
+                this,
+                filterWeight,
+                visitRatio,
+                leafInputs,
+                maxParallelTasks,
+                ContextIndexSearcher.ivfParallelScanMinVectorsToScorePerPart(indexSearcher)
+            )
             : null;
         TopDocs[] perLeafResults = parallelScan != null && parallelScan.splitsALeaf()
             ? parallelScan.search(taskExecutor)

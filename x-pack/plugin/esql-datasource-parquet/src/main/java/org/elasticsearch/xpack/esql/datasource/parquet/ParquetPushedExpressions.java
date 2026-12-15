@@ -27,10 +27,22 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ConstantDoubleVector;
+import org.elasticsearch.compute.data.ConstantIntVector;
+import org.elasticsearch.compute.data.ConstantLongVector;
+import org.elasticsearch.compute.data.DoubleArrayVector;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.DoubleVectorBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.IntVectorBlock;
+import org.elasticsearch.compute.data.LongArrayVector;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongVector;
+import org.elasticsearch.compute.data.LongVectorBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
@@ -2863,7 +2875,7 @@ final class ParquetPushedExpressions {
         return block.areAllValuesNull();
     }
 
-    private static WordMask evaluateComparison(
+    static WordMask evaluateComparison(
         EsqlBinaryComparison bc,
         Block block,
         Object literal,
@@ -2896,7 +2908,9 @@ final class ParquetPushedExpressions {
             if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
                 return mask;
             }
-            if (block.mayHaveMultivaluedFields()) {
+            if (ib instanceof IntVectorBlock ivb) {
+                evaluateIntVectorComparison(ivb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Integer.compare(ib.getInt(block.getFirstValueIndex(i)), val), bc)) {
                         mask.set(i);
@@ -2918,7 +2932,9 @@ final class ParquetPushedExpressions {
             if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
                 return mask;
             }
-            if (block.mayHaveMultivaluedFields()) {
+            if (lb instanceof LongVectorBlock lvb) {
+                evaluateLongVectorComparison(lvb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Long.compare(lb.getLong(block.getFirstValueIndex(i)), val), bc)) {
                         mask.set(i);
@@ -2933,7 +2949,9 @@ final class ParquetPushedExpressions {
             }
         } else if (block instanceof DoubleBlock db) {
             double val = ((Number) literal).doubleValue();
-            if (block.mayHaveMultivaluedFields()) {
+            if (db instanceof DoubleVectorBlock dvb) {
+                evaluateDoubleVectorComparison(dvb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && ieeeCompare(db.getDouble(block.getFirstValueIndex(i)), val, bc)) {
                         mask.set(i);
@@ -2994,6 +3012,180 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static void evaluateIntVectorComparison(IntVector vec, int val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantIntVector civ) {
+            if (rowCount > 0 && compareResult(Integer.compare(civ.getInt(0), val), bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof IntArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (compareResult(Integer.compare(av.getInt(i), val), bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (compareResult(Integer.compare(vec.getInt(i), val), bc)) {
+                    mask.set(i);
+                }
+            }
+        }
+    }
+
+    private static void evaluateLongVectorComparison(LongVector vec, long val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantLongVector clv) {
+            if (rowCount > 0 && compareResult(Long.compare(clv.getLong(0), val), bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof LongArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (compareResult(Long.compare(av.getLong(i), val), bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (compareResult(Long.compare(vec.getLong(i), val), bc)) {
+                    mask.set(i);
+                }
+            }
+        }
+    }
+
+    private static void evaluateDoubleVectorComparison(DoubleVector vec, double val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantDoubleVector cdv) {
+            if (rowCount > 0 && ieeeCompare(cdv.getDouble(0), val, bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof DoubleArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (ieeeCompare(av.getDouble(i), val, bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (ieeeCompare(vec.getDouble(i), val, bc)) {
+                    mask.set(i);
+                }
+            }
+        }
     }
 
     /**

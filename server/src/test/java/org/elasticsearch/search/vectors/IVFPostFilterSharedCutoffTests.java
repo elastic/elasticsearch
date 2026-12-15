@@ -32,6 +32,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.TestIvfQueryConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TestEsExecutors;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,7 +40,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.empty;
 
@@ -74,9 +74,9 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
             TestUtil.alwaysKnnVectorsFormat(new ESNextDiskBBQVectorsFormat(128, 4, null))
         ).setMergePolicy(NoMergePolicy.INSTANCE);
         List<ExecutorService> executors = List.of(
-            Executors.newFixedThreadPool(2),
-            Executors.newFixedThreadPool(4),
-            Executors.newFixedThreadPool(8)
+            Executors.newFixedThreadPool(2, TestEsExecutors.testOnlyDaemonThreadFactory("ivf-post-filter-2")),
+            Executors.newFixedThreadPool(4, TestEsExecutors.testOnlyDaemonThreadFactory("ivf-post-filter-4")),
+            Executors.newFixedThreadPool(8, TestEsExecutors.testOnlyDaemonThreadFactory("ivf-post-filter-8"))
         );
         try (Directory dir = newDirectory()) {
             try (IndexWriter writer = new IndexWriter(dir, iwc)) {
@@ -122,12 +122,7 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
                 assertThat(differing, empty());
             }
         } finally {
-            for (ExecutorService executor : executors) {
-                executor.shutdown();
-            }
-            for (ExecutorService executor : executors) {
-                assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
-            }
+            assertTrue(terminate(executors.toArray(ExecutorService[]::new)));
         }
     }
 

@@ -71,6 +71,12 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
      */
     private static final String CONCURRENT_REQUEST_BREAKER = "200mb";
 
+    /**
+     * The rounds of queries of each client of {@link #testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers}, at most: a client
+     * stops when a query of any client has circuit broken.
+     */
+    private static final int CONCURRENT_ROUNDS = 4;
+
     @Before
     public void requireLoadAll() {
         assumeTrue("requires the LOAD_ALL single column", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_SINGLE_SOURCE_COLUMN.isEnabled());
@@ -435,13 +441,16 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
      * </ul>
      * Query:
      * <ul>
-     *     <li>12 clients at once, each {@code LOAD_ALL} over every document, with each client sending to one node only</li>
+     *     <li>12 clients at once, each {@code LOAD_ALL} over every document, with each client sending to one node only, and repeating
+     *     the query for up to {@link #CONCURRENT_ROUNDS} rounds until one of the queries has circuit broken</li>
      * </ul>
      * Expected: every query either succeeds or circuit breaks, some break, and every node answers a query afterwards
      * <p>
      * The request breaker is shared by the queries of a node, and each of them builds about 110MB of rows, so two of them at once on a
      * node need more than {@link #CONCURRENT_REQUEST_BREAKER}. Each node gets the queries of six clients, so up to six queries are in
-     * flight on each of them, and any two that overlap are enough. The breaker has to reject some, with a 429, and nothing else may go
+     * flight on each of them, and any two that overlap are enough. A query is much faster and holds its rows for less time since the field
+     * names are no longer interned and a filtered response no longer renders its values (#168733, #169689), so in one round no two
+     * queries may overlap on a node: that is why the clients repeat their queries (#168351). The breaker has to reject some, with a 429, and nothing else may go
      * wrong: no other status, no failed connection, and no node that stops answering. More clients than that do not make the break more
      * likely, only the node busier: on a machine short of CPU a node can miss its health checks and be dropped from the cluster, as in
      * <a href="https://github.com/elastic/elasticsearch/issues/167378">#167378</a>. Each client talks to one node because the shared client retries on the other node after a dropped connection or a 502, 503 or 504, which would let a
@@ -468,6 +477,7 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
             boolean broke = false;
             ExecutorService clientsPool = Executors.newFixedThreadPool(clients);
             AtomicBoolean abandoned = new AtomicBoolean();
+            AtomicBoolean someQueryBroke = new AtomicBoolean();
             Throwable failure = null;
             try {
                 CountDownLatch go = new CountDownLatch(1);
@@ -479,7 +489,7 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
                         outcomes.add(clientsPool.submit(() -> {
                             go.await();
                             // A worker that was still at the gate when another could not be submitted does not start its query.
-                            return abandoned.get() == false && loadAllBrokeTheCircuit(node, index, docs);
+                            return abandoned.get() == false && loadAllUntilTheCircuitBreaks(node, index, docs, someQueryBroke);
                         }));
                     }
                     allSubmitted = true;
@@ -564,6 +574,25 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
             query.append("\"}");
             return responseAsMap(query(query.toString(), "columns"));
         });
+    }
+
+    /**
+     * Runs {@code LOAD_ALL} over {@code index} for up to {@link #CONCURRENT_ROUNDS} rounds, and stops after a round in which a query of
+     * any client circuit broke: whether a query of this client did. The first round always runs, so that every client starts with the others.
+     * Fails on any outcome other than a success or a circuit break.
+     */
+    private boolean loadAllUntilTheCircuitBreaks(RestClient restClient, String index, int limit, AtomicBoolean someQueryBroke)
+        throws IOException {
+        boolean broke = false;
+        for (int round = 1; round <= CONCURRENT_ROUNDS && (round == 1 || someQueryBroke.get() == false); round++) {
+            if (loadAllBrokeTheCircuit(restClient, index, limit)) {
+                if (someQueryBroke.compareAndSet(false, true)) {
+                    logger.info("a query circuit broke in round [{}]", round);
+                }
+                broke = true;
+            }
+        }
+        return broke;
     }
 
     /** Runs {@code LOAD_ALL} over {@code index}: whether it circuit broke, or false if it succeeded. Fails on any other outcome. */

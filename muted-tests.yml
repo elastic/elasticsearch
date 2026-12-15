@@ -628,11 +628,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
-  issue: https://github.com/elastic/elasticsearch/issues/168351
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest

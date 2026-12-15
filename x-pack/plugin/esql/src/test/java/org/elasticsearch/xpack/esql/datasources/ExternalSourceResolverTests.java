@@ -1047,12 +1047,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     /** A nullable list of structs with two element fields, as the Parquet reader describes one. */
     private static DatasetField listOfStructs(String name, String a, DataType aType, String b, DataType bType) {
-        return new DatasetField(
-            name,
-            DataType.UNSUPPORTED,
-            true,
-            Map.of(a, DatasetField.value(a, aType, true), b, DatasetField.value(b, bType, true))
-        );
+        return DatasetField.listOfStructs(name, true, Map.of(a, DatasetField.value(a, aType, true), b, DatasetField.value(b, bType, true)));
     }
 
     /**

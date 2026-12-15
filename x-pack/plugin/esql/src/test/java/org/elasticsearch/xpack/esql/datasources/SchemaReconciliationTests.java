@@ -2215,7 +2215,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         for (DatasetField field : elementFields) {
             children.put(field.name(), field);
         }
-        return new DatasetField(name, DataType.UNSUPPORTED, true, children);
+        return DatasetField.listOfStructs(name, true, children);
     }
 
     private static DatasetField element(String name, DataType type) {

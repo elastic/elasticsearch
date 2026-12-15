@@ -643,16 +643,17 @@ public final class SchemaReconciliation {
         for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
             String name = e.getKey();
             MergeEntry me = e.getValue();
-            Map<String, DatasetField> elementFields = Map.of();
-            if (me.elementFields != null && width + me.elementFields.size() <= maxFields) {
-                width += me.elementFields.size();
-                elementFields = Maps.newHashMapWithExpectedSize(me.elementFields.size());
-                for (Map.Entry<String, DataType> field : me.elementFields.entrySet()) {
-                    // Nullable whatever the files say: a file that lacks the field, or lacks the column, reads it as null.
-                    elementFields.put(field.getKey(), DatasetField.value(field.getKey(), field.getValue(), true));
-                }
+            if (me.elementFields == null) {
+                unifiedSchema.add(DatasetField.value(name, me.type, me.nullable));
+                continue;
             }
-            unifiedSchema.add(new DatasetField(name, me.type, me.nullable, elementFields));
+            Map<String, DatasetField> elementFields = Map.of();
+            long described = fieldCount(me.elementFields);
+            if (width + described <= maxFields) {
+                width += described;
+                elementFields = me.elementFields;
+            }
+            unifiedSchema.add(DatasetField.listOfStructs(name, me.nullable, elementFields));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
@@ -883,7 +884,7 @@ public final class SchemaReconciliation {
          * than the cap allows any column: the unified column then describes no element.
          */
         @Nullable
-        Map<String, DataType> elementFields;
+        Map<String, DatasetField> elementFields;
 
         MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn) {
             this.type = type;
@@ -905,19 +906,63 @@ public final class SchemaReconciliation {
                 elementFields = null;
                 return;
             }
-            for (DatasetField field : fileColumn.children().values()) {
-                elementFields.merge(field.name(), field.dataType(), TypeWidening::join);
-            }
+            elementFields = unionOf(elementFields, fileColumn.children());
             // The column itself takes one column of the cap, so a union this wide can never be kept.
-            if (elementFields.size() >= maxFields) {
+            if (fieldCount(elementFields) >= maxFields) {
                 elementFields = null;
             }
         }
     }
 
-    /** A list of structs whose element fields a file describes, which is the only column that has children. */
     private static boolean isListOfStructs(DatasetField column) {
-        return column.dataType() == DataType.UNSUPPORTED && column.children().isEmpty() == false;
+        return column.repeated();
+    }
+
+    /**
+     * The fields of {@code a} and of {@code b}, by name, each joined with its namesake. Every field is nullable whatever
+     * the files say: a file that lacks the field, or lacks the column, reads it as null.
+     */
+    private static Map<String, DatasetField> unionOf(Map<String, DatasetField> a, Map<String, DatasetField> b) {
+        Map<String, DatasetField> union = Maps.newHashMapWithExpectedSize(a.size() + b.size());
+        for (DatasetField field : a.values()) {
+            union.put(field.name(), joined(field, b.getOrDefault(field.name(), field)));
+        }
+        for (DatasetField field : b.values()) {
+            union.computeIfAbsent(field.name(), name -> joined(field, field));
+        }
+        return union;
+    }
+
+    /**
+     * One field as two files describe it. Two values join their types as columns do. Two structs, or two lists of structs,
+     * join their fields. A field the files describe as different things, or that either does not describe, is not
+     * described.
+     */
+    private static DatasetField joined(DatasetField x, DatasetField y) {
+        String name = x.name();
+        boolean sameShape = x.repeated() == y.repeated() && (x.dataType() == DataType.OBJECT) == (y.dataType() == DataType.OBJECT);
+        if (sameShape == false) {
+            return DatasetField.value(name, DataType.UNSUPPORTED, true);
+        }
+        if (x.repeated()) {
+            return DatasetField.listOfStructs(name, true, unionOf(x.children(), y.children()));
+        }
+        if (x.dataType() == DataType.OBJECT) {
+            return DatasetField.struct(name, true, unionOf(x.children(), y.children()));
+        }
+        if (x.dataType() == DataType.UNSUPPORTED || y.dataType() == DataType.UNSUPPORTED) {
+            return DatasetField.value(name, DataType.UNSUPPORTED, true);
+        }
+        return DatasetField.value(name, TypeWidening.join(x.dataType(), y.dataType()), true);
+    }
+
+    /** How many fields {@code fields} hold, counting the fields below each. */
+    private static long fieldCount(Map<String, DatasetField> fields) {
+        long count = fields.size();
+        for (DatasetField field : fields.values()) {
+            count += fieldCount(field.children());
+        }
+        return count;
     }
 
     private static boolean isStringType(DataType type) {

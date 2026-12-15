@@ -254,6 +254,8 @@ public class KnnIndexTester {
                     if (args.maxProjectedDims() != null && args.maxProjectedDims() != 1024) {
                         suffix.add("m" + args.maxProjectedDims());
                     }
+                    // keep indices built with the bit-plane codes apart from those in the FastScan and D4Q8 layouts
+                    suffix.add("codes-v2");
                 } else {
                     suffix.add(
                         Integer.toString(

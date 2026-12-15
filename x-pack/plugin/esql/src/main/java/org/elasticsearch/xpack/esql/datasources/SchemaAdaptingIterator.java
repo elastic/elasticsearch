@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -91,6 +92,8 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
      * {@link ClassCastException} naming no column.
      */
     private final ElementType[] expectedElementTypes;
+    /** Per output slot, whether it carries packed element fields rather than the column's values. */
+    private final boolean[] elementColumn;
     /**
      * Lazily-created sink for per-value reconciliation-cast failures, shared by every page of
      * this iterator so the warning cap is per file read. Mirrors the readers' declared-coercion
@@ -199,6 +202,35 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         @Nullable Consumer<String> informationalWarningSink,
         @Nullable ColumnarRowDropHelper dropHelper
     ) {
+        this(
+            delegate,
+            outputSchema,
+            mapping,
+            blockFactory,
+            rowPositionInputIndex,
+            perFileColumnTypes,
+            informationalWarningSink,
+            dropHelper,
+            Set.of()
+        );
+    }
+
+    /**
+     * @param elementColumns the output columns the reader was asked to read element fields into: their block is the
+     *                       {@code COMPOSITE} block {@code NestedElements} describes, or a null block for a file without the
+     *                       column, whatever the column's declared type, and is passed through as it is
+     */
+    SchemaAdaptingIterator(
+        CloseableIterator<Page> delegate,
+        List<DatasetField> outputSchema,
+        ColumnMapping mapping,
+        BlockFactory blockFactory,
+        int rowPositionInputIndex,
+        @Nullable DataType[] perFileColumnTypes,
+        @Nullable Consumer<String> informationalWarningSink,
+        @Nullable ColumnarRowDropHelper dropHelper,
+        Set<String> elementColumns
+    ) {
         if (outputSchema.size() != mapping.width()) {
             throw new IllegalArgumentException(
                 "output schema size ["
@@ -217,16 +249,28 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         this.informationalWarningSink = informationalWarningSink;
         this.dropHelper = dropHelper;
         this.outputColumnNames = outputSchema.stream().map(DatasetField::name).toArray(String[]::new);
-        this.expectedElementTypes = outputSchema.stream()
-            .map(f -> DeclaredTypeCoercions.elementTypeFor(f.dataType()))
-            .toArray(ElementType[]::new);
+        this.expectedElementTypes = new ElementType[outputSchema.size()];
+        this.elementColumn = new boolean[outputSchema.size()];
+        for (int i = 0; i < outputSchema.size(); i++) {
+            elementColumn[i] = elementColumns.contains(outputColumnNames[i]);
+            if (elementColumn[i] && mapping.cast(i) != null) {
+                // A cast reads the block as the column's own values, which the element block is not.
+                throw new IllegalArgumentException(
+                    "cannot read the elements of [" + outputColumnNames[i] + "]: a file holds it as [" + mapping.cast(i) + "] values"
+                );
+            }
+            // The element block's type is not the column's: DeclaredTypeCoercions has no type for it.
+            expectedElementTypes[i] = elementColumn[i]
+                ? ElementType.COMPOSITE
+                : DeclaredTypeCoercions.elementTypeFor(outputSchema.get(i).dataType());
+        }
         // Defer absent-column warnings to first adaptPage: splits whose row groups are entirely
         // pruned by predicate statistics return zero rows, so warning at construction time would
         // mislead the user about a column that never affected the result.
         if (informationalWarningSink != null) {
             List<String> toWarn = null;
             for (int i = 0; i < mapping.width(); i++) {
-                if (mapping.localIndex(i) == -1) {
+                if (mapping.localIndex(i) == -1 && elementColumn[i] == false) {
                     DataType dt = outputSchema.get(i).dataType();
                     if (dt != DataType.NULL && dt != DataType.UNSUPPORTED) {
                         if (toWarn == null) {
@@ -428,6 +472,10 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         }
         for (int i = 0; i < expectedElementTypes.length; i++) {
             ElementType actual = schemaAdapted.getBlock(i).elementType();
+            if (elementColumn[i]) {
+                checkElementBlock(outputColumnNames[i], actual, schemaAdapted.getPositionCount(), mapping.localIndex(i) == -1);
+                continue;
+            }
             if (actual != ElementType.NULL && actual != expectedElementTypes[i]) {
                 throw new IllegalStateException(
                     "column ["
@@ -438,6 +486,132 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
                         + expectedElementTypes[i]
                         + "]"
                 );
+            }
+        }
+    }
+
+    /**
+     * A null block in an element column reads as rows without elements. That is right for a file without the column, which
+     * the mapping or the reader fills, and for a batch with no rows; for a file that has the column it means the reader
+     * dropped the request, and expanding it would return one null row per parent instead of the elements.
+     *
+     * @param mayBeAbsent whether the file may lack the column, so that a null block is its fill rather than a dropped request
+     */
+    static void checkElementBlock(String column, ElementType actual, int positions, boolean mayBeAbsent) {
+        if (actual == ElementType.COMPOSITE || (actual == ElementType.NULL && (positions == 0 || mayBeAbsent))) {
+            return;
+        }
+        throw new IllegalStateException(
+            "column [" + column + "]: reader emitted block of element type [" + actual + "] but its elements were requested"
+        );
+    }
+
+    /**
+     * Checks the element columns of each page as {@link #checkElementBlock} does, for a read whose pages are not adapted
+     * because they already have the query's shape. Returns {@code pages} itself when none of {@code pageColumns} is an
+     * element column, so a read without an element request has no wrapper.
+     *
+     * @param pageColumns the column of each page's blocks, in block order
+     * @param fileSchema  the schema the reader was pinned to; {@code null} when the reader infers it, so the file may lack
+     *                    any column and an element column may come back as its null fill
+     */
+    static CloseableIterator<Page> checkingElementBlocks(
+        CloseableIterator<Page> pages,
+        @Nullable List<String> pageColumns,
+        Set<String> elementColumns,
+        @Nullable List<DatasetField> fileSchema
+    ) {
+        if (elementColumns.isEmpty() || pageColumns == null) {
+            return pages;
+        }
+        boolean any = false;
+        boolean[] check = new boolean[pageColumns.size()];
+        boolean[] mayBeAbsent = new boolean[pageColumns.size()];
+        for (int i = 0; i < check.length; i++) {
+            String name = pageColumns.get(i);
+            check[i] = elementColumns.contains(name);
+            mayBeAbsent[i] = fileSchema == null || fileSchema.stream().noneMatch(f -> f.name().equals(name));
+            any |= check[i];
+        }
+        return any ? new ElementBlockCheckingIterator(pages, pageColumns, check, mayBeAbsent) : pages;
+    }
+
+    /** Passes pages through, checking each element column's block; forwards the async and producer calls as this class does. */
+    private static final class ElementBlockCheckingIterator implements CloseableIterator<Page>, ColumnExtractorProducer {
+        private final CloseableIterator<Page> delegate;
+        private final List<String> pageColumns;
+        private final boolean[] check;
+        private final boolean[] mayBeAbsent;
+
+        ElementBlockCheckingIterator(CloseableIterator<Page> delegate, List<String> pageColumns, boolean[] check, boolean[] mayBeAbsent) {
+            this.delegate = delegate;
+            this.pageColumns = pageColumns;
+            this.check = check;
+            this.mayBeAbsent = mayBeAbsent;
+        }
+
+        private Page check(Page page) {
+            try {
+                for (int i = 0; i < check.length; i++) {
+                    if (check[i]) {
+                        ElementType actual = page.getBlock(i).elementType();
+                        checkElementBlock(pageColumns.get(i), actual, page.getPositionCount(), mayBeAbsent[i]);
+                    }
+                }
+            } catch (RuntimeException e) {
+                page.releaseBlocks();
+                throw e;
+            }
+            return page;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return delegate.hasNext();
+        }
+
+        @Override
+        public Page next() {
+            return check(delegate.next());
+        }
+
+        @Override
+        public Page tryAdvance() {
+            Page page = delegate.tryAdvance();
+            return page != null ? check(page) : null;
+        }
+
+        @Override
+        public SubscribableListener<Void> waitForReady() {
+            return delegate.waitForReady();
+        }
+
+        @Override
+        public boolean isExhausted() {
+            return delegate.isExhausted();
+        }
+
+        @Override
+        public void revokeOvershootOnPark() {
+            delegate.revokeOvershootOnPark();
+        }
+
+        @Override
+        public ColumnExtractor createColumnExtractor(@Nullable Consumer<String> driverThreadWarningSink) throws IOException {
+            return producer(delegate).createColumnExtractor(driverThreadWarningSink);
+        }
+
+        @Override
+        public void setExtractorId(int id) {
+            producer(delegate).setExtractorId(id);
+        }
+
+        @Override
+        public void close() {
+            try {
+                delegate.close();
+            } catch (Exception e) {
+                throw new RuntimeException("Failed to close delegate iterator", e);
             }
         }
     }
@@ -459,6 +633,10 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
      * silently lose data.
      */
     private ColumnExtractorProducer innerProducer() {
+        return producer(delegate);
+    }
+
+    private static ColumnExtractorProducer producer(CloseableIterator<Page> delegate) {
         if (delegate instanceof ColumnExtractorProducer producer) {
             return producer;
         }

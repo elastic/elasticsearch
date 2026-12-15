@@ -20,6 +20,7 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ConcurrentReservingCircuitBreaker;
@@ -63,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
@@ -1989,6 +1991,156 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             }
             operator.close();
         }
+    }
+
+    /**
+     * A split whose file already has the query's shape carries no mapping and is not adapted. Pinned to a schema that has
+     * the element column, a null block there is a dropped element request.
+     */
+    public void testIdentitySplitRefusesANullBlockForAnElementColumnItsFileHas() {
+        FileSplit split = FileSplit.withReadSchema(
+            "test",
+            StoragePath.of("s3://bucket/f1.parquet"),
+            0,
+            100,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("items", DataType.UNSUPPORTED, true))
+        );
+        RuntimeException e = expectThrows(
+            RuntimeException.class,
+            () -> readElementPages(new SinglePageReader(() -> elementPage(TEST_BLOCK_FACTORY.newConstantNullBlock(3))), split, null)
+        );
+        assertThat(
+            e.getMessage(),
+            Matchers.endsWith("column [items]: reader emitted block of element type [NULL] but its elements were requested")
+        );
+    }
+
+    /** The same split passes the packed elements through, and without a pinned schema a null block is the file's fill. */
+    public void testIdentitySplitPassesElementsAndAcceptsANullBlockWhenUnpinned() {
+        FileSplit pinned = FileSplit.withReadSchema(
+            "test",
+            StoragePath.of("s3://bucket/f1.parquet"),
+            0,
+            100,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("items", DataType.UNSUPPORTED, true))
+        );
+        assertThat(readElementPages(new SinglePageReader(() -> elementPage(packedElements(3))), pinned, null), equalTo(3));
+        FileSplit unpinned = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        assertThat(
+            readElementPages(new SinglePageReader(() -> elementPage(TEST_BLOCK_FACTORY.newConstantNullBlock(3))), unpinned, null),
+            equalTo(3)
+        );
+    }
+
+    /** A file read from a file list without a schema entry is not adapted either. */
+    public void testUnmappedFileListReadRefusesAValueBlockForAnElementColumn() {
+        FileList fileList = GlobExpander.fileListOf(
+            List.of(new StorageEntry(StoragePath.of("s3://bucket/data/a.parquet"), 100, Instant.EPOCH)),
+            "s3://bucket/data/*.parquet"
+        );
+        RuntimeException e = expectThrows(
+            RuntimeException.class,
+            () -> readElementPages(
+                new SinglePageReader(() -> elementPage(TEST_BLOCK_FACTORY.newConstantIntBlockWith(1, 3))),
+                null,
+                fileList
+            )
+        );
+        assertThat(
+            e.getMessage(),
+            Matchers.endsWith("column [items]: reader emitted block of element type [INT] but its elements were requested")
+        );
+    }
+
+    /**
+     * The whole-file rails read without a schema, so a null block may be the fill of a file without the column; a block of
+     * values is never the elements.
+     */
+    public void testWholeFileReadsRefuseAValueBlockForAnElementColumn() {
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            SinglePageReader reader = new SinglePageReader(() -> elementPage(TEST_BLOCK_FACTORY.newConstantIntBlockWith(1, 3))) {
+                @Override
+                public boolean supportsNativeAsync() {
+                    return nativeAsync;
+                }
+            };
+            RuntimeException e = expectThrows(RuntimeException.class, () -> readElementPages(reader, null, null));
+            assertThat(
+                "native async [" + nativeAsync + "]",
+                e.getMessage(),
+                Matchers.endsWith("column [items]: reader emitted block of element type [INT] but its elements were requested")
+            );
+            SinglePageReader nulls = new SinglePageReader(() -> elementPage(TEST_BLOCK_FACTORY.newConstantNullBlock(3))) {
+                @Override
+                public boolean supportsNativeAsync() {
+                    return nativeAsync;
+                }
+            };
+            assertThat("native async [" + nativeAsync + "]", readElementPages(nulls, null, null), equalTo(3));
+        }
+    }
+
+    /** A page of {@code id} and {@code items}, with {@code items} as given. */
+    private static Page elementPage(Block items) {
+        return new Page(3, TEST_BLOCK_FACTORY.newConstantLongBlockWith(7, 3), items);
+    }
+
+    private static Block packedElements(int rows) {
+        return NestedElements.pack(
+            TEST_BLOCK_FACTORY.newConstantIntBlockWith(1, rows),
+            new Block[] { TEST_BLOCK_FACTORY.newConstantIntBlockWith(5, rows) },
+            new Block[] { TEST_BLOCK_FACTORY.newConstantNullBlock(rows) }
+        );
+    }
+
+    /**
+     * Reads {@code id} and {@code items}, with the elements of {@code items} requested, through the slice queue when
+     * {@code split} is given, else the file list when {@code fileList} is given, else the whole-file rail. Returns the rows.
+     */
+    private static int readElementPages(FormatReader reader, @Nullable FileSplit split, @Nullable FileList fileList) {
+        DriverContext driverContext = mock(DriverContext.class);
+        when(driverContext.blockFactory()).thenReturn(TEST_BLOCK_FACTORY);
+        doAnswer(inv -> null).when(driverContext).addAsyncAction();
+        doAnswer(inv -> null).when(driverContext).removeAsyncAction();
+        AsyncExternalSourceOperatorFactory.Builder builder = AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            reader,
+            StoragePath.of("s3://bucket/f1.parquet"),
+            List.of(
+                new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+                new ReferenceAttribute(Source.EMPTY, "items", DataType.UNSUPPORTED)
+            ),
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).elementColumns(Set.of("items"));
+        if (split != null) {
+            builder.sliceQueue(new ExternalSliceQueue(List.of(split)));
+        } else if (fileList != null) {
+            builder.fileList(fileList);
+        }
+        SourceOperator operator = builder.build().get(driverContext);
+        int rows = 0;
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    rows += page.getPositionCount();
+                    page.releaseBlocks();
+                }
+            }
+        } finally {
+            operator.close();
+        }
+        return rows;
     }
 
     public void testSliceQueueReadsSplitsSequentially() throws Exception {

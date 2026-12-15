@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -88,7 +89,7 @@ import java.util.Set;
  *       from the serialized {@code metadata.schema()}.</li>
      *   <li><b>Local-execution pushdown hints (not serialized):</b> {@code pushedFilter},
      *       {@code pushedExpressions}, {@code pushedLimit}, {@code pushedTopN},
-     *       {@code deferredExtraction}, {@code matchInitialPage}. These are decisions produced by
+     *       {@code deferredExtraction}, {@code matchInitialPage}, {@code elementReads}. These are decisions produced by
      *       {@code LocalPhysicalPlanOptimizer} rules that run <em>after</em> this exec is created,
      *       independently on each node. They are intentionally re-derived per-node and must not be serialized.</li>
  * </ul>
@@ -183,6 +184,11 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      */
     private final boolean pagedListing;
     private final PruningConditions pruningConditions;
+    /**
+     * The list columns whose element fields the reader packs into the column's channel, set by {@code LoadNestedFromDataset}
+     * for the {@code NESTED_EXPAND} above this scan. Empty when no column is expanded. Local-only: a data node plans its own.
+     */
+    private final List<ElementRead> elementReads;
 
     /**
      * Public 13-arg ctor used by {@link #info()} (via constructor reference) and by tree tests.
@@ -313,7 +319,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             null,
             false,
-            PruningConditions.EMPTY
+            PruningConditions.EMPTY,
+            List.of()
         );
     }
 
@@ -449,7 +456,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             null,
             false,
-            PruningConditions.EMPTY
+            PruningConditions.EMPTY,
+            List.of()
         );
     }
 
@@ -475,7 +483,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         @Nullable LocalSupplier matchInitialPage,
         @Nullable ListingContinuation listingContinuation,
         boolean pagedListing,
-        PruningConditions pruningConditions
+        PruningConditions pruningConditions,
+        List<ElementRead> elementReads
     ) {
         super(source);
         if (sourcePath == null) {
@@ -508,12 +517,13 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.listingContinuation = listingContinuation;
         this.pagedListing = pagedListing || listingContinuation != null;
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
+        this.elementReads = List.copyOf(elementReads);
     }
 
     /**
      * Convenience ctor (no splits/fileList/schema). Use {@link #withFileList(FileList)},
      * {@link #withSplits(List)}, and the other {@code with*} builders to attach the build-time and
-     * pushdown state. Primarily for tests and the inline {@code EXTERNAL} path.
+     * pushdown state. Primarily for tests and sources read from a path rather than a dataset.
      */
     public ExternalSourceExec(
         Source source,
@@ -613,7 +623,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             null,
             null,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            List.of()
         );
         return exec;
     }
@@ -846,7 +857,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             newMatchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -894,7 +906,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -926,7 +939,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -958,7 +972,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1004,7 +1019,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing || newPagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1037,7 +1053,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             newListingContinuation,
             pagedListing || newListingContinuation != null,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1064,7 +1081,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1091,7 +1109,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1118,7 +1137,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1157,7 +1177,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1187,7 +1208,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1230,13 +1252,14 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
     /**
      * Registered dataset identifier carried from {@link org.elasticsearch.xpack.esql.plan.logical.ExternalRelation},
-     * or {@code null} if this exec came from inline {@code EXTERNAL}. See
+     * or {@code null} if this exec reads a path rather than a dataset. See
      * {@link org.elasticsearch.xpack.esql.plan.logical.ExternalRelation#datasetName()}.
      */
     @Nullable
@@ -1277,7 +1300,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1310,7 +1334,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1350,7 +1375,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1387,7 +1413,42 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            next
+            next,
+            elementReads
+        );
+    }
+
+    /** See the field Javadoc. */
+    public List<ElementRead> elementReads() {
+        return elementReads;
+    }
+
+    /** Returns a copy of this source reading the given element requests instead of its own; see {@link #elementReads()}. */
+    public ExternalSourceExec withElementReads(List<ElementRead> newElementReads) {
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation,
+            pagedListing,
+            pruningConditions,
+            newElementReads
         );
     }
 
@@ -1421,7 +1482,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1454,6 +1516,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // by matchInitialPage; adding a 16th arg would either bloat NodeInfo or leak planner state into
         // datasources.spi.DeclaredReadSpec) and preserved via the closure's withPruningConditions(...),
         // matching listingContinuation. PruningConditions stays opaque to Expression/Attribute traversals.
+        // elementReads: not an argument, like listingContinuation, but re-applied by the rebuild below so a node-reflection
+        // rewrite after LoadNestedFromDataset keeps it: a lost request reads as a column with no elements.
         return NodeInfo.create(
             this,
             (
@@ -1489,7 +1553,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
                     ds,
                     spec,
                     page
-                ).withListingContinuation(listingContinuation).withPruningConditions(pruningConditions.conditions()),
+                ).withListingContinuation(listingContinuation)
+                    .withPruningConditions(pruningConditions.conditions())
+                    .withElementReads(elementReads),
             sourcePath,
             sourceType,
             attributes,
@@ -1529,7 +1595,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            pruningConditions
+            pruningConditions,
+            elementReads
         );
     }
 
@@ -1564,13 +1631,14 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && Objects.equals(matchInitialPage, other.matchInitialPage)
             && listingContinuation == other.listingContinuation
             && pagedListing == other.pagedListing
-            && Objects.equals(pruningConditions, other.pruningConditions);
+            && Objects.equals(pruningConditions, other.pruningConditions)
+            && elementReads.equals(other.elementReads);
     }
 
     @Override
     public List<Object> nodeProperties() {
         // config and sourceMetadata may carry SecureString (dataset path) or plaintext String
-        // (inline EXTERNAL path) secrets. Keep them out of EXPLAIN /
+        // (path-based source) secrets. Keep them out of EXPLAIN /
         // debug-log output.
         return List.of(sourcePath, sourceType, attributes);
     }
@@ -1613,6 +1681,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         }
         if (pruningConditions.isEmpty() == false) {
             sb.append("[pruning=").append(mapper.opaque(pruningConditions.toString())).append("]");
+        }
+        if (elementReads.isEmpty() == false) {
+            sb.append("[elements=").append(elementReads.stream().map(read -> mapper.column(read.column())).toList()).append("]");
         }
         NodeUtils.toString(sb, attributes, format, mapper);
     }

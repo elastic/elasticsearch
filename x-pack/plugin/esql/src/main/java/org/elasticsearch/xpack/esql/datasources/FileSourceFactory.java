@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
@@ -76,6 +77,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Framework-internal factory that bridges the building-block registries
@@ -661,7 +663,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // A node that predates header binding on every split may read a sibling split of this query (the
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
-                    .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
+                    .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()))
+                    // A format that cannot pack element fields refuses a non-empty request here rather than read nulls.
+                    .withElementReads(context.elementReads());
                 List<Expression> pruningConditions = physicalPruningConditions(context);
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
@@ -780,6 +784,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .readConfigFingerprinter(schema -> ReadConfigFingerprint.of(schema, context.declaredReadSpec()))
                     // For the split-less rails, which read one whole file and so have no per-split schema.
                     .unifiedReadSchema(context.unifiedSchema() == null ? null : context.unifiedSchema().attributes())
+                    .elementColumns(context.elementReads().stream().map(ElementRead::column).collect(Collectors.toUnmodifiableSet()))
                     .build();
                 transferred = true;
                 return built;

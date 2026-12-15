@@ -70,6 +70,13 @@ public class OperatorFactoryRegistry {
         String sourceType = context.sourceType();
 
         ExternalSourceFactory sf = sourceType != null ? sourceFactories.get(sourceType) : null;
+        if (context.elementReads().isEmpty() == false && sf instanceof FileSourceFactory == false) {
+            // Only the file source hands the request to a format reader that packs the elements. Any other source reads the
+            // column's values, or nulls, which read as rows without elements.
+            throw new IllegalArgumentException(
+                "source type [" + sourceType + "] cannot read the elements of [" + context.elementReads().getFirst().column() + "]"
+            );
+        }
         if (sf != null) {
             if (sf instanceof ConnectorFactory cf) {
                 Connector connector = cf.open(context.config());

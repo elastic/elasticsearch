@@ -13,7 +13,7 @@ Read `README.md` first. Scripts, hooks and pipelines here run on every CI job, o
 - Treat empty and literal `null` from `jq` as errors before passing IDs on.
 - Check inputs against what the mode promises (e.g. a mode that verifies `head` must be given a chain that ends in `head`).
 - Take defaults from the Gradle plugin, not from `sed` over build files.
-- Write build/CI logic in bash + `jq`, or TypeScript when complex. Agents don't reliably have Python.
+- Never use Python in CI/Buildkite logic (scripts, hooks, pipeline steps, inline `python -c`). Agents don't reliably have it installed, so a step that works on one image fails on another. Write build/CI logic in bash + `jq`, or TypeScript when complex.
 - Keep header docs (purpose, trigger comment, args/env) current in comment-triggered scripts.
 
 ## Security

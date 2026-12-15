@@ -16,6 +16,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.Vector;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -267,12 +268,13 @@ public class SourceFunctionResolver {
      * A block is closed once for every place a page holds it, as releasing the page would, so one that
      * {@link Page#projectBlocks} put in a page twice gives back both of its references. A block two pages wrap
      * without either taking a reference is released by its first close, and is skipped after that rather than closed
-     * again. A page that cannot be read, because the function closed one of its blocks, is skipped, the other pages
-     * are still released, and the failure is thrown once they are.
+     * again, as is a block over a vector another block already closed. A block the function already closed cannot be read, so it is skipped and the rest of its page is still
+     * released. Every close is attempted whatever an earlier one threw, and what went wrong is thrown once all of
+     * them have been.
      */
     private static int releaseChargedPages(LeafPlan[] relations) {
         int first = -1;
-        IllegalStateException unreadable = null;
+        RuntimeException failure = null;
         // Gathered before any is closed, since reading a page whose block was already closed through another throws.
         List<Block> charged = new ArrayList<>();
         for (int i = 0; i < relations.length; i++) {
@@ -281,36 +283,41 @@ public class SourceFunctionResolver {
                 if (page == null) {
                     continue;
                 }
-                try {
-                    if (chargedToABreaker(page) == false) {
-                        continue;
-                    }
-                } catch (IllegalStateException e) {
-                    unreadable = ExceptionsHelper.useOrSuppress(unreadable, e);
-                    continue;
-                }
+                List<Block> readable = new ArrayList<>(page.getBlockCount());
                 for (int b = 0; b < page.getBlockCount(); b++) {
-                    charged.add(page.getBlock(b));
+                    try {
+                        readable.add(page.getBlock(b));
+                    } catch (IllegalStateException e) {
+                        failure = ExceptionsHelper.useOrSuppress(failure, e);
+                    }
                 }
-                if (first < 0) {
-                    first = i;
+                if (chargedToABreaker(readable)) {
+                    charged.addAll(readable);
+                    if (first < 0) {
+                        first = i;
+                    }
                 }
             }
         }
         for (Block block : charged) {
-            if (block.isReleased() == false) {
-                block.close();
+            Vector vector = block.asVector();
+            if (block.isReleased() == false && (vector == null || vector.isReleased() == false)) {
+                try {
+                    block.close();
+                } catch (RuntimeException e) {
+                    failure = ExceptionsHelper.useOrSuppress(failure, e);
+                }
             }
         }
-        if (unreadable != null) {
-            throw unreadable;
+        if (failure != null) {
+            throw failure;
         }
         return first;
     }
 
-    private static boolean chargedToABreaker(Page page) {
-        for (int b = 0; b < page.getBlockCount(); b++) {
-            if (page.getBlock(b).blockFactory().breaker().getClass() != NoopCircuitBreaker.class) {
+    private static boolean chargedToABreaker(List<Block> blocks) {
+        for (Block block : blocks) {
+            if (block.blockFactory().breaker().getClass() != NoopCircuitBreaker.class) {
                 return true;
             }
         }

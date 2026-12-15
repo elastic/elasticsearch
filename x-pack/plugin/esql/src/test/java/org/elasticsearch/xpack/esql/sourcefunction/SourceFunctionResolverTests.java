@@ -851,6 +851,117 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(accounted.breaker.getUsed(), equalTo(0L));
     }
 
+    /**
+     * A page whose closed block sits after a live charged one: the closed block is skipped, the live one is still
+     * released, and so is every other charged page, while the failure that ended the query is what it fails with.
+     */
+    public void testALiveBlockBesideAClosedOneIsStillReleased() {
+        ClosingItsSecondBlock closing = new ClosingItsSecondBlock();
+        Accounted accounted = new Accounted();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(closing, accounted, new Throwing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("second_closed"), named("accounted"), named("boom")), List.of());
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), containsString("cannot say what my columns are"));
+        assertThat(closing.breaker.getUsed(), equalTo(0L));
+        assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Two places may each get a block over one charged vector. Closing the first block closes the vector, so the
+     * second is skipped rather than closing it again, and the pages after it are still released.
+     */
+    public void testBlocksOverOneVectorAtTwoPlacesAreReleasedOnce() {
+        SharingOneChargedVector sharing = new SharingOneChargedVector();
+        Accounted accounted = new Accounted();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(sharing, accounted, new Throwing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(
+            Source.EMPTY,
+            List.of(named("sharing_vector"), named("sharing_vector"), named("accounted"), named("boom")),
+            List.of()
+        );
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), containsString("cannot say what my columns are"));
+        assertThat(sharing.breaker.getUsed(), equalTo(0L));
+        assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /** A page of two charged blocks whose second the function has already closed. */
+    private static class ClosingItsSecondBlock implements SourceFunction {
+        private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+
+        @Override
+        public String name() {
+            return "second_closed";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            Block second = factory.newConstantLongBlockWith(2L, 1);
+            Page page = new Page(factory.newConstantLongBlockWith(1L, 1), second);
+            second.close();
+            List<Attribute> columns = List.of(
+                new ReferenceAttribute(call.source(), "a", DataType.LONG),
+                new ReferenceAttribute(call.source(), "b", DataType.LONG)
+            );
+            listener.onResponse(new LocalRelation(call.source(), columns, LocalSupplier.of(page)));
+        }
+    }
+
+    /** One charged vector, wrapped in a fresh block and page for every place the function is asked. */
+    private static class SharingOneChargedVector implements SourceFunction {
+        private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        private final LongVector shared = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+            .breaker(breaker)
+            .build()
+            .newConstantLongVector(1L, 1);
+
+        @Override
+        public String name() {
+            return "sharing_vector";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
+            listener.onResponse(new LocalRelation(call.source(), List.of(column), LocalSupplier.of(new Page(shared.asBlock()))));
+        }
+    }
+
     /** One charged block put in its page twice, with a reference for each. */
     private static class HoldingOneChargedBlockTwice implements SourceFunction {
         private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));

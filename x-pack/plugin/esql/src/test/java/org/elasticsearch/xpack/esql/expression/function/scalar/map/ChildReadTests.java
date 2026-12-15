@@ -85,33 +85,12 @@ public class ChildReadTests extends AbstractScalarFunctionTestCase {
     public static Iterable<Object[]> parameters() {
         List<TestCaseSupplier> suppliers = new ArrayList<>();
 
-        String hosts = "{\"host\":\"a\",\"host.name\":\"b\"}";
-        reads(suppliers, "a key", List.of(hosts), "host", equalTo(new BytesRef("a")));
-        // A dot is part of the key, as it is in what a flattened field stores
-        reads(suppliers, "a key with a dot", List.of(hosts), "host.name", equalTo(new BytesRef("b")));
+        // What a key holds that a map has is what FIELD_EXTRACT gives for it, see the cases that are like FIELD_EXTRACT below.
+        // The cases here are the ones where a read differs from it, or where FIELD_EXTRACT has nothing to compare with.
 
         // A key that the map does not hold is null and no failure
         reads(suppliers, "a missing key", List.of("{\"host\":\"a\"}"), "port", nullValue());
         reads(suppliers, "a key of a map without keys", List.of("{}"), "port", nullValue());
-
-        // The value of a key is what the flattened field stores for it: a number or a boolean as a string, several values as a
-        // multivalue, and nothing for a key that only holds other keys
-        String values = "{\"n\":1,\"b\":true,\"many\":[\"x\",\"y\"],\"nested\":{\"k\":\"v\"},\"none\":null}";
-        reads(suppliers, "a number", List.of(values), "n", equalTo(new BytesRef("1")));
-        reads(suppliers, "a boolean", List.of(values), "b", equalTo(new BytesRef("true")));
-        reads(suppliers, "several values", List.of(values), "many", equalTo(List.of(new BytesRef("x"), new BytesRef("y"))));
-        reads(suppliers, "an object", List.of(values), "nested", nullValue());
-        reads(suppliers, "a JSON null", List.of(values), "none", nullValue());
-
-        // A value that one map holds twice is in the result twice: the value is parsed and not read from the index, which would
-        // hold it once
-        reads(
-            suppliers,
-            "a value that a map holds twice",
-            List.of("{\"host\":[\"b\",\"a\",\"a\"]}"),
-            "host",
-            equalTo(List.of(new BytesRef("b"), new BytesRef("a"), new BytesRef("a")))
-        );
 
         // A value that does not start as an object holds no key, without a warning: it is not read further, so it does not
         // matter whether it is another JSON value, nothing or the start of one

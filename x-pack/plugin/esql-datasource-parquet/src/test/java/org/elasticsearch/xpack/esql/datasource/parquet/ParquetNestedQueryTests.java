@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -29,7 +30,9 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 
 import java.util.Arrays;
 import java.util.List;
@@ -102,7 +105,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
     }
 
     public void testNegationIsTranslatedOnlyWhenTheTranslationIsExact() {
-        ParquetNestedQuery.Translation exact = ParquetNestedQuery.translate(predicate(startsWithC(), type), true);
+        ParquetNestedQuery.Translation exact = ParquetNestedQuery.translate(predicate(Literal.TRUE), true);
         assertThat(exact.pushability(), equalTo(Pushability.YES));
         assertThat(exact.filter().negated(), equalTo(true));
         ParquetNestedQuery.Translation recheck = ParquetNestedQuery.translate(predicate(isCname(), type), true);
@@ -114,6 +117,14 @@ public class ParquetNestedQueryTests extends ESTestCase {
         );
         assertThat(partial.pushability(), equalTo(Pushability.NO));
         assertThat(partial.filter(), nullValue());
+    }
+
+    public void testNegationOfABodyThatCanBeNullIsARecheck() {
+        for (Expression body : List.of(startsWithC(), and(startsWithC(), endsWithName()), new Not(Source.EMPTY, startsWithC()))) {
+            ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(body, type), true);
+            assertThat(body.toString(), translation.pushability(), equalTo(Pushability.RECHECK));
+            assertThat(body.toString(), translation.filter().negated(), equalTo(true));
+        }
     }
 
     public void testTrueBodyReadsNoFieldAndKeepsRowsWithAnElement() {
@@ -214,6 +225,25 @@ public class ParquetNestedQueryTests extends ESTestCase {
         assertThat(some.filter().conjuncts(), equalTo(List.of(startsWithC())));
         assertThat(some.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
         assertThat(ParquetNestedQuery.translate(predicate(isShortCasted, castedTtl), false).pushability(), equalTo(Pushability.NO));
+    }
+
+    public void testTakenConjunctIsTheRewrittenOne() {
+        Attribute port = new ReferenceAttribute(Source.EMPTY, "answers.port", DataType.INTEGER);
+        Expression wideBound = new LessThanOrEqual(Source.EMPTY, port, new Literal(Source.EMPTY, 3_000_000_000L, DataType.LONG), null);
+        Expression mixedList = new In(
+            Source.EMPTY,
+            port,
+            List.of(new Literal(Source.EMPTY, 1, DataType.INTEGER), new Literal(Source.EMPTY, 3_000_000_000L, DataType.LONG))
+        );
+        for (Expression conjunct : List.of(wideBound, mixedList)) {
+            ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(conjunct, port), false);
+            assertThat(conjunct.toString(), translation.pushability(), not(equalTo(Pushability.NO)));
+            List<Expression> taken = translation.filter().conjuncts();
+            assertThat(conjunct.toString(), taken.size(), equalTo(1));
+            assertThat(conjunct.toString(), taken.getFirst(), not(equalTo(conjunct)));
+            assertThat(conjunct.toString(), taken.getFirst(), equalTo(PushdownLiteralConversion.rewrite(conjunct)));
+            assertThat(conjunct.toString(), ParquetFilterPushdownSupport.canConvert(taken.getFirst()), equalTo(true));
+        }
     }
 
     public void testInputsWithoutPathsAreNotTranslated() {

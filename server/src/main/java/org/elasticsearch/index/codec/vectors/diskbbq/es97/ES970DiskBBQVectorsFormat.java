@@ -274,6 +274,11 @@ public class ES970DiskBBQVectorsFormat extends KnnVectorsFormat {
 
     @Override
     public KnnVectorsWriter fieldsWriter(SegmentWriteState state) throws IOException {
+        return fieldsWriterForVersion(state, VERSION_CURRENT);
+    }
+
+    /** Writes segments of {@code writeVersion}, for tests reading segments of earlier versions. */
+    protected KnnVectorsWriter fieldsWriterForVersion(SegmentWriteState state, int writeVersion) throws IOException {
         validateSliceSort(sliceField, state.segmentInfo.getIndexSort());
         return new ES970DiskBBQVectorsWriter(
             state,
@@ -290,7 +295,8 @@ public class ES970DiskBBQVectorsFormat extends KnnVectorsFormat {
             flatVectorThreshold,
             sliceField,
             ivfFlushConfigSource,
-            ivfMergeConfigResolver
+            ivfMergeConfigResolver,
+            writeVersion
         );
     }
 

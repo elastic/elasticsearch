@@ -323,6 +323,10 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(events.start, 1) | KEEP id");
     }
 
+    public void testMatchOnExpandedChildAfterALookupJoinIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup ON id | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
     public void testMatchOnAColumnOfAnEarlierExpansionIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(items.sku, \"a\") | KEEP id",

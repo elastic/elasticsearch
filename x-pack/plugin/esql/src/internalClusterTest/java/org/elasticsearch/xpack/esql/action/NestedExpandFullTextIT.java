@@ -315,6 +315,25 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    public void testMatchAfterALookupJoinSearchesTheChildDocuments() {
+        assertAcked(
+            prepareCreate("labels").setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
+                .setMapping("""
+                    {"properties": {"id": {"type": "keyword"}, "label": {"type": "keyword"}}}
+                    """)
+        );
+        prepareIndex("labels").setId("a").setSource("""
+            {"id": "a", "label": "first"}""", XContentType.JSON).get();
+        prepareIndex("labels").setId("b").setSource("""
+            {"id": "b", "label": "second"}""", XContentType.JSON).get();
+        refresh("labels");
+        assertQuery(
+            "NESTED_EXPAND items | LOOKUP JOIN labels ON id | WHERE MATCH(items.note, \"hello\") | KEEP id, items.note, label | SORT id",
+            row("a", "hello world", "first"),
+            row("b", "say Hello there", "second")
+        );
+    }
+
     public void testMatchAfterALimitIsRefused() {
         assertRefused("FROM notes | NESTED_EXPAND items | LIMIT 100 | WHERE MATCH(items.searched, \"Hello\") | KEEP id");
     }

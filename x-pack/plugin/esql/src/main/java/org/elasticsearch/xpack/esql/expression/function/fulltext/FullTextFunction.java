@@ -793,7 +793,7 @@ public abstract class FullTextFunction extends Function
             );
         }
         LogicalPlan below = plan.children().get(0);
-        while (below instanceof NestedExpand == false && below instanceof UnaryPlan) {
+        while (below instanceof NestedExpand == false && (below instanceof UnaryPlan || below instanceof Join)) {
             below = below.children().get(0);
         }
         if (below instanceof NestedExpand expand && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))) {

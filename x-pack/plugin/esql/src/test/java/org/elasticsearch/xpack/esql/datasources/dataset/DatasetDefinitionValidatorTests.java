@@ -7,11 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources.dataset;
 
-import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasources.InlineDataset;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
@@ -44,11 +45,15 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         assertThat(bound.dataset().settings(), equalTo(Map.of("accepted", "value")));
     }
 
-    /** Checked before anything else, so a registration's name rules never answer for a data source that does not exist. */
+    /**
+     * Checked before anything else, so a registration's name rules never answer for a data source that does not exist,
+     * and refused as a mistake in the query (400), as an unknown index is, rather than as a missing resource (404).
+     */
     public void testAMissingDataSourceIsRefusedByName() {
         InlineDataset inline = new InlineDataset("nowhere", Map.of("resource", RESOURCE));
-        ResourceNotFoundException e = expectThrows(ResourceNotFoundException.class, () -> validator().validateInline(project(), inline));
-        assertThat(e.getMessage(), containsString("data source [nowhere] not found"));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
+        assertThat(e.getMessage(), containsString("unknown data source [nowhere]"));
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
     }
 
     /** A setting naming one of the source's secrets is refused as a shadow, before the source's validator sees it. */

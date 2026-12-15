@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
 import org.elasticsearch.xpack.esql.datasources.InlineDataset;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
@@ -63,8 +64,11 @@ public final class DatasetDefinitionValidator {
      */
     public BoundDataset validateInline(ProjectMetadata project, InlineDataset inline) {
         // First, because the request below takes the data source's name as the dataset's, and a registration's name rules
-        // would otherwise answer for a data source that does not exist.
-        requireDataSource(project, inline.dataSource());
+        // would otherwise answer for a data source that does not exist. A query naming a missing data source made a
+        // mistake in the query, so this is a 400 like an unknown index, not the 404 a missing resource is over REST.
+        if (DataSourceMetadata.get(project).get(inline.dataSource()) == null) {
+            throw new VerificationException("unknown data source [{}]", inline.dataSource());
+        }
         PutDatasetAction.Request request = inline.asRegistrationRequest(UNUSED_TIMEOUT);
         ActionRequestValidationException invalid = request.validate();
         if (invalid != null) {

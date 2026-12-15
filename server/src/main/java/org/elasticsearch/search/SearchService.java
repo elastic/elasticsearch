@@ -1019,7 +1019,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         return e;
     }
 
-
     static Exception indexNotFoundIfIndexDeleted(Exception e, ShardId shardId, Predicate<Index> indexExists) {
         if (ExceptionsHelper.status(e).getStatus() < 500 || indexExists.test(shardId.getIndex())) {
             return e;

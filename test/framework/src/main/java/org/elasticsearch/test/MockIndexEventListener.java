@@ -176,6 +176,11 @@ public final class MockIndexEventListener {
         }
 
         @Override
+        public void onRecoveryCancellationRequested(IndexShard indexShard) {
+            delegate.onRecoveryCancellationRequested(indexShard);
+        }
+
+        @Override
         public void afterFilesRestoredFromRepository(IndexShard indexShard) {
             delegate.afterFilesRestoredFromRepository(indexShard);
         }

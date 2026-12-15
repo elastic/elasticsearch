@@ -109,6 +109,11 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
     /** Sources of the documents in multi-get shard responses (label is {@code mget[<detail>]}). */
     public static final String CATEGORY_MGET = "mget";
 
+    /**
+     * Temporary memory the ingest attachment processor needs to extract the text of one attachment.
+     */
+    public static final String CATEGORY_INGEST_ATTACHMENT = "ingest_attachment";
+
     private static final Set<String> KNOWN_CATEGORIES = Set.of(
         CATEGORY_QUERY,
         CATEGORY_QUERY_TOKENS,
@@ -121,7 +126,8 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
         CATEGORY_TERMS,
         CATEGORY_PARSED_REQUEST,
         CATEGORY_REST_RESPONSE,
-        CATEGORY_MGET
+        CATEGORY_MGET,
+        CATEGORY_INGEST_ATTACHMENT
     );
 
     /**

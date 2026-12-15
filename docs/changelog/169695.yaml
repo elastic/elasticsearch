@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169695
+summary: "ES|QL|DS: Skip repeated Parquet min/max checks on open"
+type: enhancement

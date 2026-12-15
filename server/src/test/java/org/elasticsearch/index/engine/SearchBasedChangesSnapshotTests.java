@@ -33,6 +33,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -466,6 +467,60 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
                 error.getMessage(),
                 containsString("Not all operations between from_seqno [" + fromSeqNo + "] and to_seqno [" + toSeqNo + "] found")
             );
+        }
+    }
+
+    /**
+     * A snapshot must jump over huge gaps in the history, and must end when the history ends even when
+     * the range it was asked for has no upper bound, instead of stepping through every empty range.
+     */
+    public void testSparseHistory() throws Exception {
+        long[] seqNos = { 0, 1, 2, 1_000_000_000_000L, 1_000_000_000_001L, Long.MAX_VALUE / 2 };
+        for (long seqNo : seqNos) {
+            ParsedDocument doc = parseDocument(engine.engineConfig.getMapperService(), "id-" + seqNo, null);
+            engine.index(replicaIndexForDoc(doc, 1, seqNo, false));
+        }
+        engine.refresh("test");
+        try (
+            Translog.Snapshot snapshot = engine.newChangesSnapshot(
+                "test",
+                0,
+                Long.MAX_VALUE,
+                false,
+                randomBoolean(),
+                randomBoolean(),
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+            )
+        ) {
+            List<Long> found = drainAll(snapshot).stream().map(Translog.Operation::seqNo).toList();
+            assertThat(found, equalTo(Arrays.stream(seqNos).boxed().toList()));
+        }
+    }
+
+    /**
+     * A snapshot of a partial history, such as one whose older operations were trimmed, must reach its
+     * first operation without stepping through the empty range before it.
+     */
+    public void testLeadingGapInHistory() throws Exception {
+        long firstSeqNo = 1_000_000_000_000L;
+        for (long seqNo = firstSeqNo; seqNo < firstSeqNo + 3; seqNo++) {
+            ParsedDocument doc = parseDocument(engine.engineConfig.getMapperService(), "id-" + seqNo, null);
+            engine.index(replicaIndexForDoc(doc, 1, seqNo, false));
+        }
+        engine.refresh("test");
+        try (
+            Translog.Snapshot snapshot = engine.newChangesSnapshot(
+                "test",
+                0,
+                randomFrom(Long.MAX_VALUE, firstSeqNo + 2),
+                false,
+                randomBoolean(),
+                randomBoolean(),
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+            )
+        ) {
+            List<Long> found = drainAll(snapshot).stream().map(Translog.Operation::seqNo).toList();
+            assertThat(found, equalTo(List.of(firstSeqNo, firstSeqNo + 1, firstSeqNo + 2)));
         }
     }
 

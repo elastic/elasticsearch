@@ -77,6 +77,7 @@ import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAc
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -966,10 +967,13 @@ public class StatelessSearchIT extends AbstractStatelessPluginIntegTestCase {
             IndexEngine indexEngine = (IndexEngine) indexShardEngineOrNull;
             var currentGeneration = indexEngine.getCurrentGeneration();
             var openReaders = IndexEngineTestUtils.getOpenReaders(indexEngine);
-            for (Map.Entry<DirectoryReader, Set<PrimaryTermAndGeneration>> directoryReaderSetEntry : openReaders.entrySet()) {
+            for (Map.Entry<DirectoryReader, Set<Blob>> directoryReaderSetEntry : openReaders.entrySet()) {
                 var directoryReader = directoryReaderSetEntry.getKey();
                 if (IndexEngineTestUtils.getLatestCommittedGeneration(directoryReader) == currentGeneration) {
-                    return directoryReaderSetEntry.getValue();
+                    return directoryReaderSetEntry.getValue()
+                        .stream()
+                        .map(blob -> ((BccBlob) blob).termAndGeneration())
+                        .collect(Collectors.toSet());
                 }
             }
             throw new AssertionError("Expected to find the reader for the current generation " + currentGeneration);

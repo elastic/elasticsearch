@@ -12,14 +12,17 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.async.AsyncExecutionId;
 import org.elasticsearch.xpack.core.async.AsyncStopRequest;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
@@ -36,6 +39,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
 
@@ -49,6 +53,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -389,11 +394,16 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
      * {@link #testWhereLimitDenseAfterPage1ListsExactPages}. {@code WHERE | STATS} stays eager.
      */
     public void testWhereLimitPushedAndUnpushedPredicatesPage() throws Exception {
-        String dataset = registerCsvActionDataset("where_push_unpush", 8, 10, f -> f >= 2);
+        RegisteredDataset limitDataset = registerCsvActionDatasetWithLocation("where_push_unpush", 8, 10, f -> f >= 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchemaAndPageListings(coordinator, dataset);
+        warmSchemaAndPageListings(coordinator, limitDataset.name());
 
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE TO_LOWER(action) == \"reject\" | LIMIT 10")) {
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + limitDataset.name() + " | WHERE TO_LOWER(action) == \"reject\" | LIMIT 10"
+            )
+        ) {
             List<List<Object>> rows = getValuesList(response);
             assertThat(rows.size(), equalTo(10));
             for (List<Object> row : rows) {
@@ -402,19 +412,45 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
         assertThat(
             "unpushed WHERE | LIMIT pages through the matching page plus at most one prefetch",
-            CountingStorageProvider.listingPages(),
+            CountingStorageProvider.listingPagesForPrefix(limitDataset.location()),
             both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L))
         );
 
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(2);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)")) {
+        // Verify a follow-up STATS on the same dataset still scans every file after a partial paged LIMIT.
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + limitDataset.name() + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)"
+            )
+        ) {
             List<List<Object>> rows = getValuesList(response);
             assertThat(rows.size(), equalTo(1));
             assertThat(rows.get(0).get(0), equalTo(60L));
         }
-        assertThat("WHERE | STATS is not limit-only, so listing stays eager", CountingStorageProvider.listingPages(), equalTo(0L));
-        assertThat("WHERE | STATS must still scan every file", CountingStorageProvider.pathsRead().size(), equalTo(8));
+
+        // Separate dataset so an in-flight prefetch from the LIMIT query cannot increment this query's page count.
+        RegisteredDataset statsDataset = registerCsvActionDatasetWithLocation("where_stats_eager", 8, 10, f -> f >= 2);
+        warmSchemaAndPageListings(coordinator, statsDataset.name());
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + statsDataset.name() + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)"
+            )
+        ) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(1));
+            assertThat(rows.get(0).get(0), equalTo(60L));
+        }
+        assertThat(
+            "WHERE | STATS is not limit-only, so listing stays eager",
+            CountingStorageProvider.listingPagesForPrefix(statsDataset.location()),
+            equalTo(0L)
+        );
+        assertThat(
+            "WHERE | STATS must still scan every file",
+            CountingStorageProvider.pathsReadForPrefix(statsDataset.location()).size(),
+            equalTo(8)
+        );
     }
 
     /**
@@ -566,8 +602,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
-            ActionFuture<EsqlQueryResponse> stopFuture = stopThenReleaseHold(coordinator, asyncId);
-            try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
+            try (EsqlQueryResponse response = stopThenReleaseHold(coordinator, asyncId)) {
                 assertThat(response.isRunning(), is(false));
                 assertThat(response.isPartial(), is(true));
             }
@@ -629,9 +664,53 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
-            ActionFuture<EsqlQueryResponse> stopFuture = stopThenReleaseHold(coordinator, asyncId);
-            try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
+            try (EsqlQueryResponse response = stopThenReleaseHold(coordinator, asyncId)) {
                 assertThat(response.isRunning(), is(false));
+                assertThat(response.isPartial(), is(true));
+            }
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            try {
+                deleteAsyncId(client(), asyncId);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * STOP cuts the producer parked on refill, and the query stores its response before STOP's own thread
+     * gets back to mark it partial. A test stop hook, which runs after the driver hooks, holds STOP there
+     * until the async task has stored its result.
+     */
+    public void testStopCutIsPartialWhenResponseIsStoredBeforeStopReturns() throws Exception {
+        String dataset = registerCsvDataset("stop_refill_stored_first", 6, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.holdOnResume();
+        String asyncId = startAsyncQueryWithPragmas(client(coordinator), "FROM " + dataset + " | LIMIT 100", null, Map.of());
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            EsqlQueryTask task = storedEsqlQueryTask(coordinator, asyncId);
+            assertThat(task, notNullValue());
+            assertBusy(() -> {
+                EsqlExecutionInfo info = task.executionInfo();
+                assertThat(info, notNullValue());
+                assertTrue(info.hasStopHooks());
+            });
+            AtomicBoolean storedBeforeStopReturned = new AtomicBoolean();
+            task.executionInfo().addStopHook(() -> {
+                CountingStorageProvider.resumeRelease().countDown();
+                storedBeforeStopReturned.set(waitUntil(() -> storedEsqlQueryTask(coordinator, asyncId) == null, 30, TimeUnit.SECONDS));
+                return false;
+            });
+            try (EsqlQueryResponse response = stopAndGetResponse(coordinator, asyncId, null)) {
+                assertTrue("the query must store its response while STOP is still in its hooks", storedBeforeStopReturned.get());
+                assertThat(response.isRunning(), is(false));
+                assertThat("STOP cut the read before all 12 rows", getValuesList(response).size(), lessThan(12));
                 assertThat(response.isPartial(), is(true));
             }
         } finally {
@@ -657,6 +736,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     private void warmSchemaAndPageListings(String coordinator, String dataset) {
+        CountingStorageProvider.reset();
         query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -673,16 +753,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             .orElse(null);
     }
 
-    private EsqlQueryTask storedEsqlQueryTask(String coordinator) {
+    private EsqlQueryTask storedEsqlQueryTask(String coordinator, String asyncId) {
+        long taskId = AsyncExecutionId.decode(asyncId).getTaskId().getId();
         return internalCluster().getInstance(TransportService.class, coordinator)
             .getTaskManager()
-            .getCancellableTasks()
-            .values()
-            .stream()
-            .filter(EsqlQueryTask.class::isInstance)
-            .map(EsqlQueryTask.class::cast)
-            .findFirst()
-            .orElse(null);
+            .getTask(taskId) instanceof EsqlQueryTask t ? t : null;
     }
 
     /** Cancel on the coordinator, wait until the task sees it, then release the LIST hold. */
@@ -697,21 +772,56 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.resumeRelease().countDown();
     }
 
-    /** STOP on the coordinator, wait until the stored query is marked stopped, then release the LIST hold. */
-    private ActionFuture<EsqlQueryResponse> stopThenReleaseHold(String coordinator, String asyncId) throws Exception {
-        EsqlQueryTask task = storedEsqlQueryTask(coordinator);
+    /** STOP on the coordinator, wait until stop hooks have cut the parked read, then release the LIST hold. */
+    private EsqlQueryResponse stopThenReleaseHold(String coordinator, String asyncId) throws Exception {
+        EsqlQueryTask task = storedEsqlQueryTask(coordinator, asyncId);
         assertThat(task, notNullValue());
-        ActionFuture<EsqlQueryResponse> stopFuture = client(coordinator).execute(
-            EsqlAsyncStopAction.INSTANCE,
-            new AsyncStopRequest(asyncId)
-        );
         assertBusy(() -> {
             EsqlExecutionInfo info = task.executionInfo();
             assertThat(info, notNullValue());
-            assertTrue(info.isStopped());
+            assertTrue(info.hasStopHooks());
         });
-        CountingStorageProvider.resumeRelease().countDown();
-        return stopFuture;
+        CountDownLatch stopHooksRan = new CountDownLatch(1);
+        task.executionInfo().addStopHook(() -> {
+            stopHooksRan.countDown();
+            return false;
+        });
+        return stopAndGetResponse(coordinator, asyncId, stopHooksRan);
+    }
+
+    private EsqlQueryResponse stopAndGetResponse(String coordinator, String asyncId, @Nullable CountDownLatch stopHooksRan)
+        throws Exception {
+        PlainActionFuture<EsqlQueryResponse> stopFuture = new PlainActionFuture<>();
+        Object lock = new Object();
+        boolean[] abandoned = { false };
+        EsqlQueryResponse[] received = { null };
+        client(coordinator).execute(EsqlAsyncStopAction.INSTANCE, new AsyncStopRequest(asyncId), ActionListener.wrap(response -> {
+            synchronized (lock) {
+                if (abandoned[0] == false) {
+                    // AsyncResultsService decRefs its ref in finally after onResponse returns; retain a ref for the caller
+                    // (like AbstractClient.RefCountedFuture), or skip when abandoned so that finally drops it to 0.
+                    response.mustIncRef();
+                    received[0] = response;
+                    stopFuture.onResponse(response);
+                }
+            }
+        }, stopFuture::onFailure));
+        try {
+            if (stopHooksRan != null) {
+                assertTrue(stopHooksRan.await(30, TimeUnit.SECONDS));
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            return stopFuture.actionGet(60, TimeUnit.SECONDS);
+        } catch (Throwable t) {
+            EsqlQueryResponse toClose;
+            synchronized (lock) {
+                abandoned[0] = true;
+                toClose = received[0];
+                received[0] = null;
+            }
+            Releasables.closeExpectNoException(toClose);
+            throw t;
+        }
     }
 
     private static List<String> columnsOf(EsqlQueryResponse response) {
@@ -771,7 +881,14 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
     }
 
+    private record RegisteredDataset(String name, String location) {}
+
     private String registerCsvActionDataset(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile) throws IOException {
+        return registerCsvActionDatasetWithLocation(name, fileCount, rowsPerFile, matchingFile).name();
+    }
+
+    private RegisteredDataset registerCsvActionDatasetWithLocation(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile)
+        throws IOException {
         Path dir = createTempDir();
         for (int f = 0; f < fileCount; f++) {
             boolean reject = matchingFile.test(f);
@@ -782,8 +899,10 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             }
             Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
         }
-        String glob = CountingStorageProvider.location(dir) + "/*.csv";
-        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        String location = CountingStorageProvider.location(dir);
+        String glob = location + "/*.csv";
+        String registered = registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        return new RegisteredDataset(registered, location);
     }
 
     private String registerHiveStarCsv(String name, int years, int filesPerYear, int rowsPerFile) throws IOException {

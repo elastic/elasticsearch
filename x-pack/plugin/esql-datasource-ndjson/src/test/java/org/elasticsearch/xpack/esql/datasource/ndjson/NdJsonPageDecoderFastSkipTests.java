@@ -18,8 +18,8 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.junit.Before;
 
@@ -45,7 +45,7 @@ public class NdJsonPageDecoderFastSkipTests extends ESTestCase {
     private static final int ROWS = 16;
     private static final int COLUMNS = 4; // id (int), name (keyword), age (int), active (boolean)
 
-    private static final List<Attribute> SCHEMA = List.of(
+    private static final List<DatasetField> SCHEMA = List.of(
         NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
         NdJsonSchemaInferrer.attribute("name", DataType.KEYWORD, false),
         NdJsonSchemaInferrer.attribute("age", DataType.INTEGER, false),

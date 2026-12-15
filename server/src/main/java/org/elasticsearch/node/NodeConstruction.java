@@ -86,6 +86,7 @@ import org.elasticsearch.common.logging.DynamicContextDataProvider;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
 import org.elasticsearch.common.logging.activity.Log4jWriter;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySinkProvider;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.network.NetworkModule;
@@ -1522,7 +1523,16 @@ class NodeConstruction {
             () -> Log4jWriter.PROVIDER
         );
 
-        QuerySinkRegistry querySinkRegistry = new QuerySinkRegistry(pluginsService.loadServiceProviders(QuerySinkProvider.class));
+        QuerySinkRegistry querySinkRegistry = new QuerySinkRegistry(
+            List.of(
+                new QueryMetrics(
+                    clusterService.getClusterSettings(),
+                    telemetryProvider.getMeterRegistry(),
+                    clusterModule.getIndexNameExpressionResolver().getSystemNamePredicate()
+                )
+            ),
+            pluginsService.loadServiceProviders(QuerySinkProvider.class)
+        );
 
         ReshardingActionHelper reshardingActionHelper = new ReshardingActionHelper(clusterService, projectResolver, threadPool);
 

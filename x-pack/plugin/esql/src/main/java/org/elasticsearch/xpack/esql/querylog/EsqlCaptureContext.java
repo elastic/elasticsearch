@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -125,6 +126,18 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     /** The {@code @timestamp} range the query asks for; available on failures too, once the query has started planning. */
     Optional<RequestedTimeRange> getRequestedTimeRange() {
         return Optional.ofNullable(request.requestedTimeRange());
+    }
+
+    @Override
+    @Nullable
+    public Long getTimeRangeFromMillis() {
+        return getRequestedTimeRange().map(RequestedTimeRange::from).map(Instant::toEpochMilli).orElse(null);
+    }
+
+    @Override
+    @Nullable
+    public SearchLoadMetrics getSearchLoad() {
+        return getRollupCounters().map(RollupCounters::searchLoad).orElse(null);
     }
 
     /** The settings each resolved view's definition applies, by view name; empty if the query resolved no views. */

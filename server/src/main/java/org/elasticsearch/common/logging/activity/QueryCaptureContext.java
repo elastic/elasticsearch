@@ -12,6 +12,7 @@ package org.elasticsearch.common.logging.activity;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -137,6 +138,29 @@ public abstract class QueryCaptureContext {
      * Indices used in the query.
      */
     public abstract String[] getIndices();
+
+    /**
+     * When the query started, in milliseconds since the epoch.
+     */
+    public long getStartTimeMillis() {
+        return task.getStartTime();
+    }
+
+    /**
+     * The start of the time range the query filters on, in milliseconds since the epoch, or {@code null} if not known.
+     */
+    @Nullable
+    public Long getTimeRangeFromMillis() {
+        return null;
+    }
+
+    /**
+     * The search load, CPU time and waiting of the query, or {@code null} if it reported none.
+     */
+    @Nullable
+    public SearchLoadMetrics getSearchLoad() {
+        return null;
+    }
 
     public boolean isSystemSearch(Predicate<String> systemChecker) {
         if (systemChecker == null) {

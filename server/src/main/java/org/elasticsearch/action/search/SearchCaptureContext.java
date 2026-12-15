@@ -133,15 +133,19 @@ public class SearchCaptureContext extends QueryCaptureContext {
         return response != null && response.hasAggregations();
     }
 
-    /**
-     * The search load, CPU time and waiting of the search, or {@code null} if it reported none.
-     */
+    @Override
     @Nullable
-    SearchLoadMetrics getSearchLoad() {
+    public SearchLoadMetrics getSearchLoad() {
         if (response == null) {
             return null;
         }
         return response.getDirectoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
+    }
+
+    @Override
+    @Nullable
+    public Long getTimeRangeFromMillis() {
+        return response == null ? null : response.getTimeRangeFilterFromMillis();
     }
 
     /**

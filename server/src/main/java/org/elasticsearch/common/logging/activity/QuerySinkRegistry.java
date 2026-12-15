@@ -18,7 +18,12 @@ public final class QuerySinkRegistry {
 
     /** Creates the plugin sinks once, before transport actions are constructed. */
     public QuerySinkRegistry(List<? extends QuerySinkProvider> providers) {
-        var sinks = new ArrayList<QuerySink<QueryCaptureContext>>();
+        this(List.of(), providers);
+    }
+
+    /** Creates the plugin sinks once, after the built-in sinks that every query goes through. */
+    public QuerySinkRegistry(List<QuerySink<QueryCaptureContext>> builtInSinks, List<? extends QuerySinkProvider> providers) {
+        var sinks = new ArrayList<>(builtInSinks);
         for (var provider : providers) {
             sinks.addAll(provider.getQuerySinks());
         }

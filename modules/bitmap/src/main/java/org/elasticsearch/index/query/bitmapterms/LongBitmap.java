@@ -41,8 +41,9 @@ import java.util.TreeMap;
  * {@link #deserializePortable}. Callers comparing them against signed longs from the index must
  * therefore reject bitmaps containing negative values; see {@link #hasNegativeValues()}.
  */
-// TODO: back this with RoaringBitmap's Roaring64Bitmap once the library can seek past the last container,
-// report the heap a sparse bitmap retains, and decode it without allocating more than Roaring64NavigableMap.
+// TODO: back this with RoaringBitmap's Roaring64Bitmap once the library can seek past the last container
+// (https://github.com/RoaringBitmap/RoaringBitmap/pull/932), report the heap a sparse bitmap retains
+// (https://github.com/RoaringBitmap/RoaringBitmap/issues/258), and decode it without allocating more than Roaring64NavigableMap.
 public final class LongBitmap implements BitmapValues {
 
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(LongBitmap.class);
@@ -102,7 +103,8 @@ public final class LongBitmap implements BitmapValues {
      * sparse bucket of a few values per container is a small part of the total. Assumes arrays sized
      * to their contents, as deserialization and {@link RoaringBitmap#trim()} leave them.
      */
-    // TODO: use the library's figure once RoaringBitmap#getLongSizeInBytes() counts containers and their arrays.
+    // TODO: use the library's figure once RoaringBitmap#getLongSizeInBytes() counts containers and their arrays
+    // (https://github.com/RoaringBitmap/RoaringBitmap/issues/258).
     private static long ramBytesUsed(RoaringBitmap bucket) {
         int containers = bucket.getContainerCount();
         long bytes = BUCKET_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * containers) + arrayBytes(
@@ -133,7 +135,8 @@ public final class LongBitmap implements BitmapValues {
      * look frequent. Each container's bounds are cheap to read, so this costs a few steps per
      * container, not one per value.
      */
-    // TODO: use RoaringBitmap#hashCode() once it agrees across the array, bitmap and run encodings.
+    // TODO: use RoaringBitmap#hashCode() once it agrees across the array, bitmap and run encodings
+    // (https://github.com/RoaringBitmap/RoaringBitmap/pull/878).
     private static int hash(int high, RoaringBitmap bucket) {
         int hash = high;
         for (ContainerPointer pointer = bucket.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {

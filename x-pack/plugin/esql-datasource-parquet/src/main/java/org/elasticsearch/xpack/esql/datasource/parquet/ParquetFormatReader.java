@@ -1677,7 +1677,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ParquetMetadata footer = parsed.metadata();
         MessageType parquetSchema = footer.getFileMetaData().getSchema();
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
-        List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema, true);
+        List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
         return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
     }
@@ -2924,7 +2924,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private Map<String, DataType> fileColumnTypes(MessageType parquetSchema) {
         List<DatasetField> attributes;
         try {
-            attributes = convertParquetSchemaToAttributes(parquetSchema, false);
+            attributes = convertParquetSchemaToAttributes(parquetSchema);
         } catch (ExternalClientException e) {
             logger.debug("Parquet footer not flattened for split column types: [{}]", e.getMessage());
             return null;
@@ -3438,7 +3438,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Reuse them to avoid redundant schema conversion work per split. We still read Parquet metadata to drive row groups.
             List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
-                : convertParquetSchemaToAttributes(parquetSchema, false);
+                : convertParquetSchemaToAttributes(parquetSchema);
             List<DatasetField> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
@@ -4864,9 +4864,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * nested STRUCT groups into dotted attribute names (e.g. {@code event.action}). Primitive
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
-     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. With {@code describeElements}, a
-     * {@code LIST<STRUCT>} attribute that holds one list per row carries the element's fields as its children, a struct
-     * among them carrying its own. They count towards the field cap as columns do.
+     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. A {@code LIST<STRUCT>} attribute that holds one
+     * list per row carries the element's fields as its children, a struct among them carrying its own. They count
+     * towards the field cap as columns do.
      *
      * <p>VARIANT is deliberately not descended into. Its children are the Variant encoding's own
      * internals ({@code metadata}, {@code value}, and {@code typed_value.*} when shredded), not
@@ -4891,19 +4891,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * planner rules
      * (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to
      * drop legitimate null rows for {@code OPTIONAL} columns.
-     *
-     * @param describeElements whether a {@code LIST<STRUCT>} attribute carries its element's fields as children. Only
-     *                         schema inference needs them; split typing and the read path use the top-level names and
-     *                         types alone.
      */
-    private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema, boolean describeElements) {
+    private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema) {
         // The attributes are charged as they are built and released on return, so a declared read, which the width cap
         // does not bound, still trips the breaker part-way through a footer with millions of leaves.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker(), schemaMaxFields)) {
             List<DatasetField> columns = new ArrayList<>();
             for (Type field : schema.getFields()) {
                 boolean required = field.isRepetition(Type.Repetition.REQUIRED);
-                collectAttributes(field, field.getName(), 1, required, describeElements && single(field), columns, budget);
+                collectAttributes(field, field.getName(), 1, required, single(field), columns, budget);
             }
             return columns;
         }
@@ -4969,7 +4965,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         String dottedPath,
         int depth,
         boolean pathAllRequired,
-        boolean describeElements,
+        boolean onePerRow,
         List<DatasetField> columns,
         SchemaBudget budget
     ) {
@@ -4993,16 +4989,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         GroupType group = field.asGroupType();
         if (isListMapOrVariant(group)) {
             budget.fieldAdded();
-            GroupType element = describeElements ? structListElement(group) : null;
+            // A list below a repeated group is one list per entry of that group, not one per row, so it is not described.
+            GroupType element = onePerRow ? structListElement(group) : null;
             Map<String, DatasetField> children = element == null ? Map.of() : elementFields(element, depth + 1, budget);
             columns.add(new DatasetField(dottedPath, convertGroupTypeToEsql(group), leafNullable, children));
             return;
         }
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
-            // A list below a repeated group is one list per entry of that group, not one per row, so it is not described.
-            boolean describeChild = describeElements && single(child);
-            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, describeChild, columns, budget);
+            boolean childOnePerRow = onePerRow && single(child);
+            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, childOnePerRow, columns, budget);
         }
     }
 
@@ -5011,11 +5007,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return field.isRepetition(Type.Repetition.REPEATED) == false;
     }
 
+    private static boolean isList(GroupType group) {
+        return group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation;
+    }
+
+    private static boolean isMap(GroupType group) {
+        return group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation;
+    }
+
+    private static boolean isVariant(GroupType group) {
+        return group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
+    }
+
+    /** A group whose fields are not columns of their own: it is one column, whatever it holds. */
     private static boolean isListMapOrVariant(GroupType group) {
-        LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
-        return logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
-            || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
-            || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
+        return isList(group) || isMap(group) || isVariant(group);
     }
 
     /**
@@ -5035,14 +5041,31 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return isListElementType(repeatedType, group.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
     }
 
-    /** The element of a LIST group when that element is a plain struct, otherwise {@code null}. */
+    /**
+     * The struct element of a list of structs, the one shape whose element is described, or {@code null} when
+     * {@code group} is anything else.
+     */
     @Nullable
     private static GroupType structListElement(GroupType group) {
-        Type element = listElement(group);
-        if (element == null || element.isPrimitive() || isListMapOrVariant(element.asGroupType())) {
+        if (isList(group) == false) {
+            // A map or a variant.
             return null;
         }
-        return element.asGroupType();
+        Type element = listElement(group);
+        if (element == null) {
+            // Not a list as Parquet encodes one.
+            return null;
+        }
+        if (element.isPrimitive()) {
+            // A list of values, which is typed as a multivalued column.
+            return null;
+        }
+        GroupType struct = element.asGroupType();
+        if (isList(struct) || isMap(struct) || isVariant(struct)) {
+            // A list of lists, of maps or of variants.
+            return null;
+        }
+        return struct;
     }
 
     /** The fields of a struct inside a list's element, by name. Each counts towards the field cap as a column does. */

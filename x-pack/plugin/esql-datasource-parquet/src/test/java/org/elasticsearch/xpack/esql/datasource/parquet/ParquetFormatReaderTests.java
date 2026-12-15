@@ -6785,11 +6785,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Element fields are counted where they are inferred. At a cap the columns fit and the columns with their element
-     * fields do not, schema inference refuses the file; split typing and the read path, which take the top-level columns
-     * alone, still type and read it.
+     * Every conversion of a footer counts element fields alike. At a cap the columns fit and the columns with their
+     * element fields do not, schema inference refuses the file, and split typing leaves it untyped as it does any file
+     * inference would refuse.
      */
-    public void testElementFieldsCountTowardsTheCapWhereTheyAreInferred() throws Exception {
+    public void testElementFieldsCountTowardsTheCapInEveryConversion() throws Exception {
         MessageType messageType = MessageTypeParser.parseMessageType("""
             message test_schema {
               optional int64 id;
@@ -6815,20 +6815,14 @@ public class ParquetFormatReaderTests extends ESTestCase {
         List<RangeAwareFormatReader.SplitRange> ranges = splits.discoverSplitRanges(createStorageObject(data));
         assertFalse(ranges.isEmpty());
         for (RangeAwareFormatReader.SplitRange range : ranges) {
-            assertEquals(Map.of("id", DataType.LONG, "items", DataType.UNSUPPORTED), range.fileColumnTypes());
+            assertNull(range.fileColumnTypes());
         }
 
-        ParquetFormatReader reads = new ParquetFormatReader(blockFactory).withSchemaMaxFields(3);
-        reads.clearFooterCachesForTests();
-        int rows = 0;
-        try (CloseableIterator<Page> iterator = reads.read(createStorageObject(data), List.of("id"), 10)) {
-            while (iterator.hasNext()) {
-                Page page = iterator.next();
-                rows += page.getPositionCount();
-                page.releaseBlocks();
-            }
+        ParquetFormatReader wide = new ParquetFormatReader(blockFactory).withSchemaMaxFields(4);
+        wide.clearFooterCachesForTests();
+        for (RangeAwareFormatReader.SplitRange range : wide.discoverSplitRanges(createStorageObject(data))) {
+            assertEquals(Map.of("id", DataType.LONG, "items", DataType.UNSUPPORTED), range.fileColumnTypes());
         }
-        assertEquals(1, rows);
     }
 
     public void testOneFieldLegacyListsDescribeTheirStructElement() throws Exception {

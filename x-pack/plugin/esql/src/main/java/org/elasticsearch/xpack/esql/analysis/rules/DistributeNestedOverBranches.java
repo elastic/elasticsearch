@@ -42,10 +42,12 @@ import java.util.TreeSet;
  * {@code EVAL} stay after the merge, where a column that some branches lack is still null for them. A branch that is itself a merge,
  * behind such commands, gets the part that moves in turn.
  * <p>
- * Fields are assigned from left to right, and a command that moves must still see the names it saw where it was written. A
- * {@code NESTED_ANY} reads the collection aliases that earlier fields of its {@code EVAL}, or {@code EVAL} commands between it and
- * the merge, define. Those fields are copied into the branches under names of their own, one for each assignment, so the copies
- * neither replace a name another command reads nor read the wrong one of two assignments of the same name; the originals stay.
+ * Fields are assigned from left to right, and a command that moves must still see the names it saw where it was written. The
+ * condition of a {@code NESTED_ANY} reads only fields of its collection, never a column of the row, so the only name it reads from
+ * the row is the collection: its first argument, or the name the fields of the condition are under. That name may be an alias that
+ * earlier fields of its {@code EVAL}, or {@code EVAL} commands between it and the merge, define. Those fields are copied into the
+ * branches under names of their own, one for each assignment, so the copies neither replace a name another command reads nor read
+ * the wrong one of two assignments of the same name; the originals stay.
  */
 public final class DistributeNestedOverBranches extends Rule<LogicalPlan, LogicalPlan> {
     @Override
@@ -271,8 +273,16 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         return null;
     }
 
-    /** A name read before field {@code before}, and whether it is read in the condition of {@code NESTED_ANY}. */
-    private record Read(String name, int before, boolean member) {}
+    /**
+     * A name read before field {@code before}. A {@code member} is a field of a collection, read in the condition of
+     * {@code NESTED_ANY}: it reads from the row only the collection it is under, never a column of its own name.
+     */
+    private record Read(String name, int before, boolean member) {
+        /** Whether this read depends on a column called {@code defined}. */
+        boolean dependsOn(String defined) {
+            return name.startsWith(defined + ".") || (member == false && name.equals(defined));
+        }
+    }
 
     /**
      * The fields that some reads come from, directly or through each other, and whether one of the reads names a field that assigns
@@ -311,12 +321,13 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
     private static Expression renamed(Expression expression, List<Alias> fields, int before, String command, boolean member) {
         if (expression instanceof UnresolvedAttribute attribute) {
             Definer definer = definerBefore(fields, attribute.name(), before, member);
-            return definer == null || definer.copiesAColumn() == false
-                ? attribute
-                : new UnresolvedAttribute(
-                    attribute.source(),
-                    freshName(command, definer.index(), definer.prefix()) + attribute.name().substring(definer.prefix().length())
-                );
+            if (definer == null || definer.copiesAColumn() == false) {
+                return attribute;
+            }
+            String copy = freshName(command, definer.index(), definer.prefix()) + attribute.name().substring(definer.prefix().length());
+            // A field of the collection is unknown when the copy is no collection: report it under the name the query wrote.
+            String unknown = member ? UnresolvedAttribute.errorMessage(attribute.name(), List.of()) : null;
+            return new UnresolvedAttribute(attribute.source(), copy, unknown);
         }
         List<Expression> children = expression.children();
         List<Expression> renamedChildren = new ArrayList<>(children.size());
@@ -334,10 +345,20 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         return reads;
     }
 
-    /** The names an expression read, with whether each is read in the condition of {@code NESTED_ANY}. */
-    private static void collectReads(Expression expression, int before, boolean inNestedAny, boolean member, List<Read> reads) {
+    /** The names an expression reads. */
+    private static List<Read> reads(Expression expression) {
+        List<Read> reads = new ArrayList<>();
+        collectReads(expression, 0, true, false, reads);
+        return reads;
+    }
+
+    /**
+     * The names an expression reads, with whether each is read in the condition of {@code NESTED_ANY}: every name if {@code all},
+     * otherwise only those inside calls of {@code NESTED_ANY}.
+     */
+    private static void collectReads(Expression expression, int before, boolean all, boolean member, List<Read> reads) {
         if (expression instanceof UnresolvedAttribute attribute) {
-            if (inNestedAny) {
+            if (all) {
                 reads.add(new Read(attribute.name(), before, member));
             }
             return;
@@ -345,7 +366,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         boolean nestedAny = expression instanceof UnresolvedFunction function && isNestedAny(function);
         List<Expression> children = expression.children();
         for (int i = 0; i < children.size(); i++) {
-            collectReads(children.get(i), before, inNestedAny || nestedAny, member || readsMembers(expression, i), reads);
+            collectReads(children.get(i), before, all || nestedAny, member || readsMembers(expression, i), reads);
         }
     }
 
@@ -409,12 +430,8 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         if (suppliers.isEmpty()) {
             Set<String> defined = definedBy(between);
             List<Read> reads = new ArrayList<>();
-            split.moved().expressions().forEach(e -> collectReads(e, 0, true, false, reads));
-            if (reads.stream()
-                .anyMatch(
-                    read -> defined.stream()
-                        .anyMatch(name -> (read.member() == false && read.name().equals(name)) || read.name().startsWith(name + "."))
-                )) {
+            split.moved().expressions().forEach(e -> reads.addAll(reads(e)));
+            if (readsAnyOf(reads, defined)) {
                 return unary;
             }
             if (unary instanceof NestedExpand expand
@@ -498,9 +515,9 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
             && firstNames.stream().noneMatch(secondNames::contains);
     }
 
-    /** Whether a name read is a defined name or under one. */
-    private static boolean readsAnyOf(Set<String> reads, Set<String> defined) {
-        return reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")));
+    /** Whether a read depends on a defined name. */
+    private static boolean readsAnyOf(Collection<Read> reads, Set<String> defined) {
+        return reads.stream().anyMatch(read -> defined.stream().anyMatch(read::dependsOn));
     }
 
     private static Set<String> names(List<Alias> fields) {
@@ -509,9 +526,9 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         return names;
     }
 
-    private static Set<String> reads(List<Alias> fields) {
-        Set<String> reads = new HashSet<>();
-        fields.forEach(f -> f.child().forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
+    private static List<Read> reads(List<Alias> fields) {
+        List<Read> reads = new ArrayList<>();
+        fields.forEach(f -> reads.addAll(reads(f.child())));
         return reads;
     }
 

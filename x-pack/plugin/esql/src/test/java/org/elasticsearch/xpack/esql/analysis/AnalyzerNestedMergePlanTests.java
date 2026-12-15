@@ -28,6 +28,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.field;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -438,6 +439,20 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         );
         assertThat(names(plan.output()), contains("id", "o"));
         assertThat(plan.output().get(1).dataType(), is(DataType.INTEGER));
+    }
+
+    public void testAnErrorAfterAMergeNamesTheColumnsAsTheQueryWritesThem() {
+        String query = "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = id | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id";
+        nestedAnalyzer().error(query, allOf(containsString("Unknown column [o.qty]"), not(containsString("$$"))));
+    }
+
+    public void testAColumnOfTheSameEvalNamedLikeAFieldOfTheCollectionIsNotReadByTheCall() {
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
+            "FROM (FROM ne_x), (FROM ne) | EVAL items.qty = x + 1, hit = NESTED_ANY(items.qty > 1) | KEEP id, hit, items.qty"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+        assertThat(names(plan.output()), contains("id", "hit", "items.qty"));
+        assertThat(plan.output().get(2).dataType(), is(DataType.LONG));
     }
 
     private TestAnalyzer withColumnOnlyInOneBranch() {

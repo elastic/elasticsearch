@@ -34,11 +34,12 @@ import java.util.function.UnaryOperator;
  * loaders and listeners run outside locks.
  * <p>
  * {@code store}'s hit/miss counters are physical {@link org.elasticsearch.common.cache.Cache} counters and
- * logical {@code isExpired} filtering on reads is best-effort: {@link #probeOrRegister} peeks via
- * {@code getIfCompleted} before {@code store.get} so entries already expired on entry do not count a hit or
- * touch LRU, at the cost of that extra segment peek on normal lookups. If an entry expires (or is replaced)
- * between the peek and {@code store.get}, the backing cache may record a physical hit and touch LRU before the
- * second {@code isExpired} check rejects it; no expired value is ever served.
+ * logical {@code isServable} / {@code isExpired} filtering on reads is best-effort: {@link #probeOrRegister}
+ * peeks via {@code getIfCompleted} before {@code store.get} so entries that are not servable (such as
+ * prefixes or expired promoted entries) do not count a hit or touch LRU, at the cost of that extra segment
+ * peek on normal lookups. If an entry expires (or is replaced) between the peek and {@code store.get}, the
+ * backing cache may record a physical hit and touch LRU before the second {@code isServable} check rejects it;
+ * no non-servable or expired value is ever served.
  */
 final class InFlightCache<K, V> {
     static final int NUM_PARTITIONS = 64;
@@ -53,7 +54,8 @@ final class InFlightCache<K, V> {
     private final ToIntFunction<K> partitioner;
     private final UnaryOperator<ActionListener<V>> followerDecorator;
     private final Consumer<K> onPublish;
-    private final Consumer<Predicate<K>> onInvalidate;
+    private final BooleanSupplier isEnabled;
+    private final Predicate<V> isServable;
     private final Predicate<V> isExpired;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
@@ -66,25 +68,59 @@ final class InFlightCache<K, V> {
         WeightedStore<K, V> store,
         ToIntFunction<K> partitioner,
         UnaryOperator<ActionListener<V>> followerDecorator,
-        Consumer<K> onPublish,
-        Consumer<Predicate<K>> onInvalidate
+        Consumer<K> onPublish
     ) {
-        this(store, partitioner, followerDecorator, onPublish, onInvalidate, v -> false);
+        this(store, partitioner, followerDecorator, onPublish, () -> true, v -> true, v -> false);
     }
 
+    /**
+     * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
+     * {@code InFlightCache}, because eviction listeners run under {@code Cache}'s LRU lock and would invert lock order.
+     */
     InFlightCache(
         WeightedStore<K, V> store,
         ToIntFunction<K> partitioner,
         UnaryOperator<ActionListener<V>> followerDecorator,
         Consumer<K> onPublish,
-        Consumer<Predicate<K>> onInvalidate,
+        BooleanSupplier isEnabled
+    ) {
+        this(store, partitioner, followerDecorator, onPublish, isEnabled, v -> true, v -> false);
+    }
+
+    /**
+     * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
+     * {@code InFlightCache}, because eviction listeners run under {@code Cache}'s LRU lock and would invert lock order.
+     */
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        Consumer<K> onPublish,
+        BooleanSupplier isEnabled,
+        Predicate<V> isServable
+    ) {
+        this(store, partitioner, followerDecorator, onPublish, isEnabled, isServable, v -> false);
+    }
+
+    /**
+     * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
+     * {@code InFlightCache}, because eviction listeners run under {@code Cache}'s LRU lock and would invert lock order.
+     */
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        Consumer<K> onPublish,
+        BooleanSupplier isEnabled,
+        Predicate<V> isServable,
         Predicate<V> isExpired
     ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
-        this.onInvalidate = Objects.requireNonNull(onInvalidate);
+        this.isEnabled = Objects.requireNonNull(isEnabled);
+        this.isServable = Objects.requireNonNull(isServable);
         this.isExpired = Objects.requireNonNull(isExpired);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
@@ -119,7 +155,7 @@ final class InFlightCache<K, V> {
     boolean offerIfIdle(K key, V value, long expectedGeneration) {
         return runIfIdle(key, expectedGeneration, () -> {
             V existing = store.cache().getIfCompleted(key);
-            if (existing == null || isExpired.test(existing)) {
+            if (existing == null || isServable.test(existing) == false) {
                 store.put(key, value);
                 onPublish.accept(key);
                 return true;
@@ -128,28 +164,34 @@ final class InFlightCache<K, V> {
         });
     }
 
-    private record Probe<V, F>(V hit, F flight, F existing) {}
+    private record Probe<V, F>(boolean disabled, V hit, F flight, F existing) {}
 
     private <F> Probe<V, F> probeOrRegister(Partition<K, V> part, K key, Map<K, F> flights, Supplier<F> factory) {
         V peek = store.cache().getIfCompleted(key);
-        boolean checkedStats = peek == null || isExpired.test(peek) == false;
+        boolean checkedStats = peek == null || isServable.test(peek);
         if (checkedStats) {
             V cached = store.get(key);
-            if (cached != null && isExpired.test(cached) == false) {
-                return new Probe<>(cached, null, null);
+            if (cached != null && isServable.test(cached)) {
+                return new Probe<>(false, cached, null, null);
             }
         }
         F newFlight = factory.get();
         synchronized (part) {
+            if (isEnabled.getAsBoolean() == false) {
+                return new Probe<>(true, null, null, null);
+            }
             V raced = store.cache().getIfCompleted(key);
             if (raced != null && isExpired.test(raced)) {
                 store.invalidate(key);
                 raced = null;
             }
+            if (raced != null && isServable.test(raced)) {
+                return new Probe<>(false, raced, null, null);
+            }
             if (raced == null && checkedStats == false) {
                 store.get(key);
             }
-            return raced != null ? new Probe<>(raced, null, null) : new Probe<>(null, newFlight, flights.putIfAbsent(key, newFlight));
+            return new Probe<>(false, null, newFlight, flights.putIfAbsent(key, newFlight));
         }
     }
 
@@ -160,6 +202,10 @@ final class InFlightCache<K, V> {
     void getOrLoad(K key, Consumer<ActionListener<V>> loader, ActionListener<V> listener) {
         Partition<K, V> part = partitionOf(key);
         Probe<V, SubscribableListener<V>> probe = probeOrRegister(part, key, part.asyncFlights, SubscribableListener::new);
+        if (probe.disabled()) {
+            loader.accept(listener);
+            return;
+        }
         if (probe.hit() != null) {
             listener.onResponse(probe.hit());
             return;
@@ -202,6 +248,9 @@ final class InFlightCache<K, V> {
         while (true) {
             Partition<K, V> part = partitionOf(key);
             Probe<V, CompletableFuture<V>> probe = probeOrRegister(part, key, part.syncFlights, CompletableFuture::new);
+            if (probe.disabled()) {
+                return loader.load(key);
+            }
             if (probe.hit() != null) {
                 return probe.hit();
             }
@@ -276,7 +325,6 @@ final class InFlightCache<K, V> {
         part.syncFlights.keySet().removeIf(keyPredicate);
         Predicate<K> partMatch = k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k);
         store.cache().removeIf(partMatch);
-        onInvalidate.accept(partMatch);
     }
 
     /**
@@ -297,7 +345,8 @@ final class InFlightCache<K, V> {
     private <F> void publishAndRemove(Partition<K, V> part, K key, Map<K, F> flights, F flight, V result) {
         Objects.requireNonNull(result, "null value loaded");
         synchronized (part) {
-            if (flights.remove(key, flight) && store.cache().getIfCompleted(key) == null) {
+            V existing = store.cache().getIfCompleted(key);
+            if (flights.remove(key, flight) && (existing == null || isServable.test(existing) == false)) {
                 store.put(key, result);
                 onPublish.accept(key);
             }

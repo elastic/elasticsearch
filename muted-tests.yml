@@ -443,11 +443,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testMultiTermVectorsApiRealtimeGet
   issue: https://github.com/elastic/elasticsearch/issues/171147
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testFullPolicySnapshot
-  issue: https://github.com/elastic/elasticsearch/issues/171200
 - class: org.elasticsearch.xpack.esql.action.TimeSeriesIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

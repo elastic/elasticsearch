@@ -252,7 +252,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
     }
 
     /**
-     * Charges the memory processing the attachment takes to the request circuit breaker and releases the charge right after.
+     * Charges the memory required for processing the attachment, to the request circuit breaker and releases the charge right after.
      */
     @Override
     public IngestDocument execute(IngestDocument ingestDocument) {

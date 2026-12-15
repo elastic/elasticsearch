@@ -391,11 +391,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testMLFeatureReset
   issue: https://github.com/elastic/elasticsearch/issues/167823
-- class: org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testSimpleLargeInput
-  issue: https://github.com/elastic/elasticsearch/issues/167981
 - class: org.elasticsearch.xpack.esql.CsvIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

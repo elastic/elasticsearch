@@ -10,7 +10,9 @@ package org.elasticsearch.xpack.inference.common.oauth2;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.inference.external.http.HttpSettings;
 
 import java.util.List;
 import java.util.Objects;
@@ -48,6 +50,8 @@ public class OAuth2ClusterSettings {
 
     private volatile int connectTimeoutMillis;
     private volatile int readTimeoutMillis;
+    @Nullable
+    private final HttpSettings.ProxySettings proxySettings;
 
     public OAuth2ClusterSettings(Settings settings, ClusterService clusterService) {
         Objects.requireNonNull(settings);
@@ -55,11 +59,21 @@ public class OAuth2ClusterSettings {
 
         connectTimeoutMillis = Math.toIntExact(CONNECT_TIMEOUT.get(settings).getMillis());
         readTimeoutMillis = Math.toIntExact(READ_TIMEOUT.get(settings).getMillis());
+        proxySettings = HttpSettings.ProxySettings.fromSettings(settings);
 
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(CONNECT_TIMEOUT, v -> connectTimeoutMillis = Math.toIntExact(v.getMillis()));
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(READ_TIMEOUT, v -> readTimeoutMillis = Math.toIntExact(v.getMillis()));
+    }
+
+    /**
+     * Returns the proxy that token requests must be sent through, or {@code null} if none is configured. The token endpoint is
+     * subject to the same egress restrictions as the inference provider, so it uses the same proxy.
+     */
+    @Nullable
+    HttpSettings.ProxySettings proxy() {
+        return proxySettings;
     }
 
     /**

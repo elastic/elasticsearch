@@ -916,7 +916,10 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
 
         var capsName = EsqlCapabilities.Cap.FLATTENED_KEYS.name().toLowerCase(Locale.ROOT);
         boolean keys = clusterHasCapability("POST", "/_query", List.of(), List.of(capsName)).orElse(false);
-        Map<String, Object> result = runEsql("FROM test* | KEEP attrs.bar | SORT attrs.bar | LIMIT 2");
+        Map<String, Object> result = runEsql(
+            "FROM test* | KEEP attrs.bar | SORT attrs.bar | LIMIT 2",
+            keys ? new AssertWarnings.NoWarnings() : withoutKeysWarnings()
+        );
         assertResultMap(
             result,
             List.of(columnInfo("attrs.bar", "keyword")),
@@ -968,6 +971,60 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
             List.of(unsupportedColumnInfo("f", "ip_range"), unsupportedColumnInfo("f.raw", "ip_range")),
             List.of(matchesList().item(null).item(null))
         );
+    }
+
+    /**
+     * The same mapping as {@link #testPropagateUnsupportedToSubFields}, with a query that names only the sub-field: its parent is not
+     * one of the query's fields, so the sub-field keeps its own type.
+     */
+    public void testSubFieldOfUnsupportedFieldNamedAlone() throws IOException {
+        assumeOriginalTypesReported();
+        boolean keys = clusterHasCapability(EsqlCapabilities.Cap.FLATTENED_KEYS);
+        boolean parentPaths = clusterHasCapability(EsqlCapabilities.Cap.PARENT_PATHS_ARE_NOT_FIELDS);
+        List<String> modes = new ArrayList<>();
+        // Without keys only load asks for parent paths
+        if (keys == false || parentPaths) {
+            modes.add("");
+            if (clusterHasCapability(EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW)) {
+                modes.add("SET unmapped_fields=\"nullify\"; ");
+            }
+        }
+        if (parentPaths) {
+            modes.add("SET unmapped_fields=\"load\"; ");
+            if (clusterHasCapability(EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2)) {
+                modes.add("SET unmapped_fields=\"load_all\"; ");
+            }
+        }
+        assumeFalse("a parent path is a field of the query in every mode", modes.isEmpty());
+        createIndex("test", index -> {
+            index.startObject("properties");
+            index.startObject("f");
+            {
+                index.field("type", "ip_range");
+                index.startObject("fields");
+                {
+                    index.startObject("raw").field("type", "keyword").endObject();
+                }
+                index.endObject();
+            }
+            index.endObject();
+            index.endObject();
+        });
+        index("test", """
+            {"f": "192.168.0.1/24"}""");
+
+        for (String mode : modes) {
+            assertResultMap(
+                runEsql(mode + "FROM test* | KEEP f.raw | LIMIT 2"),
+                List.of(columnInfo("f.raw", "keyword")),
+                List.of(matchesList().item("192.168.0.1/24"))
+            );
+            assertResultMap(
+                runEsql(mode + "FROM test* | WHERE f.raw == \"192.168.0.1/24\" | KEEP f.raw | LIMIT 2"),
+                List.of(columnInfo("f.raw", "keyword")),
+                List.of(matchesList().item("192.168.0.1/24"))
+            );
+        }
     }
 
     /**
@@ -1610,6 +1667,13 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
         );
     }
 
+    /**
+     * The warnings of a query that reads a name under a {@code flattened} field on a cluster whose nodes don't read keys.
+     */
+    protected AssertWarnings withoutKeysWarnings() {
+        return new AssertWarnings.NoWarnings();
+    }
+
     protected Matcher<Integer> pidMatcher() {
         // Nested even under STORED/_source. Mixed-cluster still allows 111 from older nodes.
         return nullValue(Integer.class);
@@ -1632,6 +1696,10 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
             "This test makes sense for versions that have the fix for https://github.com/elastic/elasticsearch/issues/117054",
             requiredClusterCapability
         );
+    }
+
+    private boolean clusterHasCapability(EsqlCapabilities.Cap cap) throws IOException {
+        return clusterHasCapability("POST", "/_query", List.of(), List.of(cap.name().toLowerCase(Locale.ROOT))).orElse(false);
     }
 
     private void assumeOriginalTypesReported() throws IOException {
@@ -2061,6 +2129,10 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
     }
 
     private Map<String, Object> runEsql(String query) throws IOException {
+        return runEsql(query, new AssertWarnings.NoWarnings());
+    }
+
+    private Map<String, Object> runEsql(String query, AssertWarnings assertWarnings) throws IOException {
         RestEsqlTestCase.RequestObjectBuilder request = new RestEsqlTestCase.RequestObjectBuilder().query(query);
         if (preference != null) {
             canUsePragmasOk();
@@ -2069,7 +2141,7 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
             );
             request.pragmasOk();
         }
-        return runEsqlSync(request, new AssertWarnings.NoWarnings(), profileLogger);
+        return runEsqlSync(request, assertWarnings, profileLogger);
     }
 
     protected abstract void canUsePragmasOk();

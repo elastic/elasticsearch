@@ -69,7 +69,7 @@ public class RoundToLongsFromDocValuesBlockLoader extends BlockDocValuesReader.D
         return "RoundToLongsFromDocValues[" + fieldName + "]";
     }
 
-    static long roundTo(long value, long[] points) {
+    public static long roundTo(long value, long[] points) {
         int idx = Arrays.binarySearch(points, value);
         return points[idx >= 0 ? idx : Math.max(0, -idx - 2)];
     }
@@ -79,7 +79,8 @@ public class RoundToLongsFromDocValuesBlockLoader extends BlockDocValuesReader.D
      * Returns {@code null} if the optimization cannot be applied.
      */
     @Nullable
-    static Block tryConstantBlock(BlockFactory factory, Docs docs, int offset, long[] points, DocValuesSkipper skipper) throws IOException {
+    public static Block tryConstantBlock(BlockFactory factory, Docs docs, int offset, long[] points, DocValuesSkipper skipper)
+        throws IOException {
         if (skipper == null || docs.count() - offset == 0) {
             return null;
         }

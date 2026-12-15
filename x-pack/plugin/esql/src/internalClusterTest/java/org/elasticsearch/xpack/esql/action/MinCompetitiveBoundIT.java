@@ -10,7 +10,11 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.lucene.query.LuceneOperator;
+import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
 
@@ -18,11 +22,14 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.LongUnaryOperator;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * A top N that runs after the source filters the segments it reads next with the bound of the rows it already holds. The
@@ -38,6 +45,7 @@ public class MinCompetitiveBoundIT extends AbstractEsqlIntegTestCase {
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(UnsignedLongMapperPlugin.class);
+        plugins.add(InternalSettingsPlugin.class);
         return plugins;
     }
 
@@ -75,6 +83,35 @@ public class MinCompetitiveBoundIT extends AbstractEsqlIntegTestCase {
         assertThat(actual, equalTo(expected));
     }
 
+    public void testPreFilterBeforeAggregation() {
+        int[] doc = new int[1];
+        index("type=long", segment -> {
+            int d = doc[0]++ % DOCS_PER_SEGMENT;
+            return d < 2 * LIMIT ? d : 1000 + d;
+        }, value -> value);
+        EsqlQueryRequest request = new EsqlQueryRequest();
+        request.query("FROM test | STATS c = COUNT(*) BY v, message | LIMIT " + LIMIT);
+        request.profile(true);
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).build()));
+        request.acceptedPragmaRisks(true);
+        try (EsqlQueryResponse response = run(request)) {
+            Set<List<Object>> expected = new HashSet<>();
+            for (long key = 0; key < LIMIT; key++) {
+                expected.add(List.of((long) SEGMENTS, key, "m" + key));
+            }
+            assertThat(new HashSet<>(EsqlTestUtils.getValuesList(response)), equalTo(expected));
+            long emitted = 0;
+            for (var driver : response.profile().drivers()) {
+                for (var operator : driver.operators()) {
+                    if (operator.status() instanceof LuceneOperator.Status lucene) {
+                        emitted += lucene.rowsEmitted();
+                    }
+                }
+            }
+            assertThat(emitted, lessThan((long) SEGMENTS * DOCS_PER_SEGMENT));
+        }
+    }
+
     /**
      * Indexes a segment at a time, so the bound of the first segments filters the last one.
      */
@@ -82,7 +119,7 @@ public class MinCompetitiveBoundIT extends AbstractEsqlIntegTestCase {
         client().admin()
             .indices()
             .prepareCreate("test")
-            .setSettings(Settings.builder().put("index.number_of_shards", 1))
+            .setSettings(Settings.builder().put("index.number_of_shards", 1).put(MergePolicyConfig.INDEX_MERGE_ENABLED, false))
             .setMapping("v", mapping, "message", "type=keyword")
             .get();
         List<Long> values = new ArrayList<>();

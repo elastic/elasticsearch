@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168824
+summary: Close query coordination before the caller listener
+type: enhancement

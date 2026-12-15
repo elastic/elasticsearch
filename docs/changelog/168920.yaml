@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168920
+summary: "PromQL `clamp`, `clamp_min` and `clamp_max` of a metric no index maps return no element instead of a 400"
+type: bug

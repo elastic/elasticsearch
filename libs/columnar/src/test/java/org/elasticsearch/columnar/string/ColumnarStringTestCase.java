@@ -19,6 +19,7 @@ import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
@@ -197,7 +198,8 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
                 chunkCodec,
                 sizes,
                 StringColumnOptions.DEFAULT_SINGLE_VALUED,
-                StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX
+                StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
             ),
             check
         );
@@ -456,9 +458,10 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
                 out.skipIndex()
             );
         }
+        final FormatVersion writeVersion = ColumnarTestUtils.writeVersionFor(written.hasNullSlots());
         try (IndexOutput meta = dir.createOutput(META_FILE, IOContext.DEFAULT)) {
-            ColumnarCodecUtil.writeHeader(meta, META_CODEC, FormatVersion.CURRENT, segmentId, "");
-            written.writeTo(meta);
+            ColumnarCodecUtil.writeHeader(meta, META_CODEC, writeVersion, segmentId, "");
+            written.writeTo(meta, writeVersion);
             ColumnarCodecUtil.writeFooter(meta);
         }
         try (ChecksumIndexInput in = dir.openChecksumInput(META_FILE)) {

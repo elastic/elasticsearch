@@ -27,6 +27,7 @@ import org.elasticsearch.common.cli.EnvironmentAwareCommand;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureSettings;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.server.launcher.common.LaunchDescriptor;
@@ -40,6 +41,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
+import java.util.TreeSet;
 
 /**
  * The main CLI for preparing the Elasticsearch server launch.
@@ -51,6 +54,54 @@ import java.util.Map;
  * preparer's stdout pipe, then spawns the actual server process.
  */
 class ServerCli extends EnvironmentAwareCommand {
+
+    /**
+     * The inclusive range of values glibc accepts for one malloc environment variable.
+     */
+    record GlibcEnvLimits(long min, long max) {
+        /**
+         * @return {@code value} parsed as a decimal number, or empty if it is not one or is out of range
+         */
+        OptionalLong parse(String value) {
+            try {
+                long parsed = Long.parseLong(value);
+                return parsed >= min && parsed <= max ? OptionalLong.of(parsed) : OptionalLong.empty();
+            } catch (NumberFormatException e) {
+                return OptionalLong.empty();
+            }
+        }
+    }
+
+    /**
+     * Prefix of the system properties that are passed to the server process as environment variables:
+     * {@code -Des.glibc.env.MALLOC_ARENA_MAX=96} sets {@code MALLOC_ARENA_MAX=96}.
+     *
+     * <p> glibc reads its malloc parameters ({@code MALLOC_ARENA_MAX}, {@code MALLOC_MMAP_THRESHOLD_},
+     * {@code MALLOC_TRIM_THRESHOLD_}, ...) from the environment when the process starts, so they cannot be changed from inside
+     * the server once it runs. Passing them as system properties lets this launcher set them on the server process environment.
+     * Only the names in {@link #GLIBC_MALLOC_ENV_VARS} are accepted.
+     */
+    static final String GLIBC_ENV_SYSPROP_PREFIX = "es.glibc.env.";
+
+    /**
+     * The glibc malloc environment variables that can be set through {@link #GLIBC_ENV_SYSPROP_PREFIX}, with the values glibc
+     * accepts for each. glibc silently ignores an unknown variable or a value out of range, which would leave the process with
+     * the default behaviour while looking configured, so we reject both instead.
+     */
+    static final Map<String, GlibcEnvLimits> GLIBC_MALLOC_ENV_VARS = Map.of(
+        GlibcErgonomics.MALLOC_ARENA_MAX,
+        new GlibcEnvLimits(1, Long.MAX_VALUE),
+        GlibcErgonomics.MALLOC_ARENA_TEST,
+        new GlibcEnvLimits(1, Long.MAX_VALUE),
+        GlibcErgonomics.MALLOC_MMAP_THRESHOLD,
+        new GlibcEnvLimits(0, 32L * 1024 * 1024),
+        GlibcErgonomics.MALLOC_TRIM_THRESHOLD,
+        new GlibcEnvLimits(0, Long.MAX_VALUE),
+        GlibcErgonomics.MALLOC_TOP_PAD_,
+        new GlibcEnvLimits(0, Long.MAX_VALUE),
+        GlibcErgonomics.MALLOC_MMAP_MAX_,
+        new GlibcEnvLimits(0, Integer.MAX_VALUE)
+    );
 
     private final OptionSpecBuilder versionOption;
     private final OptionSpecBuilder daemonizeOption;
@@ -242,6 +293,8 @@ class ServerCli extends EnvironmentAwareCommand {
         String command = getJavaCommand(processInfo);
         List<String> jvmArgs = getJvmArgs(processInfo);
         Map<String, String> environment = getEnvironment(processInfo, tempDir);
+        addGlibcEnvironment(terminal, jvmOptions, environment);
+        addGlibcDefaults(terminal, args.nodeSettings(), environment, ServerProcessUtils.isLinux(processInfo.sysprops()));
         byte[] serverArgsBytes = serializeServerArgs(args);
 
         LaunchDescriptor descriptor = new LaunchDescriptor(
@@ -291,6 +344,68 @@ class ServerCli extends EnvironmentAwareCommand {
         }
         envVars.remove("ES_JAVA_OPTS");
         return envVars;
+    }
+
+    /**
+     * Adds an environment variable to {@code environment} for each {@link #GLIBC_ENV_SYSPROP_PREFIX} system property in
+     * {@code jvmOptions}, overriding any variable of the same name. Prints each one so that the log shows what was set.
+     *
+     * @throws UserException if a variable is not in {@link #GLIBC_MALLOC_ENV_VARS}, or its value is not a decimal number in
+     *                       the accepted range
+     */
+    static void addGlibcEnvironment(Terminal terminal, List<String> jvmOptions, Map<String, String> environment) throws UserException {
+        for (Map.Entry<String, String> property : JvmErgonomics.extractSystemProperties(jvmOptions).entrySet()) {
+            String key = property.getKey();
+            if (key.startsWith(GLIBC_ENV_SYSPROP_PREFIX) == false) {
+                continue;
+            }
+            String name = key.substring(GLIBC_ENV_SYSPROP_PREFIX.length());
+            String value = parseGlibcEnvironmentValue(key, name, property.getValue());
+            environment.put(name, value);
+            terminal.println("Setting environment variable [" + name + "=" + value + "] from system property [" + key + "]");
+        }
+    }
+
+    /**
+     * Adds the glibc malloc defaults chosen by {@link GlibcErgonomics} to {@code environment}, which must already hold the variables
+     * from the launcher's environment and from {@link #addGlibcEnvironment}. Prints each one that it adds.
+     */
+    static void addGlibcDefaults(Terminal terminal, Settings nodeSettings, Map<String, String> environment, boolean isLinux) {
+        Map<String, String> defaults = GlibcErgonomics.chooseEnvironment(environment, nodeSettings, isLinux);
+        for (Map.Entry<String, String> glibcDefault : defaults.entrySet()) {
+            environment.put(glibcDefault.getKey(), glibcDefault.getValue());
+            terminal.println("Setting environment variable [" + glibcDefault.getKey() + "=" + glibcDefault.getValue() + "] by default");
+        }
+    }
+
+    /**
+     * Process one glibc environment variable, validates it and returns its value in canonical
+     * decimal form. The canonical form matters because glibc parses tunable values differently from
+     * Java, as C literals. Passing the original string could apply a different value from the
+     * one we validated.
+     */
+    private static String parseGlibcEnvironmentValue(String key, String name, String value) throws UserException {
+        GlibcEnvLimits limits = GLIBC_MALLOC_ENV_VARS.get(name);
+        if (limits == null) {
+            throw new UserException(
+                ExitCodes.CONFIG,
+                "System property ["
+                    + key
+                    + "] sets unsupported environment variable ["
+                    + name
+                    + "]; supported variables are "
+                    + new TreeSet<>(GLIBC_MALLOC_ENV_VARS.keySet())
+            );
+        }
+
+        OptionalLong parsed = limits.parse(value);
+        if (parsed.isEmpty()) {
+            throw new UserException(
+                ExitCodes.CONFIG,
+                "System property [" + key + "] must be a decimal number between [" + limits.min() + "] and [" + limits.max() + "]"
+            );
+        }
+        return Long.toString(parsed.getAsLong());
     }
 
     protected static byte[] serializeServerArgs(ServerArgs args) throws IOException {

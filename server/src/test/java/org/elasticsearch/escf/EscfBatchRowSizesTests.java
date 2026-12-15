@@ -81,6 +81,8 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         assertKnownSize("{\"s\":\"\"}", 0);
         assertKnownSize("{\"l\":1}", 8);
         assertKnownSize("{\"d\":1.5}", 8);
+        // A spelling that is not the canonical rendering rides along with the double and does not change its size.
+        assertKnownSize("{\"d\":1.50}", 8);
         assertKnownSize("{\"b\":true}", 0);
         // A boolean array is a union array: one type byte per element, unlike a scalar boolean.
         assertKnownSize("{\"ba\":[true,false,true]}", 3);
@@ -89,6 +91,10 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         assertKnownSize("{}", 0);
         assertKnownSize("{\"a\":[1,2,3]}", 24);
         assertKnownSize("{\"a\":[1.5,2.5]}", 16);
+        // Every element spelled: still a fixed array, so a columnar DOUBLE child that sizes 8 per element.
+        assertKnownSize("{\"a\":[1.50,2.50]}", 16);
+        // A spelled element next to a plain one is still a fixed array of doubles; the spelling lives in the child's sidecar.
+        assertKnownSize("{\"a\":[1.50,2.5]}", 16);
         assertKnownSize("{\"a\":[\"a\",\"\",\"日本\"]}", 7);
         assertKnownSize("{\"o\":{\"k\":7,\"s\":\"ab\",\"i\":{\"z\":2.5}}}", 8 + 2 + 8);
     }

@@ -26,8 +26,17 @@ import java.util.TreeMap;
  * crosses the wire directly, replacing the {@code Map}-flattening that the previous generic-map
  * carrier required.
  *
- * @param predicateColumns columns referenced by pushed-down predicates, sorted for determinism
- * @param columns          per-column read counters keyed by column path
+ * @param rowGroupsDictionaryFilterSkipped row groups filtered without parquet-mr's DICTIONARY level
+ *                                         (already rejected by STATISTICS or bloom, pages not
+ *                                         pre-warmed, or skipped as not dictionary-useful); zero when
+ *                                         received from a node that predates the field
+ * @param rowGroupsBloomFilterSkipped      row groups filtered without parquet-mr's BLOOMFILTER level
+ *                                         (already rejected by STATISTICS, bloom pages not all
+ *                                         pre-warmed, or bloom length unknown); zero when received
+ *                                         from a node that predates the field
+ * @param predicateColumns                 columns referenced by pushed-down predicates, sorted for
+ *                                         determinism
+ * @param columns                          per-column read counters keyed by column path
  */
 public record ParquetReaderStatus(
     long rowsEmitted,
@@ -39,6 +48,8 @@ public record ParquetReaderStatus(
     long rowGroupsInFile,
     long rowGroupsTotal,
     long rowGroupsKept,
+    long rowGroupsDictionaryFilterSkipped,
+    long rowGroupsBloomFilterSkipped,
     boolean pageIndexUsed,
     long rowsInKeptRowGroups,
     long rowsAfterPageIndex,
@@ -49,11 +60,17 @@ public record ParquetReaderStatus(
 ) implements FormatReaderStatus {
 
     private static final TransportVersion ESQL_READ_CPU_NANOS = TransportVersion.fromName("esql_read_cpu_nanos");
+    private static final TransportVersion ESQL_PARQUET_DICTIONARY_FILTER_SKIPPED = TransportVersion.fromName(
+        "esql_parquet_dictionary_filter_skipped"
+    );
+    private static final TransportVersion ESQL_PARQUET_BLOOM_FILTER_SKIPPED = TransportVersion.fromName(
+        "esql_parquet_bloom_filter_skipped"
+    );
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         FormatReaderStatus.class,
         "parquet",
-        ParquetReaderStatus::new
+        ParquetReaderStatus::readFrom
     );
     public static final ProfileSchema<ParquetReaderStatus> PROFILE_SCHEMA = ProfileSchema.of(
         ParquetReaderStatus.class,
@@ -68,6 +85,8 @@ public record ParquetReaderStatus(
             builder.field("row_groups_in_file", status.rowGroupsInFile);
             builder.field("row_groups_total", status.rowGroupsTotal);
             builder.field("row_groups_kept", status.rowGroupsKept);
+            builder.field("row_groups_dictionary_filter_skipped", status.rowGroupsDictionaryFilterSkipped);
+            builder.field("row_groups_bloom_filter_skipped", status.rowGroupsBloomFilterSkipped);
             builder.field("page_index_used", status.pageIndexUsed);
             builder.field("rows_in_kept_row_groups", status.rowsInKeptRowGroups);
             builder.field("rows_after_page_index", status.rowsAfterPageIndex);
@@ -96,6 +115,8 @@ public record ParquetReaderStatus(
         .required("row_groups_in_file", ProfileSchema.integer())
         .required("row_groups_total", ProfileSchema.integer())
         .required("row_groups_kept", ProfileSchema.integer())
+        .required("row_groups_dictionary_filter_skipped", ProfileSchema.integer())
+        .required("row_groups_bloom_filter_skipped", ProfileSchema.integer())
         .required("page_index_used", ProfileSchema.bool())
         .required("rows_in_kept_row_groups", ProfileSchema.integer())
         .required("rows_after_page_index", ProfileSchema.integer())
@@ -105,24 +126,52 @@ public record ParquetReaderStatus(
         .optional("columns", ProfileSchema.dynamicObject(PerColumnStatus.PROFILE_SCHEMA.schema()))
         .build();
 
-    public ParquetReaderStatus(StreamInput in) throws IOException {
-        this(
-            in.readVLong(),                  // rowsEmitted
-            in.readBoolean(),                // predicatePushdownUsed
-            in.readVLong(),                  // footerReadNanos
-            in.readVLong(),                  // footerSizeBytes
-            in.readVLong(),                  // footerCacheHits
-            in.readVLong(),                  // footerCacheMisses
-            in.readVLong(),                  // rowGroupsInFile
-            in.readVLong(),                  // rowGroupsTotal
-            in.readVLong(),                  // rowGroupsKept
-            in.readBoolean(),                // pageIndexUsed
-            in.readVLong(),                  // rowsInKeptRowGroups
-            in.readVLong(),                  // rowsAfterPageIndex
-            in.readBoolean(),                // lateMaterializationEnabled
-            in.readBoolean(),                // lateMaterializationUsed
-            in.readStringCollectionAsList(), // predicateColumns
-            readColumnsSkippingNanos(in)     // columns (skips removed readNanos/readCpuNanos fields)
+    /**
+     * Wire order differs from the record order: {@code rowGroupsDictionaryFilterSkipped} and
+     * {@code rowGroupsBloomFilterSkipped} were added later and trail the stream behind their
+     * transport versions, so the fields are read into locals first and the canonical constructor is
+     * called afterwards.
+     */
+    public static ParquetReaderStatus readFrom(StreamInput in) throws IOException {
+        long rowsEmitted = in.readVLong();
+        boolean predicatePushdownUsed = in.readBoolean();
+        long footerReadNanos = in.readVLong();
+        long footerSizeBytes = in.readVLong();
+        long footerCacheHits = in.readVLong();
+        long footerCacheMisses = in.readVLong();
+        long rowGroupsInFile = in.readVLong();
+        long rowGroupsTotal = in.readVLong();
+        long rowGroupsKept = in.readVLong();
+        boolean pageIndexUsed = in.readBoolean();
+        long rowsInKeptRowGroups = in.readVLong();
+        long rowsAfterPageIndex = in.readVLong();
+        boolean lateMaterializationEnabled = in.readBoolean();
+        boolean lateMaterializationUsed = in.readBoolean();
+        List<String> predicateColumns = in.readStringCollectionAsList();
+        Map<String, PerColumnStatus> columns = readColumnsSkippingNanos(in);
+        long rowGroupsDictionaryFilterSkipped = in.getTransportVersion().supports(ESQL_PARQUET_DICTIONARY_FILTER_SKIPPED)
+            ? in.readVLong()
+            : 0L;
+        long rowGroupsBloomFilterSkipped = in.getTransportVersion().supports(ESQL_PARQUET_BLOOM_FILTER_SKIPPED) ? in.readVLong() : 0L;
+        return new ParquetReaderStatus(
+            rowsEmitted,
+            predicatePushdownUsed,
+            footerReadNanos,
+            footerSizeBytes,
+            footerCacheHits,
+            footerCacheMisses,
+            rowGroupsInFile,
+            rowGroupsTotal,
+            rowGroupsKept,
+            rowGroupsDictionaryFilterSkipped,
+            rowGroupsBloomFilterSkipped,
+            pageIndexUsed,
+            rowsInKeptRowGroups,
+            rowsAfterPageIndex,
+            lateMaterializationEnabled,
+            lateMaterializationUsed,
+            predicateColumns,
+            columns
         );
     }
 
@@ -158,6 +207,12 @@ public record ParquetReaderStatus(
             out.writeVLong(0L); // readCpuNanos: removed field, preserved for wire compatibility
         }
         out.writeMap(columns, StreamOutput::writeWriteable);
+        if (out.getTransportVersion().supports(ESQL_PARQUET_DICTIONARY_FILTER_SKIPPED)) {
+            out.writeVLong(rowGroupsDictionaryFilterSkipped);
+        }
+        if (out.getTransportVersion().supports(ESQL_PARQUET_BLOOM_FILTER_SKIPPED)) {
+            out.writeVLong(rowGroupsBloomFilterSkipped);
+        }
     }
 
     @Override

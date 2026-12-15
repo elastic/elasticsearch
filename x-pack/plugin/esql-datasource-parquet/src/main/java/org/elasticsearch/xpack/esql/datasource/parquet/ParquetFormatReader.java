@@ -4848,16 +4848,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Maximum recursion depth for nested STRUCT flattening. Beyond this, the offending group
-     * surfaces as a single {@link DataType#UNSUPPORTED} attribute at its dotted path and a
-     * DEBUG log entry is emitted; no infinite recursion or partial flattening occurs.
-     *
-     * <p>Depth counts from 1 at the schema's top-level children, so the deepest reachable
-     * group sits at depth {@link DatasetField#MAX_DEPTH}. The ORC flattener uses the
-     * same convention so the two formats accept the same set of valid paths.
-     */
-
-    /**
      * Recursively converts a Parquet {@link MessageType} into {@link DatasetField}s, flattening
      * nested STRUCT groups into dotted attribute names (e.g. {@code event.action}). Primitive
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
@@ -5082,8 +5072,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** A field of a struct; a repeated one is a list without the annotation. */
     private static DatasetField structField(Type field, int depth, SchemaBuilder schema) {
         String name = field.getName();
-        if (single(field) || depth >= DatasetField.MAX_DEPTH) {
+        if (single(field)) {
             return describe(field, name, depth, true, schema);
+        }
+        if (depth >= DatasetField.MAX_DEPTH) {
+            return schema.unsupported(name, true);
         }
         return schema.list(name, true, describe(field, name, depth + 1, true, schema));
     }

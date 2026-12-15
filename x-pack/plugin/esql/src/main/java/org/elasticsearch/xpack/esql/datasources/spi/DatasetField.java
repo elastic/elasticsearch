@@ -94,15 +94,15 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     }
 
     public DatasetField element() {
-        return children.get(ELEMENT_NAME);
+        return kind == Kind.LIST ? children.get(ELEMENT_NAME) : null;
     }
 
     public DatasetField key() {
-        return children.get(KEY_NAME);
+        return kind == Kind.MAP ? children.get(KEY_NAME) : null;
     }
 
     public DatasetField value() {
-        return children.get(VALUE_NAME);
+        return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
     }
 
     public DatasetField withName(String newName) {

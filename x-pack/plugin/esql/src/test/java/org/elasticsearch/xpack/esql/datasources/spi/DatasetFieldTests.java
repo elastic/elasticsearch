@@ -219,6 +219,19 @@ public class DatasetFieldTests extends ESTestCase {
         assertNotEquals(list, struct);
     }
 
+    public void testOnlyAListHasAnElementAndOnlyAMapAKeyAndAValue() {
+        DatasetField list = DatasetField.list("l", true, LONG_VALUE);
+        DatasetField map = DatasetField.map("m", true, LONG_VALUE, LONG_VALUE);
+        // A struct's field may have the name a list's element has: it is not the struct's element.
+        DatasetField named = LONG_VALUE.withName(DatasetField.ELEMENT_NAME);
+        DatasetField struct = DatasetField.struct("s", true, Map.of(named.name(), named));
+        assertNull(struct.element());
+        assertNull(LONG_VALUE.element());
+        assertNull(map.element());
+        assertNull(list.key());
+        assertNull(list.value());
+    }
+
     public void testRenamingAndNullabilityKeepTheKind() {
         DatasetField list = DatasetField.list("l", true, LONG_VALUE);
         assertEquals(DatasetField.list("renamed", true, LONG_VALUE), list.withName("renamed"));

@@ -44,14 +44,13 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -81,6 +80,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
@@ -129,9 +129,6 @@ public abstract class FullTextFunction extends Function
         PostOptimizationVerificationAware,
         RewriteableAware,
         PostOptimizationPlanVerificationAware {
-
-    /** The prebuilt analyzer that keeps a whole value as one token, which is how an exact {@code keyword} field is matched. */
-    private static final String KEYWORD_ANALYZER = "keyword";
 
     public static final TransportVersion ESQL_OPTIONS_FOR_SEARCH_FUNCTIONS = TransportVersion.fromName("esql_options_for_search_functions");
 
@@ -278,6 +275,11 @@ public abstract class FullTextFunction extends Function
                 checkScoreFunction(plan, failures, scoreFunction);
                 plan.forEachExpression(FullTextFunction.class, scoredFTFs::add);
             });
+            // The body of a NESTED_ANY searches the child documents of the parents it reads, wherever it is.
+            plan.forEachExpression(
+                NestedPredicate.class,
+                predicate -> predicate.body().forEachDown(FullTextFunction.class, scoredFTFs::add)
+            );
             failFullTextFunctionsOutside(plan, failures, scoredFTFs);
         }
     }
@@ -316,6 +318,9 @@ public abstract class FullTextFunction extends Function
         if (condition instanceof Score) {
             failures.add(fail(condition, "[SCORE] function can't be used in WHERE or LOOKUP JOIN ON conditions"));
         }
+        // A NESTED_ANY body searches the child documents of each row the predicate reads, so where a search of the index may
+        // run, and what may wrap it, only constrains the searches outside it.
+        Expression outsideNestedAny = condition.transformDown(NestedPredicate.class, predicate -> Literal.TRUE);
         // If the full text functions are used in WHERE command, defer the check to full text function's children commands to
         // post optimization plan verification, after the candidate predicates are pushed down into subqueries,
         // as the predicate can be pushed down into subqueries.
@@ -331,7 +336,7 @@ public abstract class FullTextFunction extends Function
                     checkCommandsBeforeExpression(
                         plan,
                         plan,
-                        condition,
+                        outsideNestedAny,
                         functionClass,
                         lp -> (lp instanceof Filter
                             || lp instanceof OrderBy
@@ -348,7 +353,7 @@ public abstract class FullTextFunction extends Function
             checkCommandsBeforeExpression(
                 plan,
                 plan,
-                condition,
+                outsideNestedAny,
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
@@ -357,7 +362,7 @@ public abstract class FullTextFunction extends Function
                 failures
             );
         }
-        checkFullTextFunctionsParents(condition, failures);
+        checkFullTextFunctionsParents(outsideNestedAny, failures);
     }
 
     /**
@@ -701,12 +706,12 @@ public abstract class FullTextFunction extends Function
             }
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
-            // Searches the optimizer can turn into a per-row search are accepted here and checked again once it has run.
-            if (function.isRuntimeSearch() == false
-                && NestedExpand.expands(plan, fieldAttribute)
-                && expandedChildAnalyzer(function, fieldAttribute) == null) {
-                failures.add(expandedChildFailure(function, field));
-                return;
+            if (NestedExpand.expands(plan, fieldAttribute)) {
+                Failure failure = expandedChildFailure(plan, function, fieldAttribute, field);
+                if (failure != null) {
+                    failures.add(failure);
+                    return;
+                }
             }
             // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
             // runs against the main index shards and silently matches nothing.
@@ -733,49 +738,6 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * The analyzer that makes a per-row search of the expanded nested child {@code child} behave like the search the mapping
-     * defines, or {@code null} when no per-row search can stand in for it: other functions, other field types, and text
-     * fields whose analyzer the indices do not agree on or do not report.
-     */
-    @Nullable
-    public static String expandedChildAnalyzer(FullTextFunction function, FieldAttribute child) {
-        if (function instanceof Match == false && function instanceof MatchPhrase == false) {
-            return null;
-        }
-        if (child.dataType() == KEYWORD) {
-            return KEYWORD_ANALYZER;
-        }
-        if (child.field() instanceof TextEsField text && text.unknownAnalyzer() == TextEsField.UnknownAnalyzer.NONE) {
-            return text.analyzerName();
-        }
-        return null;
-    }
-
-    /**
-     * Fails a search of an expanded nested child that the optimizer left as an index search: it would run on the parent
-     * document and silently match nothing.
-     */
-    final void verifyExpandedChildSearchedPerRow(LogicalPlan plan, Expression field, Failures failures) {
-        if (isRuntimeSearch() || isInCurrentNode(plan, this) == false) {
-            return;
-        }
-        FieldAttribute fieldAttribute = resolveSearchedColumn(plan, field).field();
-        if (fieldAttribute != null && NestedExpand.expands(plan, fieldAttribute) && expandedChildAnalyzer(this, fieldAttribute) != null) {
-            failures.add(expandedChildFailure(this, field));
-        }
-    }
-
-    static Failure expandedChildFailure(FullTextFunction function, Expression field) {
-        return fail(
-            field,
-            "Full-text matching on expanded nested fields is not supported yet: [{}] {} cannot operate on [{}]",
-            function.functionName(),
-            function.functionType(),
-            field.sourceText()
-        );
-    }
-
-    /**
      * Returns {@code plan} as a {@link Join} when it adds {@code column} from a query of its own: a {@code JOIN} on a subquery,
      * or the {@link HashJoin} the optimizer replaces it with, whose build side is that query. A PromQL vector match is a
      * {@link HashJoin} too, but its build side is an operand of the same expression, so the labels it adds are searched as the
@@ -795,6 +757,55 @@ public abstract class FullTextFunction extends Function
             return null;
         }
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
+    }
+
+    /**
+     * The failure for a search of the child {@code child} of an expanded nested field, or {@code null} when it can search the
+     * child documents the expansion read: a {@code MATCH} or {@code MATCH_PHRASE} in the {@code WHERE} that follows the expansion.
+     */
+    @Nullable
+    private static Failure expandedChildFailure(LogicalPlan plan, FullTextFunction function, FieldAttribute child, Expression field) {
+        if (function instanceof Match == false && function instanceof MatchPhrase == false) {
+            return fail(
+                field,
+                "Full-text matching on expanded nested fields is not supported yet: [{}] {} cannot operate on [{}]",
+                function.functionName(),
+                function.functionType(),
+                field.sourceText()
+            );
+        }
+        if (field instanceof Attribute == false) {
+            return fail(
+                field,
+                "[{}] {} cannot search [{}]: only a field of an expanded nested field itself can be searched, not an expression over it",
+                function.functionName(),
+                function.functionType(),
+                field.sourceText()
+            );
+        }
+        if (plan instanceof Filter == false) {
+            return fail(
+                field,
+                "[{}] {} cannot search [{}], a field of an expanded nested field, outside a WHERE",
+                function.functionName(),
+                function.functionType(),
+                field.sourceText()
+            );
+        }
+        LogicalPlan below = plan.children().get(0);
+        while (below instanceof NestedExpand == false && below instanceof UnaryPlan) {
+            below = below.children().get(0);
+        }
+        if (below instanceof NestedExpand expand && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))) {
+            return null;
+        }
+        return fail(
+            field,
+            "[{}] {} cannot search [{}]: only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched",
+            function.functionName(),
+            function.functionType(),
+            field.sourceText()
+        );
     }
 
     /**
@@ -1024,10 +1035,22 @@ public abstract class FullTextFunction extends Function
 
     /**
      * Whether {@code expression} holds a search that adds to {@code _score}. A filter adds its searches' scores after
-     * it has filtered, so a predicate on {@code _score} has to run after that to see them.
+     * it has filtered, so a predicate on {@code _score} has to run after that to see them. The searches in the body of a
+     * {@code NESTED_ANY} add nothing.
      */
     public static boolean containsScoringSearch(Expression expression) {
-        return expression.anyMatch(e -> e instanceof FullTextFunction ftf && ftf.contributesToScore());
+        if (expression instanceof NestedPredicate) {
+            return false;
+        }
+        if (expression instanceof FullTextFunction ftf && ftf.contributesToScore()) {
+            return true;
+        }
+        for (Expression child : expression.children()) {
+            if (containsScoringSearch(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {
@@ -1049,9 +1072,6 @@ public abstract class FullTextFunction extends Function
         Expression fieldExpression = field;
         // Field may be converted to other data type (field_name :: data_type), so we need to check the original field
         if (fieldExpression instanceof AbstractConvertFunction convertFunction) {
-            if (convertFunction instanceof ToText toText && toText.valuesAnalyzer() != null) {
-                return null;
-            }
             fieldExpression = convertFunction.field();
         }
 

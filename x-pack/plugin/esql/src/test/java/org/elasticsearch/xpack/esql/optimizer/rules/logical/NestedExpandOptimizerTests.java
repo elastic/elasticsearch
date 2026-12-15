@@ -7,10 +7,10 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -18,13 +18,12 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
-import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
-import org.elasticsearch.xpack.esql.optimizer.LogicalVerifier;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -63,7 +62,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     @Before
     public void requireCapability() {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     /**
@@ -191,55 +190,53 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     /**
-     * A Lucene query would run on the parent of each child, so a search of a child column is made per row: the column is
-     * wrapped in {@code TO_TEXT} declaring the analyzer the field has, which turns the search into a runtime search.
+     * A search of a child column stays a search of the child documents, which the operator planned over the expansion runs, so
+     * the filter stays directly above the expansion and the search is not a runtime search.
      */
-    public void testMatchOnKeywordChildSearchesPerRow() {
+    public void testMatchOnKeywordChildStaysAnIndexSearch() {
         Filter filter = filterAboveExpansion("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\")" + KEEP);
         Match match = as(filter.condition(), Match.class);
-        assertThat(as(match.field(), ToText.class).valuesAnalyzer(), equalTo("keyword"));
-        assertThat(match.isRuntimeSearch(), is(true));
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.sku"));
+        assertThat(match.isRuntimeSearch(), is(false));
     }
 
-    public void testMatchOnTextChildSearchesPerRowWithTheMappedAnalyzer() {
+    public void testMatchOnTextChildStaysAnIndexSearch() {
         Filter filter = filterAboveExpansion("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id, items.note");
         Match match = as(filter.condition(), Match.class);
-        ToText field = as(match.field(), ToText.class);
-        assertThat(field.valuesAnalyzer(), equalTo("standard"));
-        assertThat(Expressions.name(field.field()), equalTo("items.note"));
-        assertThat(match.isRuntimeSearch(), is(true));
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
     }
 
-    public void testMatchPhraseOnChildSearchesPerRow() {
+    public void testMatchPhraseOnChildStaysAnIndexSearch() {
         Filter filter = filterAboveExpansion("FROM ne_text | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, \"a b\") | KEEP id");
         MatchPhrase match = as(filter.condition(), MatchPhrase.class);
-        assertThat(as(match.field(), ToText.class).valuesAnalyzer(), equalTo("standard"));
-        assertThat(match.isRuntimeSearch(), is(true));
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
     }
 
-    public void testMatchOperatorOnChildSearchesPerRow() {
+    public void testMatchOperatorOnChildStaysAnIndexSearch() {
         Filter filter = filterAboveExpansion("FROM ne_text | NESTED_EXPAND items | WHERE items.note : \"a\" | KEEP id");
         MatchOperator match = as(filter.condition(), MatchOperator.class);
-        assertThat(as(match.field(), ToText.class).valuesAnalyzer(), equalTo("standard"));
-        assertThat(match.isRuntimeSearch(), is(true));
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
     }
 
-    /** The rename is removed by the optimizer, which would turn the search of the alias into an index search of the child. */
-    public void testMatchOnRenamedChildSearchesPerRow() {
+    /** The optimizer removes the rename, so the search names the child itself. */
+    public void testMatchOnRenamedChildSearchesTheChild() {
         Filter filter = filterAboveExpansion(
             "FROM ne_text | NESTED_EXPAND items | RENAME items.note AS note | WHERE MATCH(note, \"a\") | KEEP id, note"
         );
         Match match = as(filter.condition(), Match.class);
-        assertThat(as(match.field(), ToText.class).valuesAnalyzer(), equalTo("standard"));
-        assertThat(match.isRuntimeSearch(), is(true));
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
     }
 
-    public void testMatchOnChildInADisjunctionSearchesPerRow() {
+    public void testMatchOnChildInADisjunctionStaysAboveTheExpansion() {
         Filter filter = filterAboveExpansion("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") OR id == \"1\"" + KEEP);
         List<Match> matches = new ArrayList<>();
         filter.condition().forEachDown(Match.class, matches::add);
         assertThat(matches, hasSize(1));
-        assertThat(matches.getFirst().isRuntimeSearch(), is(true));
+        assertThat(matches.getFirst().isRuntimeSearch(), is(false));
     }
 
     /** The parent document is the one the query runs on, so a search of a parent column stays an index search below the expansion. */
@@ -251,23 +248,6 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         Match match = as(as(local.child(), Filter.class).condition(), Match.class);
         assertThat(match.field(), instanceOf(FieldAttribute.class));
         assertThat(match.isRuntimeSearch(), is(false));
-    }
-
-    /** The check after optimization catches a search of a child that no rule made per row, which would silently match nothing. */
-    public void testIndexSearchOfAChildLeftByTheOptimizerIsRejected() {
-        LogicalPlan analyzed = analyze("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\")" + KEEP);
-        Failures failures = LogicalVerifier.INSTANCE.verify(analyzed, analyzed.output());
-        assertThat(failures.toString(), containsString("Full-text matching on expanded nested fields is not supported yet"));
-    }
-
-    /** The filter of a {@code STATS ... WHERE} moves below the aggregation, where it is a filter of the expanded rows. */
-    public void testMatchOnChildInAStatsFilterSearchesPerRow() {
-        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.sku, \"a\")");
-        List<Match> matches = new ArrayList<>();
-        plan.forEachExpressionDown(Match.class, matches::add);
-        assertThat(matches, hasSize(1));
-        assertThat(as(matches.getFirst().field(), ToText.class).valuesAnalyzer(), equalTo("keyword"));
-        assertThat(matches.getFirst().isRuntimeSearch(), is(true));
     }
 
     private Filter filterAboveExpansion(String query) {
@@ -301,6 +281,12 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(fieldNames(local), hasItem("$$items.v$converted_to$long"));
     }
 
+    public void testLocalOptimizerKeepsAChildNestedAnyReads() {
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        LogicalPlan local = localPlan(optimize(analyze("FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id", NestedPredicate.VERSION)));
+        assertThat(fieldNames(local), hasItem("items.qty"));
+    }
+
     /** A data node's stats count a field of a nested object as not extractable from its parent, so none exists there. */
     private static LogicalPlan localPlan(LogicalPlan plan) {
         var stats = new EsqlTestUtils.TestSearchStats() {
@@ -329,7 +315,11 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     private LogicalPlan analyze(String query) {
-        return nestedAnalyzer(minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION).query(query);
+        return analyze(query, NestedExpand.VERSION);
+    }
+
+    private LogicalPlan analyze(String query, TransportVersion required) {
+        return nestedAnalyzer(minimumVersion.supports(required) ? minimumVersion : required).query(query);
     }
 
     private static List<String> names(List<Attribute> attributes) {

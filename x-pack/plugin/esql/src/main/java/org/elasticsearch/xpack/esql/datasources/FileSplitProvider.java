@@ -4376,7 +4376,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> reconciledTypes,
         int maxRecordBytes,
         DeclaredReadSpec declaredReadSpec,
-        // Native file types, physical-keyed. Null when this file's types were not obtained or when
+        // The file's own schema, under physical names. Null when this file's types were not obtained or when
         // fileSchema itself is native. The stats-type authority for normalizing footer range stats,
         // not the overlaid or pinned readSchema types.
         @Nullable List<DatasetField> inferredFileSchema,

@@ -1433,7 +1433,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.unifiedSchema().get(0).dataType(), equalTo(DataType.DATE_NANOS));
         assertThat(result.perFileInfo().get(f1).fileSchema().get(0).dataType(), equalTo(DataType.DATETIME));
         assertThat(result.perFileInfo().get(f1).mapping().cast(0), equalTo(DataType.DATE_NANOS));
-        // DATE_NANOS is a cast, not a pin, so nothing retyped the read schema: no inferredTypes snapshot.
+        // DATE_NANOS is a cast, not a pin, so nothing retyped the read schema: no inferred-schema snapshot.
         assertThat(result.perFileInfo().get(f1).inferredSchema(), nullValue());
     }
 
@@ -1454,7 +1454,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.perFileInfo().get(f1).fileSchema().get(0).dataType(), equalTo(DataType.INTEGER));
         assertThat(result.perFileInfo().get(f1).mapping().cast(0), equalTo(DataType.KEYWORD));
         // Columnar formats read the physically-typed value and cast afterwards; nothing pins the read schema, so the
-        // stats boundary is the split-level read-time normalize, not this resolve-side pin path: no inferredTypes here.
+        // stats boundary is the split-level read-time normalize, not this resolve-side pin path: no inferred schema here.
         assertThat(result.perFileInfo().get(f1).inferredSchema(), nullValue());
 
         // these files disagree on a type, so the widening notice is expected
@@ -1463,7 +1463,7 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     /**
      * A file with one widened+pinned column ({@code a}: INTEGER widened to LONG) and one column that does not widen
-     * ({@code b}: KEYWORD in both files) must pin only the widened column in its read schema, and its inferredTypes
+     * ({@code b}: KEYWORD in both files) must pin only the widened column in its read schema, and its inferred schema
      * snapshot must carry the pre-pin type for every column so the pinned-column delta is exactly {@code {a}}.
      */
     public void testUnionByNameTextMultiColumnPartialPinSnapshotsPrePinTypes() {
@@ -1488,7 +1488,7 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     /**
      * A widened column contributed by both a columnar (Parquet) and a text (CSV) file must pin only the text file: the
-     * CSV file is pinned to the reconciled type and carries an inferredTypes snapshot, while the Parquet file keeps its
+     * CSV file is pinned to the reconciled type and carries an inferred-schema snapshot, while the Parquet file keeps its
      * footer type plus a post-read cast and carries no snapshot (its stats boundary is the split-level normalize).
      */
     public void testUnionByNameMixedParquetAndCsvPinsOnlyTextFile() {

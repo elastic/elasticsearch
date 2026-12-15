@@ -4261,11 +4261,11 @@ public class ExternalSourceResolver {
         Map<String, DataType> fileTypes = ExternalSchema.typesByName(info.fileSchema().attributes());
         Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec == null ? Map.of() : declaredReadSpec.renames());
         Set<String> pinned = new HashSet<>();
-        for (DatasetField field : inferred) {
-            String logical = physicalToLogical.getOrDefault(field.name(), field.name());
+        for (Map.Entry<String, DataType> e : ExternalSchema.typesByName(inferred).entrySet()) {
+            String logical = physicalToLogical.getOrDefault(e.getKey(), e.getKey());
             DataType fileType = fileTypes.get(logical);
-            if (fileType != null && fileType != field.dataType()) {
-                pinned.add(field.name());
+            if (fileType != null && fileType != e.getValue()) {
+                pinned.add(e.getKey());
             }
         }
         return pinned;

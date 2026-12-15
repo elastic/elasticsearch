@@ -6383,7 +6383,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    public void testStructInsideElementContributesDottedChildren() throws Exception {
+    /** A struct inside an element is a child that carries its own fields, to any depth. */
+    public void testStructInsideElementCarriesItsOwnChildren() throws Exception {
         List<DatasetField> schema = schemaOf("""
             message test_schema {
               optional group items (LIST) {
@@ -6405,10 +6406,18 @@ public class ParquetFormatReaderTests extends ESTestCase {
             Map.of(
                 "name",
                 DatasetField.value("name", DataType.KEYWORD, true),
-                "addr.city",
-                DatasetField.value("addr.city", DataType.KEYWORD, true),
-                "addr.geo.lat",
-                DatasetField.value("addr.geo.lat", DataType.DOUBLE, true)
+                "addr",
+                new DatasetField(
+                    "addr",
+                    DataType.UNSUPPORTED,
+                    true,
+                    Map.of(
+                        "city",
+                        DatasetField.value("city", DataType.KEYWORD, true),
+                        "geo",
+                        new DatasetField("geo", DataType.UNSUPPORTED, true, Map.of("lat", DatasetField.value("lat", DataType.DOUBLE, true)))
+                    )
+                )
             ),
             schema.get(0).children()
         );
@@ -6684,7 +6693,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(widthRefusal(ParquetFormatReader.schemaWidthMessage(cap)), e.getMessage());
     }
 
-    public void testCollidingElementFieldNamesDescribeNoElement() throws Exception {
+    /**
+     * A struct {@code addr} holding {@code city} and a field literally named {@code addr.city} are different fields of one
+     * element, and both are described: the struct's field sits under the struct, so the two names never meet.
+     */
+    public void testStructFieldAndDottedNameInOneElementAreBothDescribed() throws Exception {
         Type element = Types.optionalGroup()
             .addField(Types.optionalGroup().optional(PrimitiveType.PrimitiveTypeName.INT64).named("city").named("addr"))
             .addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("addr.city"))
@@ -6693,13 +6706,22 @@ public class ParquetFormatReaderTests extends ESTestCase {
             .as(LogicalTypeAnnotation.listType())
             .addField(Types.repeatedGroup().addField(element).named("list"))
             .named("items");
-        MessageType messageType = new MessageType("test_schema", items);
-        byte[] data = createParquetFile(messageType, factory -> List.of(factory.newGroup()));
-        List<DatasetField> schema = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema();
-        assertEquals(List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)), schema);
-        // A collision within the allowance describes no element, and so does a cap with no room for the first field.
-        assertEquals(schema, new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(data)).schema());
-        assertEquals(schema, new ParquetFormatReader(blockFactory).withSchemaMaxFields(1).metadata(createStorageObject(data)).schema());
+        byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
+        Map<String, DatasetField> children = Map.of(
+            "addr",
+            new DatasetField("addr", DataType.UNSUPPORTED, true, Map.of("city", DatasetField.value("city", DataType.LONG, true))),
+            "addr.city",
+            DatasetField.value("addr.city", DataType.LONG, true)
+        );
+        // The column and the three fields under it make four: a struct counts, and so does each field below it.
+        assertEquals(
+            List.of(new DatasetField("items", DataType.UNSUPPORTED, true, children)),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(data)).schema()
+        );
+        assertEquals(
+            List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data)).schema()
+        );
     }
 
     /**
@@ -6753,57 +6775,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Each of several lists walks a wide element and then drops it on a name collision. What a dropped walk charged is
-     * given back as it is dropped, so the charge held at any moment is about one walk's, not the sum of them all.
-     */
-    public void testUndescribedElementsGiveBackTheirCharge() throws Exception {
-        int lists = 8;
-        int fieldCount = 1_500;
-        Type[] columns = new Type[lists];
-        for (int l = 0; l < lists; l++) {
-            Types.GroupBuilder<GroupType> element = Types.optionalGroup();
-            for (int i = 0; i < fieldCount; i++) {
-                element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("element_field_with_a_long_name_" + i));
-            }
-            element.addField(Types.optionalGroup().optional(PrimitiveType.PrimitiveTypeName.INT64).named("city").named("addr"));
-            element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("addr.city"));
-            columns[l] = Types.optionalGroup()
-                .as(LogicalTypeAnnotation.listType())
-                .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
-                .named("items_" + l);
-        }
-        byte[] data = createParquetFile(new MessageType("test_schema", columns), factory -> List.of(factory.newGroup()));
-
-        AtomicLong schemaBytes = new AtomicLong();
-        AtomicLong peak = new AtomicLong();
-        LimitedBreaker tracking = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                super.addEstimateBytesAndMaybeBreak(bytes, label);
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
-                    schemaBytes.addAndGet(bytes);
-                    peak.accumulateAndGet(getUsed(), Math::max);
-                }
-            }
-        };
-        // A cap wide enough that every walk runs to the collision at the end of its element.
-        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(tracking, blockFactory.bigArrays())).withSchemaMaxFields(
-            10 * fieldCount
-        );
-        reader.clearFooterCachesForTests();
-        List<DatasetField> schema = reader.metadata(createStorageObject(data)).schema();
-        assertEquals(lists, schema.size());
-        for (DatasetField column : schema) {
-            assertTrue(column.name(), column.children().isEmpty());
-        }
-        long oneWalk = schemaBytes.get() / lists;
-        assertTrue("each walk must pass a charge batch for this to measure anything", oneWalk > 64 * 1024);
-        assertTrue("held [" + peak.get() + "] against one walk's [" + oneWalk + "]", peak.get() < 2 * oneWalk);
-        assertEquals(0, tracking.getUsed());
-    }
-
-    /**
-     * An element field keeps its name relative to the element, so that is what it is charged for: a long list name is
+     * An element field keeps its own name, so that is what it is charged for: a long list name is
      * charged once, for the column, not again with every field of the element.
      */
     public void testElementFieldsAreChargedTheirOwnNameNotTheListPath() throws Exception {
@@ -7061,7 +7033,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     /**
      * Element fields count depth on from their list column, one level below it, against the same
      * {@link ParquetFormatReader#MAX_STRUCT_FLATTENING_DEPTH} as top-level fields: a list one level above the cap types a
-     * primitive at the cap and refuses to flatten past it.
+     * primitive at the cap and types nothing below it.
      */
     public void testElementFieldsStopAtTheStructDepthCap() throws Exception {
         Type element = Types.optionalGroup()
@@ -7081,7 +7053,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(1, schema.size());
         assertEquals(listDepth, schema.get(0).name().split("\\.").length);
         assertEquals(
-            Map.of("p", DatasetField.value("p", DataType.LONG, true), "g.q", DatasetField.value("g.q", DataType.UNSUPPORTED, true)),
+            Map.of(
+                "p",
+                DatasetField.value("p", DataType.LONG, true),
+                "g",
+                new DatasetField("g", DataType.UNSUPPORTED, true, Map.of("q", DatasetField.value("q", DataType.UNSUPPORTED, true)))
+            ),
             schema.get(0).children()
         );
     }

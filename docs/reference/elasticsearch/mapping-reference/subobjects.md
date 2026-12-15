@@ -118,7 +118,7 @@ In [columnar index modes](/reference/elasticsearch/columnar/index.md), mappings 
 
 Note that auto-flattening will not work when certain [mapping parameters](/reference/elasticsearch/mapping-reference/mapping-parameters.md) are set on object mappings that are defined under an object configured with `subobjects: false`:
 
-* The [`enabled`](/reference/elasticsearch/mapping-reference/enabled.md) mapping parameter must not be `false`. If set to `false` it is ignored, removed from the index mapping and logs a deprecation line.
+* The [`enabled`](/reference/elasticsearch/mapping-reference/enabled.md) mapping parameter must not be `false`. {applies_to}`stack: preview 9.7`, ff the index is in a columnar mode and is set to `false`, then the setting is ignored, removed from the index mapping and a deprecation line logged.
 * The [`dynamic`](/reference/elasticsearch/mapping-reference/dynamic.md) mapping parameter must not contradict the implicit or explicit value of the parent. For example, when `dynamic` is set to `false` in the root of the mapping, object mappers that set `dynamic` to `true` can’t be auto-flattened.
 * The `subobjects` mapping parameter must not be set to `true` explicitly.
 

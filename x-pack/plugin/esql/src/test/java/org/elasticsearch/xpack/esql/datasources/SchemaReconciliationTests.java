@@ -2214,6 +2214,16 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /** The message strict mode refuses {@code second} with, where {@code first} is the reference file's column. */
+    private static String strictError(DatasetField first, DatasetField second) {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        return expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(first)), f2, meta(List.of(second))))
+        ).getMessage();
+    }
+
     /** Strict mode compares what is below a column too. */
     public void testStrictRefusesFilesThatDescribeAColumnDifferently() {
         StoragePath f1 = path("s3://b/f1.parquet");
@@ -2264,6 +2274,49 @@ public class SchemaReconciliationTests extends ESTestCase {
             () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(listOfMaps))))
         );
         assertEquals("[f2.parquet]: column [answers] element is [map], in [f1.parquet] it is [struct]" + fix, e.getMessage());
+        // Further down every step is named: a struct's field by its name, an element, a key and a value by those words.
+        assertEquals(
+            "[f2.parquet]: column [m] element element is [integer], in [f1.parquet] it is [long]" + fix,
+            strictError(
+                DatasetField.list("m", true, DatasetField.list("e", true, below("e", DataType.LONG))),
+                DatasetField.list("m", true, DatasetField.list("e", true, below("e", DataType.INTEGER)))
+            )
+        );
+        DatasetField key = below("k", DataType.KEYWORD);
+        assertEquals(
+            "[f2.parquet] has no column [m] value [b], which [f1.parquet] has" + fix,
+            strictError(
+                DatasetField.map(
+                    "m",
+                    true,
+                    key,
+                    DatasetField.struct("v", true, Map.of("a", below("a", DataType.LONG), "b", below("b", DataType.LONG)))
+                ),
+                DatasetField.map("m", true, key, DatasetField.struct("v", true, Map.of("a", below("a", DataType.LONG))))
+            )
+        );
+        assertEquals(
+            "[f2.parquet]: column [m] value [a] is [integer], in [f1.parquet] it is [long]" + fix,
+            strictError(
+                DatasetField.map("m", true, key, DatasetField.struct("v", true, Map.of("a", below("a", DataType.LONG)))),
+                DatasetField.map("m", true, key, DatasetField.struct("v", true, Map.of("a", below("a", DataType.INTEGER))))
+            )
+        );
+        assertEquals(
+            "[f2.parquet]: column [answers.addr.city] is [long], in [f1.parquet] it is [keyword]" + fix,
+            strictError(
+                listOfStructs("answers", DatasetField.struct("addr", true, Map.of("city", below("city", DataType.KEYWORD)))),
+                listOfStructs("answers", DatasetField.struct("addr", true, Map.of("city", below("city", DataType.LONG))))
+            )
+        );
+        // A list inside a struct inside a list, then a map's key: the struct's element is not named, the rest is.
+        assertEquals(
+            "[f2.parquet]: column [answers.tags] element key is [integer], in [f1.parquet] it is [keyword]" + fix,
+            strictError(
+                listOfStructs("answers", DatasetField.list("tags", true, DatasetField.map("e", true, key, key))),
+                listOfStructs("answers", DatasetField.list("tags", true, DatasetField.map("e", true, below("k", DataType.INTEGER), key)))
+            )
+        );
         // Of several fields that differ, the first by name is the one reported.
         DatasetField several = listOfStructs(
             "answers",

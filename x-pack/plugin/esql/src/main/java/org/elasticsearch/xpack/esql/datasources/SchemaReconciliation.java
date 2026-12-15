@@ -372,7 +372,7 @@ public final class SchemaReconciliation {
                         + STRICT_MISMATCH_FIX
                 );
             }
-            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), "", label);
+            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, "[" + fileAttr.name() + "]", false, label);
         }
     }
 
@@ -401,7 +401,7 @@ public final class SchemaReconciliation {
                         + STRICT_MISMATCH_FIX
                 );
             }
-            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), "", label);
+            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, "[" + fileAttr.name() + "]", false, label);
         }
     }
 
@@ -444,28 +444,31 @@ public final class SchemaReconciliation {
         "; declare the column's type to avoid inference, or set [schema_resolution] to a value other than [strict] to allow it";
 
     /**
-     * Compares one field and what is below it, and names the first field that differs by its path below the column
-     * ({@code answers.ttl}), so the message stays short however much the column holds. A list's element and a map's key
-     * and value have no name of their own, so {@code role} says which it is. Nullability is tolerated below a column as
-     * it is for one.
+     * Compares one field and what is below it, and names the first field that differs by every step down to it, so the
+     * message stays short however much the column holds: {@code [answers.addr.city]} for a struct's fields, with a
+     * map's key and value and a list's element by those words, as in {@code [tags] value [score]} and
+     * {@code [matrix] element element}. An element that is a struct is not named: {@code [answers.ttl]}. Nullability
+     * is tolerated below a column as it is for one.
+     *
+     * @param path the steps down to this field, as printed
+     * @param element whether this field is a list's element, which {@code path} does not say yet
      */
     private static void validateStrictTypeMatch(
         StoragePath refPath,
         DatasetField refAttr,
         StoragePath filePath,
         DatasetField fileAttr,
-        String name,
-        String role,
+        String path,
+        boolean element,
         Function<StoragePath, String> label
     ) {
         if (refAttr.kind() != fileAttr.kind() || refAttr.dataType() != fileAttr.dataType()) {
             throw new IllegalArgumentException(
                 "["
                     + label.apply(filePath)
-                    + "]: column ["
-                    + name
-                    + "]"
-                    + role
+                    + "]: column "
+                    + path
+                    + (element ? " element" : "")
                     + " is ["
                     + typeName(fileAttr)
                     + "], in ["
@@ -485,34 +488,54 @@ public final class SchemaReconciliation {
         for (String childName : childNames) {
             DatasetField refChild = refAttr.children().get(childName);
             DatasetField fileChild = fileAttr.children().get(childName);
-            // Only a struct's fields have names of their own, and only a struct can have a field the other lacks.
-            String childPath = refAttr.kind() == DatasetField.Kind.STRUCT ? name + "." + childName : name;
-            if (fileChild == null) {
-                throw strictMissingField(filePath, refPath, childPath, label);
+            switch (refAttr.kind()) {
+                case VALUE -> throw new IllegalStateException("a value has no children");
+                case STRUCT -> {
+                    String fieldPath = withField(path, childName);
+                    // Only a struct can have a field the other lacks.
+                    if (fileChild == null) {
+                        throw strictMissingField(filePath, refPath, fieldPath, label);
+                    }
+                    if (refChild == null) {
+                        throw strictMissingField(refPath, filePath, fieldPath, label);
+                    }
+                    validateStrictTypeMatch(refPath, refChild, filePath, fileChild, fieldPath, false, label);
+                }
+                case LIST -> validateStrictTypeMatch(
+                    refPath,
+                    refChild,
+                    filePath,
+                    fileChild,
+                    element ? path + " element" : path,
+                    true,
+                    label
+                );
+                case MAP -> validateStrictTypeMatch(
+                    refPath,
+                    refChild,
+                    filePath,
+                    fileChild,
+                    path + (element ? " element" : "") + (childName.equals(DatasetField.KEY_NAME) ? " key" : " value"),
+                    false,
+                    label
+                );
             }
-            if (refChild == null) {
-                throw strictMissingField(refPath, filePath, childPath, label);
-            }
-            validateStrictTypeMatch(refPath, refChild, filePath, fileChild, childPath, roleBelow(refAttr, childName), label);
         }
     }
 
-    private static String roleBelow(DatasetField parent, String childName) {
-        return switch (parent.kind()) {
-            case VALUE, STRUCT -> "";
-            case LIST -> " element";
-            case MAP -> childName.equals(DatasetField.KEY_NAME) ? " key" : " value";
-        };
+    /** {@code path} with a struct's field added: inside the brackets the path ends with, or in new ones after a word. */
+    private static String withField(String path, String field) {
+        return path.endsWith("]") ? path.substring(0, path.length() - 1) + "." + field + "]" : path + " [" + field + "]";
     }
 
     private static IllegalArgumentException strictMissingField(
         StoragePath without,
         StoragePath with,
-        String name,
+        String path,
         Function<StoragePath, String> label
     ) {
         return new IllegalArgumentException(
-            "[" + label.apply(without) + "] has no column [" + name + "], which [" + label.apply(with) + "] has" + STRICT_MISMATCH_FIX
+            "[" + label.apply(without) + "] has no column " + path + ", which [" + label.apply(with) + "] has" + STRICT_MISMATCH_FIX
         );
     }
 

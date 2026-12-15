@@ -431,11 +431,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile
-  issue: https://github.com/elastic/elasticsearch/issues/169919
 - class: org.elasticsearch.columnar.string.StringBlockReadTests
   tasks:
   - :libs:columnar:test
@@ -451,13 +446,28 @@ tests:
   - :x-pack:plugin:esql:test
   method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
   issue: https://github.com/elastic/elasticsearch/issues/169986
-- class: org.elasticsearch.compute.operator.DriverTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testCpuNanosWhenSourceBlocks
-  issue: https://github.com/elastic/elasticsearch/issues/169995
 - class: org.elasticsearch.xpack.esql.expression.function.aggregate.HistogramMergeOverTimeTests
   tasks:
   - :x-pack:plugin:esql:test
   method: testGroupingAggregate {TestCase=<random exponential histograms> temporality=CUMULATIVE}
   issue: https://github.com/elastic/elasticsearch/issues/170052
+- class: org.elasticsearch.xpack.security.transport.netty4.SecurityNetty4HttpServerTransportTlsHandshakeThrottleTests
+  tasks:
+  - :x-pack:plugin:security:test
+  method: testThrottleHandlersOmittedWhenDisabled
+  issue: https://github.com/elastic/elasticsearch/issues/170172
+- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/170178
+- class: org.elasticsearch.ingest.iplocation.IngestGeoIpDownloaderIT
+  tasks:
+  - :modules:ingest-ip-location:internalClusterTest
+  method: testExpiredDatabases
+  issue: https://github.com/elastic/elasticsearch/issues/170269
+- class: org.elasticsearch.ingest.iplocation.IngestGeoIpDownloaderIT
+  tasks:
+  - :modules:ingest-ip-location:internalClusterTest
+  method: testGeoIpDatabasesDownloadNoGeoipProcessors
+  issue: https://github.com/elastic/elasticsearch/issues/170271

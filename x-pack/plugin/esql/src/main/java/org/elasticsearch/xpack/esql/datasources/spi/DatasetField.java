@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
@@ -36,7 +37,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         MAP
     }
 
-    /** The deepest a field may sit, a column being at depth one. */
+    /** How deep a schema is described, a column being at depth one. One level further is unsupported, with no children. */
     public static final int MAX_DEPTH = 64;
 
     /** The names of a list's one child, and of a map's two. */
@@ -68,19 +69,23 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         return Map.copyOf(rekeyed);
     }
 
+    /** A field with no children. */
     public static DatasetField value(String name, DataType dataType, boolean nullable) {
         return new DatasetField(name, Kind.VALUE, dataType, nullable, Map.of());
     }
 
+    /** A struct with the given fields. */
     public static DatasetField struct(String name, boolean nullable, Map<String, DatasetField> fields) {
         return new DatasetField(name, Kind.STRUCT, DataType.OBJECT, nullable, fields);
     }
 
+    /** A list of {@code element}. */
     public static DatasetField list(String name, boolean nullable, DatasetField element) {
         DatasetField child = element.withName(ELEMENT_NAME);
         return new DatasetField(name, Kind.LIST, DataType.UNSUPPORTED, nullable, Map.of(child.name(), child));
     }
 
+    /** A map from {@code key} to {@code value}. */
     public static DatasetField map(String name, boolean nullable, DatasetField key, DatasetField value) {
         DatasetField keyChild = key.withName(KEY_NAME);
         DatasetField valueChild = value.withName(VALUE_NAME);
@@ -93,22 +98,30 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         );
     }
 
+    /** A list's element, or {@code null} for another kind. */
+    @Nullable
     public DatasetField element() {
         return kind == Kind.LIST ? children.get(ELEMENT_NAME) : null;
     }
 
+    /** A map's key, or {@code null} for another kind. */
+    @Nullable
     public DatasetField key() {
         return kind == Kind.MAP ? children.get(KEY_NAME) : null;
     }
 
+    /** A map's value, or {@code null} for another kind. */
+    @Nullable
     public DatasetField value() {
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
     }
 
+    /** This field under another name, with the same type, nullability and children. */
     public DatasetField withName(String newName) {
         return newName.equals(name) ? this : new DatasetField(newName, kind, dataType, nullable, children);
     }
 
+    /** This field with the given nullability, and the same name, type and children. */
     public DatasetField withNullability(boolean newNullable) {
         return newNullable == nullable ? this : new DatasetField(name, kind, dataType, newNullable, children);
     }

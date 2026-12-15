@@ -7283,8 +7283,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    /** A repeated field at the depth limit has no room for its element, so it is unsupported, as one past the limit is. */
-    public void testRepeatedFieldAtOrPastTheDepthLimitIsNotDescribed() throws Exception {
+    /** A repeated field at the depth limit is a list whose element is past it, as an annotated list there is. */
+    public void testRepeatedFieldAtAndPastTheDepthLimit() throws Exception {
         for (int leafDepth : new int[] { DatasetField.MAX_DEPTH, DatasetField.MAX_DEPTH + 1 }) {
             // The list column at depth 1, its element at 2, its fields at 3: structs from there down to the repeated field.
             Type field = Types.repeated(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
@@ -7296,16 +7296,16 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(field).named("element")).named("list"))
                 .named("l");
             byte[] data = createParquetFile(new MessageType("deep_schema", column), factory -> List.of());
-            DatasetField deepest = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema().get(0);
-            int depth = 1;
-            while (deepest.children().isEmpty() == false) {
-                deepest = deepest.children().values().iterator().next();
-                depth++;
+            DatasetField leaf = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema().get(0);
+            for (int depth = 1; depth < leafDepth; depth++) {
+                leaf = leaf.children().values().iterator().next();
             }
-            assertEquals(leafDepth, depth);
-            assertEquals("leaf", deepest.name());
-            assertEquals(DatasetField.Kind.VALUE, deepest.kind());
-            assertEquals(DataType.UNSUPPORTED, deepest.dataType());
+            assertEquals("leaf", leaf.name());
+            if (leafDepth == DatasetField.MAX_DEPTH) {
+                assertEquals(DatasetField.list("leaf", true, DatasetField.value("leaf", DataType.UNSUPPORTED, true)), leaf);
+            } else {
+                assertEquals(DatasetField.value("leaf", DataType.UNSUPPORTED, true), leaf);
+            }
         }
     }
 

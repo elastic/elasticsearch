@@ -5018,7 +5018,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         GroupType group = field.asGroupType();
         Type element = listElement(group);
         if (element != null && element.isPrimitive()) {
-            // A list of values is a multivalued column of the values' type.
             return schema.value(name, convertGroupTypeToEsql(group), nullable);
         }
         if (repeated) {
@@ -5075,7 +5074,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (single(field)) {
             return describe(field, name, depth, true, schema);
         }
-        if (depth >= DatasetField.MAX_DEPTH) {
+        if (depth > DatasetField.MAX_DEPTH) {
             return schema.unsupported(name, true);
         }
         return schema.list(name, true, describe(field, name, depth + 1, true, schema));

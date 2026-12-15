@@ -39,6 +39,9 @@ public class IndexingStats implements Writeable, ToXContentFragment {
         private static final TransportVersion INDEXING_STATS_INDEX_FAILED_DUE_TO_TOO_MANY_DOCS = TransportVersion.fromName(
             "indexing_stats_index_failed_due_to_too_many_docs"
         );
+        private static final TransportVersion INDEXING_STATS_INDEX_FAILED_DUE_TO_IMMENSE_TERM = TransportVersion.fromName(
+            "indexing_stats_index_failed_due_to_immense_term"
+        );
         // The in-place doc-values update stat ships with the updatable doc-values feature, so it rides that feature's transport version
         // rather than adding its own: a node that sends in-place updates also reports this stat.
         private static final TransportVersion DOC_VALUES_UPDATE = TransportVersion.fromName("doc_values_update");
@@ -49,6 +52,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
         private long indexFailedCount;
         private long indexFailedDueToVersionConflictCount;
         private long indexFailedDueToTooManyDocsCount;
+        private long indexFailedDueToImmenseTermCount;
         private long deleteCount;
         private long deleteTimeInMillis;
         private long deleteCurrent;
@@ -111,6 +115,9 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             if (in.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_TOO_MANY_DOCS)) {
                 indexFailedDueToTooManyDocsCount = in.readVLong();
             }
+            if (in.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_IMMENSE_TERM)) {
+                indexFailedDueToImmenseTermCount = in.readVLong();
+            }
             if (in.getTransportVersion().supports(DOC_VALUES_UPDATE)) {
                 inPlaceDocValuesUpdateCount = in.readVLong();
             }
@@ -123,6 +130,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             long indexFailedCount,
             long indexFailedDueToVersionConflictCount,
             long indexFailedDueToTooManyDocsCount,
+            long indexFailedDueToImmenseTermCount,
             long deleteCount,
             long deleteTimeInMillis,
             long deleteCurrent,
@@ -142,6 +150,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             this.indexFailedCount = indexFailedCount;
             this.indexFailedDueToVersionConflictCount = indexFailedDueToVersionConflictCount;
             this.indexFailedDueToTooManyDocsCount = indexFailedDueToTooManyDocsCount;
+            this.indexFailedDueToImmenseTermCount = indexFailedDueToImmenseTermCount;
             this.deleteCount = deleteCount;
             this.deleteTimeInMillis = deleteTimeInMillis;
             this.deleteCurrent = deleteCurrent;
@@ -186,6 +195,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
                 indexFailedCount,
                 indexFailedDueToVersionConflictCount,
                 indexFailedDueToTooManyDocsCount,
+                0,
                 deleteCount,
                 deleteTimeInMillis,
                 deleteCurrent,
@@ -208,6 +218,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             indexFailedCount += stats.indexFailedCount;
             indexFailedDueToVersionConflictCount += stats.indexFailedDueToVersionConflictCount;
             indexFailedDueToTooManyDocsCount += stats.indexFailedDueToTooManyDocsCount;
+            indexFailedDueToImmenseTermCount += stats.indexFailedDueToImmenseTermCount;
 
             deleteCount += stats.deleteCount;
             deleteTimeInMillis += stats.deleteTimeInMillis;
@@ -259,6 +270,14 @@ public class IndexingStats implements Writeable, ToXContentFragment {
          */
         public long getIndexFailedDueToTooManyDocsCount() {
             return indexFailedDueToTooManyDocsCount;
+        }
+
+        /**
+         * The number of indexing operations that failed because a term was longer than Lucene's limit
+         * (a subset of all index failed operations)
+         */
+        public long getIndexFailedDueToImmenseTermCount() {
+            return indexFailedDueToImmenseTermCount;
         }
 
         /**
@@ -399,6 +418,9 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             if (out.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_TOO_MANY_DOCS)) {
                 out.writeVLong(indexFailedDueToTooManyDocsCount);
             }
+            if (out.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_IMMENSE_TERM)) {
+                out.writeVLong(indexFailedDueToImmenseTermCount);
+            }
             if (out.getTransportVersion().supports(DOC_VALUES_UPDATE)) {
                 out.writeVLong(inPlaceDocValuesUpdateCount);
             }
@@ -423,6 +445,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             builder.field(Fields.INDEX_FAILED, indexFailedCount);
             builder.field(Fields.INDEX_FAILED_DUE_TO_VERSION_CONFLICT, indexFailedDueToVersionConflictCount);
             builder.field(Fields.INDEX_FAILED_DUE_TO_TOO_MANY_DOCS, indexFailedDueToTooManyDocsCount);
+            builder.field(Fields.INDEX_FAILED_DUE_TO_IMMENSE_TERM, indexFailedDueToImmenseTermCount);
 
             builder.field(Fields.DELETE_TOTAL, deleteCount);
             builder.humanReadableField(Fields.DELETE_TIME_IN_MILLIS, Fields.DELETE_TIME, getDeleteTime());
@@ -453,6 +476,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
                 && indexFailedCount == that.indexFailedCount
                 && indexFailedDueToVersionConflictCount == that.indexFailedDueToVersionConflictCount
                 && indexFailedDueToTooManyDocsCount == that.indexFailedDueToTooManyDocsCount
+                && indexFailedDueToImmenseTermCount == that.indexFailedDueToImmenseTermCount
                 && deleteCount == that.deleteCount
                 && deleteTimeInMillis == that.deleteTimeInMillis
                 && deleteCurrent == that.deleteCurrent
@@ -476,6 +500,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
                 indexFailedCount,
                 indexFailedDueToVersionConflictCount,
                 indexFailedDueToTooManyDocsCount,
+                indexFailedDueToImmenseTermCount,
                 deleteCount,
                 deleteTimeInMillis,
                 deleteCurrent,
@@ -552,6 +577,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
         static final String INDEX_FAILED = "index_failed";
         static final String INDEX_FAILED_DUE_TO_VERSION_CONFLICT = "index_failed_due_to_version_conflict";
         static final String INDEX_FAILED_DUE_TO_TOO_MANY_DOCS = "index_failed_due_to_too_many_docs";
+        static final String INDEX_FAILED_DUE_TO_IMMENSE_TERM = "index_failed_due_to_immense_term";
         static final String DELETE_TOTAL = "delete_total";
         static final String DELETE_TIME = "delete_time";
         static final String DELETE_TIME_IN_MILLIS = "delete_time_in_millis";

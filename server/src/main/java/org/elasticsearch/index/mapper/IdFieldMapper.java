@@ -14,6 +14,9 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -35,6 +38,12 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
     public static final String NAME = "_id";
 
     public static final String CONTENT_TYPE = "_id";
+
+    /** Ids are unique, so a dictionary or summary would never pay off. */
+    static final StringColumnOptions COLUMNAR_STRING_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
+        DictionaryPolicy.NONE,
+        SummaryPolicy.NONE
+    ).withSingleValued(true);
 
     public static final TypeParser PARSER = new ConfigurableTypeParser(mappingParserContext -> {
         var indexSettings = mappingParserContext.getIndexSettings();

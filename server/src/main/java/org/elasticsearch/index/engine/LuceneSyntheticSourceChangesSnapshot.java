@@ -16,9 +16,6 @@ import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
-import org.apache.lucene.search.FieldDoc;
-import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.codec.CodecService;
@@ -60,7 +57,8 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     private long lastSeenSeqNo;
 
     private record SearchRecord(
-        FieldDoc doc,
+        int index,
+        int docID,
         boolean isTombstone,
         boolean isDocValuesUpdate,
         BytesRef docValuesUpdatePayload,
@@ -69,12 +67,18 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         long version,
         long size
     ) {
-        int index() {
-            return doc.shardIndex;
-        }
-
-        int docID() {
-            return doc.doc;
+        SearchRecord withIndex(int newIndex) {
+            return new SearchRecord(
+                newIndex,
+                docID,
+                isTombstone,
+                isDocValuesUpdate,
+                docValuesUpdatePayload,
+                seqNo,
+                primaryTerm,
+                version,
+                size
+            );
         }
 
         boolean hasRecoverySourceSize() {
@@ -143,15 +147,14 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         long accumulatedSize = 0;
         while (accumulatedSize < maxMemorySizeInBytes) {
             if (pendingDocs.isEmpty()) {
-                ScoreDoc[] topDocs = nextTopDocs().scoreDocs;
-                if (topDocs.length == 0) {
+                SeqNoBatchCollector.SeqNoBatch batch = nextBatch();
+                if (batch.size() == 0) {
                     break;
                 }
-                pendingDocs.addAll(Arrays.asList(transformScoreDocsToRecords(topDocs)));
+                pendingDocs.addAll(Arrays.asList(transformBatchToRecords(batch)));
             }
             SearchRecord document = pendingDocs.pollFirst();
-            document.doc().shardIndex = documentsToLoad.size();
-            documentsToLoad.add(document);
+            documentsToLoad.add(document.withIndex(documentsToLoad.size()));
             accumulatedSize += document.size();
         }
 
@@ -164,27 +167,26 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         }
     }
 
-    private SearchRecord[] transformScoreDocsToRecords(ScoreDoc[] scoreDocs) throws IOException {
-        ArrayUtil.introSort(scoreDocs, Comparator.comparingInt(doc -> doc.doc));
-        SearchRecord[] documentRecords = new SearchRecord[scoreDocs.length];
+    private SearchRecord[] transformBatchToRecords(SeqNoBatchCollector.SeqNoBatch batch) throws IOException {
+        int[] positionsInDocOrder = batch.positionsInDocOrder();
+        SearchRecord[] documentRecords = new SearchRecord[batch.size()];
         CombinedDocValues combinedDocValues = null;
         int docBase = -1;
         int maxDoc = 0;
         int readerIndex = 0;
         LeafReaderContext leafReaderContext;
 
-        for (int i = 0; i < scoreDocs.length; i++) {
-            ScoreDoc scoreDoc = scoreDocs[i];
-            if (scoreDoc.doc >= docBase + maxDoc) {
+        for (int position : positionsInDocOrder) {
+            int docID = batch.doc(position);
+            if (docID >= docBase + maxDoc) {
                 do {
                     leafReaderContext = leaves().get(readerIndex++);
                     docBase = leafReaderContext.docBase;
                     maxDoc = leafReaderContext.reader().maxDoc();
-                } while (scoreDoc.doc >= docBase + maxDoc);
+                } while (docID >= docBase + maxDoc);
                 combinedDocValues = new CombinedDocValues(leafReaderContext.reader());
             }
-            int segmentDocID = scoreDoc.doc - docBase;
-            int index = scoreDoc.shardIndex;
+            int segmentDocID = docID - docBase;
             var primaryTerm = combinedDocValues.docPrimaryTerm(segmentDocID);
             assert primaryTerm > 0 : "nested child document must be excluded";
             boolean isDocValuesUpdate = combinedDocValues.isDocValuesUpdate(segmentDocID);
@@ -192,12 +194,13 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             // memory during recovery/CCR is bounded by the page size (search batch size) rather than maxMemorySizeInBytes. This is an
             // accepted limitation: the page size is itself bounded, so the payloads retained between batches stay bounded too.
             var docValuesUpdatePayload = isDocValuesUpdate ? combinedDocValues.docValuesUpdatePayload(segmentDocID) : null;
-            documentRecords[index] = new SearchRecord(
-                (FieldDoc) scoreDoc,
+            documentRecords[position] = new SearchRecord(
+                position,
+                docID,
                 combinedDocValues.isTombstone(segmentDocID),
                 isDocValuesUpdate,
                 docValuesUpdatePayload,
-                combinedDocValues.docSeqNo(segmentDocID),
+                batch.seqNo(position),
                 primaryTerm,
                 combinedDocValues.docVersion(segmentDocID),
                 // A doc-values-update history document has no recovery source (size -1), but it does retain a serialized delta payload.

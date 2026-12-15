@@ -30,7 +30,6 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.engine.IndexOperationBatch;
@@ -282,8 +281,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
      * https://github.com/elastic/elasticsearch/issues/167192).
      */
     public void testSliceEnabledRequiresRoutingThroughIndexMetadata() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings sliced = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         DocumentMapper slicedMapper = createMapperService(sliced, mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
             .documentMapper();
@@ -313,7 +310,7 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
      */
     public void testExplicitRequiredRoutingIsInSource() throws Exception {
         Settings settings = getIndexSettings();
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && randomBoolean()) {
+        if (randomBoolean()) {
             settings = Settings.builder().put(settings).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         }
         DocumentMapper mapper = createMapperService(
@@ -332,8 +329,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
     }
 
     public void testSliceEnabledWritesRoutingOnNestedDocuments() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings settings = Settings.builder()
             .put(getIndexSettings())
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
@@ -365,8 +360,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
      * The slice filter of the search execution context matches the root and nested documents of the selected slices only.
      */
     public void testSliceFilterMatchesSelectedSlices() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings settings = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {
             b.startObject("n");
@@ -425,8 +418,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
     }
 
     public void testSliceEnabledIncludeInParentDoesNotDuplicateRootRouting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings settings = Settings.builder()
             .put(getIndexSettings())
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)

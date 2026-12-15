@@ -143,6 +143,7 @@ import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -597,6 +598,49 @@ public class TermsAggregatorTests extends AggregatorTestCase {
             }
         }
         return doc;
+    }
+
+    /** A malformed include/exclude regex is rejected by the shard that would compile it, whatever the execution mode. */
+    public void testIncludeExcludeRegexIsValidated() throws Exception {
+        MappedFieldType ft = new KeywordFieldMapper.KeywordFieldType("field", randomBoolean(), true, Collections.emptyMap());
+        CheckedConsumer<RandomIndexWriter, IOException> buildIndex = iw -> iw.addDocument(doc(ft, "val000"));
+        String executionHint = randomFrom(TermsAggregatorFactory.ExecutionMode.values()).toString();
+
+        for (IncludeExclude includeExclude : List.of(
+            new IncludeExclude("[", null, null, null),
+            new IncludeExclude(null, "[", null, null)
+        )) {
+            AggregationBuilder builder = new TermsAggregationBuilder("_name").executionHint(executionHint)
+                .includeExclude(includeExclude)
+                .field("field");
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> testCase(buildIndex, (StringTerms result) -> fail("the regex must be rejected"), new AggTestConfig(builder, ft))
+            );
+            assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+        }
+    }
+
+    /**
+     * An unmapped field builds no filter, so the pattern is validated before the aggregator is built: a malformed
+     * include/exclude must not be accepted silently with an empty result, as it was rejected at request parse before
+     * compilation moved to the shard.
+     */
+    public void testIncludeExcludeRegexValidatedOnUnmappedField() throws Exception {
+        CheckedConsumer<RandomIndexWriter, IOException> buildIndex = iw -> iw.addDocument(new Document());
+        for (IncludeExclude includeExclude : List.of(
+            new IncludeExclude("[", null, null, null),
+            new IncludeExclude(null, "[", null, null)
+        )) {
+            AggregationBuilder builder = new TermsAggregationBuilder("_name").userValueTypeHint(ValueType.STRING)
+                .includeExclude(includeExclude)
+                .field("unmapped");
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> testCase(buildIndex, (StringTerms result) -> fail("the regex must be rejected"), new AggTestConfig(builder))
+            );
+            assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+        }
     }
 
     public void testStringIncludeExclude() throws Exception {

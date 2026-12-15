@@ -70,6 +70,18 @@ public final class SearchCapabilities {
     private static final String KNN_QUERY_VECTOR_BASE64 = "knn_query_vector_base64";
     private static final String AGGREGATE_METRIC_DOUBLE_DEFAULTS_TO_AVERAGE = "aggregate_metric_double_defaults_to_average";
     private static final String KNN_RETRIEVER_OPTIONAL_NUM_CANDIDATES = "knn_retriever_optional_num_candidates";
+    /**
+     * Terms-family aggregations compile the include/exclude regex on the shard through the charged compiler: one set of
+     * flags whether the request was parsed locally or deserialized, each build charged to the request breaker, and the
+     * build and the include/exclude product bounded by a work limit.
+     */
+    private static final String AGGREGATION_INCLUDE_EXCLUDE_REGEX_CHARGED = "aggregation_include_exclude_regex_charged";
+    /**
+     * The regexp query builds its automaton through the charged compiler, each step reserved on the request breaker before
+     * it runs, so a pattern whose build is predicted to exceed the breaker's limit is refused with a circuit breaking
+     * exception and nothing stays reserved afterwards.
+     */
+    private static final String REGEXP_QUERY_CHARGED = "regexp_query_charged";
     /** A composite aggregation with a non-positive {@code size} is rejected with a 400 instead of failing with an NPE. */
     private static final String COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE = "composite_agg_rejects_non_positive_size";
 
@@ -109,6 +121,8 @@ public final class SearchCapabilities {
         capabilities.add(KNN_QUERY_VECTOR_BASE64);
         capabilities.add(AGGREGATE_METRIC_DOUBLE_DEFAULTS_TO_AVERAGE);
         capabilities.add(KNN_RETRIEVER_OPTIONAL_NUM_CANDIDATES);
+        capabilities.add(AGGREGATION_INCLUDE_EXCLUDE_REGEX_CHARGED);
+        capabilities.add(REGEXP_QUERY_CHARGED);
         capabilities.add(COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE);
         CAPABILITIES = Set.copyOf(capabilities);
     }

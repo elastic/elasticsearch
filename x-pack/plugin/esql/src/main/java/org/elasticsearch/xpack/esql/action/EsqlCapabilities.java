@@ -5464,6 +5464,11 @@ public class EsqlCapabilities {
          */
         FORK_COUNTER_NULL_FILL,
 
+        /**
+         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
+         */
+        USAGE_DIRECT_CLIENTS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

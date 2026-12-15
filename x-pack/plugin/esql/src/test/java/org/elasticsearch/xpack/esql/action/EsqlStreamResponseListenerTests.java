@@ -797,7 +797,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         s.producer().finish();
         s.publisher().completeWithFooter(0L, List.of(), false);
         s.publisher().failStream(new RuntimeException("post-footer failure"));
-        encodeBodyPart(pagePart);
+        assertThat("only the first page is written", decodeRows(pagePart).size(), equalTo(1));
         ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> {});
 
         assertErrorLine(errorPart, 500, "runtime_exception", "post-footer failure", null);
@@ -2131,7 +2131,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat("no row is left to read", drained.footer(), not(hasKey("next_offset")));
     }
 
-    public void testFailureBeforeAStoredStreamStartsReportsTheRequestedOffset() throws IOException {
+    public void testFailureBeforeAStoredStreamStartsHasNoNextOffset() throws IOException {
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
         EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
             channel,
@@ -2142,7 +2142,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         listener.onFailure(new ElasticsearchStatusException("not found", RestStatus.NOT_FOUND));
         RestResponse response = channel.capturedResponse();
         assertThat(response.status(), equalTo(RestStatus.NOT_FOUND));
-        assertErrorLine(response.chunkedContent(), 404, "status_exception", "not found", 500);
+        assertErrorLine(response.chunkedContent(), 404, "status_exception", "not found", null);
     }
 
     public void testStoredStreamMustStartAtTheRowTheListenerWasCreatedFor() {

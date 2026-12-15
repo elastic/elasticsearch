@@ -263,9 +263,8 @@ public final class EsqlStreamTestUtils {
                 fail("In-body 'status' " + statusInBody + " does not match HTTP status " + outcome.httpStatus());
             }
             assertThat("a pre-stream error is never complete", errorLine.get("complete"), equalTo(false));
-            if (errorLine.containsKey("next_offset")) {
-                assertThat("a pre-stream error has sent no rows", ((Number) errorLine.get("next_offset")).longValue(), equalTo(0L));
-            }
+            // assumes store: none, so there is no next to access
+            assertThat("a pre-stream error has no rows to read later", errorLine, not(hasKey("next_offset")));
             assertFalse("Body must not be truncated for a non-200 (pre-stream) error response", outcome.truncated());
             assertNoDisallowedErrorType(outcome);
             return;
@@ -308,15 +307,8 @@ public final class EsqlStreamTestUtils {
                 terminalLine.get("complete"),
                 equalTo(terminalLine.containsKey("error") == false)
             );
-            if (Boolean.TRUE.equals(terminalLine.get("complete"))) {
-                assertThat("a complete response has no rows left to read", terminalLine, not(hasKey("next_offset")));
-            } else if (terminalLine.containsKey("next_offset")) {
-                assertThat(
-                    "'next_offset' must be the number of rows that arrived before the terminal line",
-                    ((Number) terminalLine.get("next_offset")).longValue(),
-                    equalTo(outcome.rowCount())
-                );
-            }
+            // assumes store: none, so there is no next to access
+            assertThat("the rows that were not sent are not stored, so they cannot be read", terminalLine, not(hasKey("next_offset")));
         }
 
         if (outcome.terminal() == Terminal.NONE) {

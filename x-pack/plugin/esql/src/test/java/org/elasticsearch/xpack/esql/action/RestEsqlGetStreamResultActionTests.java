@@ -39,6 +39,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -213,7 +214,7 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
             assertThat("the body is one NDJSON line, the same as the last line of a stream", body.strip().split("\n").length, equalTo(1));
             assertThat(body, containsString("\"status\":404"));
             assertThat(body, containsString("\"complete\":false"));
-            assertThat("the offset of the request, not 0", body, containsString("\"next_offset\":5"));
+            assertThat("a stream that is not found has no rows to read", body, not(containsString("next_offset")));
         } finally {
             request.getHttpChannel().close();
             terminate(threadPool);

@@ -459,7 +459,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read body = read(beyond.getResponse());
         assertThat(body.last().get("status"), equalTo(400));
         assertThat(body.last().get("complete"), equalTo(false));
-        assertThat(body.last().get("next_offset"), equalTo(4));
+        assertThat(body.last(), not(hasKey("next_offset")));
     }
 
     public void testAcceptHeaderMustAllowNdjson() throws Exception {

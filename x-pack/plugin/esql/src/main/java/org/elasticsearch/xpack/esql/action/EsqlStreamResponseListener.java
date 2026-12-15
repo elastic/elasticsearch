@@ -96,7 +96,9 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * {@code next_offset} is the position in the whole result of the first row that was not sent: the row the response started at,
  * see {@link EsqlStreamQueryAction.ResultStream#firstRow()}, plus the number of rows written to it. For a running query, which
  * starts at 0, that is the number of rows written. It counts rows written, not rows the client received. It is written only when
- * {@code complete} is false and the result is stored, as only then can the client read the rows that follow.</p>
+ * {@code complete} is false and the result is stored, as only then can the client read the rows that follow. A read of a stored
+ * stream that fails before it starts, for example on an unknown id or an offset past the end of the result, has none. It is also
+ * written when storing the result failed, even though the stored stream can then miss rows or not exist.</p>
  *
  * <p>{@code max_rows} and {@code max_bytes} (see {@link StreamOptions}) end the response early. Bytes are counted
  * for the columns line and every row line, not the last line, and the first row is always written. The limits are
@@ -217,8 +219,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * A listener for the read of a stored stream. It has no writer, so it stores nothing, and it records no stream metrics, which
      * count {@code POST /_query/stream} only.
      *
-     * @param firstRow the row the response starts at. It is passed here and not only with the stream, so that a failure before the
-     *                 stream starts still reports it as {@code next_offset}
+     * @param firstRow the row the response starts at. The stream must start at this row
      */
     EsqlStreamResponseListener(RestChannel channel, ThreadContext threadContext, StreamOptions options, long firstRow) {
         this(channel, threadContext, null, null, null, null, options, null, StreamMetrics.NOOP);
@@ -1010,7 +1011,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                         b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
                         b.array("warnings", footer.warnings().toArray(String[]::new));
                         b.field("complete", complete);
-                        if ((storedRead || streamId != null) && complete == false) {
+                        if (streamId != null && complete == false) {
                             b.field("next_offset", firstRow + rowsWritten.get());
                         }
                         if (footer.completionInfo() != null) {

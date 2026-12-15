@@ -5045,10 +5045,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return element.asGroupType();
     }
 
-    /** The fields of a record inside a list's element, by name. Each counts towards the field cap as a column does. */
-    private static Map<String, DatasetField> elementFields(GroupType record, int depth, SchemaBudget budget) {
-        Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(record.getFieldCount());
-        for (Type field : record.getFields()) {
+    /** The fields of a struct inside a list's element, by name. Each counts towards the field cap as a column does. */
+    private static Map<String, DatasetField> elementFields(GroupType struct, int depth, SchemaBudget budget) {
+        Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(struct.getFieldCount());
+        for (Type field : struct.getFields()) {
             budget.visit(field.getName());
             budget.fieldAdded();
             fields.put(field.getName(), elementField(field, depth, budget));
@@ -5058,7 +5058,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * One field of a list's element, which is one of three things. A single value is typed as the same Parquet type is
-     * typed as a column. A record carries its own fields as children. Anything else is {@link DataType#UNSUPPORTED}: a
+     * typed as a column. A struct carries its own fields as children. Anything else is {@link DataType#UNSUPPORTED}: a
      * list, a map, a variant, a repeated field, or any field nested deeper than {@link #MAX_STRUCT_FLATTENING_DEPTH}.
      * Every field is nullable.
      */
@@ -5068,14 +5068,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (withinDepth && single(field) && field.isPrimitive()) {
             return DatasetField.value(name, convertParquetTypeToEsql(field), true);
         }
-        if (withinDepth && isRecord(field)) {
+        if (withinDepth && isStruct(field)) {
             return new DatasetField(name, DataType.UNSUPPORTED, true, elementFields(field.asGroupType(), depth + 1, budget));
         }
         return DatasetField.value(name, DataType.UNSUPPORTED, true);
     }
 
-    /** Whether {@code field} is one plain record where it sits: a group that is not a list, a map or a variant. */
-    private static boolean isRecord(Type field) {
+    /** Whether {@code field} is one plain struct where it sits: a group that is not a list, a map or a variant. */
+    private static boolean isStruct(Type field) {
         return single(field) && field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false;
     }
 

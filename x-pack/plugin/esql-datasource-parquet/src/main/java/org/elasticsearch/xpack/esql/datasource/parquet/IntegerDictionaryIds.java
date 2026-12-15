@@ -15,6 +15,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetPushedExpressions.DictionaryMatchShape;
 
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -35,6 +36,9 @@ record IntegerDictionaryIds(Block block, ChunkDictionary dictionary, int[] ids, 
         return block instanceof IntBlock ib ? ib.getInt(index) : ((LongBlock) block).getLong(index);
     }
 
+    /** A leaf's matches on a chunk's dictionary: their shape and, unless only that was asked for, one per entry. */
+    record Matches(@Nullable boolean[] byEntry, DictionaryMatchShape shape) {}
+
     /**
      * One column chunk's dictionary, with the entry matches of each leaf tested on it and the ids buffer its batches
      * share. A {@link PageColumnReader} reads exactly one chunk and owns one of these, so the matches are keyed by
@@ -45,7 +49,7 @@ record IntegerDictionaryIds(Block block, ChunkDictionary dictionary, int[] ids, 
         private final Dictionary dictionary;
         private final boolean longs;
         private final CircuitBreaker breaker;
-        private final Map<Expression, boolean[]> matches = new IdentityHashMap<>();
+        private final Map<Expression, Matches> matches = new IdentityHashMap<>();
         private int[] ids = new int[0];
         private long chargedBytes;
         /** Entries tested so far, for tests. */
@@ -64,36 +68,51 @@ record IntegerDictionaryIds(Block block, ChunkDictionary dictionary, int[] ids, 
         /** The ids buffer for a batch of {@code rows}; a batch's ids are valid until the chunk's next batch. */
         int[] ids(int rows) {
             if (ids.length < rows) {
-                charge((long) Integer.BYTES * (rows - ids.length));
+                charge((long) Integer.BYTES * (rows - ids.length), "parquet dictionary ids");
                 ids = new int[rows];
             }
             return ids;
         }
 
         /**
-         * The entry matches of the leaf {@code key}, testing each entry once per chunk. {@code null} when the leaf is
-         * not memoized yet and the dictionary has more entries than the batch has {@code rows}: testing the entries
-         * would then cost more than testing the rows.
+         * The entry matches of the leaf {@code key}, testing each entry at most once per chunk. With {@code shapeOnly},
+         * no per-entry table is kept and the testing stops as soon as the entries are known to be {@code MIXED}.
+         * {@code null} when the leaf is not memoized yet and the dictionary has more entries than the batch has
+         * {@code rows}: testing the entries would then cost more than testing the rows.
          */
         @Nullable
-        boolean[] matches(Expression key, LongPredicate test, int rows) {
-            boolean[] cached = matches.get(key);
+        Matches matches(Expression key, LongPredicate test, boolean shapeOnly, int rows) {
+            Matches cached = matches.get(key);
+            assert cached == null || shapeOnly || cached.byEntry() != null : "a leaf is either shape-only or not";
             int size = dictionary.getMaxId() + 1;
             if (cached != null || size > rows) {
                 return cached;
             }
-            charge(size);
-            boolean[] fresh = new boolean[size];
-            for (int id = 0; id < size; id++) {
-                fresh[id] = test.test(longs ? dictionary.decodeToLong(id) : dictionary.decodeToInt(id));
+            boolean[] byEntry = null;
+            if (shapeOnly == false) {
+                charge(size, "parquet dictionary matches");
+                byEntry = new boolean[size];
             }
-            entryTests += size;
+            boolean any = false;
+            boolean all = true;
+            for (int id = 0; id < size && (byEntry != null || all || any == false); id++, entryTests++) {
+                boolean match = test.test(longs ? dictionary.decodeToLong(id) : dictionary.decodeToInt(id));
+                if (byEntry != null) {
+                    byEntry[id] = match;
+                }
+                any |= match;
+                all &= match;
+            }
+            Matches fresh = new Matches(
+                byEntry,
+                any == false ? DictionaryMatchShape.NONE : all ? DictionaryMatchShape.ALL : DictionaryMatchShape.MIXED
+            );
             matches.put(key, fresh);
             return fresh;
         }
 
-        private void charge(long bytes) {
-            breaker.addEstimateBytesAndMaybeBreak(bytes, "parquet dictionary ids");
+        private void charge(long bytes, String label) {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, label);
             chargedBytes += bytes;
         }
 

@@ -2270,6 +2270,15 @@ final class ParquetPushedExpressions {
         return names;
     }
 
+    /** The columns of the leaves testing values, not only nullness: those {@link #evaluateOnDictionary} can serve. */
+    Set<String> dictionaryIdColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expr : expressions) {
+            collectColumnNames(expr, names, true);
+        }
+        return names;
+    }
+
     /**
      * Returns the set of column names referenced by a single expression.
      * Used by multi-stage Phase 1 to group expressions into per-column stages.
@@ -2281,24 +2290,32 @@ final class ParquetPushedExpressions {
     }
 
     private static void collectColumnNames(Expression expr, Set<String> names) {
+        collectColumnNames(expr, names, false);
+    }
+
+    private static void collectColumnNames(Expression expr, Set<String> names, boolean valueLeavesOnly) {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof IsNull isNull && isNull.field() instanceof NamedExpression ne) {
-            names.add(ne.name());
+            if (valueLeavesOnly == false) {
+                names.add(ne.name());
+            }
         } else if (expr instanceof IsNotNull isNotNull && isNotNull.field() instanceof NamedExpression ne) {
-            names.add(ne.name());
+            if (valueLeavesOnly == false) {
+                names.add(ne.name());
+            }
         } else if (expr instanceof Range range && range.value() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof And and) {
-            collectColumnNames(and.left(), names);
-            collectColumnNames(and.right(), names);
+            collectColumnNames(and.left(), names, valueLeavesOnly);
+            collectColumnNames(and.right(), names, valueLeavesOnly);
         } else if (expr instanceof Or or) {
-            collectColumnNames(or.left(), names);
-            collectColumnNames(or.right(), names);
+            collectColumnNames(or.left(), names, valueLeavesOnly);
+            collectColumnNames(or.right(), names, valueLeavesOnly);
         } else if (expr instanceof Not not) {
-            collectColumnNames(not.field(), names);
+            collectColumnNames(not.field(), names, valueLeavesOnly);
         } else if (expr instanceof MvContains mvContains && mvContains.left() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof NamedExpression ne) {
@@ -3753,7 +3770,7 @@ final class ParquetPushedExpressions {
      * leaving the mask untouched, when the block has no {@link IntegerDictionaryIds} or its dictionary is not worth
      * testing (see {@link IntegerDictionaryIds.ChunkDictionary#matches}). {@code test} must be exactly the caller's
      * per-row predicate. A {@code cheapTest} (a comparison) costs about what an id lookup does, so it only takes the
-     * dictionary path when every entry, or none, matches and the rows need not be looked at.
+     * dictionary path when every entry, or none, matches and the rows need not be looked at; it keeps no match table.
      */
     private static boolean evaluateOnDictionary(
         @Nullable Map<Expression, boolean[]> dictCache,
@@ -3765,12 +3782,15 @@ final class ParquetPushedExpressions {
         int rowCount
     ) {
         IntegerDictionaryIds ids = dictCache instanceof IntegerDictionaryIds.RowGroupMemo memo ? memo.idsOf(block) : null;
-        boolean[] matches = ids == null ? null : ids.dictionary().matches(cacheKey, test, rowCount);
+        if (ids == null || (cheapTest && ids.hasPlainRows())) {
+            return false;
+        }
+        IntegerDictionaryIds.Matches matches = ids.dictionary().matches(cacheKey, test, cheapTest, rowCount);
         if (matches == null) {
             return false;
         }
         assert block.getPositionCount() == rowCount && block.mayHaveMultivaluedFields() == false : "flat batch of " + rowCount;
-        DictionaryMatchShape shape = ids.hasPlainRows() ? DictionaryMatchShape.MIXED : classifyDictionaryMatches(matches);
+        DictionaryMatchShape shape = ids.hasPlainRows() ? DictionaryMatchShape.MIXED : matches.shape();
         if (shape == DictionaryMatchShape.NONE) {
             return true;
         }
@@ -3782,8 +3802,9 @@ final class ParquetPushedExpressions {
             return false;
         }
         int[] rowIds = ids.ids();
+        boolean[] byEntry = matches.byEntry();
         for (int i = 0; i < rowCount; i++) {
-            if (block.isNull(i) == false && (rowIds[i] >= 0 ? matches[rowIds[i]] : test.test(ids.value(i)))) {
+            if (block.isNull(i) == false && (rowIds[i] >= 0 ? byEntry[rowIds[i]] : test.test(ids.value(i)))) {
                 mask.set(i);
             }
         }

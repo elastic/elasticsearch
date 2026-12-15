@@ -381,6 +381,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private final boolean useTwoPhase;
     private final boolean[] isPredicateColumn;
+    /** Predicate columns with a leaf that can test their dictionary entries: only these record dictionary ids. */
+    private final boolean[] recordsDictionaryIds;
     private final ParquetPushedExpressions pushedExpressions;
     private final List<EvalStage> evalStages;
     private final boolean stagedPredicateEval;
@@ -600,6 +602,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.counters = counters;
         this.pushedExpressions = pushedExpressions;
         this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions);
+        this.recordsDictionaryIds = markColumns(
+            attributes,
+            columnInfos,
+            pushedExpressions == null ? Set.of() : pushedExpressions.dictionaryIdColumnNames()
+        );
         this.lateMaterialization = pushedExpressions != null;
         // Built before unfilteredLimit below, which has to know whether this read can drop rows.
         this.rowDropHelper = sharedErrorBudget != null
@@ -1893,17 +1900,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     static boolean[] classifyPredicateColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, ParquetPushedExpressions pushed) {
-        boolean[] predicate = new boolean[columnInfos.length];
-        if (pushed == null) {
-            return predicate;
-        }
-        Set<String> predicateNames = pushed.predicateColumnNames();
+        return markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.predicateColumnNames());
+    }
+
+    private static boolean[] markColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, Set<String> names) {
+        boolean[] marked = new boolean[columnInfos.length];
         for (int i = 0; i < columnInfos.length; i++) {
-            if (columnInfos[i] != null && predicateNames.contains(attributes.get(i).name())) {
-                predicate[i] = true;
-            }
+            marked[i] = columnInfos[i] != null && names.contains(attributes.get(i).name());
         }
-        return predicate;
+        return marked;
     }
 
     record EvalStage(List<Expression> expressions, int[] newColumns, int[] requiredColumns) {}
@@ -3763,7 +3768,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
                 pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], null, coercionWarnings(), warningSink);
-                pageColumnReaders[i].recordDictionaryIds();
+                if (recordsDictionaryIds[i]) {
+                    pageColumnReaders[i].recordDictionaryIds();
+                }
             }
         }
         // Sink intentionally not armed: see Javadoc above.
@@ -3872,7 +3879,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
                 pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], currentRowRanges, coercionWarnings(), warningSink);
-                if (lateMaterialization && isPredicateColumn[i]) {
+                if (recordsDictionaryIds[i]) {
                     pageColumnReaders[i].recordDictionaryIds();
                 }
             }
@@ -5077,7 +5084,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 throw new IllegalStateException("PageColumnReader path expects maxRepLevel == 0 for [" + info + "]");
             }
             Block block = pageColumnReaders[colIndex].readBatch(rowsToRead, blockFactory);
-            if (lateMaterialization && isPredicateColumn[colIndex]) {
+            if (recordsDictionaryIds[colIndex]) {
                 dictionaryBitmapsForCurrentRowGroup().putIds(colIndex, pageColumnReaders[colIndex].dictionaryIds(block));
             }
             return block;

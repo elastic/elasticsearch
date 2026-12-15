@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.CodecReader;
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReader;
@@ -37,6 +38,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIterator;
 import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
 import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
@@ -188,6 +190,9 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             maxSliceSize = input.readVInt();
         }
         int ashBitsPerDim = input.readVInt();
+        if (IvfSegmentConfig.AshConfig.isValidBitsPerDim(ashBitsPerDim) == false) {
+            throw new CorruptIndexException("Invalid ASH bits per dimension: " + ashBitsPerDim, input);
+        }
         return new ASHFieldEntry(
             rawVectorFormat,
             useDirectIOReads,

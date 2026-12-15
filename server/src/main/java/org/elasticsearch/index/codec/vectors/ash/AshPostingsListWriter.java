@@ -28,7 +28,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.OverspillAssignments;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.simdvec.AshFastScan;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
@@ -282,7 +281,6 @@ public class AshPostingsListWriter {
         final byte[] blockCodesBuf = new byte[BULK_SIZE * packedCodeBytes];
         final byte[] blockCorrectionsBuf = new byte[BULK_SIZE * correctionBytes];
         // the unsigned levels of a block, which are packed once the block is complete
-        assert BULK_SIZE == AshFastScan.BLOCK_SIZE;
         final byte[] blockLevels = new byte[BULK_SIZE * nDims];
         final boolean isEuclidean = similarityFunction == VectorSimilarityFunction.EUCLIDEAN;
         final float[] blockVecCentroidSqDists = new float[ENCODE_SIZE];
@@ -372,7 +370,9 @@ public class AshPostingsListWriter {
                     for (int j = 0; j < blockSize; j++) {
                         float[] code = encoder.code(encodeOffset + j);
                         for (int d = 0; d < nDims; d++) {
-                            blockLevels[j * nDims + d] = (byte) Math.clamp(Math.round(code[d] + centerOffset), 0, (1 << bitsPerDim) - 1);
+                            int level = Math.round(code[d] + centerOffset);
+                            assert level >= 0 && level < (1 << bitsPerDim) : "level " + level + " for " + bitsPerDim + " bits";
+                            blockLevels[j * nDims + d] = (byte) level;
                         }
                         int jOff = j * Float.BYTES;
                         BitUtil.VH_LE_FLOAT.set(blockCorrectionsBuf, jOff, encoder.scale(encodeOffset + j));

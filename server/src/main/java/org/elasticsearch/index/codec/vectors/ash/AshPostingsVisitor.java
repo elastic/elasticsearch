@@ -62,7 +62,7 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
 
     /** Bytes of correction data per vector: scale and offset, plus vecCentroidDot and vecCentroidSqDist for EUCLIDEAN. */
-    public static int correctionBytes(VectorSimilarityFunction similarityFunction) {
+    static int correctionBytes(VectorSimilarityFunction similarityFunction) {
         return similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? 4 * Float.BYTES : 2 * Float.BYTES;
     }
 
@@ -169,30 +169,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         return layout.prepareQuery(projection.projectQuery(query), projection.nDims());
     }
 
-    /**
-     * Strategy for converting an approximate dot product to a score, using per-vector correction data.
-     * Package-private so {@link SlicedAshPostingsVisitor} copy constructor can reference the type.
-     */
-    @FunctionalInterface
-    interface ScoreTransform {
-        float apply(AshPostingsVisitor visitor, float dotProduct, byte[] corrections, int vectorIndex);
-    }
-
-    private static ScoreTransform similarityConverter(VectorSimilarityFunction similarityFunction) {
-        return switch (similarityFunction) {
-            case EUCLIDEAN -> (v, dot, corr, j) -> {
-                int jOff = j * Float.BYTES;
-                float vecCentroidDot = (float) BitUtil.VH_LE_FLOAT.get(corr, v.corrVecCentroidDotBase + jOff);
-                float vecCentroidSqDist = (float) BitUtil.VH_LE_FLOAT.get(corr, v.corrVecCentroidSqDistBase + jOff);
-                float sqDist = v.currentQueryCentroidSqDist + vecCentroidSqDist - 2 * (dot - vecCentroidDot - v.currentQueryDotCentroid
-                    + v.currentCentroidNormSq);
-                return 1 / (1 + Math.max(0, sqDist));
-            };
-            case COSINE, DOT_PRODUCT -> (v, dot, corr, j) -> VectorUtil.normalizeToUnitInterval(dot);
-            case MAXIMUM_INNER_PRODUCT -> (v, dot, corr, j) -> VectorUtil.scaleMaxInnerProductScore(dot);
-        };
-    }
-
     // package-private: accessed by SlicedAshPostingsVisitor
     final IndexInput indexInput;
     final Bits acceptDocs;
@@ -206,10 +182,9 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     // Centroid lookup: ordinal → float[] centroid vector (reads from centroid file)
     final CheckedIntFunction<float[], IOException> centroidReader;
 
-    // The scorer, the prepared query it scores against, and the conversion of approximate dot products to scores
+    // The scorer and the prepared query it scores against
     final AshBlockScorer scorer;
     final AshPreparedQuery preparedQuery;
-    final ScoreTransform similarityConverter;
 
     // Scratch buffers for bulk I/O
     final DocIdsWriter idsWriter = new DocIdsWriter();
@@ -217,11 +192,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     private final float[] scores = new float[BULK_SIZE];
     // Per-vector corrections in SoA layout: [scales][offsets][vecCentroidDots][vecCentroidSqDists]
     private final byte[] bulkCorrectionsBuf;
-
-    // SoA base offsets into bulkCorrectionsBuf, recomputed per block (depend on blockSize)
-    private int corrOffsetBase;
-    private int corrVecCentroidDotBase;
-    private int corrVecCentroidSqDistBase;
 
     // Per-posting-list state
     int vectors;
@@ -262,7 +232,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         this.centroidReader = centroidReader;
         this.scorer = scorer;
         this.preparedQuery = preparedQuery;
-        this.similarityConverter = similarityConverter(similarityFunction);
     }
 
     @Override
@@ -329,10 +298,8 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         // Step 2: Read corrections in SoA order (IndexInput is now past the codes, at the corrections)
         indexInput.readBytes(bulkCorrectionsBuf, 0, blockSize * correctionBytes);
 
-        // Compute SoA base offsets for this block (depend on blockSize for tail blocks); scales are at 0
-        corrOffsetBase = blockSize * Float.BYTES;
-        corrVecCentroidDotBase = 2 * blockSize * Float.BYTES;
-        corrVecCentroidSqDistBase = 3 * blockSize * Float.BYTES;
+        // SoA base offset of the offsets for this block (depends on blockSize for tail blocks); scales are at 0
+        int corrOffsetBase = blockSize * Float.BYTES;
 
         // Step 3: Apply per-vector corrections and similarity conversion
         float maxScore = Float.NEGATIVE_INFINITY;
@@ -342,7 +309,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
                 float scale = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, jOff);
                 float offset = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, corrOffsetBase + jOff);
                 float approxDotProduct = Math.fma(preparedQuery.dotProduct(scores[j]), scale, currentQueryDotCentroid + offset);
-                scores[j] = similarityConverter.apply(this, approxDotProduct, bulkCorrectionsBuf, j);
+                scores[j] = score(approxDotProduct, j, blockSize);
                 if (scores[j] > maxScore) {
                     maxScore = scores[j];
                 }
@@ -353,6 +320,25 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
             collectBulk(knnCollector, blockSize, mask, docsToScore, maxScore);
         }
         return docsToScore;
+    }
+
+    /** Converts the approximate dot product of vector {@code j} of a block of {@code blockSize} vectors to its score. */
+    private float score(float dotProduct, int j, int blockSize) {
+        return switch (similarityFunction) {
+            case EUCLIDEAN -> {
+                int jOff = j * Float.BYTES;
+                float vecCentroidDot = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, 2 * blockSize * Float.BYTES + jOff);
+                float vecCentroidSqDist = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, 3 * blockSize * Float.BYTES + jOff);
+                float sqDist = Math.fma(
+                    -2,
+                    dotProduct - vecCentroidDot - currentQueryDotCentroid + currentCentroidNormSq,
+                    currentQueryCentroidSqDist + vecCentroidSqDist
+                );
+                yield 1 / (1 + Math.max(0, sqDist));
+            }
+            case COSINE, DOT_PRODUCT -> VectorUtil.normalizeToUnitInterval(dotProduct);
+            case MAXIMUM_INNER_PRODUCT -> VectorUtil.scaleMaxInnerProductScore(dotProduct);
+        };
     }
 
     // package-private so SlicedAshPostingsVisitor can override

@@ -59,7 +59,10 @@ enum AshCodeLayout {
      */
     void packBlock(byte[] levels, int count, int nDims, byte[] out) {
         switch (this) {
-            case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> AshFastScan.packBlock(levels, count, nDims, bitsPerDim, out);
+            case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> {
+                assert count <= AshFastScan.BLOCK_SIZE : "block of " + count + " vectors";
+                AshFastScan.packBlock(levels, count, nDims, bitsPerDim, out);
+            }
             case D4Q8 -> {
                 int rowBytes = AshD4Q8.rowBytes(nDims);
                 for (int i = 0; i < count; i++) {

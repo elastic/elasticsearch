@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -22,12 +24,16 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatOptions;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.DiscoveredFilesLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListedObjectsLimitException;
+import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingWalkHarness;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
-import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
@@ -36,8 +42,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
-import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
-import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
@@ -46,7 +50,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -63,6 +66,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.stream.IntStream;
 
 /**
  * Paged split discovery: one LIST page plus resume, chained pages matching eager, ineligible
@@ -1404,113 +1409,17 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             new StorageEntry(StoragePath.of("s3://bucket/logs/c.csv"), fileBytes, Instant.EPOCH)
         );
         AtomicInteger listings = new AtomicInteger();
-        ListingWalkHarness delegate = new ListingWalkHarness(liveEntries, 10);
-        StorageProvider harness = new StorageProvider() {
-            @Override
-            public List<String> supportedSchemes() {
-                return delegate.supportedSchemes();
+        ListingWalkHarness harness = new ListingWalkHarness(liveEntries, 10);
+        harness.setOnNewStream(path -> {
+            if ("b.csv".equals(path.objectName())) {
+                throw new ExternalClientException(ExternalClientException.Condition.OBJECT_NOT_FOUND, path, "", "");
             }
-
-            @Override
-            public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
-                listings.incrementAndGet();
-                return delegate.listObjects(prefix, recursive);
-            }
-
-            @Override
-            public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
-                listings.incrementAndGet();
-                return delegate.listObjects(prefix, namePrefix, recursive);
-            }
-
-            @Override
-            public ListingPage listObjectsPage(StoragePath prefix, String namePrefix, boolean recursive, String token) throws IOException {
-                return delegate.listObjectsPage(prefix, namePrefix, recursive, token);
-            }
-
-            @Override
-            public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
-                return delegate.listChildren(prefix, limit);
-            }
-
-            @Override
-            public boolean exists(StoragePath path) throws IOException {
-                return "b.csv".equals(path.objectName()) == false && delegate.exists(path);
-            }
-
-            @Override
-            public StorageObject newObject(StoragePath path) {
-                return newObject(path, 0, Instant.EPOCH);
-            }
-
-            @Override
-            public StorageObject newObject(StoragePath path, long length) {
-                return newObject(path, length, Instant.EPOCH);
-            }
-
-            @Override
-            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-                return new AbstractTestStorageObject() {
-                    @Override
-                    public StoragePath path() {
-                        return path;
-                    }
-
-                    @Override
-                    public long length() {
-                        return length;
-                    }
-
-                    @Override
-                    public Instant lastModified() {
-                        return lastModified;
-                    }
-
-                    @Override
-                    public boolean exists() {
-                        return "b.csv".equals(path.objectName()) == false;
-                    }
-
-                    @Override
-                    public InputStream newStream() throws IOException {
-                        return newStream(0, length);
-                    }
-
-                    @Override
-                    public InputStream newStream(long position, long rangeLen) throws IOException {
-                        if ("b.csv".equals(path.objectName())) {
-                            throw new ExternalClientException(ExternalClientException.Condition.OBJECT_NOT_FOUND, path, "", "");
-                        }
-                        byte[] data = "id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8);
-                        return new ByteArrayInputStream(data);
-                    }
-                };
-            }
-
-            @Override
-            public void close() {}
-        };
+            return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+        });
 
         ExecutorService io = Executors.newFixedThreadPool(2);
-        StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY);
-        registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
-        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
-        formatRegistry.registerLazy(
-            "csv",
-            (s, bf) -> new CsvFormatReader(bf, CsvFormatOptions.DEFAULT, "csv", List.of(".csv")),
-            Settings.EMPTY,
-            null
-        );
-        formatRegistry.registerExtension(".csv", "csv");
-        formatRegistry.byName("csv");
-        try (registry) {
-            FileSplitProvider provider = new FileSplitProvider(
-                512L * 1024,
-                new DecompressionCodecRegistry(),
-                registry,
-                formatRegistry,
-                Settings.EMPTY
-            );
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = warmProvider(registry, null, csvFormats(), 512L * 1024);
             FileList staleComplete = GlobExpander.fileListOf(staleEntries, PATTERN);
             SplitDiscoveryContext ctx = new SplitDiscoveryContext(
                 metadata(),
@@ -1521,14 +1430,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             ).withPagedListing(true).withReducingScan(true);
 
             SplitDiscoveryResult sync = provider.discoverSplits(ctx);
-            assertEquals("stale shortcut retry must relist live store", 1, listings.get());
+            assertEquals("stale shortcut retry must relist live store", 1, harness.listObjectsRequests());
             List<String> syncNames = sync.splits().stream().map(s -> ((FileSplit) s).path().objectName()).distinct().toList();
             assertEquals(List.of("a.csv", "c.csv"), syncNames);
 
             PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, future);
             SplitDiscoveryResult async = future.actionGet(10, TimeUnit.SECONDS);
-            assertEquals("async stale shortcut retry must relist live store", 2, listings.get());
+            assertEquals("async stale shortcut retry must relist live store", 2, harness.listObjectsRequests());
             List<String> asyncNames = async.splits().stream().map(s -> ((FileSplit) s).path().objectName()).distinct().toList();
             assertEquals(List.of("a.csv", "c.csv"), asyncNames);
         } finally {
@@ -1648,9 +1557,9 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         return new StorageEntry(StoragePath.of(path), 10, Instant.EPOCH);
     }
 
-    private static StorageProviderRegistry registry(ListingWalkHarness harness) {
+    private static StorageProviderRegistry registry(StorageProvider provider) {
         StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY);
-        registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
+        registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> provider));
         return registry;
     }
 
@@ -1674,6 +1583,644 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         held.addAndGet(-bytes);
                     }
                 };
+            }
+        };
+    }
+
+    public void testWarmPageOneDiscoverSplitsCbeDoesNotRetryOrFallBackToLive() throws Exception {
+        List<StorageEntry> files = IntStream.range(0, 4)
+            .mapToObj(i -> new StorageEntry(StoragePath.of("s3://bucket/logs/part-" + i + ".csv"), 2L << 20, Instant.EPOCH))
+            .toList();
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        AtomicInteger probes = new AtomicInteger();
+        harness.setOnNewStream(path -> {
+            probes.incrementAndGet();
+            throw new CircuitBreakingException("probe cbe", 1, 0, CircuitBreaker.Durability.TRANSIENT);
+        });
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            publishWarm(cache, PATTERN, "", "", files, null);
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), 512L << 10);
+            expectThrows(CircuitBreakingException.class, () -> p.discoverSplits(pagedContext()));
+            assertEquals("discoverSplitsOver CBE must not retry page 1", 1, probes.get());
+            assertEquals("discoverSplitsOver CBE must not fall back to live LIST", 0, harness.listObjectPages());
+        }
+    }
+
+    public void testWarmSliceReservesPhase2BeforeRebuildingScanContext() throws Exception {
+        Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
+        List<DatasetField> schema = new ArrayList<>();
+        StringBuilder prefix = new StringBuilder();
+        for (int k = 0; k < 26; k++) {
+            String c = "p" + k;
+            pTypes.put(c, DataType.INTEGER);
+            schema.add(new DatasetField(c, DataType.INTEGER, true, Map.of()));
+            prefix.append('/').append(c).append("=0");
+        }
+        List<StorageEntry> files = IntStream.range(0, 16)
+            .mapToObj(
+                i -> new StorageEntry(
+                    StoragePath.of("s3://bucket/logs" + prefix + "/part-" + i + ".csv"),
+                    i == 10 ? 2L << 20 : 10,
+                    Instant.EPOCH
+                )
+            )
+            .toList();
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING);
+        String pat = "s3://bucket/logs" + "/p*=*".repeat(26) + "/*";
+        ListingWalkHarness harness = new ListingWalkHarness(files, 16);
+        harness.setOnNewStream(path -> {
+            if ("part-10.csv".equals(path.objectName())) {
+                throw new ExternalClientException(ExternalClientException.Condition.OBJECT_NOT_FOUND, path, "", "");
+            }
+            return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+        });
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, pat, "", "", files, pm);
+            long snapshotBytes = cache.getListingIfPresent(key).estimatedBytes();
+            SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
+            AtomicLong held = new AtomicLong();
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                meta,
+                FileList.EMPTY,
+                Map.of(),
+                FFW,
+                new PartitionMetadata(pTypes, Map.of()),
+                List.of(),
+                new ExternalSchema(schema)
+            ).withPagedListing(true)
+                .withLive(
+                    () -> false,
+                    cappedPageMemory(() -> snapshotBytes + 16L * FileList.LISTING_BYTES_PER_ENTRY, held, new AtomicInteger())
+                );
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), 512L << 10);
+            SplitDiscoveryResult cur = p.discoverSplits(ctx);
+            assertEquals(2, cur.splits().size());
+            Releasables.close(cur.planningReservation());
+            for (int pg = 2; pg < 6; pg++) {
+                cur = p.discoverSplits(ctx.withResume(cur.resume()));
+                Releasables.close(cur.planningReservation());
+            }
+            final SplitDiscoveryContext p6Ctx = ctx.withResume(cur.resume());
+            expectThrows(ExternalClientException.class, () -> p.discoverSplits(p6Ctx));
+            p6Ctx.resume().fanOut().close();
+            assertEquals(0, harness.listObjectPages());
+            assertEquals(0L, held.get());
+        }
+    }
+
+    public void testWarmAsyncRefillKeepsShrunkPageSizeWithZeroSubsequentTrips() throws Exception {
+        List<StorageEntry> files = csvFiles(260);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 260);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, PATTERN, "", "", files, null);
+            long snapshotBytes = cache.getListingIfPresent(key).estimatedBytes();
+            FileSplitProvider p = cachedProvider(reg, ls);
+            long oneCap = snapshotBytes + FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES;
+            AtomicLong cap = new AtomicLong(oneCap), held = new AtomicLong();
+            AtomicInteger trips = new AtomicInteger();
+            SplitDiscoveryContext ctx = pagedContext().withLive(() -> false, cappedPageMemory(cap::get, held, trips));
+            List<String> paths = new ArrayList<>();
+            SplitDiscoveryResult cur = discoverAsync(p, ctx, io);
+            Releasable warmPager = cur.resume().fanOut();
+            int p1Trips = trips.get(), maxSlice = 0;
+            assertEquals(1, cur.splits().size());
+            assertTrue("expected <= 9 total trips, got " + p1Trips, p1Trips <= 9);
+            cur.splits().forEach(s -> paths.add(((FileSplit) s).path().toString()));
+            Releasables.close(cur.planningReservation());
+            for (int page = 2; cur.resume() != null; page++) {
+                if (page == 17) {
+                    assertEquals("pages 2..16 must have 0 trips", p1Trips, trips.get());
+                    cap.set(Long.MAX_VALUE);
+                }
+                SplitDiscoveryContext nextCtx = ctx.withResume(cur.resume());
+                PlainActionFuture<FileSplitProvider.ListedPage> listedFuture = new PlainActionFuture<>();
+                p.listListingPageAsync(nextCtx, 0, io, null, null, listedFuture);
+                FileSplitProvider.ListedPage listed = listedFuture.actionGet(10, TimeUnit.SECONDS);
+                cur = p.planListedPage(nextCtx, listed.toPrefetch(cur.resume()));
+                maxSlice = Math.max(maxSlice, cur.splits().size());
+                cur.splits().forEach(s -> paths.add(((FileSplit) s).path().toString()));
+                Releasables.close(cur.planningReservation());
+            }
+            warmPager.close();
+            assertEquals(files.stream().map(e -> e.path().toString()).toList(), paths);
+            assertEquals(0, harness.listObjectPages());
+            assertEquals(0L, held.get());
+            assertTrue("expected regrow to >= 16 splits, got " + maxSlice, maxSlice >= 16);
+
+            cap.set(oneCap);
+            trips.set(0);
+            SplitDiscoveryResult s1 = p.discoverSplits(ctx);
+            int syncP1Trips = trips.get();
+            Releasables.close(s1.planningReservation());
+            Releasables.close(p.discoverSplits(ctx.withResume(s1.resume())).planningReservation());
+            assertEquals("sync refill must keep shrunk pageSize", syncP1Trips, trips.get());
+            s1.resume().fanOut().close();
+            assertEquals(0L, held.get());
+            expectThrows(IllegalStateException.class, () -> p.discoverSplits(ctx.withResume(s1.resume())));
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testWarmMixedLayoutConformingSliceProducesPartitionValuesWithoutContradictionWarning() throws Exception {
+        String pattern = "s3://bucket/logs/year=*/*.csv";
+        List<StorageEntry> files = new ArrayList<>(FileSplitProvider.SYNTHETIC_PAGE_SIZE + 2);
+        for (int i = 0; i < FileSplitProvider.SYNTHETIC_PAGE_SIZE; i++) {
+            files.add(entry("s3://bucket/logs/year=2024/f" + i + ".csv"));
+        }
+        files.add(entry("s3://bucket/logs/year=unknown/c.csv"));
+        files.add(entry("s3://bucket/logs/year=2024/d.csv"));
+        ListingWalkHarness harness = new ListingWalkHarness(files, FileSplitProvider.SYNTHETIC_PAGE_SIZE);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            publishWarm(cache, pattern, "", "", files, HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING));
+            FileSplitProvider p = cachedProvider(reg, ls);
+            SplitDiscoveryContext ctx = hivePagedContext(pattern, hiveYearSchema());
+            SplitDiscoveryResult p1 = discoverAsync(p, ctx, io), p2 = discoverAsync(p, ctx.withResume(p1.resume()), io);
+            assertTrue(p1.warnings().isEmpty());
+            assertEquals(0, harness.listObjectPages());
+            assertTrue(p2.warnings().stream().anyMatch(w -> w.contains("do not fit") && w.contains("unknown")));
+            Releasables.close(p1.planningReservation(), p2.planningReservation());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testCacheKeyIsolationAndPrewarmedPageOneBoundedSlice() throws Exception {
+        List<StorageEntry> files = csvFiles(4);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry regA = identityReg(harness, "id-a", "secret-a");
+            StorageProviderRegistry regB = identityReg(harness, "id-a", "secret-b")
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey keyA = publishWarm(cache, PATTERN, "id-a", "secret-a", files, null);
+            FileSplitProvider pA = cachedProvider(regA, ls);
+            Releasables.close(discoverAsync(pA, pagedContext(), io).planningReservation());
+            assertEquals(0, harness.listObjectPages());
+            Releasables.close(discoverAsync(cachedProvider(regB, ls), pagedContext(), io).planningReservation());
+            assertEquals(1, harness.listObjectPages());
+            SplitDiscoveryContext diffExcl = new SplitDiscoveryContext(
+                metadata(),
+                FileList.EMPTY,
+                Map.of("schema_resolution", "first_file_wins", "file_exclusions", List.of("*.tmp")),
+                PartitionMetadata.EMPTY,
+                List.of()
+            ).withPagedListing(true);
+            Releasables.close(discoverAsync(pA, diffExcl, io).planningReservation());
+            assertEquals(2, harness.listObjectPages());
+            assertNotNull(cache.getListingIfPresent(keyA));
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testWarmPagerRetainsSnapshotBreakerChargeAcrossCacheEviction() throws Exception {
+        List<StorageEntry> files = csvFiles(FileSplitProvider.SYNTHETIC_PAGE_SIZE + 5);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, PATTERN, "", "", files, null);
+            long snapshotBytes = cache.getListingIfPresent(key).estimatedBytes();
+            assertTrue(snapshotBytes > FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES);
+            FileSplitProvider p = cachedProvider(reg, ls);
+            AtomicLong held = new AtomicLong();
+            SplitDiscoveryContext ctx = pagedContext().withLive(
+                () -> false,
+                cappedPageMemory(() -> Long.MAX_VALUE, held, new AtomicInteger())
+            );
+            SplitDiscoveryResult p1 = p.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+            Releasables.close(p1.planningReservation());
+            cache.invalidateListings(List.of(key));
+            assertNull(cache.getListingIfPresent(key));
+            assertTrue("snapshot must remain charged after eviction, held=" + held.get(), held.get() >= snapshotBytes);
+            p1.resume().fanOut().close();
+            assertEquals(0L, held.get());
+
+            publishWarm(cache, PATTERN, "", "", files, null);
+            AtomicLong tightHeld = new AtomicLong();
+            SplitDiscoveryContext tightCtx = pagedContext().withLive(
+                () -> false,
+                cappedPageMemory(() -> Math.max(1L, snapshotBytes - 1), tightHeld, new AtomicInteger())
+            );
+            SplitDiscoveryResult liveP1 = p.discoverSplits(tightCtx);
+            assertEquals(1, harness.listObjectPages());
+            Releasables.close(liveP1.planningReservation());
+            assertEquals(FileList.LISTING_BYTES_PER_ENTRY, tightHeld.get());
+        }
+    }
+
+    public void testWarmRefillRetryRetainsIncomingListingReservationUntilPlanCompletes() throws Exception {
+        Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
+        List<DatasetField> schema = new ArrayList<>();
+        StringBuilder prefix = new StringBuilder();
+        for (int k = 0; k < 26; k++) {
+            String c = "p" + k;
+            pTypes.put(c, DataType.INTEGER);
+            schema.add(new DatasetField(c, DataType.INTEGER, true, Map.of()));
+            prefix.append('/').append(c).append("=0");
+        }
+        int totalFiles = FileSplitProvider.SYNTHETIC_PAGE_SIZE + 4;
+        List<StorageEntry> files = IntStream.range(0, totalFiles)
+            .mapToObj(i -> entry("s3://bucket/logs" + prefix + "/part-" + i + ".csv"))
+            .toList();
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING);
+        String pat = "s3://bucket/logs" + "/p*=*".repeat(26) + "/*";
+        ListingWalkHarness harness = new ListingWalkHarness(files, totalFiles);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, pat, "", "", files, pm);
+            long snapshotBytes = cache.getListingIfPresent(key).estimatedBytes();
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+            SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
+            AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong(), minHeldDuringRetry = new AtomicLong(Long.MAX_VALUE);
+            AtomicInteger trips = new AtomicInteger();
+            PlanningMemory mem = new PlanningMemory() {
+                private final PlanningMemory inner = cappedPageMemory(cap::get, held, trips);
+
+                @Override
+                public void reserve(long bytes) {
+                    inner.reserve(bytes);
+                }
+
+                @Override
+                public Releasable reservePage(long bytes) {
+                    if (trips.get() > 0) {
+                        minHeldDuringRetry.accumulateAndGet(held.get(), Math::min);
+                    }
+                    return inner.reservePage(bytes);
+                }
+            };
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                meta,
+                FileList.EMPTY,
+                Map.of(),
+                FFW,
+                new PartitionMetadata(pTypes, Map.of()),
+                List.of(),
+                new ExternalSchema(schema)
+            ).withPagedListing(true).withLive(() -> false, mem);
+
+            SplitDiscoveryResult p1 = p.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+            Releasables.close(p1.planningReservation());
+
+            SplitDiscoveryContext nextCtx = ctx.withResume(p1.resume());
+            PlainActionFuture<FileSplitProvider.ListedPage> listedFuture = new PlainActionFuture<>();
+            p.listListingPageAsync(nextCtx, 0, io, null, null, listedFuture);
+            FileSplitProvider.ListedPage listed = listedFuture.actionGet(10, TimeUnit.SECONDS);
+            long incomingBytes = 4L * FileList.LISTING_BYTES_PER_ENTRY;
+            long retryListingBytes = 2L * FileList.LISTING_BYTES_PER_ENTRY;
+            long retryPhase2Bytes = 2L * (Phase2Reservation.perMap(26) + Phase2Reservation.SHELL_BYTES);
+            cap.set(held.get() + retryListingBytes + retryPhase2Bytes);
+
+            SplitDiscoveryResult p2 = p.planListedPage(nextCtx, listed.toPrefetch(p1.resume()));
+            assertEquals(1, trips.get());
+            assertTrue(
+                "incoming listing reservation must stay charged across retry, minHeld=" + minHeldDuringRetry.get(),
+                minHeldDuringRetry.get() >= snapshotBytes + incomingBytes
+            );
+            assertEquals(snapshotBytes + retryPhase2Bytes, held.get());
+            Releasables.close(p2.planningReservation(), p1.resume().fanOut());
+            assertEquals(0L, held.get());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testWarmPageOneAdmitsSnapshotBeforeFormatCheckAndHonorsCancel() throws Exception {
+        List<StorageEntry> files = csvFiles(FileSplitProvider.SYNTHETIC_PAGE_SIZE + 5);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = DatasetListingService.listingCacheKey(
+                PATTERN,
+                StoragePath.of(PATTERN),
+                "",
+                "",
+                null,
+                FFW,
+                ListingExtents.UNBOUNDED,
+                null
+            );
+            FileList raw = GlobExpander.compact(GlobExpander.fileListOf(files, PATTERN), "s3://bucket/logs/");
+            AtomicInteger pathCalls = new AtomicInteger();
+            AtomicBoolean cancel = new AtomicBoolean();
+            FileList counting = new FileList() {
+                @Override
+                public int fileCount() {
+                    return raw.fileCount();
+                }
+
+                @Override
+                public StoragePath path(int i) {
+                    if (pathCalls.incrementAndGet() == 1 && cancel.get()) {
+                        // already set
+                    }
+                    return raw.path(i);
+                }
+
+                @Override
+                public long size(int i) {
+                    return raw.size(i);
+                }
+
+                @Override
+                public long lastModifiedMillis(int i) {
+                    return raw.lastModifiedMillis(i);
+                }
+
+                @Override
+                public String version(int i) {
+                    return raw.version(i);
+                }
+
+                @Override
+                public String originalPattern() {
+                    return raw.originalPattern();
+                }
+
+                @Override
+                public PartitionMetadata partitionMetadata() {
+                    return raw.partitionMetadata();
+                }
+
+                @Override
+                public boolean isResolved() {
+                    return raw.isResolved();
+                }
+
+                @Override
+                public boolean isEmpty() {
+                    return raw.isEmpty();
+                }
+
+                @Override
+                public long estimatedBytes() {
+                    return raw.estimatedBytes();
+                }
+            };
+            cache.publishListingIfAbsent(key, counting, cache.captureListingGeneration(key));
+            long snapshotBytes = raw.estimatedBytes();
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+
+            AtomicLong tightHeld = new AtomicLong();
+            SplitDiscoveryContext tightCtx = pagedContext().withLive(
+                () -> false,
+                cappedPageMemory(() -> Math.max(1L, snapshotBytes - 1), tightHeld, new AtomicInteger())
+            );
+            SplitDiscoveryResult liveP1 = p.discoverSplits(tightCtx);
+            assertEquals(1, harness.listObjectPages());
+            assertEquals("tight breaker must decline before scanning cached paths", 0, pathCalls.get());
+            Releasables.close(liveP1.planningReservation());
+
+            AtomicLong cancelHeld = new AtomicLong();
+            SplitDiscoveryContext preCancelled = pagedContext().withLive(
+                () -> true,
+                cappedPageMemory(() -> Long.MAX_VALUE, cancelHeld, new AtomicInteger())
+            );
+            expectThrows(TaskCancelledException.class, () -> p.discoverSplits(preCancelled));
+            assertEquals(0, pathCalls.get());
+            assertEquals(0L, cancelHeld.get());
+
+            FileList midCancelList = new FileList() {
+                @Override
+                public int fileCount() {
+                    return raw.fileCount();
+                }
+
+                @Override
+                public StoragePath path(int i) {
+                    if (pathCalls.incrementAndGet() == 1) {
+                        cancel.set(true);
+                    }
+                    return raw.path(i);
+                }
+
+                @Override
+                public long size(int i) {
+                    return raw.size(i);
+                }
+
+                @Override
+                public long lastModifiedMillis(int i) {
+                    return raw.lastModifiedMillis(i);
+                }
+
+                @Override
+                public String version(int i) {
+                    return raw.version(i);
+                }
+
+                @Override
+                public String originalPattern() {
+                    return raw.originalPattern();
+                }
+
+                @Override
+                public PartitionMetadata partitionMetadata() {
+                    return raw.partitionMetadata();
+                }
+
+                @Override
+                public boolean isResolved() {
+                    return raw.isResolved();
+                }
+
+                @Override
+                public boolean isEmpty() {
+                    return raw.isEmpty();
+                }
+
+                @Override
+                public long estimatedBytes() {
+                    return raw.estimatedBytes();
+                }
+            };
+            cache.invalidateListings(List.of(key));
+            cache.publishListingIfAbsent(key, midCancelList, cache.captureListingGeneration(key));
+            pathCalls.set(0);
+            cancel.set(false);
+            SplitDiscoveryContext midCancelCtx = pagedContext().withLive(
+                cancel::get,
+                cappedPageMemory(() -> Long.MAX_VALUE, cancelHeld, new AtomicInteger())
+            );
+            expectThrows(TaskCancelledException.class, () -> p.discoverSplits(midCancelCtx));
+            assertTrue("expected bounded cancel check <= 257 path calls, got " + pathCalls.get(), pathCalls.get() <= 257);
+            assertEquals(0L, cancelHeld.get());
+
+            List<StorageEntry> manySuffixes = IntStream.range(0, 20)
+                .mapToObj(i -> entry(String.format(Locale.ROOT, "s3://bucket/logs/events.%06d.csv", i)))
+                .toList();
+            ListingWalkHarness suffixHarness = new ListingWalkHarness(manySuffixes, 20);
+            try (StorageProviderRegistry suffixReg = registry(suffixHarness)) {
+                cache.invalidateListings(List.of(key));
+                publishWarm(cache, PATTERN, "", "", manySuffixes, null);
+                FileSplitProvider suffixProvider = warmProvider(suffixReg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+                AtomicLong suffixHeld = new AtomicLong();
+                SplitDiscoveryContext suffixCtx = pagedContext().withLive(
+                    () -> false,
+                    cappedPageMemory(() -> Long.MAX_VALUE, suffixHeld, new AtomicInteger())
+                );
+                SplitDiscoveryResult suffixRes = suffixProvider.discoverSplits(suffixCtx);
+                assertEquals(20, suffixRes.splits().size());
+                assertEquals(">16 distinct suffixes must conservatively decline warm to live", 1, suffixHarness.listObjectPages());
+                Releasables.close(suffixRes.planningReservation());
+                assertEquals(20L * FileList.LISTING_BYTES_PER_ENTRY, suffixHeld.get());
+            }
+        }
+    }
+
+    public void testWarmReducerDeclinesOversizedCacheAfterLoweringMaxDiscoveredFiles() throws Exception {
+        List<StorageEntry> files = csvFiles(20);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        AtomicInteger maxFiles = new AtomicInteger(20);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, maxFiles::get, null, null);
+            publishWarm(cache, PATTERN, "", "", files, null);
+            maxFiles.set(10);
+            FileSplitProvider p = cachedProvider(reg, ls);
+            SplitDiscoveryContext ctx = reducingPagedContext(PATTERN).withLive(() -> false, PlanningMemory.NONE);
+            SplitDiscoveryResult p1 = discoverAsync(p, ctx, io);
+            assertEquals(1, harness.listObjectPages());
+            assertEquals(2, p1.splits().size());
+            PlainActionFuture<FileSplitProvider.ListedPage> listedFuture = new PlainActionFuture<>();
+            p.listListingPageAsync(ctx.withResume(p1.resume()), 1, io, null, null, listedFuture);
+            FileSplitProvider.ListedPage p2 = listedFuture.actionGet(10, TimeUnit.SECONDS);
+            assertEquals(2, p2.files().fileCount());
+            Releasables.close(p1.planningReservation(), p2.listingReservation());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    private static final Settings CACHE_SETTINGS = Settings.builder()
+        .put("esql.external.cache.enabled", true)
+        .put("esql.external.cache.size", "10mb")
+        .put("esql.external.cache.listing.ttl", "5m")
+        .build();
+
+    private static ListingCacheKey publishWarm(
+        ExternalSourceCacheService c,
+        String pat,
+        String id,
+        String secret,
+        List<StorageEntry> files,
+        @Nullable PartitionMetadata pm
+    ) {
+        ListingCacheKey k = DatasetListingService.listingCacheKey(
+            pat,
+            StoragePath.of(pat),
+            id,
+            secret,
+            null,
+            FFW,
+            ListingExtents.UNBOUNDED,
+            null
+        );
+        FileList list = pm == null ? GlobExpander.fileListOf(files, pat) : GlobExpander.fileListOf(files, pat, pm);
+        c.publishListingIfAbsent(k, GlobExpander.compact(list, "s3://bucket/logs/"), c.captureListingGeneration(k));
+        return k;
+    }
+
+    private static StorageProviderRegistry identityReg(StorageProvider p, String id, String secret) {
+        StorageProviderRegistry reg = new StorageProviderRegistry(Settings.EMPTY);
+        reg.registerFactory("s3", new StorageProviderFactory() {
+            @Override
+            public StorageProvider create(Settings s) {
+                return p;
+            }
+
+            @Override
+            public Configured<StorageProvider> createTrackingConsumedKeys(Settings s, Map<String, Object> c) {
+                return new Configured<>(p, Set.of(), id, secret);
+            }
+        });
+        return reg;
+    }
+
+    private static FileSplitProvider cachedProvider(StorageProviderRegistry reg, DatasetListingService ls) {
+        return warmProvider(reg, ls, null, FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+    }
+
+    private static FileSplitProvider warmProvider(
+        StorageProviderRegistry reg,
+        @Nullable DatasetListingService ls,
+        @Nullable FormatReaderRegistry formats,
+        long splitBytes
+    ) {
+        return new FileSplitProvider(splitBytes, new DecompressionCodecRegistry(), reg, formats, Settings.EMPTY, null, ls, null);
+    }
+
+    private static SplitDiscoveryResult discoverAsync(FileSplitProvider p, SplitDiscoveryContext ctx, ExecutorService io) throws Exception {
+        PlainActionFuture<SplitDiscoveryResult> f = new PlainActionFuture<>();
+        p.discoverSplitsAsync(ctx, io, f);
+        return f.actionGet(10, TimeUnit.SECONDS);
+    }
+
+    private static FormatReaderRegistry csvFormats() {
+        FormatReaderRegistry r = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        r.registerLazy("csv", (s, bf) -> new CsvFormatReader(bf, CsvFormatOptions.DEFAULT, "csv", List.of(".csv")), Settings.EMPTY, null);
+        r.registerExtension(".csv", "csv");
+        r.byName("csv");
+        return r;
+    }
+
+    private static PlanningMemory cappedPageMemory(LongSupplier capBytes, AtomicLong held, AtomicInteger trips) {
+        return new PlanningMemory() {
+            private void charge(long delta) {
+                long cap = capBytes.getAsLong(), updated = held.addAndGet(delta);
+                if (updated > cap) {
+                    held.addAndGet(-delta);
+                    trips.incrementAndGet();
+                    throw new CircuitBreakingException("cap exceeded", updated, cap, CircuitBreaker.Durability.TRANSIENT);
+                }
+            }
+
+            @Override
+            public void reserve(long bytes) {
+                charge(bytes);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                charge(bytes);
+                AtomicBoolean closed = new AtomicBoolean();
+                return () -> { if (closed.compareAndSet(false, true)) held.addAndGet(-bytes); };
             }
         };
     }

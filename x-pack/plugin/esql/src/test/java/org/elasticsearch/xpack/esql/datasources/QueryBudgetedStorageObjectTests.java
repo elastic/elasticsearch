@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.Releasable;
@@ -16,6 +17,7 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -507,18 +509,31 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
         AtomicInteger responses = new AtomicInteger();
         AtomicInteger failures = new AtomicInteger();
 
-        obj.readBytesAsync(0, ByteBuffer.allocate(5), Runnable::run, new ActionListener<>() {
-            @Override
-            public void onResponse(Integer n) {
-                responses.incrementAndGet();
-                throw new IllegalStateException("boom");
-            }
+        try (MockLog mockLog = MockLog.capture(QueryBudgetedStorageObject.class)) {
+            mockLog.addExpectation(
+                new MockLog.ExceptionSeenEventExpectation(
+                    "dropped callback throw logged",
+                    QueryBudgetedStorageObject.class.getCanonicalName(),
+                    Level.WARN,
+                    "async read failed after terminal completion",
+                    IllegalStateException.class,
+                    "boom"
+                )
+            );
+            obj.readBytesAsync(0, ByteBuffer.allocate(5), Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(Integer n) {
+                    responses.incrementAndGet();
+                    throw new IllegalStateException("boom");
+                }
 
-            @Override
-            public void onFailure(Exception e) {
-                failures.incrementAndGet();
-            }
-        });
+                @Override
+                public void onFailure(Exception e) {
+                    failures.incrementAndGet();
+                }
+            });
+            mockLog.assertAllExpectationsMatched();
+        }
 
         assertEquals(1, responses.get());
         assertEquals(0, failures.get());

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -19,6 +20,7 @@ import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
 
 import java.io.IOException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -42,16 +44,27 @@ final class WaitingPageReader {
         Response read() throws IOException;
     }
 
+    static final int MAX_WAITING_READS = 1000;
+
     private final ThreadPool threadPool;
     private final StreamWriteNotifier notifier;
     private final ShardRefresher refresher;
     private final Executor readExecutor;
+    private final int maxWaitingReads;
+    private final AtomicInteger waitingReads = new AtomicInteger();
 
-    WaitingPageReader(ThreadPool threadPool, StreamWriteNotifier notifier, ShardRefresher refresher, Executor readExecutor) {
+    WaitingPageReader(
+        ThreadPool threadPool,
+        StreamWriteNotifier notifier,
+        ShardRefresher refresher,
+        Executor readExecutor,
+        int maxWaitingReads
+    ) {
         this.threadPool = threadPool;
         this.notifier = notifier;
         this.refresher = refresher;
         this.readExecutor = readExecutor;
+        this.maxWaitingReads = maxWaitingReads;
     }
 
     /**
@@ -74,8 +87,22 @@ final class WaitingPageReader {
             }
             response.decRef();
             long deadline = threadPool.relativeTimeInMillis() + waitTimeout.millis();
-            refreshAndRead(shardId, streamId, deadline, shardClosed, source, l);
+            if (waitTimeout.millis() == 0) {
+                refreshAndRead(shardId, streamId, deadline, shardClosed, source, l);
+            } else if (waitingReads.incrementAndGet() > maxWaitingReads) {
+                waitingReads.decrementAndGet();
+                l.onFailure(new EsRejectedExecutionException("too many reads wait for stream pages on this node", false));
+            } else {
+                ActionListener.run(
+                    ActionListener.runAfter(l, waitingReads::decrementAndGet),
+                    waiting -> refreshAndRead(shardId, streamId, deadline, shardClosed, source, waiting)
+                );
+            }
         }));
+    }
+
+    int waitingReads() {
+        return waitingReads.get();
     }
 
     private void refreshAndRead(

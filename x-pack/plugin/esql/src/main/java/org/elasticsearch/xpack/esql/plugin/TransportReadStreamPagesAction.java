@@ -144,7 +144,13 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         this.indicesService = indicesService;
         this.breaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
         this.stateless = DiscoveryNode.isStateless(clusterService.getSettings());
-        this.waitingReader = new WaitingPageReader(threadPool, notifier, refresher, threadPool.executor(ThreadPool.Names.GET));
+        this.waitingReader = new WaitingPageReader(
+            threadPool,
+            notifier,
+            refresher,
+            threadPool.executor(ThreadPool.Names.GET),
+            WaitingPageReader.MAX_WAITING_READS
+        );
     }
 
     @Override

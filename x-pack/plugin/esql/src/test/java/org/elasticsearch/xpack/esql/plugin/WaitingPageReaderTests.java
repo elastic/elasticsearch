@@ -12,6 +12,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.ShardId;
@@ -63,11 +64,16 @@ public class WaitingPageReaderTests extends ESTestCase {
         threadPool = new TestThreadPool(getTestName());
         notifier = new StreamWriteNotifier(threadPool);
         // reads run on the thread that asks, so that a wait is registered when the call returns
-        reader = new WaitingPageReader(
+        reader = createReader(WaitingPageReader.MAX_WAITING_READS);
+    }
+
+    private WaitingPageReader createReader(int maxWaitingReads) {
+        return new WaitingPageReader(
             threadPool,
             notifier,
             new ShardRefresher(threadPool, id -> refreshes.incrementAndGet()),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            maxWaitingReads
         );
     }
 
@@ -193,6 +199,23 @@ public class WaitingPageReaderTests extends ESTestCase {
         PlainActionFuture<Response> future = new PlainActionFuture<>();
         reader.read(shardId, streamId, LONG_WAIT, () -> true, source, future);
         expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
+    }
+
+    public void testWaitingReadsPastTheLimitAreRejected() throws Exception {
+        reader = createReader(1);
+        PlainActionFuture<Response> waiting = read(new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.PAGE), LONG_WAIT);
+
+        PlainActionFuture<Response> rejected = read(new ScriptedSource(Read.NOTHING), LONG_WAIT);
+        expectThrows(EsRejectedExecutionException.class, containsString("too many reads wait"), rejected::actionGet);
+        assertThat(answer(read(new ScriptedSource(Read.NOTHING, Read.PAGE), TimeValue.ZERO)), equalTo(Answer.PAGE));
+
+        notifier.streamWritten(streamId);
+        assertThat(answer(waiting), equalTo(Answer.PAGE));
+        assertBusy(() -> assertThat(reader.waitingReads(), equalTo(0)));
+
+        PlainActionFuture<Response> next = read(new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.PAGE), LONG_WAIT);
+        notifier.streamWritten(streamId);
+        assertThat(answer(next), equalTo(Answer.PAGE));
     }
 
     public void testReadFailureFailsRead() {

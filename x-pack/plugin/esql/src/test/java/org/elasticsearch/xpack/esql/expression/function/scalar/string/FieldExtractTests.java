@@ -305,6 +305,10 @@ public class FieldExtractTests extends AbstractScalarFunctionTestCase {
         // pushdown path returns from the keyed sub-field doc-values reader.
         shape("{\"v\":[\"a\",\"b\",\"c\"]}", "v", "a", "b", "c"),
 
+        // A value that the array holds twice is in the result twice: the value is parsed here, and not
+        // read from the doc values, which hold it once.
+        shape("{\"v\":[\"b\",\"a\",\"a\"]}", "v", "b", "a", "a"),
+
         // Multi-value numeric arrays must keep the string representation promise per element.
         shape("{\"v\":[1,2,3.5]}", "v", "1", "2", "3.5"),
 

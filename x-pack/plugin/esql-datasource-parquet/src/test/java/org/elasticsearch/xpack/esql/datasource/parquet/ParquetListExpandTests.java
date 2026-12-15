@@ -92,6 +92,7 @@ import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 
@@ -163,6 +164,28 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected, read(reader(X), storage(file), context(List.of("id", "items.x"), 7)));
         assertEquals(List.of("column [items.x] is not present in some source files and reads null there"), warnings);
         assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
+    }
+
+    /** One file of a dataset can hold the column as something else; its rows stay, as they do when a column's type differs. */
+    public void testFileWithAnotherShapeGivesOneRowPerFileRow() throws IOException {
+        String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional int64 element; } } }";
+        byte[] file = writeSchema(schema, 20, 20, (g, i) -> {
+            g.add("id", i);
+            g.addGroup("items").addGroup("list").add("element", (long) i);
+            g.getGroup("items", 0).addGroup("list").add("element", 5L);
+        });
+        List<String> expected = IntStream.range(0, 20).mapToObj(i -> i + ",null").toList();
+        assertEquals(expected, read(reader(X), storage(file), context(List.of("id", "items.x"), 7)));
+        assertThat(warnings, hasItem("column [items]: [long] in the file, [a list of structs] in the query"));
+        assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
+    }
+
+    /** Every row group has the null elements, and the list is named once. */
+    public void testNullElementsAreWarnedAboutOnce() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(null, new Elem(1L, "a")));
+        byte[] file = write("standard", rows, 5, 5, i -> "c");
+        assertEquals(Collections.nCopies(20, "1"), read(reader(X), storage(file), context(List.of("items.x"), 7)));
+        assertEquals(List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"), warnings);
     }
 
     /** A child the file's element lacks is null and warned about as a missing column is; a field nobody asked for is unread. */
@@ -606,15 +629,6 @@ public class ParquetListExpandTests extends ESTestCase {
             );
             assertEquals("a filter on [" + name + "] cannot be pushed to a read that expands it", predicate.getMessage());
         }
-
-        byte[] scalars = writeSchema(
-            "message m { optional int32 id; optional group items (LIST) { repeated group list { optional int64 element; } } }",
-            5,
-            5,
-            (g, i) -> g.add("id", i)
-        );
-        Exception shape = expectThrows(Exception.class, () -> read(reader(X), storage(scalars), context(List.of("items.x"), 4)));
-        assertThat(causes(shape), containsString("the file holds it as [long], not a list of structs"));
 
         ParquetMetadata footer;
         try (ParquetFileReader fileReader = openFile(file)) {

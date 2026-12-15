@@ -150,6 +150,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private SkipWarnings coercionWarnings;
     /** See {@link #childCoercionWarnings()}. */
     private SkipWarnings childCoercionWarnings;
+    /** Shared by every row group, so that the list is named once. */
+    private SkipWarnings nullElementWarnings;
     private final ParquetColumnDecoding.ListCorruptionHandler listCorruptionHandler;
     /** See {@link #nullListElementWarnings()}. */
     private SkipWarnings nullListElementWarnings;
@@ -3916,6 +3918,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         listColumnReaders = null;
         validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
         if (expansionPlan != null) {
+            if (nullElementWarnings == null) {
+                nullElementWarnings = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warningSink);
+            }
             expander = new ListExpander(
                 expansionPlan,
                 rowGroup::getPageReader,
@@ -3925,7 +3930,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 fileLocation,
                 breaker,
                 childCoercionWarnings(),
-                nullListElementWarnings(),
+                nullElementWarnings,
                 warningSink
             );
         }

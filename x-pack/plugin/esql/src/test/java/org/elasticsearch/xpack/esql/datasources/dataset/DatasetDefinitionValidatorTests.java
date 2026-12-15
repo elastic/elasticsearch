@@ -151,6 +151,8 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
     }
 
     private static void assertInQueryTerms(VerificationException e) {
+        // A response renders every cause's own message, so a cause would put back what the message dropped.
+        assertNull(e.getCause());
         assertThat(e.getMessage(), not(containsString(PutDatasetAction.Request.PARSER_NAME)));
         assertThat(e.getMessage(), not(containsString("dataset_field_mapping")));
         assertFalse(e.getMessage(), e.getMessage().matches("(?s).*\\[\\d+:\\d+\\].*"));

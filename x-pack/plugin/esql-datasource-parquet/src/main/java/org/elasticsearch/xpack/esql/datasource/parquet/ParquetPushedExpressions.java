@@ -140,6 +140,13 @@ final class ParquetPushedExpressions {
     private final IdentityHashMap<WildcardLike, CompiledWildcard> automatonCache = new IdentityHashMap<>();
 
     /**
+     * Literal sets of the {@link In} and {@link MvIntersects} expressions, built once instead of on every batch. Keyed and
+     * locked like {@link #automatonCache}, so it holds one entry per such expression of this instance. A file whose
+     * filters are reminted gets its own instance, hence its own cache.
+     */
+    private final IdentityHashMap<Expression, InLiterals> inLiteralsCache = new IdentityHashMap<>();
+
+    /**
      * Compiled form of a {@link WildcardLike}: the runnable matcher, a flag indicating that the
      * source automaton accepts every input, and optional UTF-8 affix slices mapped once from
      * {@link WildcardPattern#shape()}. The {@link #matchesAll} flag is computed against the
@@ -2544,23 +2551,7 @@ final class ParquetPushedExpressions {
             if (block == null) {
                 return null;
             }
-            // One list-valued Literal, unlike In's list of literals. A null element can match nothing, and leaving it
-            // in would give In its three-valued "null when unmatched", so it is dropped.
-            Object value = literalValueOrNull(mv.right());
-            List<Expression> literals = new ArrayList<>();
-            if (value instanceof List<?> values) {
-                for (Object v : values) {
-                    if (v != null) {
-                        literals.add(new Literal(mv.source(), v, mv.left().dataType()));
-                    }
-                }
-            } else if (value != null) {
-                literals.add(new Literal(mv.source(), value, mv.left().dataType()));
-            }
-            if (literals.isEmpty()) {
-                return null;
-            }
-            return evaluateIn(mv, new In(mv.source(), mv.left(), literals), block, rowCount, dictCache);
+            return evaluateIn(mv, block, rowCount, dictCache);
         }
         if (expr instanceof MvInRange mv) {
             Block block = singleValuedBlock(mv.field(), blocks);
@@ -3279,33 +3270,132 @@ final class ParquetPushedExpressions {
         return new BytesRef(literal.toString());
     }
 
-    private static WordMask evaluateIn(In inExpr, Block block, int rowCount, @Nullable Map<Expression, boolean[]> dictCache) {
-        return evaluateIn(inExpr, inExpr, block, rowCount, dictCache);
+    /**
+     * The non-null literal values of one IN-like expression ({@code null} when it is not evaluated here) and their sets,
+     * one per block type, each built on first use. A set is fully built before it is published and never changed after,
+     * so racing first uses may only build it more than once (benign).
+     */
+    private static final class InLiterals {
+        @Nullable
+        private final List<Object> values;
+        private volatile Set<Integer> ints;
+        private volatile Set<Long> longs;
+        private volatile Set<Double> doubles;
+        private volatile Set<BytesRef> refs;
+        private volatile Set<Boolean> bools;
+        private int builds; // test-only, see inLiteralSetBuildsForTesting
+
+        InLiterals(@Nullable List<Object> values) {
+            this.values = values;
+        }
+
+        Set<Integer> ints() {
+            Set<Integer> set = ints;
+            if (set == null) {
+                ints = set = convert(v -> ((Number) v).intValue());
+            }
+            return set;
+        }
+
+        Set<Long> longs() {
+            Set<Long> set = longs;
+            if (set == null) {
+                longs = set = convert(v -> ((Number) v).longValue());
+            }
+            return set;
+        }
+
+        Set<Double> doubles() {
+            Set<Double> set = doubles;
+            if (set == null) {
+                doubles = set = convert(v -> ((Number) v).doubleValue());
+            }
+            return set;
+        }
+
+        Set<BytesRef> refs() {
+            Set<BytesRef> set = refs;
+            if (set == null) {
+                refs = set = convert(ParquetPushedExpressions::toByteRef);
+            }
+            return set;
+        }
+
+        Set<Boolean> bools() {
+            Set<Boolean> set = bools;
+            if (set == null) {
+                bools = set = convert(v -> (Boolean) v);
+            }
+            return set;
+        }
+
+        // A bare HashSet: Set.copyOf probes with a floorMod and an unmodifiable view adds a shared call site, both per row.
+        private <T> Set<T> convert(Function<Object, T> converter) {
+            builds++;
+            Set<T> set = new HashSet<>();
+            for (Object v : values) {
+                set.add(converter.apply(v));
+            }
+            return set;
+        }
     }
 
-    /** As above, with the dictionary cache keyed on {@code cacheKey}; see {@link #evaluateComparison}. */
-    private static WordMask evaluateIn(
-        Expression cacheKey,
-        In inExpr,
-        Block block,
-        int rowCount,
-        @Nullable Map<Expression, boolean[]> dictCache
-    ) {
+    private InLiterals inLiteralsFor(Expression expr) {
+        synchronized (inLiteralsCache) {
+            return inLiteralsCache.computeIfAbsent(expr, e -> new InLiterals(inValues(e)));
+        }
+    }
+
+    /**
+     * The non-null literal values of an {@link In} or {@link MvIntersects}, or {@code null} when there are none or
+     * when an {@code In} item is not a literal (e.g. a column reference carried through partial AND): skipping only
+     * that item would drop matching rows, whereas null keeps all rows for the retained FilterExec under RECHECK.
+     * A null element can match nothing, and leaving it in would give In its three-valued "null when unmatched".
+     */
+    @Nullable
+    private static List<Object> inValues(Expression expr) {
         List<Object> values = new ArrayList<>();
-        for (Expression item : inExpr.list()) {
-            if (item instanceof Literal lit) {
-                Object val = lit.value();
-                if (val != null) {
-                    values.add(val);
+        if (expr instanceof In in) {
+            for (Expression item : in.list()) {
+                if (item instanceof Literal lit) {
+                    values.add(lit.value());
+                } else {
+                    return null;
                 }
+            }
+        } else if (expr instanceof MvIntersects mv) {
+            // One list-valued Literal, unlike In's list of literals.
+            Object value = literalValueOrNull(mv.right());
+            if (value instanceof List<?> list) {
+                values.addAll(list);
             } else {
-                // Decline non-literal IN items (e.g. a column reference carried through partial AND):
-                // skipping only that item would drop matching rows, whereas null keeps all rows
-                // for the retained FilterExec under RECHECK.
-                return null;
+                values.add(value);
             }
         }
-        if (values.isEmpty()) {
+        values.removeIf(Objects::isNull);
+        return values.isEmpty() ? null : values;
+    }
+
+    // Test hooks: IN-like expressions seen, and literal sets built across them (exact when single-threaded).
+    int inLiteralsCacheSizeForTesting() {
+        synchronized (inLiteralsCache) {
+            return inLiteralsCache.size();
+        }
+    }
+
+    int inLiteralSetBuildsForTesting() {
+        synchronized (inLiteralsCache) {
+            return inLiteralsCache.values().stream().mapToInt(l -> l.builds).sum();
+        }
+    }
+
+    /**
+     * Evaluates an {@link In} or {@link MvIntersects} {@code expr} (also the dictionary cache key, see
+     * {@link #evaluateComparison}) with its literal set from {@link #inLiteralsFor}.
+     */
+    private WordMask evaluateIn(Expression expr, Block block, int rowCount, @Nullable Map<Expression, boolean[]> dictCache) {
+        InLiterals literals = inLiteralsFor(expr);
+        if (literals.values == null) {
             return null;
         }
         WordMask mask = new WordMask();
@@ -3314,11 +3404,8 @@ final class ParquetPushedExpressions {
             return mask;
         }
         if (block instanceof IntBlock ib) {
-            Set<Integer> intSet = new HashSet<>();
-            for (Object v : values) {
-                intSet.add(((Number) v).intValue());
-            }
-            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> intSet.contains((int) v), false, mask, rowCount)) {
+            Set<Integer> intSet = literals.ints();
+            if (evaluateOnDictionary(dictCache, expr, block, v -> intSet.contains((int) v), false, mask, rowCount)) {
                 return mask;
             }
             if (block.mayHaveMultivaluedFields()) {
@@ -3335,11 +3422,8 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof LongBlock lb) {
-            Set<Long> longSet = new HashSet<>();
-            for (Object v : values) {
-                longSet.add(((Number) v).longValue());
-            }
-            if (evaluateOnDictionary(dictCache, cacheKey, block, longSet::contains, false, mask, rowCount)) {
+            Set<Long> longSet = literals.longs();
+            if (evaluateOnDictionary(dictCache, expr, block, longSet::contains, false, mask, rowCount)) {
                 return mask;
             }
             if (block.mayHaveMultivaluedFields()) {
@@ -3356,10 +3440,7 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof DoubleBlock db) {
-            Set<Double> doubleSet = new HashSet<>();
-            for (Object v : values) {
-                doubleSet.add(((Number) v).doubleValue());
-            }
+            Set<Double> doubleSet = literals.doubles();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && doubleSet.contains(db.getDouble(block.getFirstValueIndex(i)))) {
@@ -3374,17 +3455,11 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof OrdinalBytesRefBlock obb && shouldShortCircuitOnDictionary(obb)) {
-            Set<BytesRef> refSet = new HashSet<>();
-            for (Object v : values) {
-                refSet.add(toByteRef(v));
-            }
-            boolean[] dictMatches = memoizedDictionaryMatches(dictCache, cacheKey, obb.getDictionaryVector(), refSet::contains);
+            Set<BytesRef> refSet = literals.refs();
+            boolean[] dictMatches = memoizedDictionaryMatches(dictCache, expr, obb.getDictionaryVector(), refSet::contains);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
         } else if (block instanceof BytesRefBlock bb) {
-            Set<BytesRef> refSet = new HashSet<>();
-            for (Object v : values) {
-                refSet.add(toByteRef(v));
-            }
+            Set<BytesRef> refSet = literals.refs();
             BytesRef scratch = new BytesRef();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -3400,10 +3475,7 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof BooleanBlock boolBlock) {
-            Set<Boolean> boolSet = new HashSet<>();
-            for (Object v : values) {
-                boolSet.add((Boolean) v);
-            }
+            Set<Boolean> boolSet = literals.bools();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && boolSet.contains(boolBlock.getBoolean(block.getFirstValueIndex(i)))) {

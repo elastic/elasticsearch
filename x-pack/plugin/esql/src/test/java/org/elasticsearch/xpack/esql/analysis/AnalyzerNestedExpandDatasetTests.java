@@ -113,6 +113,12 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
     }
 
+    /** A projection that names its columns leaves the scope out, so the command's target is an unknown column, as for an index. */
+    public void testScopeBelowAProjectionIsUnknown() {
+        assertError("FROM ds | KEEP id | NESTED_EXPAND items", "1:35: Unknown column [items]");
+        assertError("FROM ds | STATS c = COUNT(*) BY id | NESTED_EXPAND items", "1:52: Unknown column [items]");
+    }
+
     /** {@code DROP} leaves the scope, which is synthetic, so the expansion is still refused as not built. */
     public void testExpandAfterDropUnderUnmappedFields() {
         for (UnmappedResolution unmapped : UnmappedResolution.values()) {

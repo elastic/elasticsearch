@@ -15,10 +15,16 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
+import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 
@@ -36,6 +42,7 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  */
 public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
+    public static final TransportVersion SOURCES_VERSION = TransportVersion.fromName("esql_nested_expand_sources");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
         "NestedExpand",
@@ -47,13 +54,14 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     @Nullable
     private final String path;
     private final List<Attribute> expanded;
+    private final List<Attribute> sources;
     private final List<String> paths;
 
     private volatile List<Attribute> output;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
-        this(source, child, target, null, List.of(), List.of());
+        this(source, child, target, null, List.of(), List.of(), List.of());
     }
 
     public NestedExpand(
@@ -62,24 +70,30 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         @Nullable NamedExpression target,
         @Nullable String path,
         List<Attribute> expanded,
+        List<Attribute> sources,
         List<String> paths
     ) {
         super(source, child);
         this.target = target;
         this.path = path;
         this.expanded = List.copyOf(expanded);
+        this.sources = List.copyOf(sources);
         this.paths = List.copyOf(paths);
     }
 
     private NestedExpand(StreamInput in) throws IOException {
-        this(
-            Source.readFrom((PlanStreamInput) in),
-            in.readNamedWriteable(LogicalPlan.class),
-            null,
-            in.readString(),
-            in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readStringCollectionAsList()
-        );
+        this(in, Source.readFrom((PlanStreamInput) in), in.readNamedWriteable(LogicalPlan.class), in.readString());
+    }
+
+    private NestedExpand(StreamInput in, Source source, LogicalPlan child, String path) throws IOException {
+        super(source, child);
+        this.target = null;
+        this.path = path;
+        this.expanded = List.copyOf(in.readNamedWriteableCollectionAsList(Attribute.class));
+        this.sources = in.getTransportVersion().supports(SOURCES_VERSION)
+            ? List.copyOf(in.readNamedWriteableCollectionAsList(Attribute.class))
+            : expanded;
+        this.paths = List.copyOf(in.readStringCollectionAsList());
     }
 
     /** Reject older peers before writing the expansion. */
@@ -99,6 +113,9 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         out.writeNamedWriteable(child());
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
+        if (out.getTransportVersion().supports(SOURCES_VERSION)) {
+            out.writeNamedWriteableCollection(sources);
+        }
         out.writeStringCollection(paths);
     }
 
@@ -124,6 +141,11 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     /** One column per child field, named by its full path. */
     public List<Attribute> expanded() {
         return expanded;
+    }
+
+    /** The mapped field each of the {@link #expanded()} columns at the same position is read from. */
+    public List<Attribute> sources() {
+        return sources;
     }
 
     /** Each child field's path relative to the nested object. */
@@ -167,6 +189,38 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return output;
     }
 
+    /**
+     * The column of the expanded rows that reads {@code source}. It is a new {@link ReferenceAttribute} with the type of the child,
+     * not the field the {@link EsRelation} reads. A full-text function over it searches and scores the child documents with the
+     * mapping of the field, as one over an indexed field does, so it is as limited as that. Only an expression over it, like a
+     * conversion, takes the per-row runtime search, for which a {@code text} child carries the name of its mapped analyzer, or
+     * none when it is unknown.
+     * These children are their own column: the children whose types conflict across indices and the conversions that the analyzer
+     * generates for them, which its type-conflict resolution works on; and children of an unsupported type.
+     */
+    public static Attribute columnOf(Attribute source) {
+        if (source instanceof FieldAttribute child
+            && child.field() instanceof UnionTypeEsField == false
+            && child.field() instanceof TypeConflictedField == false
+            && child.field() instanceof UnsupportedEsField == false) {
+            return referenceTo(child, child.field() instanceof TextEsField text ? text.analyzerName() : null);
+        }
+        return source;
+    }
+
+    private static ReferenceAttribute referenceTo(FieldAttribute child, @Nullable String valuesAnalyzer) {
+        return new ReferenceAttribute(
+            child.source(),
+            child.qualifier(),
+            child.name(),
+            child.dataType(),
+            child.nullable(),
+            new NameId(),
+            child.synthetic(),
+            valuesAnalyzer
+        );
+    }
+
     private boolean expandedScope(Attribute attribute) {
         return attribute instanceof FieldAttribute field
             && field.field() instanceof NestedScopeField scope
@@ -175,12 +229,12 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public NestedExpand replaceChild(LogicalPlan newChild) {
-        return new NestedExpand(source(), newChild, target, path, expanded, paths);
+        return new NestedExpand(source(), newChild, target, path, expanded, sources, paths);
     }
 
     @Override
     protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths);
+        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, sources, paths);
     }
 
     @Override
@@ -191,7 +245,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path, expanded, paths);
+        return Objects.hash(super.hashCode(), target, path, expanded, sources, paths);
     }
 
     @Override
@@ -203,6 +257,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return Objects.equals(target, other.target)
             && Objects.equals(path, other.path)
             && expanded.equals(other.expanded)
+            && sources.equals(other.sources)
             && paths.equals(other.paths);
     }
 }

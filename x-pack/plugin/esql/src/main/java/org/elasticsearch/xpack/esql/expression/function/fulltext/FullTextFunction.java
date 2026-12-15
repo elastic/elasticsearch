@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TypeResolutions;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
@@ -534,7 +535,8 @@ public abstract class FullTextFunction extends Function
         condition.forEachDown(typeToken, exp -> {
             // A runtime search is evaluated row by row over the values already in the page (see RuntimeSearch) instead
             // of querying a Lucene index, so it doesn't need a shard context or push-down to a data node.
-            if (exp instanceof FullTextFunction ftf && ftf.isRuntimeSearch()) {
+            boolean searchesExpandedChild = searchesExpandedChild(commands, exp);
+            if (searchesExpandedChild == false && exp instanceof FullTextFunction ftf && ftf.isRuntimeSearch()) {
                 return;
             }
             IndependentSubqueryJoin.forEachDownInMainScope(commands, LogicalPlan.class, lp -> {
@@ -574,7 +576,7 @@ public abstract class FullTextFunction extends Function
                     }
                     // Name the reason for functions that could have searched an expression instead, since for them the
                     // restriction is not about the command at all. For the rest there is no alternative to point at.
-                    String qualifier = exp instanceof FullTextFunction ftf && ftf.supportsRuntimeSearch()
+                    String qualifier = searchesExpandedChild == false && exp instanceof FullTextFunction ftf && ftf.supportsRuntimeSearch()
                         ? " when it targets an indexed field"
                         : "";
                     failures.add(fail(plan, "{} cannot be used after {}{}", typeErrorMsgProvider.apply(exp), errorMessage, qualifier));
@@ -760,6 +762,23 @@ public abstract class FullTextFunction extends Function
             return null;
         }
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
+    }
+
+    /**
+     * Whether {@code expression} is a full-text function over a column of a {@code NESTED_EXPAND} of {@code plan}. It searches the
+     * child documents the expansion read, as a function over an indexed field searches its documents, so it is as limited as that.
+     */
+    private static boolean searchesExpandedChild(LogicalPlan plan, Expression expression) {
+        if (expression instanceof SingleFieldFullTextFunction function && function.field() instanceof ReferenceAttribute column) {
+            Holder<Boolean> expanded = new Holder<>(false);
+            plan.forEachDown(NestedExpand.class, expand -> {
+                if (expand.expanded().stream().anyMatch(child -> child.id().equals(column.id()))) {
+                    expanded.set(true);
+                }
+            });
+            return expanded.get();
+        }
+        return false;
     }
 
     private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {

@@ -5238,6 +5238,20 @@ public class EsqlCapabilities {
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
 
         /**
+         * A full-text function over a child of {@code NESTED_EXPAND} searches each row, as it does over any column that is not a field of
+         * an index. Nodes without this reject it, so a mixed cluster must not run tests of the new behavior.
+         * Snapshot-only until the command is advertised.
+         */
+        NESTED_EXPAND_FULLTEXT_COLUMNS(Build.current().isSnapshot()),
+
+        /**
+         * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child
+         * documents with the mapping of the field, as it does inside {@code NESTED_ANY}. Nodes without this search the values of the
+         * rows with a standard analyzer, so a mixed cluster must not run tests of the difference.
+         */
+        NESTED_EXPAND_CHILD_SEARCH(NESTED_EXPAND_FULLTEXT_COLUMNS.isEnabled()),
+
+        /**
          * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
          * rejects it.
          */

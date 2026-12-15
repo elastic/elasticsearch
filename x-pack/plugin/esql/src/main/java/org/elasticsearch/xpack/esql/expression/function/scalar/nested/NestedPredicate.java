@@ -310,12 +310,21 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned.
      */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
+        checkSearchesIndexedChildren("NESTED_ANY", body, shards);
+    }
+
+    static void checkSearchesIndexedChildren(
+        String command,
+        Expression body,
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards
+    ) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
                 for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
                     if (shard.fieldType(child.fieldName().string()) instanceof AbstractScriptFieldType) {
                         throw new IllegalArgumentException(
-                            "NESTED_ANY cannot search ["
+                            command
+                                + " cannot search ["
                                 + child.fieldName().string()
                                 + "] with ["
                                 + function.functionName()
@@ -334,7 +343,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * everything but the layout from it: a full-text function of the body runs its query on the child documents of each page, so
      * the shards build it as a query of those documents rather than of the parents.
      */
-    private static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents) {
+    static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents) {
         IndexedByShardId<EsPhysicalOperationProviders.ShardContext> children = parents.shardContexts()
             .map(shard -> shard instanceof EsPhysicalOperationProviders.DefaultShardContext context ? context.childDocuments() : shard);
         return new EvaluatorMapper.ToEvaluator() {

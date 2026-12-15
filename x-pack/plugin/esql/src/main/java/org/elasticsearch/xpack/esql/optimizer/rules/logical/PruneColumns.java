@@ -117,18 +117,20 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
             return expand;
         }
         List<Attribute> kept = new ArrayList<>();
+        List<Attribute> keptSources = new ArrayList<>();
         List<String> paths = new ArrayList<>();
         for (int i = 0; i < expand.expanded().size(); i++) {
             Attribute attribute = expand.expanded().get(i);
             if (used.contains(attribute)) {
                 kept.add(attribute);
+                keptSources.add(expand.sources().get(i));
                 paths.add(expand.paths().get(i));
             }
         }
         if (kept.size() == expand.expanded().size()) {
             return expand;
         }
-        return new NestedExpand(expand.source(), expand.child(), null, expand.path(), kept, paths);
+        return new NestedExpand(expand.source(), expand.child(), null, expand.path(), kept, keptSources, paths);
     }
 
     private static LogicalPlan pruneColumnsInAggregate(Aggregate aggregate, AttributeSet.Builder used, boolean inlineJoin) {

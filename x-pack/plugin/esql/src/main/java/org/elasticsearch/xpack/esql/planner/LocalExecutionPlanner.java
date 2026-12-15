@@ -189,10 +189,12 @@ import org.elasticsearch.xpack.esql.evaluator.command.CompoundOutputEvaluator;
 import org.elasticsearch.xpack.esql.evaluator.command.GrokEvaluatorExtracter;
 import org.elasticsearch.xpack.esql.evaluator.command.IpLocationFunctionBridge;
 import org.elasticsearch.xpack.esql.evaluator.command.UserAgentFunctionBridge;
+import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -723,7 +725,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof MvExpandExec mvExpand) {
             return planMvExpand(mvExpand, context);
         } else if (node instanceof NestedExpandExec nestedExpand) {
-            return planNestedExpand(nestedExpand, context);
+            return planNestedExpand(nestedExpand, context, null);
         } else if (node instanceof TimeSeriesCollapseExec tsCollapse) {
             return planTimeSeriesCollapse(tsCollapse, context);
         } else if (node instanceof HighlightExec highlight) {
@@ -2952,13 +2954,39 @@ public class LocalExecutionPlanner {
         return source.with(new ProjectOperatorFactory(projectionList), layout.build());
     }
 
+    /**
+     * The full-text functions of a filter that read the expansion search the child documents of its rows, which the expansion
+     * gives in {@code channel}, rather than the values in the rows.
+     */
+    private record ChildSearch(Map<NameId, Attribute> sources, int channel) {}
+
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(filter.child(), context);
+        NestedExpandExec expand = expansionUnder(filter.child());
+        if (expand != null) {
+            Map<NameId, Attribute> sources = NestedChildSearch.sources(expand);
+            if (NestedChildSearch.searchesChildren(filter.condition(), sources)) {
+                ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
+                PhysicalOperation source = planWithChildDocs(filter.child(), expand, childDocs, context);
+                ChildSearch childSearch = new ChildSearch(sources, source.layout.get(childDocs.id()).channel());
+                PhysicalOperation filtered = planFilter(filter, source, childSearch, context);
+                List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
+                return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
+            }
+        }
+        return planFilter(filter, plan(filter.child(), context), null, context);
+    }
+
+    private PhysicalOperation planFilter(
+        FilterExec filter,
+        PhysicalOperation source,
+        @Nullable ChildSearch childSearch,
+        LocalExecutionPlannerContext context
+    ) {
         // Scoring normally needs a data node, which can run the query against the resulting docs. A runtime search is the
         // exception: it scores per row from the values in the page, so it also contributes on the coordinator.
         if (PlannerUtils.usesScoring(filter) == false
             || (context.shardContexts.isEmpty() && scoresWithoutShards(filter.condition()) == false)) {
-            return planFilterCondition(source, filter.condition(), context);
+            return planFilterCondition(source, filter.condition(), childSearch, context);
         }
         Attribute scoreAttribute = null;
 
@@ -2986,25 +3014,26 @@ public class LocalExecutionPlanner {
             }
         }
         if (searchConditionsReadingScore.isEmpty() && scorePredicates.isEmpty()) {
-            return planScoredFilter(source, filter.condition(), scoreAttribute, context);
+            return planScoredFilter(source, filter.condition(), scoreAttribute, childSearch, context);
         }
         PhysicalOperation filterOperation = source;
         if (searchConditions.isEmpty() == false) {
             Expression condition = Predicates.combineAnd(searchConditions);
             filterOperation = FullTextFunction.containsScoringSearch(condition)
-                ? planScoredFilter(filterOperation, condition, scoreAttribute, context)
-                : planFilterCondition(filterOperation, condition, context);
+                ? planScoredFilter(filterOperation, condition, scoreAttribute, childSearch, context)
+                : planFilterCondition(filterOperation, condition, childSearch, context);
         }
         if (searchConditionsReadingScore.isEmpty() == false) {
             filterOperation = planScoredFilter(
                 filterOperation,
                 Predicates.combineAnd(searchConditionsReadingScore),
                 scoreAttribute,
+                childSearch,
                 context
             );
         }
         if (scorePredicates.isEmpty() == false) {
-            filterOperation = planFilterCondition(filterOperation, Predicates.combineAnd(scorePredicates), context);
+            filterOperation = planFilterCondition(filterOperation, Predicates.combineAnd(scorePredicates), childSearch, context);
         }
         return filterOperation;
     }
@@ -3016,33 +3045,73 @@ public class LocalExecutionPlanner {
         PhysicalOperation source,
         Expression condition,
         Attribute scoreAttribute,
+        @Nullable ChildSearch childSearch,
         LocalExecutionPlannerContext context
     ) {
-        PhysicalOperation filterOperation = planFilterCondition(source, condition, context);
+        PhysicalOperation filterOperation = planFilterCondition(source, condition, childSearch, context);
         int scoreBlock = filterOperation.layout.get(scoreAttribute.id()).channel();
-        return filterOperation.with(
-            new ScoreOperator.ScoreOperatorFactory(
-                ScoreMapper.toScorer(
-                    condition,
-                    context.shardContexts,
-                    EvalMapper.toEvaluatorContext(
-                        context.foldCtx(),
-                        filterOperation.layout,
-                        context.shardContexts,
-                        context.analysisRegistry()
-                    )
-                ),
-                scoreBlock
-            ),
-            filterOperation.layout
+        EvaluatorMapper.ToEvaluator toEvaluator = EvalMapper.toEvaluatorContext(
+            context.foldCtx(),
+            filterOperation.layout,
+            context.shardContexts,
+            context.analysisRegistry()
         );
+        ExpressionEvaluator.Factory scorer = childSearch == null
+            ? ScoreMapper.toScorer(condition, context.shardContexts, toEvaluator)
+            : NestedChildSearch.scorer(condition, childSearch.sources(), childSearch.channel(), filterOperation.layout, toEvaluator);
+        return filterOperation.with(new ScoreOperator.ScoreOperatorFactory(scorer, scoreBlock), filterOperation.layout);
+    }
+
+    /** The expansion {@code node} reads its rows from, when only field extractions separate them. */
+    @Nullable
+    private static NestedExpandExec expansionUnder(PhysicalPlan node) {
+        while (node instanceof FieldExtractExec extract) {
+            node = extract.child();
+        }
+        return node instanceof NestedExpandExec expand ? expand : null;
+    }
+
+    private PhysicalOperation planWithChildDocs(
+        PhysicalPlan node,
+        NestedExpandExec expand,
+        ReferenceAttribute childDocs,
+        LocalExecutionPlannerContext context
+    ) {
+        PhysicalOperation operation;
+        if (node == expand) {
+            operation = planNestedExpand(expand, context, childDocs);
+        } else {
+            FieldExtractExec extract = (FieldExtractExec) node;
+            operation = physicalOperationProviders.fieldExtractPhysicalOperation(
+                extract,
+                planWithChildDocs(extract.child(), expand, childDocs, context),
+                context
+            );
+        }
+        return operation.tagPlanNode(node.planId().toString());
     }
 
     private static PhysicalOperation planFilterCondition(
         PhysicalOperation source,
         Expression condition,
+        @Nullable ChildSearch childSearch,
         LocalExecutionPlannerContext context
     ) {
+        if (childSearch != null) {
+            EvaluatorMapper.ToEvaluator parents = EvalMapper.toEvaluatorContext(
+                context.foldCtx(),
+                source.layout,
+                context.shardContexts,
+                context.analysisRegistry(),
+                context.plannerSettings
+            );
+            return source.with(
+                new FilterOperatorFactory(
+                    NestedChildSearch.evaluator(condition, childSearch.sources(), childSearch.channel(), source.layout, parents)
+                ),
+                source.layout
+            );
+        }
         // TODO: should this be extracted into a separate eval block?
         return source.with(
             new FilterOperatorFactory(
@@ -3699,7 +3768,11 @@ public class LocalExecutionPlanner {
         );
     }
 
-    private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
+    private PhysicalOperation planNestedExpand(
+        NestedExpandExec expand,
+        LocalExecutionPlannerContext context,
+        @Nullable ReferenceAttribute childDocs
+    ) {
         PhysicalOperation source = plan(expand.child(), context);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {
@@ -3713,6 +3786,9 @@ public class LocalExecutionPlanner {
         }
         Layout.Builder layout = source.layout.builder();
         layout.append(expand.expanded());
+        if (childDocs != null) {
+            layout.append(childDocs);
+        }
         List<DataType> types = expand.expanded().stream().map(Attribute::dataType).toList();
         // Enumeration does not depend on how many child columns remain after pruning.
         NestedChildren.Factory children = NestedChildren.factory(
@@ -3725,7 +3801,13 @@ public class LocalExecutionPlanner {
             configuration
         );
         return source.with(
-            new NestedExpandOperator.Factory(docChannel, children, expand.path(), context.pageSize(expand, expand.estimatedRowSize())),
+            new NestedExpandOperator.Factory(
+                docChannel,
+                children,
+                expand.path(),
+                context.pageSize(expand, expand.estimatedRowSize()),
+                childDocs != null
+            ),
             layout.build()
         );
     }

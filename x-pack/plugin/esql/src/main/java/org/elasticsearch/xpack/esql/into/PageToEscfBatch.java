@@ -10,18 +10,25 @@ package org.elasticsearch.xpack.esql.into;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.Metric;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.geometry.Point;
+import org.elasticsearch.sourcebatch.KeyValueWriter;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentParser;
@@ -32,12 +39,20 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 /**
  * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one column at a time: a page holds its values by column, and
@@ -79,12 +94,13 @@ final class PageToEscfBatch {
             return;
         }
         Scratch scratch = new Scratch();
+        int firstRow = batch.docCount(0);
         for (int c = 0; c < names.size(); c++) {
             Block block = page.getBlock(c);
             if (c == skippedColumn || block.areAllValuesNull()) {
                 continue;
             }
-            appendColumn(batch.column(0, names.get(c)), types.get(c), block, rows, count, scratch);
+            appendColumn(batch, names.get(c), types.get(c), block, rows, count, firstRow, scratch);
         }
         batch.commitRows(0, count);
     }
@@ -93,6 +109,9 @@ final class PageToEscfBatch {
     private static final class Scratch {
         final BytesRef bytes = new BytesRef();
         long[] numeric = new long[8];
+        long[] moreNumeric = new long[8];
+        @Nullable
+        ArrayElement element;
 
         long[] numeric(int count) {
             if (numeric.length < count) {
@@ -100,27 +119,86 @@ final class PageToEscfBatch {
             }
             return numeric;
         }
+
+        /** A second array, for a value that fills two at once. */
+        long[] moreNumeric(int count) {
+            if (moreNumeric.length < count) {
+                moreNumeric = new long[ArrayUtil.oversize(count, Long.BYTES)];
+            }
+            return moreNumeric;
+        }
+
+        /** An empty object, for one element of an array of objects. */
+        ArrayElement element() {
+            if (element == null) {
+                element = new ArrayElement();
+            }
+            element.writer.reset();
+            return element;
+        }
     }
 
-    /** Appends one value of {@code column} for each of the {@code count} rows: absent for a null, an array for several values. */
+    /**
+     * Appends the values of one column of the page for the {@code count} rows, the first of which is row {@code firstRow} of the
+     * batch. A type with one value form has one column, with an absent value for a null and an array for several values. A type
+     * whose value is an object has a column for each field of the object.
+     */
     private static void appendColumn(
-        EscfColumnBuilder column,
+        EscfBatchBuilder batch,
+        String name,
         DataType type,
         Block block,
         @Nullable int[] rows,
         int count,
+        int firstRow,
         Scratch scratch
     ) {
         switch (toKind(type)) {
-            case LONG -> appendLongs(column, (LongBlock) block, rows, count, scratch);
-            case INT -> appendInts(column, (IntBlock) block, rows, count, scratch);
-            case DOUBLE -> appendDoubles(column, (DoubleBlock) block, rows, count, scratch);
-            case DENSE_VECTOR -> appendDenseVectors(column, (FloatBlock) block, rows, count, scratch);
-            case BOOLEAN -> appendBooleans(column, (BooleanBlock) block, rows, count);
-            case UNSIGNED_LONG -> appendUnsignedLongs(column, (LongBlock) block, rows, count);
-            case KEYWORD -> appendKeywords(column, (BytesRefBlock) block, rows, count, scratch);
-            case SOURCE -> appendSources(column, (BytesRefBlock) block, rows, count, scratch);
-            case STRINGIFIED -> appendStringified(column, type, block, rows, count, scratch);
+            case LONG -> appendLongs(batch.column(0, name), (LongBlock) block, rows, count, scratch);
+            case INT -> appendInts(batch.column(0, name), (IntBlock) block, rows, count, scratch);
+            case DOUBLE -> appendDoubles(batch.column(0, name), (DoubleBlock) block, rows, count, scratch);
+            case DENSE_VECTOR -> appendDenseVectors(batch.column(0, name), (FloatBlock) block, rows, count, scratch);
+            case BOOLEAN -> appendBooleans(batch.column(0, name), (BooleanBlock) block, rows, count);
+            case UNSIGNED_LONG -> appendUnsignedLongs(batch.column(0, name), (LongBlock) block, rows, count);
+            case KEYWORD -> appendKeywords(batch.column(0, name), (BytesRefBlock) block, rows, count, scratch);
+            case SOURCE -> appendSources(batch.column(0, name), (BytesRefBlock) block, rows, count, scratch);
+            case STRINGIFIED -> appendStringified(batch.column(0, name), type, block, rows, count, scratch);
+            case GEO_POINT -> appendObjects(
+                new Fields(batch, name),
+                block,
+                rows,
+                count,
+                firstRow,
+                scratch,
+                geoPoints((BytesRefBlock) block, scratch)
+            );
+            case DATE_RANGE -> appendObjects(
+                new Fields(batch, name),
+                block,
+                rows,
+                count,
+                firstRow,
+                scratch,
+                dateRanges((LongRangeBlock) block)
+            );
+            case DOUBLE_RANGE -> appendObjects(
+                new Fields(batch, name),
+                block,
+                rows,
+                count,
+                firstRow,
+                scratch,
+                doubleRanges((DoubleRangeBlock) block)
+            );
+            case AGGREGATE_METRIC_DOUBLE -> appendAggregateMetricDoubles(
+                new Fields(batch, name),
+                (AggregateMetricDoubleBlock) block,
+                rows,
+                count,
+                firstRow
+            );
+            case HISTOGRAM -> appendHistograms(new Fields(batch, name), (BytesRefBlock) block, rows, count, firstRow, scratch);
+            case JSON_OBJECT -> appendJsonObjects(new Fields(batch, name), type, block, rows, count, firstRow, scratch);
         }
     }
 
@@ -341,6 +419,444 @@ final class PageToEscfBatch {
         }
     }
 
+    /** Takes the fields of one object, whether they go to a column each or into one element of an array of objects. */
+    private interface ObjectSink {
+        void doubleField(String field, double value);
+
+        void stringField(String field, String value);
+
+        void nullField(String field);
+    }
+
+    /** Writes the fields of the value at {@code index} of a block, each of whose values is an object. */
+    @FunctionalInterface
+    private interface ObjectWriter {
+        void write(int index, ObjectSink sink);
+    }
+
+    /** One element of an array of objects. */
+    private static final class ArrayElement implements ObjectSink {
+        final KeyValueWriter writer = KeyValueWriter.forObjectPayload();
+
+        @Override
+        public void doubleField(String field, double value) {
+            writer.writeDoubleField(field, value);
+        }
+
+        @Override
+        public void stringField(String field, String value) {
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+            writer.writeStringField(field, bytes, 0, bytes.length);
+        }
+
+        @Override
+        public void nullField(String field) {
+            writer.writeNullField(field);
+        }
+    }
+
+    /**
+     * The columns that the values of one column of the page are written to, when a value is an object: a column for each field of
+     * the object, under an object with the name of the page column, and a column with that name for a value that has no such form.
+     * A row writes only some of them, so each is brought up to {@link #row} before it is written, and the others are absent in it.
+     */
+    private static final class Fields implements ObjectSink {
+        private final EscfBatchBuilder batch;
+        private final String name;
+        /** The row of the batch that is written. */
+        int row;
+        private int object = -1;
+        /** The columns of the fields of the object, added when they are first written. */
+        private final Map<String, EscfColumnBuilder> columns = new HashMap<>();
+        @Nullable
+        private EscfColumnBuilder whole;
+
+        Fields(EscfBatchBuilder batch, String name) {
+            this.batch = batch;
+            this.name = name;
+        }
+
+        /** The index of the object that holds the fields. */
+        int object() {
+            if (object < 0) {
+                object = batch.object(EscfBatchBuilder.ROOT, name);
+            }
+            return object;
+        }
+
+        /** The column of the field {@code field} of the object, at {@link #row}. */
+        EscfColumnBuilder field(String field) {
+            EscfColumnBuilder column = columns.get(field);
+            if (column == null) {
+                column = batch.column(0, object(), field);
+                columns.put(field, column);
+            }
+            return at(column);
+        }
+
+        /** The column of the field {@code field} of the object {@code parent}, which is below the object, at {@link #row}. */
+        EscfColumnBuilder field(int parent, String field) {
+            return parent == object() ? field(field) : at(batch.column(0, parent, field));
+        }
+
+        /** The column of a value that is written whole: an array of objects, an object that has no column form, or strings. */
+        EscfColumnBuilder whole() {
+            if (whole == null) {
+                whole = batch.column(0, name);
+            }
+            return at(whole);
+        }
+
+        /** Makes the rows of {@code column} before {@link #row} that have no value absent, so that its next value is that row's. */
+        private EscfColumnBuilder at(EscfColumnBuilder column) {
+            int missing = row - column.nextAppendRow();
+            assert missing >= 0 : "row [" + row + "] is written twice";
+            column.addAbsents(missing);
+            return column;
+        }
+
+        @Override
+        public void doubleField(String field, double value) {
+            field(field).addDouble(value);
+        }
+
+        @Override
+        public void stringField(String field, String value) {
+            field(field).addString(utf8(value));
+        }
+
+        @Override
+        public void nullField(String field) {
+            field(field).addNull();
+        }
+    }
+
+    /**
+     * Appends the values of a block whose values are objects with a fixed set of fields. A single value goes to a column for each
+     * field. Several values go as an array of objects, so that a dynamic destination sees the same shape as for a single value.
+     */
+    private static void appendObjects(
+        Fields fields,
+        Block block,
+        @Nullable int[] rows,
+        int count,
+        int firstRow,
+        Scratch scratch,
+        ObjectWriter writer
+    ) {
+        for (int i = 0; i < count; i++) {
+            int position = rows == null ? i : rows[i];
+            if (block.isNull(position)) {
+                continue;
+            }
+            fields.row = firstRow + i;
+            int start = block.getFirstValueIndex(position);
+            int values = block.getValueCount(position);
+            if (values == 1) {
+                writer.write(start, fields);
+                continue;
+            }
+            Object[] objects = new Object[values];
+            for (int v = 0; v < values; v++) {
+                ArrayElement element = scratch.element();
+                writer.write(start + v, element);
+                objects[v] = element.writer.toBytes();
+            }
+            addObjects(fields.whole(), objects);
+        }
+    }
+
+    // The mapper of a geo_point reads the batch path from lat and lon columns, and not from the WKT text that ES|QL shows.
+    private static ObjectWriter geoPoints(BytesRefBlock block, Scratch scratch) {
+        return (index, sink) -> {
+            Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(block.getBytesRef(index, scratch.bytes));
+            sink.doubleField("lat", point.getY());
+            sink.doubleField("lon", point.getX());
+        };
+    }
+
+    // A range is half-open, so its upper bound goes as lt. An open bound goes as null.
+    private static ObjectWriter dateRanges(LongRangeBlock block) {
+        LongBlock from = block.getFromBlock();
+        LongBlock to = block.getToBlock();
+        return (index, sink) -> {
+            dateBound(sink, "gte", from.getLong(index), Long.MIN_VALUE);
+            dateBound(sink, "lt", to.getLong(index), Long.MAX_VALUE);
+        };
+    }
+
+    private static void dateBound(ObjectSink sink, String field, long millis, long open) {
+        if (millis == open) {
+            sink.nullField(field);
+        } else {
+            sink.stringField(field, EsqlDataTypeConverter.dateTimeToString(millis));
+        }
+    }
+
+    private static ObjectWriter doubleRanges(DoubleRangeBlock block) {
+        DoubleBlock from = block.getDoubleFromBlock();
+        DoubleBlock to = block.getDoubleToBlock();
+        return (index, sink) -> {
+            doubleBound(sink, "gte", from.getDouble(index), Double.NEGATIVE_INFINITY);
+            doubleBound(sink, "lt", to.getDouble(index), Double.POSITIVE_INFINITY);
+        };
+    }
+
+    private static void doubleBound(ObjectSink sink, String field, double value, double open) {
+        if (value == open) {
+            sink.nullField(field);
+        } else {
+            sink.doubleField(field, value);
+        }
+    }
+
+    private static final Metric[] METRICS = { Metric.MIN, Metric.MAX, Metric.SUM, Metric.COUNT };
+
+    /** Writes the metrics that each value has, as {@link EsqlDataTypeConverter#aggregateMetricDoubleBlockToString} shows them. */
+    private static void appendAggregateMetricDoubles(
+        Fields fields,
+        AggregateMetricDoubleBlock block,
+        @Nullable int[] rows,
+        int count,
+        int firstRow
+    ) {
+        Block[] metrics = new Block[METRICS.length];
+        for (int m = 0; m < METRICS.length; m++) {
+            metrics[m] = block.getMetricBlock(METRICS[m].getIndex());
+        }
+        for (int i = 0; i < count; i++) {
+            int position = rows == null ? i : rows[i];
+            if (block.isNull(position)) {
+                continue;
+            }
+            fields.row = firstRow + i;
+            int index = block.getFirstValueIndex(position);
+            boolean empty = true;
+            for (int m = 0; m < METRICS.length; m++) {
+                if (metrics[m].isNull(index)) {
+                    continue;
+                }
+                empty = false;
+                EscfColumnBuilder column = fields.field(METRICS[m].getLabel());
+                if (METRICS[m] == Metric.COUNT) {
+                    column.addLong(((IntBlock) metrics[m]).getInt(index));
+                } else {
+                    column.addDouble(((DoubleBlock) metrics[m]).getDouble(index));
+                }
+            }
+            if (empty) {
+                fields.whole().addKeyValue(BytesRef.EMPTY_BYTES);
+            }
+        }
+    }
+
+    /**
+     * Writes each histogram as the {@code values} and {@code counts} arrays that {@link EsqlDataTypeConverter#histogramToString}
+     * shows, decoded from the same bytes. A histogram with no buckets has no array form, so it is written whole.
+     */
+    private static void appendHistograms(
+        Fields fields,
+        BytesRefBlock block,
+        @Nullable int[] rows,
+        int count,
+        int firstRow,
+        Scratch scratch
+    ) {
+        ByteArrayStreamInput in = new ByteArrayStreamInput();
+        for (int i = 0; i < count; i++) {
+            int position = rows == null ? i : rows[i];
+            if (block.isNull(position)) {
+                continue;
+            }
+            fields.row = firstRow + i;
+            BytesRef histogram = block.getBytesRef(block.getFirstValueIndex(position), scratch.bytes);
+            // A bucket takes at least a byte for its count and eight for its value
+            int capacity = histogram.length / (1 + Long.BYTES);
+            long[] valueBits = scratch.numeric(capacity);
+            long[] counts = scratch.moreNumeric(capacity);
+            int buckets = 0;
+            in.reset(histogram.bytes, histogram.offset, histogram.length);
+            try {
+                while (in.available() > 0) {
+                    counts[buckets] = in.readVLong();
+                    valueBits[buckets] = in.readLong();
+                    buckets++;
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            if (buckets == 0) {
+                addWholeObject(fields.whole(), DataType.HISTOGRAM, new BytesRef(EsqlDataTypeConverter.histogramToString(histogram)));
+                continue;
+            }
+            fields.field("values").addDoubleArray(valueBits, buckets);
+            fields.field("counts").addLongArray(counts, buckets);
+        }
+    }
+
+    /**
+     * Writes values that are JSON objects: a flattened value is JSON already, and any other value of this kind is rendered as JSON
+     * by ES|QL. An object goes as a column for each of its fields, or, when it has no such form, whole.
+     */
+    private static void appendJsonObjects(
+        Fields fields,
+        DataType type,
+        Block block,
+        @Nullable int[] rows,
+        int count,
+        int firstRow,
+        Scratch scratch
+    ) {
+        ResponseValueUtils.BlockValueExtractor extractor = block instanceof BytesRefBlock
+            ? null
+            : ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC);
+        for (int i = 0; i < count; i++) {
+            int position = rows == null ? i : rows[i];
+            if (block.isNull(position)) {
+                continue;
+            }
+            fields.row = firstRow + i;
+            int index = block.getFirstValueIndex(position);
+            BytesRef json = extractor == null
+                ? ((BytesRefBlock) block).getBytesRef(index, scratch.bytes)
+                : new BytesRef(extractor.extract(block, index, scratch.bytes).toString());
+            Map<String, Object> object = parseObject(json);
+            if (object.isEmpty() || hasFields(object) == false) {
+                addWholeObject(fields.whole(), type, json);
+            } else {
+                addFields(fields, fields.object(), object);
+            }
+        }
+    }
+
+    private static void addWholeObject(EscfColumnBuilder column, DataType type, BytesRef json) {
+        byte[] packed = keyValue(json);
+        if (packed == null) {
+            throw new EsqlIllegalArgumentException("INTO cannot write a [{}] value that contains a big integer or big decimal", type);
+        }
+        column.addKeyValue(packed);
+    }
+
+    private static Map<String, Object> parseObject(BytesRef json) {
+        try (XContentParser parser = createParser(json)) {
+            parser.nextToken();
+            return parser.mapOrdered();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Whether the object is made of objects, scalars, and arrays of numbers or of strings, with names that are not paths. */
+    private static boolean hasFields(Map<?, ?> object) {
+        for (Map.Entry<?, ?> entry : object.entrySet()) {
+            String key = entry.getKey().toString();
+            if (key.isEmpty() || key.contains(".")) {
+                return false;
+            }
+            boolean hasColumnForm = switch (entry.getValue()) {
+                case null -> true;
+                case String ignored -> true;
+                case Boolean ignored -> true;
+                case Integer ignored -> true;
+                case Long ignored -> true;
+                case Double ignored -> true;
+                case BigInteger ignored -> false;
+                case BigDecimal ignored -> false;
+                case Map<?, ?> nested -> hasFields(nested);
+                case List<?> list -> elementType(list) != null;
+                default -> throw new IllegalStateException("unexpected value [" + entry.getValue() + "] of [" + key + "]");
+            };
+            if (hasColumnForm == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The {@link SourceValueType} of the elements of a non-empty array whose elements are all strings, all doubles, or all integers, or
+     * {@code null} for any other array. A mix of integers and doubles is not one of them, as writing it as doubles would change its
+     * integers.
+     */
+    @Nullable
+    private static Byte elementType(List<?> list) {
+        Byte shared = null;
+        for (Object value : list) {
+            Byte type = switch (value) {
+                case String ignored -> SourceValueType.STRING;
+                case Double ignored -> SourceValueType.DOUBLE;
+                case Integer ignored -> SourceValueType.LONG;
+                case Long ignored -> SourceValueType.LONG;
+                case null, default -> null;
+            };
+            if (type == null || (shared != null && shared.equals(type) == false)) {
+                return null;
+            }
+            shared = type;
+        }
+        return shared;
+    }
+
+    /** Writes the fields of {@code object}, which {@link #hasFields} accepted, to the columns under the object {@code parent}. */
+    private static void addFields(Fields fields, int parent, Map<?, ?> object) {
+        for (Map.Entry<?, ?> entry : object.entrySet()) {
+            String field = entry.getKey().toString();
+            if (entry.getValue() instanceof Map<?, ?> nested && nested.isEmpty() == false) {
+                addFields(fields, fields.batch.object(parent, field), nested);
+                continue;
+            }
+            EscfColumnBuilder column = fields.field(parent, field);
+            switch (entry.getValue()) {
+                case null -> column.addNull();
+                case String text -> column.addString(utf8(text));
+                case Boolean bool -> column.addBoolean(bool);
+                case Integer number -> column.addLong(number);
+                case Long number -> column.addLong(number);
+                case Double number -> column.addDouble(number);
+                case Map<?, ?> empty -> column.addKeyValue(BytesRef.EMPTY_BYTES);
+                case List<?> list -> addJsonArray(column, list);
+                default -> throw new IllegalStateException("unexpected value [" + entry.getValue() + "] of [" + field + "]");
+            }
+        }
+    }
+
+    private static void addJsonArray(EscfColumnBuilder column, List<?> list) {
+        int count = list.size();
+        // hasFields has accepted this array, so it has an element type
+        byte type = Objects.requireNonNull(elementType(list));
+        switch (type) {
+            case SourceValueType.STRING -> {
+                Object[] strings = new Object[count];
+                for (int i = 0; i < count; i++) {
+                    strings[i] = utf8(list.get(i).toString());
+                }
+                addStrings(column, strings);
+            }
+            case SourceValueType.DOUBLE -> {
+                long[] bits = new long[count];
+                for (int i = 0; i < count; i++) {
+                    bits[i] = Double.doubleToRawLongBits(((Number) list.get(i)).doubleValue());
+                }
+                column.addDoubleArray(bits, count);
+            }
+            case SourceValueType.LONG -> {
+                long[] longs = new long[count];
+                for (int i = 0; i < count; i++) {
+                    longs[i] = ((Number) list.get(i)).longValue();
+                }
+                column.addLongArray(longs, count);
+            }
+            default -> throw new IllegalStateException("unexpected element type [" + type + "]");
+        }
+    }
+
+    /** Adds an array of objects, each of them what a {@link KeyValueWriter} wrote. */
+    private static void addObjects(EscfColumnBuilder column, Object[] objects) {
+        byte[] types = new byte[objects.length];
+        Arrays.fill(types, SourceValueType.KEY_VALUE);
+        addPacked(column, SourceBatchEncodeHelper.packAccumulatedElements(types, new long[objects.length], objects, objects.length, true));
+    }
+
     private static void addStrings(EscfColumnBuilder column, Object[] strings) {
         column.addArray(
             SourceValueType.FIXED_ARRAY,
@@ -361,7 +877,13 @@ final class PageToEscfBatch {
         UNSIGNED_LONG,
         KEYWORD,
         SOURCE,
-        STRINGIFIED
+        STRINGIFIED,
+        GEO_POINT,
+        DATE_RANGE,
+        DOUBLE_RANGE,
+        AGGREGATE_METRIC_DOUBLE,
+        HISTOGRAM,
+        JSON_OBJECT
     }
 
     private static Kind toKind(DataType type) {
@@ -372,10 +894,16 @@ final class PageToEscfBatch {
             case DENSE_VECTOR -> Kind.DENSE_VECTOR;
             case BOOLEAN -> Kind.BOOLEAN;
             case UNSIGNED_LONG -> Kind.UNSIGNED_LONG;
-            case KEYWORD, TEXT, FLATTENED -> Kind.KEYWORD;
+            case KEYWORD, TEXT -> Kind.KEYWORD;
             case SOURCE -> Kind.SOURCE;
-            case IP, VERSION, DATETIME, DATE_NANOS, GEO_POINT, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE, GEOHASH, GEOTILE, GEOHEX,
-                AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, DATE_RANGE, DOUBLE_RANGE, HISTOGRAM, TSID_DATA_TYPE -> Kind.STRINGIFIED;
+            case IP, VERSION, DATETIME, DATE_NANOS, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE, GEOHASH, GEOTILE, GEOHEX, TSID_DATA_TYPE ->
+                Kind.STRINGIFIED;
+            case GEO_POINT -> Kind.GEO_POINT;
+            case DATE_RANGE -> Kind.DATE_RANGE;
+            case DOUBLE_RANGE -> Kind.DOUBLE_RANGE;
+            case AGGREGATE_METRIC_DOUBLE -> Kind.AGGREGATE_METRIC_DOUBLE;
+            case HISTOGRAM -> Kind.HISTOGRAM;
+            case EXPONENTIAL_HISTOGRAM, FLATTENED, TDIGEST -> Kind.JSON_OBJECT;
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);
         };
     }
@@ -404,15 +932,17 @@ final class PageToEscfBatch {
         return utf8(NumericUtils.unsignedLongAsBigInteger(encodedUnsignedLong).toString());
     }
 
+    private static XContentParser createParser(BytesRef json) throws IOException {
+        return XContentHelper.createParser(
+            XContentParserConfiguration.EMPTY,
+            new BytesArray(json.bytes, json.offset, json.length),
+            XContentType.JSON
+        );
+    }
+
     @Nullable
     private static byte[] keyValue(BytesRef json) {
-        try (
-            XContentParser parser = XContentHelper.createParser(
-                XContentParserConfiguration.EMPTY,
-                new BytesArray(json.bytes, json.offset, json.length),
-                XContentType.JSON
-            )
-        ) {
+        try (XContentParser parser = createParser(json)) {
             if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
                 throw new IllegalArgumentException("SOURCE value must be a JSON object");
             }

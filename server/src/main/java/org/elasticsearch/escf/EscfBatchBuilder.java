@@ -41,7 +41,7 @@ import java.util.List;
  * {@link EscfBatch} owns the column buffers and must be closed to release them.
  *
  * <p>A caller whose rows are already held column by column can skip the row buffer: it writes each column of a run of rows
- * straight into the builder that {@link #column(int, String)} returns, then calls {@link #commitRows(int, int)}. Both ways of
+ * straight into the builder that {@link #column(int, int, String)} returns, then calls {@link #commitRows(int, int)}. Both ways of
  * writing can be used on the same partition, between rows.
  *
  * <p>Partition keys must be non-negative integers (e.g., shard indices).
@@ -51,7 +51,7 @@ public final class EscfBatchBuilder implements Releasable {
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARTITION_CAPACITY = 4;
     /** Parent index of top-level fields. */
-    private static final int ROOT = 0;
+    public static final int ROOT = 0;
 
     private final SourceSchema schema;
     private final Recycler<BytesRef> recycler;
@@ -120,18 +120,29 @@ public final class EscfBatchBuilder implements Releasable {
         return rowIndex;
     }
 
+    /** Returns the index of the object {@code name} under {@code parent}, adding it to the schema if it is new. */
+    public int object(int parent, String name) {
+        return schema.appendNonLeaf(name, parent);
+    }
+
+    /** Returns the builder of the top-level leaf {@code name}, see {@link #column(int, int, String)}. */
+    public EscfColumnBuilder column(int partitionKey, String name) {
+        return column(partitionKey, ROOT, name);
+    }
+
     /**
-     * Returns the builder of the top-level leaf {@code name} in {@code partitionKey}, adding the leaf to the schema if it is
-     * new. The builder is at the partition's row count, with every row committed so far absent if the leaf is new. The caller
-     * appends the leaf's values for a run of rows to it, in row order, and then calls {@link #commitRows(int, int)} with the
-     * number of rows. A column that is not written for the run, or only for its first rows, is absent in the others.
+     * Returns the builder of the leaf {@code name} under the object {@code parent}, which is {@link #ROOT} or what
+     * {@link #object(int, String)} returned, in {@code partitionKey}, adding the leaf to the schema if it is new. The builder
+     * is at the partition's row count, with every row committed so far absent if the leaf is new. The caller appends the
+     * leaf's values for a run of rows to it, in row order, and then calls {@link #commitRows(int, int)} with the number of
+     * rows. A column that is not written for the run, or only for its first rows, is absent in the others.
      *
      * <p>The values land in the column right away, so a caller that fails before {@link #commitRows(int, int)} must discard
      * this builder.
      */
-    public EscfColumnBuilder column(int partitionKey, String name) {
+    public EscfColumnBuilder column(int partitionKey, int parent, String name) {
         assert rowBuffer.isStarted() == false : "column written while a staged row is not committed";
-        final int leaf = schema.appendLeaf(name, ROOT);
+        final int leaf = schema.appendLeaf(name, parent);
         // A row staged later reads its scratch for every leaf, this one included.
         rowBuffer.ensureScratchCapacity(leaf + 1);
         final Partition partition = getOrCreatePartition(partitionKey);
@@ -140,7 +151,7 @@ public final class EscfBatchBuilder implements Releasable {
     }
 
     /**
-     * Commits {@code rows} rows written through the builders that {@link #column(int, String)} returned, and returns the
+     * Commits {@code rows} rows written through the builders that {@link #column(int, int, String)} returned, and returns the
      * zero-based index of the first of them within the partition.
      *
      * @throws IllegalStateException if a column was given more than {@code rows} values

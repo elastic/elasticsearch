@@ -174,7 +174,7 @@ $$$esql-external-max-decompression-ratio-zstd$$$
 $$$esql-external-schema-max-fields$$$
 
 `esql.external.schema_max_fields` {applies_to}`stack: preview 9.6+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Default maximum number of fields or columns a file's schema can have. For NDJSON, it counts objects as well as leaf fields. For CSV and TSV, it counts columns. For Parquet, it counts columns and every field inside a list, map, or struct column. If a file's schema exceeds this limit, the query fails with an HTTP 400 error. A dataset overrides it with its `schema_max_fields` setting.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Default maximum number of fields or columns a file's schema can have. For NDJSON, it counts objects as well as leaf fields. For CSV, TSV, and Parquet, it counts columns. If a file's schema exceeds this limit, the query fails with an HTTP 400 error. A dataset overrides it with its `schema_max_fields` setting.
 
     - **Default:** `1000`
     - **Valid values:** `1` to `100000`

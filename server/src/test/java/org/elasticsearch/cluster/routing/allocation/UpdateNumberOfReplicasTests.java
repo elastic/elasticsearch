@@ -318,6 +318,43 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
         }
     }
 
+    /**
+     * Indices that already have their number of replicas are skipped, and an index listed under two numbers is rejected.
+     */
+    public void testUpdateNumberOfReplicasSkipsUnchangedAndRejectsDuplicates() {
+        final AllocationService allocation = createAllocationService();
+        final Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("index").settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(1))
+            .put(IndexMetadata.builder("other").settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(1))
+            .build();
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(metadata)
+            .routingTable(
+                RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+                    .addAsNew(metadata.getProject().index("index"))
+                    .addAsNew(metadata.getProject().index("other"))
+                    .build()
+            )
+            .nodes(DiscoveryNodes.builder().add(newNode("data-0")).add(newNode("data-1")))
+            .build();
+
+        assertSame(state, allocation.updateNumberOfReplicas(state, Metadata.DEFAULT_PROJECT_ID, Map.of(1, List.of("index", "other"))));
+
+        final ClusterState updated = allocation.updateNumberOfReplicas(
+            state,
+            Metadata.DEFAULT_PROJECT_ID,
+            Map.of(1, List.of("index"), 2, List.of("other"))
+        );
+        assertThat(updated.metadata().getProject().index("other").getNumberOfReplicas(), equalTo(2));
+        assertSame(state.metadata().getProject().index("index"), updated.metadata().getProject().index("index"));
+
+        final var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> allocation.updateNumberOfReplicas(state, Metadata.DEFAULT_PROJECT_ID, Map.of(1, List.of("index"), 2, List.of("index")))
+        );
+        assertThat(e.getMessage(), equalTo("index [index] is listed more than once"));
+    }
+
     /** The allocation ids of the replicas, which a copy keeps while it moves. */
     private static Set<String> replicaAllocationIds(IndexShardRoutingTable shard) {
         return shard.replicaShards().stream().map(r -> r.allocationId().getId()).collect(Collectors.toSet());

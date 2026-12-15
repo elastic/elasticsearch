@@ -29,6 +29,7 @@ import org.elasticsearch.action.search.SearchRequestAttributesExtractor;
 import org.elasticsearch.action.search.SearchShardTask;
 import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.TransportActions;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
@@ -1009,7 +1010,15 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     private boolean indexExistsInClusterState(Index index) {
-        return clusterService.state().metadata().lookupProject(index).isPresent();
+        return indexExists(clusterService.state(), index);
+    }
+
+    /**
+     * Whether the index exists in the cluster state. It is matched on its UUID as well as its name, so an index created again under the
+     * name of a deleted one does not make the deleted one look like it still exists.
+     */
+    static boolean indexExists(ClusterState state, Index index) {
+        return state.metadata().lookupProject(index).isPresent();
     }
 
     private static <T> ActionListener<T> badRequestIfPatternTooComplex(ActionListener<T> listener) {

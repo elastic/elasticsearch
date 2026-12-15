@@ -233,6 +233,10 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testMatchOnAFlattenedKeyOfAKeywordColumnSearchesIt() {
+        assumeTrue(
+            "a key of a flattened field is a column only with the flattened keys feature flag",
+            EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()
+        );
         createScores();
         for (boolean expensive : new boolean[] { true, false }) {
             allowExpensiveQueries(expensive);

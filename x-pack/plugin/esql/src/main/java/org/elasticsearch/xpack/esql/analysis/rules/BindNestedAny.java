@@ -29,7 +29,6 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.QueryStringFields;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -239,7 +238,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         body.forEachDown(QueryString.class, queryString -> {
             Set<String> fields;
             try {
-                fields = QueryStringFields.of(queryString);
+                fields = NestedPredicate.queryStringFields(queryString);
             } catch (IllegalArgumentException e) {
                 throw error(nested, e.getMessage());
             }

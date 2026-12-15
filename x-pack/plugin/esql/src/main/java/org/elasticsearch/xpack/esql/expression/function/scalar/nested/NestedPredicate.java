@@ -12,6 +12,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator.ShardConfig;
@@ -21,20 +22,26 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryShardException;
+import org.elasticsearch.index.query.QueryStringQueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.querydsl.query.QueryStringQuery;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.Foldables;
+import org.elasticsearch.xpack.esql.expression.function.Options;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
@@ -48,6 +55,7 @@ import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.planner.RuntimeSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -56,6 +64,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+
+import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
 
 /**
  * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
@@ -69,6 +81,13 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     public static final TransportVersion FULL_TEXT = TransportVersion.fromName("esql_nested_any_full_text");
     /** Nodes that give the child documents to a body that searches them with {@code QSTR} and reads no child field. */
     public static final TransportVersion QUERY_STRING = TransportVersion.fromName("esql_nested_any_query_string");
+
+    /**
+     * The field of a term that names none, unless {@code default_field} names one. A shard would search the fields of its
+     * {@code index.query.default_field} setting instead.
+     */
+    private static final String UNNAMED = "";
+
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "NestedPredicate",
@@ -177,6 +196,42 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * @param complete whether no conjunct was left out, so matching all of {@code conjuncts} is matching the predicate
      */
     public record ChildConjuncts(List<Expression> conjuncts, boolean complete) {}
+
+    /**
+     * The fields {@code queryString} searches, in sorted order. {@code QSTR} names them in its query string rather than as
+     * expressions, so they are read from there to hold them to the rule every field of the body is held to. The query string is
+     * parsed as {@code query_string} parses it on a shard, over a context that records each field the query resolves.
+     *
+     * @throws IllegalArgumentException when it does not name each field it searches, which a term without a field, a field pattern
+     *                                  or a {@code quote_field_suffix} leave to the index to decide, or when its query does not parse
+     */
+    public static Set<String> queryStringFields(QueryString queryString) {
+        Map<String, Object> options = new HashMap<>();
+        if (queryString.options() != null) {
+            Options.populateMap((MapExpression) queryString.options(), options, queryString.source(), SECOND, QueryString.ALLOWED_OPTIONS);
+        }
+        if (options.containsKey(QueryStringQueryBuilder.QUOTE_FIELD_SUFFIX_FIELD.getPreferredName())) {
+            throw new IllegalArgumentException(
+                "NESTED_ANY does not support [" + QueryStringQueryBuilder.QUOTE_FIELD_SUFFIX_FIELD.getPreferredName() + "] in QSTR"
+            );
+        }
+        // The analyzers decide the terms of each field, not which fields it searches, and only a shard knows the ones they name.
+        options.remove(QueryStringQueryBuilder.ANALYZER_FIELD.getPreferredName());
+        options.remove(QueryStringQueryBuilder.QUOTE_ANALYZER_FIELD.getPreferredName());
+        options.putIfAbsent(QueryStringQueryBuilder.DEFAULT_FIELD_FIELD.getPreferredName(), UNNAMED);
+        String query = Foldables.queryAsString(queryString.query(), queryString.sourceText());
+        Set<String> fields = new TreeSet<>();
+        try {
+            RuntimeSearchExecutionContext.recordingFields(fields)
+                .toQuery(new QueryStringQuery(queryString.source(), query, Map.of(), options).toQueryBuilder());
+        } catch (QueryShardException | IllegalArgumentException e) {
+            throw new IllegalArgumentException("NESTED_ANY cannot read the fields of QSTR [" + query + "]: " + e.getMessage(), e);
+        }
+        if (fields.stream().anyMatch(field -> field.equals(UNNAMED) || Regex.isSimpleMatchPattern(field))) {
+            throw new IllegalArgumentException("NESTED_ANY requires QSTR to name each nested field it searches");
+        }
+        return fields;
+    }
 
     /**
      * The top-level conjuncts of the predicate that read only child fields, for Lucene to match within each child document. A
@@ -330,7 +385,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             }
         });
         body.forEachDown(QueryString.class, function -> {
-            for (String field : QueryStringFields.of(function)) {
+            for (String field : queryStringFields(function)) {
                 checkIndexed(shards, field, function.functionName());
             }
         });

@@ -27,7 +27,6 @@ import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.QueryStringFields;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -173,7 +172,7 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
                 && stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName(field.name()), field.dataType());
         });
         conjunct.forEachDown(QueryString.class, function -> {
-            for (String field : QueryStringFields.of(function)) {
+            for (String field : NestedPredicate.queryStringFields(function)) {
                 searchable[0] &= stats.nestedFieldIsSearchable(new FieldAttribute.FieldName(field));
             }
         });

@@ -22,12 +22,14 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
+import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
 
@@ -317,7 +319,20 @@ final class SubPlansExecutor {
         private void start() {
             started = true;
             try (computeListener) {
-                final ActionListener<DriverCompletionInfo> listener = computeListener.acquireCompute();
+                final ComputeCompletionListener completion = computeListener.acquireCompute();
+                // the watcher of this compute is closed before the result is delivered, so its CPU is not counted twice
+                final ComputeCompletionListener listener = new ComputeCompletionListener() {
+                    @Override
+                    public void onResponse(DriverCompletionInfo info) {
+                        execInfo.addFinishedComputeCpuNanos(QueryCpuCap.executionCpuNanos(info));
+                        completion.onResponse(info);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e, DriverCompletionInfo usage) {
+                        completion.onFailure(e, usage);
+                    }
+                };
                 if (rootTask.isCancelled()) {
                     listener.onFailure(rootTask.getTaskCancelledException());
                     return;
@@ -342,7 +357,14 @@ final class SubPlansExecutor {
                         exchange::exchangeSource,
                         parent == null ? null : () -> parent.exchange.exchangeSink(() -> {}),
                         false
-                    ),
+                    )
+                        // not the execution info itself: this compute must not report to it. The plan of a merge reads only
+                        // exchanges, so it cannot show that the query is external
+                        .withCpuCap(
+                            execInfo.externalSource() && execInfo.cpuCapNanos() > 0
+                                ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
+                                : null
+                        ),
                     plan,
                     computeService.plannerSettings().get(),
                     LocalPhysicalOptimization.ENABLED,

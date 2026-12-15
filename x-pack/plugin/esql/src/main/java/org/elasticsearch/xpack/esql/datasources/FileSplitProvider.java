@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.AbstractStringPattern;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -874,15 +875,10 @@ public class FileSplitProvider implements SplitProvider {
         QueryListing listing = openQueryListing(context, extents);
         try {
             if (extents.boundsFileSet()) {
-                // Not the cache, though the key would hold it correctly now: the extent joins the listing cache
-                // identity (GlobExpander#listingCacheDiscriminator), so a prefix is addressed as a prefix and two
-                // queries asking one bound are asking one question. What stops it is the synchronous rail's
-                // follower handling, not the key. getOrComputeListing goes through Cache#computeIfAbsent, where a
-                // follower blocks on the leader's future and is handed the leader's exception, so a cancelled
-                // leader fails a query nobody cancelled - and a bounded scan is exactly the key many concurrent
-                // LIMIT queries would share. cachedListingAsync retries a follower past a leader's cancellation;
-                // this rail does not, and sharing here is worth nothing until it does. A read path left listing
-                // privately pays its own walk, which is slower and correct.
+                // Keep bounded scans private rather than sharing them in listingStore: although the extent
+                // joins the listing cache key and cachedListing now retries sync followers on leader failure,
+                // a bounded fallback scan stays query-local so concurrent LIMIT queries pay their own bounded
+                // walk instead of coalescing or retaining bounded prefixes in the shared listing cache.
                 return listingService.expand(
                     listing.pattern,
                     listing.provider,
@@ -2957,6 +2953,7 @@ public class FileSplitProvider implements SplitProvider {
      * {@link LayeredPartitionMap}. No {@link FileTask}.
      */
     private SurvivorBatch buildSurvivors(SplitDiscoveryContext context, long requestedStrideBytes) {
+        List<Expression> hivePruningHints = context.fileList().fileCount() == 0 ? List.of() : eligibleHivePruningHints(context);
         FileList fileList = context.fileList();
         PartitionMetadata partitionInfo = context.partitionInfo();
         Map<String, Object> config = context.config();
@@ -2983,7 +2980,7 @@ public class FileSplitProvider implements SplitProvider {
         // Survivor maps never store path, name, or directory. A bound filter still reads them from the
         // scratch. Directory BytesRefs are interned for that scan only, one per parent, and die with this
         // method. Full path URIs are never interned.
-        boolean knownProjectionWithoutFilter = retainedPartitionKeys != null && filterHints.isEmpty();
+        boolean knownProjectionWithoutFilter = retainedPartitionKeys != null && filterHints.isEmpty() && hivePruningHints.isEmpty();
         Map<String, Integer> hiveColumnIndex = hiveColumnIndex(partitionInfo);
         Map<String, Map<String, Object>> directoryTuples = new HashMap<>();
         LinkedHashMap<String, Object> scratch = new LinkedHashMap<>();
@@ -3026,6 +3023,12 @@ public class FileSplitProvider implements SplitProvider {
                     // Copy references only. Do not mutate the listing arrays.
                     partitionInfo.putValues(i, filePath, scratch);
                 }
+                // Matches shipped literal partition-pruning semantics: files excluded by a pruning
+                // condition are not read, so read or parse errors inside them are not reported.
+                if (hivePruningHints.isEmpty() == false && matchesPartitionFilters(scratch, hivePruningHints, regexAutomata) == false) {
+                    certifiedSkips++;
+                    continue;
+                }
                 long modifiedMillis = fileList.lastModifiedMillis(i);
                 Instant modified = modifiedMillis == 0L ? null : Instant.ofEpochMilli(modifiedMillis);
                 FileMetadataColumns.putValues(scratch, filePath, fileList.size(i), modified, filterDirectoryIntern, locationToWrite);
@@ -3034,6 +3037,8 @@ public class FileSplitProvider implements SplitProvider {
                 Map<String, Object> listingValues = Collections.unmodifiableMap(scratch);
                 SchemaReconciliation.FileSchemaInfo fileSchemaInfo = schemaInfo.get(filePath);
 
+                // Read errors and warnings apply only to files the query actually reads (same rule as literal
+                // partition filters): pruned files are skipped here before any split or format reader runs.
                 if (filterHints.isEmpty() == false) {
                     Map<String, Object> filterValues = copyFilterValues
                         ? discoveryFilterValues(listingValues, metadataColumnNames, overlayPerFileConstants, unboundFileMetadataNames)
@@ -6370,6 +6375,53 @@ public class FileSplitProvider implements SplitProvider {
             return extractColumnName(rlike.field());
         }
         return null;
+    }
+
+    private List<Expression> eligibleHivePruningHints(SplitDiscoveryContext context) {
+        List<Expression> rawHints = context.filePruningHints();
+        PartitionMetadata partitionInfo = context.partitionInfo();
+        if (rawHints.isEmpty() || partitionInfo == null || partitionInfo.isEmpty()) {
+            return List.of();
+        }
+        Map<String, DataType> partitionCols = partitionInfo.partitionColumns();
+        Set<String> metadataNames = context.metadataColumnNames();
+        Set<String> renamedCols = context.declaredReadSpec().renames().keySet();
+        List<Expression> eligible = new ArrayList<>();
+        for (Expression hint : rawHints) {
+            for (Expression conjunct : Predicates.splitAnd(hint)) {
+                if (conjunct.references().isEmpty() == false
+                    && conjunct.references()
+                        .stream()
+                        .allMatch(ref -> isEligibleHivePartitionRef(ref, partitionCols, metadataNames, renamedCols))) {
+                    eligible.add(conjunct);
+                }
+            }
+        }
+        return eligible;
+    }
+
+    private static boolean isEligibleHivePartitionRef(
+        Attribute ref,
+        Map<String, DataType> partitionCols,
+        Set<String> metadataNames,
+        Set<String> renamedCols
+    ) {
+        final String fieldName;
+        if (ref.getClass() == ReferenceAttribute.class) {
+            fieldName = ref.name();
+        } else if (ref.getClass() == FieldAttribute.class) {
+            FieldAttribute fa = (FieldAttribute) ref;
+            if (fa.parentName() != null) {
+                return false;
+            }
+            fieldName = fa.fieldName().string();
+        } else {
+            return false;
+        }
+        return ref.synthetic() == false
+            && partitionCols.get(fieldName) == ref.dataType()
+            && metadataNames.contains(fieldName) == false
+            && renamedCols.contains(fieldName) == false;
     }
 
     static boolean matchesPartitionFilters(Map<String, Object> partitionValues, List<Expression> filters) {

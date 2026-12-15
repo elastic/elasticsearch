@@ -387,7 +387,8 @@ public class Driver implements Releasable, Describable {
                 updateStatus(now - lastStatusUpdateTime, iterationsSinceLastStatusUpdate, DriverStatus.Status.WAITING, "driver time", now);
                 return Operator.NOT_BLOCKED.listener();
             }
-            if (now > nextStatus) {
+            // nanoTime values may wrap, so compare their difference rather than the values themselves
+            if (now - nextStatus > 0) {
                 updateStatus(
                     now - lastStatusUpdateTime,
                     iterationsSinceLastStatusUpdate,

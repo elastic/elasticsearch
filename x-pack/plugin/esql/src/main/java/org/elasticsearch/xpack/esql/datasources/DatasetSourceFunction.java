@@ -33,7 +33,7 @@ import java.util.Optional;
  * <p>
  * The second argument is a dataset definition in the shape a registration body has. A definition whose only field is
  * its resource may be written as that resource alone. It goes through the validator a registration goes through
- * ({@link DatasetDefinitionValidator}), so a definition a registration refuses is refused here in the same words.
+ * ({@link DatasetDefinitionValidator}), so a definition a registration refuses is refused here for the same reason.
  * <p>
  * It checks no privilege of its own, and the facility checks none on its behalf. So a caller who may run the query
  * may describe a dataset against any data source registered in the project. That is why the function is registered

@@ -54,6 +54,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -657,6 +658,7 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
             .datasets(Map.of("orders", new Dataset("orders", new DataSourceReference("store"), glob, null, Map.of())))
             .build();
 
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         Configuration configuration = EsqlTestUtils.configuration(new QueryPragmas(Settings.EMPTY), esql);
         TransportVersion version = TransportVersion.current();
         LogicalPlan parsed = EsqlTestUtils.rewriteDatasetsUnsecured(

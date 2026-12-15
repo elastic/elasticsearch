@@ -76,7 +76,23 @@ public final class ExchangeBuffer {
         }
     }
 
+    /**
+     * The next page, or {@code null} if there is none. Once the buffer {@link #finish finished} with {@code drainingPages}, it
+     * hands out no page: its reader is gone. A page that a sink adds during that finish can miss both the drain of
+     * {@link #finish} and the check of {@link #addPage}, when a reader takes it in between. So the reader discards it, and
+     * {@code onDiscard} hears of it like of every other page the buffer drops.
+     */
     public Page pollPage() {
+        Page page = takePage();
+        // read after the page is taken, so a page taken once the finish started is never handed out
+        while (page != null && discardingPages) {
+            discard(page);
+            page = takePage();
+        }
+        return page;
+    }
+
+    private Page takePage() {
         final var page = queue.poll();
         if (page != null && queueSize.decrementAndGet() == maxSize - 1) {
             notifyNotFull();
@@ -142,7 +158,7 @@ public final class ExchangeBuffer {
 
     private void discardPages() {
         Page p;
-        while ((p = pollPage()) != null) {
+        while ((p = takePage()) != null) {
             discard(p);
         }
     }

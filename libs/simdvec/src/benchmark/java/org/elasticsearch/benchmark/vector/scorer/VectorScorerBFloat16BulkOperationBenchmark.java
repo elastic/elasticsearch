@@ -162,7 +162,7 @@ public class VectorScorerBFloat16BulkOperationBenchmark {
         numVectorsToScore = vectorData.numVectorsToScore;
 
         int bytesPerVector = dims * BFloat16.BYTES;
-        dataset = arena.allocate((long) numVectors * bytesPerVector);
+        dataset = arena.allocate((long) numVectors * bytesPerVector, BFloat16.BYTES);
         for (int v = 0; v < numVectors; v++) {
             MemorySegment.copy(vectorData.bf16Vectors[v], 0, dataset, LAYOUT_LE_BFLOAT16, (long) v * bytesPerVector, dims);
         }
@@ -171,11 +171,11 @@ public class VectorScorerBFloat16BulkOperationBenchmark {
         // Query vector: use the target ordinal's vector in the appropriate type
         switch (queryType) {
             case BFLOAT16 -> {
-                query = arena.allocate((long) dims * BFloat16.BYTES);
+                query = arena.allocate((long) dims * BFloat16.BYTES, BFloat16.BYTES);
                 MemorySegment.copy(vectorData.bf16Vectors[vectorData.targetOrd], 0, query, LAYOUT_LE_BFLOAT16, 0L, dims);
             }
             case FLOAT32 -> {
-                query = arena.allocate((long) dims * Float.BYTES);
+                query = arena.allocate((long) dims * Float.BYTES, Float.BYTES);
                 MemorySegment.copy(vectorData.f32QueryVector, 0, query, LAYOUT_LE_FLOAT, 0L, dims);
             }
         }
@@ -183,8 +183,8 @@ public class VectorScorerBFloat16BulkOperationBenchmark {
         ids = IntStream.range(0, numVectors).toArray();
         ordinals = vectorData.ordinals;
 
-        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES);
-        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES);
+        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES, Long.BYTES);
+        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES, Float.BYTES);
         scores = new float[bulkSize];
 
         heapDataset = new byte[numVectors * dims * BFloat16.BYTES];

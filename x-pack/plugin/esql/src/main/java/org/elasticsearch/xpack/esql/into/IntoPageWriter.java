@@ -68,6 +68,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * silently lose data. A row whose {@code _id} already exists is handled by the {@linkplain IntoOptions#collisions() collisions
  * policy} and is never a refusal: {@code abort} fails the run, even when {@code keep_going} is set, {@code keep} leaves the
  * document and counts a version conflict, and {@code replace} overwrites it and counts an update.
+ * An async {@code STOP} is only seen by the writers of the coordinator, which then drop the pages that they are offered.
  */
 public final class IntoPageWriter {
 
@@ -408,6 +409,8 @@ public final class IntoPageWriter {
     private final boolean reportsStats;
 
     private boolean finished;
+    // Set by an async STOP, on the thread that stops the query, and read by the driver.
+    private volatile boolean stopped;
     private boolean producerClosed;
     private final AtomicBoolean asyncAction = new AtomicBoolean();
     // null whenever no driver is blocked on this writer; allocated in isBlocked() and cleared in wake().
@@ -422,7 +425,25 @@ public final class IntoPageWriter {
         if (producer == null) {
             // Nothing is written, so there is nothing to settle.
             producerClosed = true;
+        } else {
+            driverContext.addStopHook(this::stop);
         }
+    }
+
+    /**
+     * An async {@code STOP}: the pages offered from now on are dropped and not written. A stopped query returns what it has, and
+     * what reaches this writer after the stop is the rest of that, such as an aggregation over the rows that were read by then,
+     * which the caller did not ask to have stored. The rows taken before the stop are written, and the query answers with their
+     * statistics once they settle.
+     *
+     * @return whether this cut a write that was still taking pages
+     */
+    private synchronized boolean stop() {
+        if (stopped || finished) {
+            return false;
+        }
+        stopped = true;
+        return true;
     }
 
     IntoStats stats() {
@@ -437,7 +458,7 @@ public final class IntoPageWriter {
 
     public void consume(Page page) {
         try {
-            if (producer != null && page.getPositionCount() > 0 && sink.failure.get() == null) {
+            if (producer != null && stopped == false && page.getPositionCount() > 0 && sink.failure.get() == null) {
                 int[] rows = rowsWithValidIds(page);
                 if (rows == null || rows.length > 0) {
                     if (asyncAction.compareAndSet(false, true)) {

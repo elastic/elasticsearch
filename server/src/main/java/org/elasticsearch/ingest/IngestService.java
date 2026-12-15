@@ -1583,8 +1583,9 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                     final BytesReference originalSource = indexRequest.indexSource().bytes();
                     final XContentType originalContentType = indexRequest.getContentType();
                     final long originalSourceLength = indexRequest.indexSource().byteLength();
+                    final long writtenSourceLength;
                     try {
-                        updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
+                        writtenSourceLength = updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
                     } catch (Exception ex) {
                         // e.g. the document holds a value that cannot be serialized. Fail the document here rather than throw: an async
                         // processor that called back on this thread (like a pipeline processor) would treat the exception as its own
@@ -1599,7 +1600,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                      * The original source is already accounted for in the admitted size and retained until the bulk completes. Not
                      * charging for the original size twice (the full expanded copy) is a compromise to not risk rejecting too aggressively.
                      */
-                    final long growth = indexRequest.indexSource().byteLength() - originalSourceLength;
+                    final long growth = writtenSourceLength - originalSourceLength;
                     if (growth > 0) {
                         try {
                             memoryAccountant.add(growth);
@@ -1753,8 +1754,10 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
 
     /**
      * Updates an index request based on the source of an ingest document, in the form that the writer gives it.
+     *
+     * @return the size in bytes of the source as the writer wrote it
      */
-    private static void updateIndexRequestSource(
+    private static long updateIndexRequestSource(
         final IndexRequest request,
         final IngestDocument document,
         final IngestedSourceWriter sourceWriter
@@ -1768,7 +1771,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             // writer serializes
             CollectionUtils.ensureNoSelfReferences(document.getSource(), "source document");
         }
-        sourceWriter.write(request, document.getSource());
+        return sourceWriter.write(request, document.getSource());
     }
 
     /**

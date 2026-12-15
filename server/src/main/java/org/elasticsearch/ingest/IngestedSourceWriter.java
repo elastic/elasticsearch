@@ -25,13 +25,17 @@ import java.util.Map;
 public interface IngestedSourceWriter {
 
     /** Serializes the source in the content type that the request had, which is what indexing a document needs by default. */
-    IngestedSourceWriter SERIALIZE = (request, source) -> request.source(source, request.getContentType(), false);
+    IngestedSourceWriter SERIALIZE = (request, source) -> {
+        request.source(source, request.getContentType(), false);
+        return request.indexSource().byteLength();
+    };
 
     /**
      * Sets the source of {@code request}, whose metadata, such as the index that it targets, is already what the pipelines made it.
      *
-     * <p>The size that {@code request.indexSource().byteLength()} reports afterwards is what the document is taken to occupy: its
-     * growth over the size before is charged to the {@link IngestMemoryAccountant}.
+     * <p>The size that is returned is what the document is taken to occupy from here on: its growth over the size of the source
+     * that the request came with is charged to the {@link IngestMemoryAccountant}. The writer returns it, rather than have it read
+     * from the request, because the request may not hold the source in a form that has a length, or may not hold it yet.
      *
      * <p>If the writer throws, or if that charge is rejected, the document fails and the request is given its original source
      * again. That is all that is undone: the writer is not called again, so anything else that it changed is its own responsibility
@@ -43,7 +47,8 @@ public interface IngestedSourceWriter {
      * @param source the source that the pipelines left, already checked for references to itself. It is not used again by the
      *               ingest service once this returns, apart from reading its {@code @timestamp}, so it may be kept but must
      *               not be changed.
+     * @return the size in bytes of the source as it was written
      * @throws RuntimeException if the source cannot be written, which fails the document as a pipeline failing does
      */
-    void write(IndexRequest request, Map<String, Object> source);
+    long write(IndexRequest request, Map<String, Object> source);
 }

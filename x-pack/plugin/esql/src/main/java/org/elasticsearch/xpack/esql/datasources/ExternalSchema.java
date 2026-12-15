@@ -107,13 +107,6 @@ public final class ExternalSchema implements Iterable<DatasetField> {
     private final Set<String> names;
 
     public ExternalSchema(List<DatasetField> attributes) {
-        for (DatasetField column : attributes) {
-            if (column.kind() == DatasetField.Kind.STRUCT) {
-                throw new IllegalArgumentException(
-                    "column [" + column.name() + "] is a struct: a source gives a struct's fields as columns"
-                );
-            }
-        }
         this.attributes = List.copyOf(attributes);
         this.names = this.attributes.stream().map(DatasetField::name).collect(Collectors.toUnmodifiableSet());
     }

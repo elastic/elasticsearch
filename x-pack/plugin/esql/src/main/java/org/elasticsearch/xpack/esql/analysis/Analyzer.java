@@ -792,7 +792,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
         if (field.kind() == DatasetField.Kind.STRUCT) {
-            // An object is not a column for an index either: a struct's fields are the columns.
             throw new IllegalStateException("field [" + field.name() + "] is a struct, which is not a column");
         }
         // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.

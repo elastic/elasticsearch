@@ -220,8 +220,7 @@ public final class SchemaReconciliation {
     }
 
     /**
-     * {@code pinned}, with each column that {@code other} describes differently left as a column nothing is said about.
-     * A value is read the same whatever is said of it, so only what a list or a map holds can differ here.
+     * {@code pinned}, with each list or map that {@code other} describes differently left with nothing below it.
      */
     private static ExternalSchema agreedShapes(ExternalSchema pinned, ExternalSchema other) {
         if (pinned == other || pinned.equals(other)) {
@@ -230,7 +229,7 @@ public final class SchemaReconciliation {
         List<DatasetField> columns = new ArrayList<>(pinned.size());
         for (int i = 0; i < pinned.size(); i++) {
             DatasetField column = pinned.get(i);
-            boolean agreed = column.kind() == DatasetField.Kind.VALUE || column.equals(other.get(i));
+            boolean agreed = column.equals(other.get(i));
             columns.add(agreed ? column : DatasetField.value(column.name(), DataType.UNSUPPORTED, column.nullable()));
         }
         return new ExternalSchema(columns);

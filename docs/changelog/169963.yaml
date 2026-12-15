@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 169963
-summary: Infer the element fields of a Parquet list of structs
-type: enhancement

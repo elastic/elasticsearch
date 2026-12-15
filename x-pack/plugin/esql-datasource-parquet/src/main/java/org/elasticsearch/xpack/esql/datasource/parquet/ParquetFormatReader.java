@@ -4883,8 +4883,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * <p>Nullability follows Parquet repetition: a dotted leaf is non-nullable iff
      * every field on the path is {@link Type.Repetition#REQUIRED}. Anything else
      * ({@link Type.Repetition#OPTIONAL} or {@link Type.Repetition#REPEATED} anywhere on the path)
-     * is nullable from the planner's perspective. Element-level nullability inside a {@code LIST}
-     * group is independent and not modelled here. Defaulting everything to non-nullable would cause
+     * is nullable from the planner's perspective. Every field below a list or a map is nullable.
+     * Defaulting everything to non-nullable would cause
      * planner rules
      * (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to
      * drop legitimate null rows for {@code OPTIONAL} columns.
@@ -4903,8 +4903,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * Builds a footer's schema. Every field is made here, so each counts towards the field cap and is charged to the
-     * circuit breaker, in batches of {@link HeapEstimates#columnBytes} of its name; a footer that reaches the cap is
-     * refused part-way through. Closing releases everything charged. An allowance, not a measured size.
+     * circuit breaker, in batches of {@link HeapEstimates#columnBytes} of its name; a footer with more fields than the cap
+     * is refused part-way through. Closing releases everything charged. An allowance, not a measured size.
      */
     static final class SchemaBuilder implements Releasable {
         static final String LABEL = "parquet_schema_columns";
@@ -5026,7 +5026,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return schema.value(name, convertParquetTypeToEsql(field), nullable);
         }
         GroupType group = field.asGroupType();
-        Type element = isList(group) ? listElement(group) : null;
+        Type element = listElement(group);
         if (element != null && element.isPrimitive()) {
             // A list of values is a multivalued column of the values' type.
             return schema.value(name, convertGroupTypeToEsql(group), nullable);
@@ -5039,7 +5039,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * A Parquet field as a value, struct, list or map, with everything below it described the same way. Unsupported: a
-     * variant, a malformed list or map, a struct with two fields of one name, and anything past the depth limit.
+     * variant, a malformed list, a map without exactly a key and a value, a struct with two fields of one name, and
+     * anything past the depth limit.
      */
     private static DatasetField describe(Type field, String name, int depth, boolean nullable, SchemaBuilder schema) {
         if (depth > DatasetField.MAX_DEPTH) {
@@ -5068,12 +5069,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             DatasetField value = describe(entry.getType(1), entry.getType(1).getName(), depth + 1, true, schema);
             return schema.map(name, nullable, key, value);
         }
-        if (hasTwoFieldsOfOneName(group)) {
-            return schema.unsupported(name, nullable);
-        }
         Map<String, DatasetField> fields = new HashMap<>();
         for (Type child : group.getFields()) {
-            fields.put(child.getName(), structField(child, depth + 1, schema));
+            if (fields.put(child.getName(), structField(child, depth + 1, schema)) != null) {
+                // Two fields of one name: children are held by name, so the struct cannot be described.
+                return schema.unsupported(name, nullable);
+            }
         }
         return schema.struct(name, nullable, fields);
     }
@@ -5081,7 +5082,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** A field of a struct; a repeated one is a list without the annotation. */
     private static DatasetField structField(Type field, int depth, SchemaBuilder schema) {
         String name = field.getName();
-        if (single(field)) {
+        if (single(field) || depth >= DatasetField.MAX_DEPTH) {
             return describe(field, name, depth, true, schema);
         }
         return schema.list(name, true, describe(field, name, depth + 1, true, schema));
@@ -5091,7 +5092,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false;
     }
 
-    /** The repeated group holding a map's key and value, or {@code null} when {@code map} is not written as one. */
+    /** The repeated group holding a map's key and value, or {@code null} when there is not exactly one of each. */
     @Nullable
     private static GroupType mapEntry(GroupType map) {
         if (map.getFieldCount() != 1) {
@@ -5103,16 +5104,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         GroupType keyAndValue = entry.asGroupType();
         return single(keyAndValue.getType(0)) && single(keyAndValue.getType(1)) ? keyAndValue : null;
-    }
-
-    private static boolean hasTwoFieldsOfOneName(GroupType struct) {
-        Set<String> names = new HashSet<>();
-        for (Type field : struct.getFields()) {
-            if (names.add(field.getName()) == false) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static boolean single(Type field) {

@@ -7186,9 +7186,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
               }
             }
             """));
-        // Not a map as Parquet writes one: no value, a third field, or an entry that does not repeat.
+        // Not exactly one key and one value: no value, a third field, a repeated value, two entries, or an entry that does not repeat.
         for (String entry : List.of(
             "repeated group key_value { required binary key (STRING); }",
+            "repeated group key_value { required binary key (STRING); repeated int64 value; }",
+            "repeated group key_value { required binary key (STRING); optional int64 value; } optional int64 extra;",
             "repeated group key_value { required binary key (STRING); optional int64 value; optional int64 extra; }",
             "optional group key_value { required binary key (STRING); optional int64 value; }"
         )) {
@@ -7279,6 +7281,30 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ),
             schema
         );
+    }
+
+    /** A repeated field past the depth limit is not made a list there. */
+    public void testRepeatedFieldPastTheDepthLimitIsNotDescribed() throws Exception {
+        // The list column at depth 1, its element at 2, structs down to depth MAX_DEPTH, then a repeated field below.
+        Type field = Types.repeated(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
+        for (int i = 0; i < DatasetField.MAX_DEPTH - 2; i++) {
+            field = Types.optionalGroup().addField(field).named("s" + i);
+        }
+        Type column = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(field).named("element")).named("list"))
+            .named("l");
+        byte[] data = createParquetFile(new MessageType("deep_schema", column), factory -> List.of());
+        DatasetField deepest = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema().get(0);
+        int depth = 1;
+        while (deepest.children().isEmpty() == false) {
+            deepest = deepest.children().values().iterator().next();
+            depth++;
+        }
+        assertEquals(DatasetField.MAX_DEPTH + 1, depth);
+        assertEquals("leaf", deepest.name());
+        assertEquals(DatasetField.Kind.VALUE, deepest.kind());
+        assertEquals(DataType.UNSUPPORTED, deepest.dataType());
     }
 
     /** A column is described down to the depth limit: a value at the limit has its type, and one level further has none. */

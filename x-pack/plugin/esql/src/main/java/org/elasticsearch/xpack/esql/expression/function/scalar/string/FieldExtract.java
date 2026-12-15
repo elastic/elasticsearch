@@ -43,6 +43,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
@@ -315,18 +316,19 @@ public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpr
     }
 
     /**
-     * Adds the values that {@link #appendValueAtCurrentToken} emits for the JSON value at the parser's current token to
+     * Gives the values that {@link #appendValueAtCurrentToken} emits for the JSON value at the parser's current token to
      * {@code values} instead, in the order of the document: one for a scalar, the scalar leaves of an array, and none for a
-     * JSON {@code null} or a JSON object. For a caller that makes one position of the values of several documents.
+     * JSON {@code null} or a JSON object. For a caller that makes one position of the values of several documents, and that
+     * says where the values go: a list, or a block builder with an open position.
      */
-    public static void collectValueAtCurrentToken(XContentParser parser, List<BytesRef> values, String key) throws IOException {
+    public static void collectValueAtCurrentToken(XContentParser parser, Consumer<BytesRef> values, String key) throws IOException {
         if (parser.currentToken() == XContentParser.Token.START_ARRAY) {
             collectScalarLeavesFromCurrentArray(parser, values, key);
             return;
         }
         BytesRef value = valueAtCurrentToken(parser, key);
         if (value != null) {
-            values.add(value);
+            values.accept(value);
         }
     }
 
@@ -353,7 +355,7 @@ public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpr
      */
     private static void appendArrayAsMultiValue(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
         List<BytesRef> elements = new ArrayList<>();
-        collectScalarLeavesFromCurrentArray(parser, elements, key);
+        collectScalarLeavesFromCurrentArray(parser, elements::add, key);
         if (elements.isEmpty()) {
             builder.appendNull();
             return;
@@ -378,7 +380,8 @@ public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpr
      * ({@code key.a}, {@code key.a.b}, ...) and are never indexed at {@code key} itself.
      * Drops JSON nulls, as the caller's multi-value position cannot represent them.
      */
-    private static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
+    private static void collectScalarLeavesFromCurrentArray(XContentParser parser, Consumer<BytesRef> elements, String key)
+        throws IOException {
         while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
             // An element is read like the value of the key itself, see the method-level Javadoc for the nulls that are dropped
             collectValueAtCurrentToken(parser, elements, key);

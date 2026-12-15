@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
+import org.elasticsearch.compute.data.AbstractBlockBuilder;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
@@ -35,7 +36,6 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -180,8 +180,7 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
                 source(),
                 toEvaluator.apply(map),
                 mapLike.bytesChildReader(path),
-                context -> new BytesRef(),
-                context -> new ArrayList<>()
+                context -> new BytesRef()
             );
             // A child with other values needs a reader for them, see MapLike, and an evaluator like the one for bytes
             default -> throw new EsqlIllegalArgumentException(
@@ -195,8 +194,9 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
      * a multivalue in the order of the maps when they hold several values. This is the same for every map-like type, and only
      * {@code reader} knows the type.
      * <p>
-     * This takes the block and not a single value, because a row can hold several maps. The children of all of them are
-     * collected before any is appended, so that a map that cannot be read leaves nothing of the row behind.
+     * This takes the block and not a single value, because a row can hold several maps. The reader appends what it reads
+     * to the builder of the result, which accounts for the memory. The position stays open until every map of the row is
+     * read, so that a map that cannot be read leaves nothing of the row behind.
      */
     @Evaluator(warnExceptions = IllegalArgumentException.class)
     static void process(
@@ -204,30 +204,28 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
         @Position int position,
         BytesRefBlock maps,
         @Fixed MapLike.BytesChildReader reader,
-        @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch,
-        @Fixed(includeInToString = false, scope = THREAD_LOCAL) List<BytesRef> children
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch
     ) {
-        children.clear();
+        // The builder that an evaluator gets is one that can take an open position back
+        AbstractBlockBuilder row = (AbstractBlockBuilder) builder;
         int first = maps.getFirstValueIndex(position);
         int end = first + maps.getValueCount(position);
-        for (int i = first; i < end; i++) {
-            int before = children.size();
-            reader.read(maps.getBytesRef(i, scratch), children);
-            assert children.size() >= before : "a reader only adds children";
-        }
-        if (children.isEmpty()) {
-            builder.appendNull();
-            return;
-        }
-        if (children.size() == 1) {
-            builder.appendBytesRef(children.get(0));
-            return;
-        }
         builder.beginPositionEntry();
-        for (BytesRef child : children) {
-            builder.appendBytesRef(child);
+        try {
+            for (int i = first; i < end; i++) {
+                reader.read(maps.getBytesRef(i, scratch), builder);
+            }
+        } catch (IllegalArgumentException e) {
+            // The row becomes null with a warning
+            row.cancelPositionEntry();
+            throw e;
         }
-        builder.endPositionEntry();
+        if (row.currentPositionEntryIsEmpty()) {
+            row.cancelPositionEntry();
+            builder.appendNull();
+        } else {
+            builder.endPositionEntry();
+        }
     }
 
     /**

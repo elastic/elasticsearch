@@ -695,7 +695,7 @@ teardown:
         service: worker_1
   - is_false: "apps/worker_1.color"
 
-  # A color with an alpha channel is valid CSS, but not one that Kibana's avatar can render.
+  # A color with an alpha channel is valid CSS, but not a three or six digit hex RGB color.
   - do:
       catch: bad_request
       security.put_user_managed_service_account:

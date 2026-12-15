@@ -398,8 +398,8 @@ public final class Validation {
 
         /**
          * Checks the account's optional color: a hex RGB color of three or six digits after a {@code #}, in either case.
-         * This is what Kibana's avatar component accepts, and that component fails to render on any other value, so a
-         * color that a CSS parser would take, such as one with an alpha channel or a named color, is still refused.
+         * The format is kept this narrow so that clients rendering the color need not handle anything else: a color
+         * that a CSS parser would take, such as one with an alpha channel or a named color, is still refused.
          * The value is stored as given rather than normalized, so it reads back exactly as it was written.
          */
         public static Error validateColor(@Nullable String color) {

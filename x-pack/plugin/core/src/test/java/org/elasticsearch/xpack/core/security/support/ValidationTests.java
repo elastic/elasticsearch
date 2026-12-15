@@ -516,7 +516,7 @@ public class ValidationTests extends ESTestCase {
     }
 
     /**
-     * Each of these is a color to a CSS parser but would make Kibana's avatar component fail to render: the four and
+     * Each of these is a color to a CSS parser but falls outside the three or six digit hex RGB format: the four and
      * eight digit forms carry an alpha channel, and the rest are not hex at all.
      */
     public void testUserManagedServiceAccountColorThatIsValidCssButNotThreeOrSixHexDigitsIsRejected() {

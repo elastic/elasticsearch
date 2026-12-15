@@ -79,8 +79,8 @@ such as `time=?_tend`.
 The `PROMQL` command takes standard {{promql}} parameters and a {{promql}} expression, runs the query, and returns the
 results as regular {{esql}} columns. You can continue to process the columns with other {{esql}} commands.
 
-Like {{prom}}, a selector that matches no series, for example a metric name that doesn't exist in the index pattern,
-returns no rows and no error. A label in `by (...)` that no series has is ignored, so the result is the same as without that label.
+As in {{prom}}, a selector that matches no series (for example, a metric name that doesn't exist in the index pattern)
+returns no rows and no error. If no series has a label in `by (...)`, `PROMQL` ignores it and returns the same result as omitting it from the `by` clause.
 
 ### Time range [esql-promql-time-range]
 

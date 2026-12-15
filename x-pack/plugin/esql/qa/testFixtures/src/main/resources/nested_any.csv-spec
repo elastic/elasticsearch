@@ -897,6 +897,55 @@ id:keyword | hit:boolean
 3          | true
 ;
 
+anyReadsTheChildNotAComputedColumnOfItsNameAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items, items.qty > 4)
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+anyReadsTheChildNotACopiedColumnOfItsNameAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL items.qty = id
+| WHERE NESTED_ANY(items.qty > 4)
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+twoPredicatesReadTheSameAliasAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items
+| WHERE NESTED_ANY(o.qty > 1)
+| WHERE NESTED_ANY(o.qty < 4)
+| KEEP id
+;
+
+id:keyword
+1
+;
+
 anyReadsTheAliasOfTheSameEvalNotAnEarlierAliasOfTheNameAfterFork
 required_capability: fn_nested_any
 required_capability: nested_collection_column

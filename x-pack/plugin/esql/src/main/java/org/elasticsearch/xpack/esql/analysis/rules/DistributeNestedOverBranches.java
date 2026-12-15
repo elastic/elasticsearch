@@ -117,7 +117,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
     private record Extraction(List<Alias> helpers, UnaryPlan rest) {}
 
     private static Extraction extract(UnaryPlan unary, Assignments assignments, Set<String> definedBetween, Set<String> readBetween) {
-        Helpers helpers = new Helpers(assignments.fields());
+        Helpers helpers = new Helpers(assignments.fields(), unary.source().lineNumber() + "_" + unary.source().columnNumber());
         if (unary instanceof Filter filter) {
             int before = assignments.fields().size();
             List<Expression> conjuncts = new ArrayList<>();
@@ -181,14 +181,19 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
 
     private static final String HELPER_PREFIX = "$$nested_any_";
 
-    /** The helper columns of a command, with the copies of the aliases they read that come before them. */
+    /**
+     * The helper columns of a command, with the copies of the aliases they read that come before them. The copies are named after the
+     * command, so that two commands that read the same alias each have, and drop, copies of their own.
+     */
     private static final class Helpers {
         private final List<Alias> fields;
+        private final String command;
         private final List<Alias> aliases = new ArrayList<>();
         private final Set<Integer> copied = new HashSet<>();
 
-        private Helpers(List<Alias> fields) {
+        private Helpers(List<Alias> fields, String command) {
             this.fields = fields;
+            this.command = command;
         }
 
         boolean isEmpty() {
@@ -200,7 +205,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         }
 
         Set<Integer> suppliersOf(Expression expression, int before) {
-            return suppliers(fields, nestedAnyReads(expression), before).indices();
+            return suppliers(fields, nestedAnyReads(expression, before)).indices();
         }
 
         boolean hasSuppliers(Expression expression, int before) {
@@ -208,7 +213,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         }
 
         boolean isShadowed(Expression expression, int before) {
-            return suppliers(fields, nestedAnyReads(expression), before).shadowed();
+            return suppliers(fields, nestedAnyReads(expression, before)).shadowed();
         }
 
         /** Replaces each call of {@code NESTED_ANY} by a helper column, which is added after the copies of the aliases it reads. */
@@ -221,19 +226,23 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
                     if (copied.add(supplier)) {
                         Alias original = fields.get(supplier);
                         aliases.add(
-                            new Alias(original.source(), freshName(supplier, original.name()), renamed(original.child(), fields, supplier))
+                            new Alias(
+                                original.source(),
+                                freshName(command, supplier, original.name()),
+                                renamed(original.child(), fields, supplier, command)
+                            )
                         );
                     }
                 }
                 String name = HELPER_PREFIX + function.source().lineNumber() + "_" + function.source().columnNumber();
-                aliases.add(new Alias(function.source(), name, renamed(function, fields, before)));
+                aliases.add(new Alias(function.source(), name, renamed(function, fields, before, command)));
                 return new UnresolvedAttribute(function.source(), name);
             });
         }
     }
 
-    private static String freshName(int index, String name) {
-        return HELPER_PREFIX + "alias_" + index + "_" + name;
+    private static String freshName(String command, int index, String name) {
+        return HELPER_PREFIX + "alias_" + command + "_" + index + "_" + name;
     }
 
     /**
@@ -245,11 +254,12 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
     /**
      * Finds the field a read of {@code name} refers to, as {@link BindNestedAny} binds it: the whole name before shorter prefixes, and
      * for each the latest earlier field of that name. A field that assigns anything but a column is found too, since it replaces the
-     * earlier ones of its name.
+     * earlier ones of its name. A {@code member} is a name read in the condition of {@code NESTED_ANY}, which is a field of a
+     * collection whatever column has its whole name, so only the names it is under are looked up.
      */
     @Nullable
-    private static Definer definerBefore(List<Alias> fields, String name, int before) {
-        for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
+    private static Definer definerBefore(List<Alias> fields, String name, int before, boolean member) {
+        for (int end = member ? name.lastIndexOf('.') : name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
             String prefix = name.substring(0, end);
             for (int j = before - 1; j >= 0; j--) {
                 Alias field = fields.get(j);
@@ -261,7 +271,8 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         return null;
     }
 
-    private record Read(String name, int before) {}
+    /** A name read before field {@code before}, and whether it is read in the condition of {@code NESTED_ANY}. */
+    private record Read(String name, int before, boolean member) {}
 
     /**
      * The fields that some reads come from, directly or through each other, and whether one of the reads names a field that assigns
@@ -270,47 +281,80 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
      */
     private record Suppliers(Set<Integer> indices, boolean shadowed) {}
 
-    private static Suppliers suppliers(List<Alias> fields, Collection<String> reads, int before) {
+    private static Suppliers suppliers(List<Alias> fields, Collection<Read> reads) {
         Set<Integer> chosen = new TreeSet<>();
         boolean shadowed = false;
-        Deque<Read> queue = new ArrayDeque<>();
-        reads.forEach(name -> queue.add(new Read(name, before)));
+        Deque<Read> queue = new ArrayDeque<>(reads);
         while (queue.isEmpty() == false) {
             Read read = queue.poll();
-            Definer definer = definerBefore(fields, read.name(), read.before());
+            Definer definer = definerBefore(fields, read.name(), read.before(), read.member());
             if (definer == null) {
                 continue;
             }
             if (definer.copiesAColumn() == false) {
                 shadowed = true;
             } else if (chosen.add(definer.index())) {
-                queue.add(new Read(((UnresolvedAttribute) fields.get(definer.index()).child()).name(), definer.index()));
+                queue.add(new Read(((UnresolvedAttribute) fields.get(definer.index()).child()).name(), definer.index(), false));
             }
         }
         return new Suppliers(chosen, shadowed);
     }
 
-    /** The expression with every read of an alias that an earlier field defines made to read the copy of that field instead. */
-    private static Expression renamed(Expression expression, List<Alias> fields, int before) {
-        return expression.transformDown(UnresolvedAttribute.class, attribute -> {
-            Definer definer = definerBefore(fields, attribute.name(), before);
+    /**
+     * The expression with every read of an alias that an earlier field defines made to read the copy of that field, which the
+     * command {@code command} made, instead.
+     */
+    private static Expression renamed(Expression expression, List<Alias> fields, int before, String command) {
+        return renamed(expression, fields, before, command, false);
+    }
+
+    private static Expression renamed(Expression expression, List<Alias> fields, int before, String command, boolean member) {
+        if (expression instanceof UnresolvedAttribute attribute) {
+            Definer definer = definerBefore(fields, attribute.name(), before, member);
             return definer == null || definer.copiesAColumn() == false
                 ? attribute
                 : new UnresolvedAttribute(
                     attribute.source(),
-                    freshName(definer.index(), definer.prefix()) + attribute.name().substring(definer.prefix().length())
+                    freshName(command, definer.index(), definer.prefix()) + attribute.name().substring(definer.prefix().length())
                 );
-        });
+        }
+        List<Expression> children = expression.children();
+        List<Expression> renamedChildren = new ArrayList<>(children.size());
+        for (int i = 0; i < children.size(); i++) {
+            boolean childIsMember = member || readsMembers(expression, i);
+            renamedChildren.add(renamed(children.get(i), fields, before, command, childIsMember));
+        }
+        return renamedChildren.equals(children) ? expression : expression.replaceChildren(renamedChildren);
     }
 
-    private static Set<String> nestedAnyReads(Expression expression) {
-        Set<String> reads = new HashSet<>();
-        expression.forEachDown(UnresolvedFunction.class, function -> {
-            if (isNestedAny(function)) {
-                function.forEachDown(UnresolvedAttribute.class, attribute -> reads.add(attribute.name()));
-            }
-        });
+    /** The names the calls of {@code NESTED_ANY} in an expression read before field {@code before}. */
+    private static List<Read> nestedAnyReads(Expression expression, int before) {
+        List<Read> reads = new ArrayList<>();
+        collectReads(expression, before, false, false, reads);
         return reads;
+    }
+
+    /** The names an expression read, with whether each is read in the condition of {@code NESTED_ANY}. */
+    private static void collectReads(Expression expression, int before, boolean inNestedAny, boolean member, List<Read> reads) {
+        if (expression instanceof UnresolvedAttribute attribute) {
+            if (inNestedAny) {
+                reads.add(new Read(attribute.name(), before, member));
+            }
+            return;
+        }
+        boolean nestedAny = expression instanceof UnresolvedFunction function && isNestedAny(function);
+        List<Expression> children = expression.children();
+        for (int i = 0; i < children.size(); i++) {
+            collectReads(children.get(i), before, inNestedAny || nestedAny, member || readsMembers(expression, i), reads);
+        }
+    }
+
+    /**
+     * Whether child {@code i} of an expression is the condition of a call of {@code NESTED_ANY}, whose names are fields of the
+     * collection, rather than the collection it names first.
+     */
+    private static boolean readsMembers(Expression expression, int i) {
+        return expression instanceof UnresolvedFunction function && isNestedAny(function) && (function.children().size() == 1 || i > 0);
     }
 
     private static boolean isNestedAny(UnresolvedFunction function) {
@@ -353,7 +397,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         List<Alias> suppliers = List.of();
         if (unary instanceof NestedExpand expand && expand.target() != null) {
             String target = expand.target().name();
-            Suppliers found = suppliers(assignments.fields(), List.of(target), assignments.fields().size());
+            Suppliers found = suppliers(assignments.fields(), List.of(new Read(target, assignments.fields().size(), false)));
             if (found.shadowed() == false) {
                 suppliers = found.indices().stream().map(assignments.fields()::get).toList();
             }
@@ -364,9 +408,13 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         }
         if (suppliers.isEmpty()) {
             Set<String> defined = definedBy(between);
-            Set<String> reads = new HashSet<>();
-            split.moved().expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
-            if (reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")))) {
+            List<Read> reads = new ArrayList<>();
+            split.moved().expressions().forEach(e -> collectReads(e, 0, true, false, reads));
+            if (reads.stream()
+                .anyMatch(
+                    read -> defined.stream()
+                        .anyMatch(name -> (read.member() == false && read.name().equals(name)) || read.name().startsWith(name + "."))
+                )) {
                 return unary;
             }
             if (unary instanceof NestedExpand expand
@@ -385,12 +433,20 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
     /**
      * Whether a command reads a name below the collection an expansion reads through an alias, or defines the alias or a name below
      * it other than by one of the fields that supply the alias. Below the merge, the expansion would make those names columns of the
-     * expansion, which the command, as written, does not see.
+     * expansion, which the command, as written, does not see. Also whether a command other than those fields reads the name of one of
+     * them: the fields are copied into the branches under their own names, so the command would read the collection instead of the
+     * column it reads as written.
      */
     private static boolean readsOrDefinesUnder(UnaryPlan command, String target, List<Alias> suppliers) {
         Set<String> reads = new HashSet<>();
-        command.expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
+        command.expressions()
+            .stream()
+            .filter(e -> suppliers.stream().noneMatch(supplier -> supplier == e))
+            .forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
         if (reads.stream().anyMatch(name -> name.startsWith(target + "."))) {
+            return true;
+        }
+        if (suppliers.stream().anyMatch(supplier -> reads.contains(supplier.name()))) {
             return true;
         }
         return command instanceof Eval eval

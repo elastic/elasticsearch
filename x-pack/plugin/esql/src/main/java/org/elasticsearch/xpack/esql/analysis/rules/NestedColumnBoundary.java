@@ -37,11 +37,12 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         if (plan.resolved() == false) {
             return plan;
         }
-        Set<NameId> collections = NestedReference.collectionIds(plan);
+        NestedReference.CollectionColumns found = NestedReference.collections(plan);
+        Set<NameId> collections = found.ids();
         if (collections.isEmpty()) {
             return plan;
         }
-        Map<NameId, FieldAttribute> origins = NestedReference.origins(plan);
+        Map<NameId, FieldAttribute> origins = found.origins();
         Set<String> expanded = new HashSet<>();
         plan.forEachDown(NestedExpand.class, expand -> expand.expanded().forEach(a -> {
             int dot = a.name().lastIndexOf('.');

@@ -2180,9 +2180,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
-                throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
-            }
             checkNestedExpandReadsIndexRows(expand.child(), target);
             List<FieldAttribute> children = new ArrayList<>();
             for (Attribute attribute : childrenOutput) {
@@ -2951,7 +2948,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (mergePlan.children().stream().allMatch(LogicalPlan::resolved) == false) {
                 return mergePlan;
             }
-            Set<NameId> collections = NestedReference.origins(mergePlan).keySet();
+            Set<NameId> collections = NestedReference.collectionIds(mergePlan);
             if (collections.isEmpty()) {
                 return mergePlan;
             }

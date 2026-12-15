@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 
@@ -51,10 +52,20 @@ public final class NestedReference {
         return collections(plan).ids();
     }
 
-    private record Found(Map<NameId, FieldAttribute> origins, Set<NameId> ids) {}
+    /** What {@link #origins} and {@link #collectionIds} find, for a caller that needs both. */
+    public record CollectionColumns(Map<NameId, FieldAttribute> origins, Set<NameId> ids) {
+        private static final CollectionColumns NONE = new CollectionColumns(Map.of(), Set.of());
+    }
 
-    /** Walks the plan from the leaves up, so an alias or a merge sees the collection columns of everything below it. */
-    private static Found collections(LogicalPlan plan) {
+    /**
+     * Walks the plan from the leaves up, so an alias or a merge sees the collection columns of everything below it. A collection
+     * column starts at an index whose field discovery mapped a nested parent, so a plan without one has none, and only its relations
+     * are looked at.
+     */
+    public static CollectionColumns collections(LogicalPlan plan) {
+        if (plan.anyMatch(p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(a -> path(a) != null)) == false) {
+            return CollectionColumns.NONE;
+        }
         Map<NameId, FieldAttribute> origins = new HashMap<>();
         Set<NameId> ids = new HashSet<>();
         plan.forEachUp(p -> {
@@ -93,7 +104,7 @@ public final class NestedReference {
                 }
             }
         });
-        return new Found(origins, ids);
+        return new CollectionColumns(origins, ids);
     }
 
     /** The nested path each collection column in the rows {@code plan} produces stands for, by attribute id. */
@@ -131,6 +142,9 @@ public final class NestedReference {
      * still be expanded or searched afterwards. Returns {@code projections} itself when nothing is added.
      */
     public static List<NamedExpression> withKeptSchema(List<NamedExpression> projections, LogicalPlan child, List<Attribute> input) {
+        if (input.stream().noneMatch(a -> a instanceof FieldAttribute field && field.field() instanceof NestedScopeField)) {
+            return projections;
+        }
         Map<NameId, String> references = references(child);
         if (references.isEmpty()) {
             return projections;
@@ -163,9 +177,12 @@ public final class NestedReference {
         return result;
     }
 
-    /** Whether the expression is the column of a nested collection, as {@link #path} says. */
+    /**
+     * Whether the expression is the column of a nested collection: the mapped parent, as {@link #path} says, or a copy of a collection
+     * column, such as an alias or a column of a merge, which has the nested type too.
+     */
     public static boolean isCollectionColumn(Expression expression) {
-        return path(expression) != null;
+        return path(expression) != null || (expression instanceof Attribute attribute && attribute.dataType() == DataType.NESTED);
     }
 
     /**

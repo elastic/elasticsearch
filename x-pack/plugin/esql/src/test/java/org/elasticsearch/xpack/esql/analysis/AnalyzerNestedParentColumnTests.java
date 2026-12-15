@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -235,6 +236,31 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testDescribeLeavesOutTheCollectionColumnWhereNoNodeKnowsTheNestedTypeYet() {
         LogicalPlan plan = analyzerWithoutTheNestedType().statement("FROM nm | NESTED_EXPAND items | DESCRIBE");
         assertThat(describedColumns(plan.collect(LocalRelation.class).getFirst()), equalTo(List.of("id", "items.qty", "items.sku")));
+    }
+
+    public void testDescribeLeavesOutACollectionAlias() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o, o.sku | DESCRIBE",
+            "FROM ne | EVAL o = items | KEEP id, o | DESCRIBE",
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, o | DESCRIBE"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement(query);
+            assertThat(query, describedColumns(plan.collect(LocalRelation.class).getFirst()), not(hasItem("o")));
+        }
+    }
+
+    public void testDedupLeavesOutACollectionAlias() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o, o.sku | DEDUP",
+            "FROM ne | EVAL o = items | KEEP id, o | DEDUP",
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, o | DEDUP"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement(query);
+            List<String> keys = new ArrayList<>();
+            plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
+            assertThat(query, keys, hasItem("id"));
+            assertThat(query, keys, not(hasItem("o")));
+        }
     }
 
     public void testAnyDoesNotReadACollectionAliasThatALaterAssignmentOfTheSameEvalReplaced() {

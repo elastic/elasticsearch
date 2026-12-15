@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -381,6 +382,62 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
                 containsString("NESTED_EXPAND has to follow it directly, with only WHERE or EVAL commands in between")
             );
         }
+    }
+
+    public void testAnExpansionStaysAfterAMergeWhenACommandBetweenReadsANameItsAliasReplaces() {
+        String fork = "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | ";
+        for (String between : List.of(
+            "EVAL saved = id | EVAL id = items | NESTED_EXPAND id",
+            "EVAL saved = id, id = items | NESTED_EXPAND id",
+            "WHERE id == \"1\" | EVAL id = items | NESTED_EXPAND id",
+            "EVAL saved = id | EVAL id = items | EVAL o = id | NESTED_EXPAND o"
+        )) {
+            nestedAnalyzer().error(
+                fork + between + " | KEEP saved",
+                containsString("NESTED_EXPAND has to follow it directly, with only WHERE or EVAL commands in between")
+            );
+        }
+    }
+
+    public void testWithoutAMergeAnEarlierEvalReadsTheColumnThatAnExpandedAliasReplaces() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | EVAL saved = id | EVAL id = items | NESTED_EXPAND id | KEEP saved, id.sku"
+        );
+        assertThat(names(plan.output()), contains("saved", "id.sku"));
+        assertThat(plan.output().getFirst().dataType(), is(DataType.KEYWORD));
+    }
+
+    public void testAMemberOfTheCollectionWinsOverAnOrdinaryColumnOfItsNameAfterAMerge() {
+        for (String value : List.of("100", "id")) {
+            for (String any : List.of("NESTED_ANY(items, items.qty > 4)", "NESTED_ANY(items.qty > 4)")) {
+                String query = "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL items.qty = "
+                    + value
+                    + " | WHERE "
+                    + any
+                    + " | KEEP id";
+                LogicalPlan plan = nestedAnalyzer().statement(query);
+                assertThat(query, predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+                assertThat(query, names(plan.output()), contains("id"));
+            }
+        }
+    }
+
+    public void testTwoPredicatesReadingTheSameAliasAfterAMerge() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = items | WHERE NESTED_ANY(o.qty > 1) "
+                + "| WHERE NESTED_ANY(o.qty < 4) | KEEP id"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items", "items", "items"));
+        assertThat(names(plan.output()), contains("id"));
+    }
+
+    public void testAValueWinsOverACollectionThatAnInnerMergeOutputs() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM (FROM ne | WHERE NESTED_ANY(items.qty > 0) | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = items "
+                + "| KEEP id, o), (FROM ne | EVAL o = 1 | KEEP id, o) | KEEP id, o"
+        );
+        assertThat(names(plan.output()), contains("id", "o"));
+        assertThat(plan.output().get(1).dataType(), is(DataType.INTEGER));
     }
 
     private TestAnalyzer withColumnOnlyInOneBranch() {

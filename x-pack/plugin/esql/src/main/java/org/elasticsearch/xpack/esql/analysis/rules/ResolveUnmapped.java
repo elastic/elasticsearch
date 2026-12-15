@@ -96,7 +96,7 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
- * A name under a map-like column in scope is not unmapped, see {@link ResolveMapValueReads#isChildOfMapInScope}, and is left alone.
+ * A name under a map-like column in scope is not unmapped, see {@link ResolveChildReads#isChildOfMapInScope}, and is left alone.
  */
 public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
@@ -232,8 +232,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             allUnresolved.addAll(uas);
         }
         // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
-        // neither loaded nor nullified, and ResolveMapValueReads resolves it.
-        unresolved.removeIf(ua -> ResolveMapValueReads.isChildOfMapInScope(plan, ua, context));
+        // neither loaded nor nullified, and ResolveChildReads resolves it.
+        unresolved.removeIf(ua -> ResolveChildReads.isChildOfMapInScope(plan, ua, context));
         if (unresolved.isEmpty()) {
             return plan;
         }

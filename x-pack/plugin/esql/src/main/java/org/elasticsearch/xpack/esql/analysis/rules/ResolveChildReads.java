@@ -14,8 +14,9 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
-import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -51,7 +52,7 @@ import java.util.Set;
  * leaves a name under a map-like column of the input alone. Only a name with no such map is unmapped, so a name under a map is
  * never nullified and never loaded from {@code _source}.
  */
-public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
     private final ResolveUnmapped unmapped = new ResolveUnmapped();
 
@@ -242,7 +243,9 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
             return null;
         }
         String path = name.name().substring(map.name().length() + 1);
-        return new MapValueRead(name.source(), map, path);
+        // The map was picked because its type has this child
+        DataType childType = MapLike.of(map.dataType()).childType(path);
+        return new ChildRead(name.source(), map, path, childType);
     }
 
     /**

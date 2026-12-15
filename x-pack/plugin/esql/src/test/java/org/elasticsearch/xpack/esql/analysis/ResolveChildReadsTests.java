@@ -19,7 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -46,7 +46,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 /**
- * What a name under a map-like column means, see {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads}: the
+ * What a name under a map-like column means, see {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveChildReads}: the
  * column of that name if there is one, else an expression that reads the child from the most specific map-like column in scope,
  * else an unmapped name.
  * <p>
@@ -57,7 +57,7 @@ import static org.hamcrest.Matchers.not;
  * the index of a {@code FROM} a column for each key that the query names, which is what {@code keyed} looks like: there the
  * column comes first, see {@link #testAKeyColumnOfTheIndexComesFirst}.
  */
-public class ResolveMapValueReadsTests extends ESTestCase {
+public class ResolveChildReadsTests extends ESTestCase {
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
     @Override
@@ -185,7 +185,7 @@ public class ResolveMapValueReadsTests extends ESTestCase {
     public void testStatsReadsAChildInAGroupingAliasAndAFilter() {
         LogicalPlan plan = flat().query("FROM flat | STATS c = COUNT(*) WHERE attrs.zone == \"a\" BY h = attrs.host");
         assertThat(Expressions.names(plan.output()), contains("c", "h"));
-        assertThat(reads(plan).stream().map(MapValueRead::path).toList(), containsInAnyOrder("zone", "host"));
+        assertThat(reads(plan).stream().map(ChildRead::path).toList(), containsInAnyOrder("zone", "host"));
     }
 
     /**
@@ -214,7 +214,7 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         assertThat(aggregate.groupings(), hasSize(2));
         Alias first = (Alias) aggregate.groupings().get(0);
         Alias last = (Alias) aggregate.groupings().get(1);
-        assertThat(((MapValueRead) last.child()).path(), equalTo(pathOfTheLastGrouping));
+        assertThat(((ChildRead) last.child()).path(), equalTo(pathOfTheLastGrouping));
         // Both the MAX and the two outputs for the groupings name attrs.env, and all of them mean the last grouping
         assertThat(aggregate.aggregates(), hasSize(3));
         for (NamedExpression agg : aggregate.aggregates()) {
@@ -230,12 +230,12 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         flat().error("FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id", containsString("Unknown column [a.host]"));
         // A grouping by a child of the map does not hide the map
         LogicalPlan plan = flat().query("FROM flat | STATS v = VALUES(attrs.host.name) BY attrs.host, TO_UPPER(attrs.zone)");
-        assertThat(reads(plan).stream().map(MapValueRead::path).toList(), containsInAnyOrder("host.name", "host", "zone"));
+        assertThat(reads(plan).stream().map(ChildRead::path).toList(), containsInAnyOrder("host.name", "host", "zone"));
     }
 
     public void testTheMostSpecificMapAnswers() {
         LogicalPlan plan = flat().query("FROM maps | EVAL h = a.b.c");
-        MapValueRead read = singleRead(plan);
+        ChildRead read = singleRead(plan);
         assertThat(mapOf(read).name(), equalTo("a.b"));
         assertThat(read.path(), equalTo("c"));
         plan = flat().query("FROM maps | EVAL h = a.x.c");
@@ -410,18 +410,18 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
     }
 
-    private static List<MapValueRead> reads(LogicalPlan plan) {
-        List<MapValueRead> reads = new ArrayList<>();
-        plan.forEachExpressionDown(MapValueRead.class, reads::add);
+    private static List<ChildRead> reads(LogicalPlan plan) {
+        List<ChildRead> reads = new ArrayList<>();
+        plan.forEachExpressionDown(ChildRead.class, reads::add);
         return reads;
     }
 
-    private static MapValueRead singleRead(LogicalPlan plan) {
+    private static ChildRead singleRead(LogicalPlan plan) {
         return EsqlTestUtils.singleValue(reads(plan));
     }
 
     /** The column that {@code read} reads a child from. */
-    private static Attribute mapOf(MapValueRead read) {
+    private static Attribute mapOf(ChildRead read) {
         Expression map = read.map();
         assertThat(map, instanceOf(Attribute.class));
         return (Attribute) map;

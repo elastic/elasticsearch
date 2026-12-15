@@ -191,6 +191,15 @@ public class KibanaExecutionContextTests extends ESTestCase {
         assertThat(kibana.object(), nullValue());
     }
 
+    public void testTruncatedAfterSeparator() {
+        // The cut falls right after a ';', so the last context read is complete.
+        String screen = "dashboard:dashboards:" + "d".repeat(MAX_LENGTH - "dashboard:dashboards:".length() - 1);
+        KibanaExecutionContext kibana = parse("req;kibana:" + (screen + ";lens:lnsXY:p").substring(0, MAX_LENGTH));
+        assertThat(kibana.screen().id(), equalTo("d".repeat(MAX_LENGTH - "dashboard:dashboards:".length() - 1)));
+        assertThat(kibana.object(), equalTo(kibana.screen()));
+        assertThat(kibana.widget(), nullValue());
+    }
+
     public void testTruncatedObject() {
         // A cut context has a partial id.
         String opaqueId = "req;kibana:"

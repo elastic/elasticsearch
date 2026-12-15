@@ -77,12 +77,13 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget, @
         if (contexts.length == 0 || contexts[0].isEmpty()) {
             return Optional.empty();
         }
-        // When Kibana cuts the contexts, the last one is partial.
-        boolean cut = encoded.length() >= MAX_LENGTH;
+        // When Kibana cuts the contexts the widget is unknown, and the last context is partial unless the cut fell after a ';'.
+        boolean truncated = encoded.length() >= MAX_LENGTH;
+        boolean cut = truncated && encoded.endsWith(";") == false;
         int last = contexts.length - 1;
         Context screen = context(contexts[0], cut && last == 0);
         Context widget = null;
-        if (last > 0 && cut == false) {
+        if (last > 0 && truncated == false) {
             widget = context(contexts[last], false);
             // Kibana's search route repeats the screen when there is no widget.
             if (widget.equals(screen)) {

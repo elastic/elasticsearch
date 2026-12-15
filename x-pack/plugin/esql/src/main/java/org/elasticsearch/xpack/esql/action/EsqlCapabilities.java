@@ -4701,6 +4701,14 @@ public class EsqlCapabilities {
         FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
+         * subqueries, in its warning about the columns it left unchanged. One that is always null, such as a field of a type ES|QL
+         * does not support, is still skipped without a warning.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
+         */
+        FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of
@@ -5457,6 +5465,11 @@ public class EsqlCapabilities {
          * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
          */
         FIX_SCORE_AND_OR_NULL_SIDE,
+
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

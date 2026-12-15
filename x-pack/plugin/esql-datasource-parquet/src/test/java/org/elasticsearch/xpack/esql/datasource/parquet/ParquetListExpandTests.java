@@ -452,9 +452,10 @@ public class ParquetListExpandTests extends ESTestCase {
     public void testExpandWithNoColumnsCountsElements() throws IOException {
         List<List<Elem>> rows = randomRows(200, true);
         byte[] file = write("standard", rows, 3, 70, i -> "c" + i);
-        int expected = expected(rows, List.of(), i -> true).size();
-        assertEquals(expected, read(reader(), storage(file), context(List.of(), 9)).size());
-        assertEquals(expected, read(reader(X, S), storage(file), context(List.of(), 9)).size());
+        // Empty strings: the pages hold no column either.
+        List<String> expected = Collections.nCopies(expected(rows, List.of(), i -> true).size(), "");
+        assertEquals(expected, read(reader(), storage(file), context(List.of(), 9)));
+        assertEquals(expected, read(reader(X, S), storage(file), context(List.of(), 9)));
     }
 
     /** Each output row carries its file row's position, also in a split that starts later in the file, and with a limit. */

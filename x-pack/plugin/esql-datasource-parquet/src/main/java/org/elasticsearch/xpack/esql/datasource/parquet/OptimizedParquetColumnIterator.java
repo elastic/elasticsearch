@@ -206,9 +206,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN} column when present in the projection;
      * the iterator turns each emitted row's (row-group ordinal, in-block index) coordinate into
      * a stable file-global {@code long} the deferred-extraction path can later use to look the
-     * row up directly from the file's footer. {@code null} when the projection does not include
-     * {@code _rowPosition} — building the prefix sum is cheap but pointless if no row-position
-     * column is asked for.
+     * row up directly from the file's footer. An expansion uses it to name the file row in a
+     * malformed-list failure. {@code null} when the projection does not include {@code _rowPosition}
+     * and no list is expanded.
      */
     private final long[] rowGroupFirstRowGlobal;
     /**
@@ -4595,7 +4595,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
         Page result;
         int droppedRows = 0;
-        if (rowsToRead == 0) {
+        if (expander != null && expander.continuesRow()) {
             result = nextOfHeldRow();
         } else if (useLateMaterialization) {
             result = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG);
@@ -4634,6 +4634,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return result;
     }
 
+    private RuntimeException expandFailure(Throwable t) {
+        String where = "] at row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]";
+        return ParquetReadFailures.wrap(t, "Failed to expand [" + expansionPlan.column() + where);
+    }
+
     /** Moves the expansion to its next batch, and returns how many rows to read of the other columns: 0 for more of the held one. */
     private int nextExpandedRows(int maxEntries) {
         try {
@@ -4641,16 +4646,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             assert more : "called only while the row group has rows or entries left";
             return expander.rows();
         } catch (RuntimeException e) {
-            throw ParquetReadFailures.wrap(
-                e,
-                "Failed to expand ["
-                    + expansionPlan.column()
-                    + "] at row group ["
-                    + (rowGroupOrdinal + 1)
-                    + "] in file ["
-                    + fileLocation
-                    + "]"
-            );
+            throw expandFailure(e);
         }
     }
 
@@ -4667,16 +4663,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return new Page(emittedRows(blocks, null, 1), blocks);
         } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
-            throw ParquetReadFailures.wrap(
-                e,
-                "Failed to expand ["
-                    + expansionPlan.column()
-                    + "] at row group ["
-                    + (rowGroupOrdinal + 1)
-                    + "] in file ["
-                    + fileLocation
-                    + "]"
-            );
+            throw expandFailure(e);
         }
     }
 

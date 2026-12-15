@@ -3378,9 +3378,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // For range-restricted reads the iterator only sees a subset of the file's blocks, but
         // the deferred-extraction identities must remain file-global so the extractor can later
         // bind them to the full footer. Compute the per-range-block file-global offsets up front
-        // and hand them to the iterator (it ignores them when the projection has no
-        // {@code _rowPosition} column).
-        // An expansion uses the same offsets to name the file row in a malformed-list failure.
+        // and hand them to the iterator. It uses them for a projected {@code _rowPosition} column, and
+        // for an expansion to name the file row in a malformed-list failure.
         long[] rangeBlockGlobalOffsets = expansion != null
             || (context.projectedColumns() != null && context.projectedColumns().contains(ColumnExtractor.ROW_POSITION_COLUMN))
                 ? computeRangeBlockFileGlobalOffsets(fullFooter, rangeStart, rangeEnd)
@@ -3457,8 +3456,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * @param rangeBlockGlobalOffsets per-row-group file-global first-row offsets when the
      *                                iterator only sees a subset of the file's row groups
      *                                (range-restricted read with {@code _rowPosition} in the
-     *                                projection); {@code null} for full-file reads or when
-     *                                {@code _rowPosition} is not requested.
+     *                                projection, or with an expansion); {@code null} for full-file
+     *                                reads or when neither is requested.
      */
     private CloseableIterator<Page> buildIterator(
         StorageObject object,
@@ -3654,8 +3653,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ? precomputedColumnInfos
             : buildRowColumnInfos(projectedSchema, projectedAttributes);
         // Without a plan, a reason means that the file has the list in another shape.
+        boolean listInAnotherShape = expansionPlan == null && nullReasons.isEmpty() == false;
         Predicate<String> childInFile = name -> isExpanded(name)
-            && (expansionPlan != null ? expansionPlan.isInFile(name) : nullReasons.isEmpty() == false);
+            && (listInAnotherShape || expansionPlan != null && expansionPlan.isInFile(name));
         String[] absentColumnWarnings = buildAbsentColumnWarnings(projectedAttributes, columnInfos, childInFile);
         String fileLocation = safeObjectName(storageObject.path());
         String dropReason = validatePlannerTypesAgainstFile(

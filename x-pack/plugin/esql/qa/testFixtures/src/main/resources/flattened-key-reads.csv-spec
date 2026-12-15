@@ -303,3 +303,81 @@ FROM flattened_paths_unmapped
 id:keyword | attributes.host:keyword
 u1         | d
 ;
+
+// A key is the name as it is written, whatever its characters: a name that is no plain identifier is quoted with backticks.
+// [attributes.`a[0]`] is the key [a[0]] and not the first value of [a]. [flattened_odd_keys] has such keys.
+quotedKeysOfARenamedMap
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM flattened_odd_keys
+| RENAME attributes AS m
+| EVAL bracket = m.`foo[bar`, index = m.`a[0]`, array = m.a, mixed = m.`foo!#[]bar`, space = m.`with space`
+| KEEP id, bracket, index, array, mixed, space
+| SORT id
+;
+
+id:keyword | bracket:keyword | index:keyword | array:keyword | mixed:keyword | space:keyword
+o1         | v               | z             | [x, y]        | w             | s
+o2         | null            | q             | null          | null          | null
+;
+
+whereOnAQuotedKeyOfACopy
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM flattened_odd_keys
+| EVAL m = attributes
+| WHERE m.`a[0]` == "q" OR m.`foo!#[]bar` == "w"
+| KEEP id
+| SORT id
+;
+
+id:keyword
+o1
+o2
+;
+
+statsByAQuotedKeyOfARenamedMap
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM flattened_odd_keys
+| RENAME attributes AS m
+| STATS c = COUNT(*) BY m.`a[0]`
+| SORT `m.a[0]`
+;
+
+c:long | m.a[0]:keyword
+1      | q
+1      | z
+;
+
+// The same keys from the field of the index
+quotedKeysOfAField
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM flattened_odd_keys
+| EVAL bracket = attributes.`foo[bar`, index = attributes.`a[0]`, mixed = attributes.`foo!#[]bar`, space = attributes.`with space`
+| KEEP id, bracket, index, mixed, space
+| SORT id
+;
+
+id:keyword | bracket:keyword | index:keyword | mixed:keyword | space:keyword
+o1         | v               | z             | w             | s
+o2         | null            | q             | null          | null
+;
+
+whereOnAQuotedKeyOfAField
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM flattened_odd_keys
+| WHERE attributes.`a[0]` == "q"
+| KEEP id
+;
+
+id:keyword
+o2
+;

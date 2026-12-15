@@ -1,0 +1,3 @@
+id:keyword,attributes
+o1,{"a":["x"\,"y"]\,"a[0]":"z"\,"foo[bar":"v"\,"foo!#[]bar":"w"\,"with space":"s"}
+o2,{"a[0]":"q"}

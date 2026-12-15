@@ -75,6 +75,16 @@ public final class EqlPageConverter {
 
     private EqlPageConverter() {}
 
+    static boolean readsSource(List<Attribute> schema) {
+        // Must match valueFor: only a METADATA _source column reads Event#source().
+        for (Attribute attr : schema) {
+            if (attr instanceof MetadataAttribute && SourceFieldMapper.NAME.equals(attr.name())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** One output row: an event plus, for sequence/sample matches, the match ordinal, stage index and join keys. */
     private record Row(long sequenceOrdinal, int stage, List<Object> joinKeys, Event event) {}
 

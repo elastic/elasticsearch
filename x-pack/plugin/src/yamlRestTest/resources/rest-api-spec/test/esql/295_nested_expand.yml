@@ -6,7 +6,7 @@ setup:
           path: /_query
           parameters: []
           capabilities: [nested_expand]
-      reason: "NESTED_EXPAND is snapshot-only"
+      reason: "NESTED_EXPAND needs the nested feature flag"
   - do:
       indices.create:
         index: nested_expand
@@ -209,6 +209,84 @@ setup:
   - match: { values.2: ["2", null, null] }
 
 ---
+"Pages smaller than the objects of a parent still give every object once":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "3" } }
+          - { "id": "3", "items": [ { "sku": "c", "qty": 3 }, { "sku": "d", "qty": 4 }, { "sku": "e", "qty": 5 }, { "sku": "f", "qty": 6 }, { "sku": "g", "qty": 7 } ] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items.sku, items.qty | SORT id, items.sku'
+          pragma:
+            page_size: 2
+          accept_pragma_risks: true
+  - length: { values: 8 }
+  - match: { values.0: ["1", "a", 1] }
+  - match: { values.1: ["1", "b", 2] }
+  - match: { values.2: ["2", null, null] }
+  - match: { values.3: ["3", "c", 3] }
+  - match: { values.4: ["3", "d", 4] }
+  - match: { values.5: ["3", "e", 5] }
+  - match: { values.6: ["3", "f", 6] }
+  - match: { values.7: ["3", "g", 7] }
+
+---
+"A LIMIT after NESTED_EXPAND gives that many rows when pages are smaller than the objects":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "3" } }
+          - { "id": "3", "items": [ { "sku": "c", "qty": 3 }, { "sku": "d", "qty": 4 }, { "sku": "e", "qty": 5 }, { "sku": "f", "qty": 6 }, { "sku": "g", "qty": 7 } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nested_expand | WHERE id == "3" | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 3 | STATS rows = COUNT(*), skus = COUNT_DISTINCT(items.sku)'
+          pragma:
+            page_size: 2
+          accept_pragma_risks: true
+  - match: { values: [ [ 3, 3 ] ] }
+
+---
+"Objects of parents indexed by separate refreshes each come once when pages are smaller than the objects":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "3" } }
+          - { "id": "3", "items": [ { "sku": "c", "qty": 3 }, { "sku": "d", "qty": 4 }, { "sku": "e", "qty": 5 } ] }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "4" } }
+          - { "id": "4", "items": [ { "sku": "f", "qty": 6 }, { "sku": "g", "qty": 7 }, { "sku": "h", "qty": 8 } ] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku'
+          pragma:
+            page_size: 2
+          accept_pragma_risks: true
+  - length: { values: 9 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["2", null] }
+  - match: { values.3: ["3", "c"] }
+  - match: { values.4: ["3", "d"] }
+  - match: { values.5: ["3", "e"] }
+  - match: { values.6: ["4", "f"] }
+  - match: { values.7: ["4", "g"] }
+  - match: { values.8: ["4", "h"] }
+
+---
 "A query without NESTED_EXPAND does not expose nested fields":
   - do:
       catch: /Unknown column \[items.sku\]/
@@ -260,6 +338,14 @@ setup:
 
 ---
 "A runtime field under a nested name stays on the parent document":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       esql.query:
         body:
@@ -274,6 +360,18 @@ setup:
   - length: { values: 2 }
   - match: { values.0: [1, 5] }
   - match: { values.1: [2, 5] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_runtime | WHERE items.calculated > 1 | NESTED_EXPAND items | KEEP items.qty, items.calculated | SORT items.qty | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: [1, 5] }
+  - match: { values.1: [2, 5] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_runtime | WHERE items.calculated > 5 | NESTED_EXPAND items | KEEP items.qty | LIMIT 10'
+  - length: { values: 0 }
 
 ---
 "A nested collection with no mapped leaf fields is unknown":
@@ -330,6 +428,14 @@ setup:
 
 ---
 "A source-only runtime field under a nested name reads the parent's synthetic source":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_runtime_synthetic
@@ -1082,7 +1188,15 @@ setup:
   - match: { values.1: ["a", "other"] }
 
 ---
-"A runtime child converts like an indexed one when another index maps the field with a different type":
+"A name that is a runtime field in one index and a nested child in another cannot be read after the expansion":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_mix_runtime_long
@@ -1169,26 +1283,46 @@ setup:
           - { "id": "rk", "parent_text": "5", "items": [ { "qty": 1 }, { "qty": 2 } ] }
           - { "index": { "_index": "ne_mix_long", "_id": "1" } }
           - { "id": "l", "items": [ { "v": 9 } ] }
+  # A name of two types does not stop an expansion that does not use it
   - do:
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s | SORT id, s | LIMIT 10'
-  - length: { values: 4 }
-  - match: { values.0: ["k", "x"] }
-  - match: { values.1: ["k", "y"] }
-  - match: { values.2: ["rl", "7"] }
-  - match: { values.3: ["rl", "7"] }
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["k"], ["k"], ["rl"], ["rl"]] }
   - do:
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | EVAL n = TO_LONG(items.v) | KEEP id, n | SORT id, n | LIMIT 10'
-  - length: { values: 3 }
-  - match: { values.0: ["l", 9] }
-  - match: { values.1: ["rk", 5] }
-  - match: { values.2: ["rk", 5] }
-
+          query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["l"], ["rk"], ["rk"]] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id, items.v | SORT id | LIMIT 10'
+  - match: { columns.1.name: items.v }
+  - match: { columns.1.type: unsupported }
+  - match: { values: [["k", null], ["k", null], ["rl", null], ["rl", null]] }
+  - do:
+      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field in some indices and a field of nested \[items\] in others/'
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s'
+  # The name is unsupported even where both indices give it the same type
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_long | NESTED_EXPAND items | KEEP id, items.v | SORT id | LIMIT 10'
+  - match: { columns.1.type: unsupported }
+  - match: { values: [["l", null], ["rl", null], ["rl", null]] }
 ---
 "A source-only runtime keyword under a nested name reads the parent's synthetic source like stored source":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_runtime_keyword_synthetic

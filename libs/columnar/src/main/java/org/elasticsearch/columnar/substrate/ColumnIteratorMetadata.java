@@ -53,6 +53,13 @@ public record ColumnIteratorMetadata(
         return offset >= 0;
     }
 
+    /** Adds the presence to {@code spans}: nothing is written for an empty or dense column. */
+    public void addSpans(DiskSpans spans) {
+        if (isSparse()) {
+            spans.add(DiskSpans.File.ADDRESSING, offset, length);
+        }
+    }
+
     static ColumnIteratorMetadata empty(int maxDoc) {
         return new ColumnIteratorMetadata(OFFSET_EMPTY, 0L, (short) -1, (byte) -1, 0, maxDoc);
     }

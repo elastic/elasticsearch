@@ -16,10 +16,12 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -32,11 +34,15 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.instanceOf;
@@ -485,5 +491,423 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
         }
         assertEquals(2, limiter.availablePermits());
         assertEquals(0, budget.inFlight());
+    }
+
+    public void testByteBufferThrowingCallbackReleasesPermitOnce() throws Exception {
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(4, 60_000L, null);
+        budget.acquire();
+        ByteArrayStorageObject leaf = new ByteArrayStorageObject(
+            StoragePath.of("mem://test"),
+            "hello".getBytes(StandardCharsets.UTF_8),
+            0,
+            5
+        );
+        RetryableStorageObject retryable = new RetryableStorageObject(leaf, RetryPolicy.NONE);
+        QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(retryable, budget);
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+
+        obj.readBytesAsync(0, ByteBuffer.allocate(5), Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(Integer n) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+
+        assertEquals(1, responses.get());
+        assertEquals(0, failures.get());
+        assertEquals("unrelated held permit must remain inFlight=1", 1, budget.inFlight());
+        budget.release();
+        budget.close();
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testBargeInlineThrowingCallbackReleasesPermitOnce() throws Exception {
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(4, 60_000L, null);
+        budget.acquire();
+        AtomicInteger resultCloses = new AtomicInteger();
+        DirectReadBuffer result = new DirectReadBuffer(
+            ByteBuffer.wrap("data".getBytes(StandardCharsets.UTF_8)),
+            resultCloses::incrementAndGet
+        );
+        StorageObject delegate = mock(StorageObject.class);
+        doAnswer(inv -> {
+            ActionListener<DirectReadBuffer> listener = inv.getArgument(4);
+            try {
+                listener.onResponse(result);
+            } catch (Throwable t) {
+                result.close();
+                throw t;
+            }
+            return (Releasable) () -> {};
+        }).when(delegate).startReadBytesAsync(anyLong(), anyLong(), any(), any(), any(ActionListener.class), anyBoolean());
+
+        QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(delegate, budget);
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+
+        IllegalStateException thrown = expectThrows(
+            IllegalStateException.class,
+            () -> obj.startReadBytesAsync(0, 4, FACTORY, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer r) {
+                    responses.incrementAndGet();
+                    throw new IllegalStateException("boom");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    failures.incrementAndGet();
+                }
+            }, true)
+        );
+        assertEquals("boom", thrown.getMessage());
+        assertEquals(1, resultCloses.get());
+        assertEquals(1, responses.get());
+        assertEquals(0, failures.get());
+        assertEquals("unrelated held permit must remain inFlight=1", 1, budget.inFlight());
+        budget.release();
+        budget.close();
+    }
+
+    public void testFailedDirectBufferHandoffClosesBufferOnceThroughProductionStack() {
+        byte[] data = "hello".getBytes(StandardCharsets.UTF_8);
+        StorageObject leaf = new ByteArrayStorageObject(StoragePath.of("s3://bucket/key"), data, 0, data.length);
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(4, false));
+        ConcurrencyLimitedStorageObject limited = new ConcurrencyLimitedStorageObject(leaf, limiter);
+        RetryableStorageObject retryable = new RetryableStorageObject(limited, RetryPolicy.NONE);
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(4, 60_000L, null);
+        QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(retryable, budget);
+
+        AtomicInteger closeCount = new AtomicInteger();
+        DirectBufferFactory countingFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), closeCount::incrementAndGet);
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+
+        obj.startReadBytesAsync(0, 4, countingFactory, Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+        assertEquals(1, closeCount.get());
+        assertEquals(1, responses.get());
+        assertEquals(0, failures.get());
+        assertEquals(0, budget.inFlight());
+        assertEquals(4, limiter.availablePermits());
+        budget.close();
+
+        // Also verify the default leaf preserves the original exception and closes once under Runnable::run.
+        AtomicInteger leafCloses = new AtomicInteger();
+        AtomicInteger leafFailures = new AtomicInteger();
+        DirectBufferFactory leafFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), leafCloses::incrementAndGet);
+        IllegalStateException thrown = expectThrows(
+            IllegalStateException.class,
+            () -> leaf.startReadBytesAsync(0, 4, leafFactory, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw new IllegalStateException("boom");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    leafFailures.incrementAndGet();
+                }
+            })
+        );
+        assertEquals("boom", thrown.getMessage());
+        assertEquals(1, leafCloses.get());
+        assertEquals(0, leafFailures.get());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testLateResponseAfterStartFailureDisposesBuffer() throws Exception {
+        for (boolean barge : new boolean[] { false, true }) {
+            QueryConcurrencyBudget budget = new QueryConcurrencyBudget(4, 60_000L, null);
+            AtomicReference<ActionListener<DirectReadBuffer>> captured = new AtomicReference<>();
+            StorageObject delegate = mock(StorageObject.class);
+            doAnswer(inv -> {
+                captured.set(inv.getArgument(4));
+                throw new RuntimeException("sync start failure");
+            }).when(delegate).startReadBytesAsync(anyLong(), anyLong(), any(), any(), any(ActionListener.class), anyBoolean());
+
+            QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(delegate, budget);
+            AtomicInteger responses = new AtomicInteger();
+            AtomicInteger failures = new AtomicInteger();
+            obj.startReadBytesAsync(0, 4, FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+                responses.incrementAndGet();
+                buf.close();
+            }, e -> failures.incrementAndGet()), barge);
+
+            assertEquals(1, failures.get());
+            assertEquals(0, budget.inFlight());
+
+            AtomicInteger lateCloses = new AtomicInteger();
+            DirectReadBuffer lateBuffer = new DirectReadBuffer(ByteBuffer.allocate(4), lateCloses::incrementAndGet);
+            captured.get().onResponse(lateBuffer);
+
+            assertEquals("late onResponse must be suppressed for barge=" + barge, 0, responses.get());
+            assertEquals("failure must fire once for barge=" + barge, 1, failures.get());
+            assertEquals("late buffer must be closed once for barge=" + barge, 1, lateCloses.get());
+            assertEquals("permit count must stay balanced for barge=" + barge, 0, budget.inFlight());
+            budget.close();
+        }
+    }
+
+    public void testZeroPermitQueryWrapperInlineThrowingCallbackDoesNotFailSubscriber() {
+        byte[] data = "hello".getBytes(StandardCharsets.UTF_8);
+        StorageObject leaf = new ByteArrayStorageObject(StoragePath.of("mem://test"), data, 0, data.length);
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(
+            0,
+            QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
+            null,
+            AdmissionTracker.NOOP,
+            new TaskId("coord", 1)
+        );
+        QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(leaf, budget);
+
+        AtomicInteger closeCount = new AtomicInteger();
+        DirectBufferFactory countingFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), closeCount::incrementAndGet);
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+
+        obj.startReadBytesAsync(0, 4, countingFactory, Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+
+        assertEquals(1, responses.get());
+        assertEquals(0, failures.get());
+        assertEquals(1, closeCount.get());
+        budget.close();
+    }
+
+    public void testDefaultLeafClosesBufferOnceOnInlineError() {
+        byte[] data = "hello".getBytes(StandardCharsets.UTF_8);
+        StorageObject leaf = new ByteArrayStorageObject(StoragePath.of("mem://test"), data, 0, data.length);
+
+        AtomicInteger consumerErrorCloses = new AtomicInteger();
+        AtomicInteger consumerErrorFailures = new AtomicInteger();
+        DirectBufferFactory consumerFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), consumerErrorCloses::incrementAndGet);
+        AssertionError consumerThrown = expectThrows(
+            AssertionError.class,
+            () -> leaf.startReadBytesAsync(0, 4, consumerFactory, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw new AssertionError("consumer error");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    consumerErrorFailures.incrementAndGet();
+                }
+            })
+        );
+        assertEquals("consumer error", consumerThrown.getMessage());
+        assertEquals(1, consumerErrorCloses.get());
+        assertEquals(0, consumerErrorFailures.get());
+
+        StorageObject errorLeaf = new AbstractTestStorageObject() {
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("mem://error");
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int readBytes(long position, ByteBuffer target) {
+                throw new AssertionError("read error");
+            }
+        };
+        AtomicInteger readErrorCloses = new AtomicInteger();
+        AtomicInteger readErrorFailures = new AtomicInteger();
+        DirectBufferFactory readFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), readErrorCloses::incrementAndGet);
+        AssertionError readThrown = expectThrows(
+            AssertionError.class,
+            () -> errorLeaf.startReadBytesAsync(0, 4, readFactory, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    fail("read threw Error before response");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    readErrorFailures.incrementAndGet();
+                }
+            })
+        );
+        assertEquals("read error", readThrown.getMessage());
+        assertEquals(1, readErrorCloses.get());
+        assertEquals(0, readErrorFailures.get());
+    }
+
+    public void testDefaultLeafClosesBufferOnceOnQueuedExecutorError() {
+        byte[] data = "hello".getBytes(StandardCharsets.UTF_8);
+        StorageObject leaf = new ByteArrayStorageObject(StoragePath.of("mem://test"), data, 0, data.length);
+        List<Runnable> queued = new ArrayList<>();
+        Executor queuingExecutor = queued::add;
+
+        AtomicInteger consumerErrorCloses = new AtomicInteger();
+        AtomicInteger consumerErrorFailures = new AtomicInteger();
+        DirectBufferFactory consumerFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), consumerErrorCloses::incrementAndGet);
+        leaf.startReadBytesAsync(0, 4, consumerFactory, queuingExecutor, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                throw new AssertionError("consumer error");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                consumerErrorFailures.incrementAndGet();
+            }
+        });
+        assertEquals(1, queued.size());
+        assertEquals(0, consumerErrorCloses.get());
+        AssertionError consumerThrown = expectThrows(AssertionError.class, () -> queued.remove(0).run());
+        assertEquals("consumer error", consumerThrown.getMessage());
+        assertEquals(1, consumerErrorCloses.get());
+        assertEquals(0, consumerErrorFailures.get());
+
+        StorageObject errorLeaf = new AbstractTestStorageObject() {
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("mem://error");
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int readBytes(long position, ByteBuffer target) {
+                throw new AssertionError("read error");
+            }
+        };
+        AtomicInteger readErrorCloses = new AtomicInteger();
+        AtomicInteger readErrorFailures = new AtomicInteger();
+        DirectBufferFactory readFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), readErrorCloses::incrementAndGet);
+        errorLeaf.startReadBytesAsync(0, 4, readFactory, queuingExecutor, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                fail("read threw Error before response");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                readErrorFailures.incrementAndGet();
+            }
+        });
+        assertEquals(1, queued.size());
+        assertEquals(0, readErrorCloses.get());
+        AssertionError readThrown = expectThrows(AssertionError.class, () -> queued.remove(0).run());
+        assertEquals("read error", readThrown.getMessage());
+        assertEquals(1, readErrorCloses.get());
+        assertEquals(0, readErrorFailures.get());
+    }
+
+    public void testDefaultLeafCloseErrorPropagationAndSelfSuppression() {
+        byte[] data = "hello".getBytes(StandardCharsets.UTF_8);
+        StorageObject leaf = new ByteArrayStorageObject(StoragePath.of("mem://test"), data, 0, data.length);
+
+        // (a) Same Error instance thrown by handoff and buffer.close() must not self-suppress.
+        AssertionError sameError = new AssertionError("same");
+        AtomicInteger sameErrorFailures = new AtomicInteger();
+        DirectBufferFactory sameErrorFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> { throw sameError; });
+        AssertionError sameThrown = expectThrows(
+            AssertionError.class,
+            () -> leaf.startReadBytesAsync(0, 4, sameErrorFactory, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw sameError;
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    sameErrorFailures.incrementAndGet();
+                }
+            })
+        );
+        assertSame(sameError, sameThrown);
+        assertEquals(0, sameThrown.getSuppressed().length);
+        assertEquals(0, sameErrorFailures.get());
+
+        // (b) RuntimeException from handoff + distinct Error from close() must propagate the Error.
+        AssertionError closeError = new AssertionError("close error");
+        IllegalStateException handoffEx = new IllegalStateException("handoff");
+        AtomicInteger distinctErrorFailures = new AtomicInteger();
+        DirectBufferFactory distinctErrorFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> { throw closeError; });
+        AssertionError distinctThrown = expectThrows(
+            AssertionError.class,
+            () -> leaf.startReadBytesAsync(0, 4, distinctErrorFactory, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw handoffEx;
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    distinctErrorFailures.incrementAndGet();
+                }
+            })
+        );
+        assertSame(closeError, distinctThrown);
+        assertEquals(1, distinctThrown.getSuppressed().length);
+        assertSame(handoffEx, distinctThrown.getSuppressed()[0]);
+        assertEquals(0, distinctErrorFailures.get());
     }
 }

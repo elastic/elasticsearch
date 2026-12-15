@@ -15,7 +15,6 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.scheduler.SchedulerEngine;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xpack.core.ilm.LifecycleSettings;
-import org.elasticsearch.xpack.core.scheduler.CronSchedule;
 import org.elasticsearch.xpack.core.slm.SnapshotLifecyclePolicy;
 
 import java.io.Closeable;
@@ -87,7 +86,10 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
     private void rescheduleRetentionJob() {
         final String schedule = this.slmRetentionSchedule;
         if (this.running.get() && this.isMaster && Strings.hasText(schedule)) {
-            final SchedulerEngine.Job retentionJob = new SchedulerEngine.Job(SLM_RETENTION_JOB_ID, new CronSchedule(schedule));
+            final SchedulerEngine.Job retentionJob = new SchedulerEngine.Job(
+                SLM_RETENTION_JOB_ID,
+                LifecycleSettings.parseRetentionSchedule(schedule)
+            );
             logger.debug("scheduling SLM retention job for [{}]", schedule);
             this.scheduler.add(retentionJob);
         } else {

@@ -23,12 +23,14 @@ import org.elasticsearch.xpack.core.watcher.watch.ClockMock;
 import org.elasticsearch.xpack.slm.history.SnapshotHistoryStore;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.Mockito.mock;
 
@@ -71,6 +73,42 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
             assertThat(service.getScheduler().jobCount(), equalTo(0));
 
             threadPool.shutdownNow();
+        }
+    }
+
+    public void testIntervalScheduleIsScheduled() throws InterruptedException {
+        ClockMock clock = new ClockMock();
+
+        ThreadPool threadPool = new TestThreadPool("test");
+        try (
+            ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool, clusterSettings);
+            SnapshotRetentionService service = new SnapshotRetentionService(Settings.EMPTY, FakeRetentionTask::new, clock)
+        ) {
+            service.init(clusterService);
+            service.onMaster();
+            service.setUpdateSchedule("30m");
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+
+            service.offMaster();
+            assertThat(service.getScheduler().jobCount(), equalTo(0));
+        } finally {
+            threadPool.shutdownNow();
+            threadPool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testRetentionScheduleSettingValidation() {
+        for (String valid : List.of("0 30 1 * * ?", "0 0/30 * * * ?", "1h", "30m", "90s", "")) {
+            Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, valid).build();
+            assertThat(LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(settings), equalTo(valid));
+        }
+        for (String invalid : List.of("not a schedule", "0", "-1", "0h", "5 5")) {
+            Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, invalid).build();
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(settings)
+            );
+            assertThat(e.getMessage(), containsString("invalid cron expression or interval [" + invalid + "]"));
         }
     }
 

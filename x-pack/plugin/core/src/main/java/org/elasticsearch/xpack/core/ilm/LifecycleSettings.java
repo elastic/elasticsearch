@@ -8,6 +8,8 @@ package org.elasticsearch.xpack.core.ilm;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.scheduler.SchedulerEngine;
+import org.elasticsearch.common.scheduler.TimeValueSchedule;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.scheduler.CronSchedule;
@@ -89,6 +91,11 @@ public class LifecycleSettings {
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
+    /**
+     * Setting for when the SLM retention task runs. Like the {@code schedule} of an SLM policy, the value is either a cron expression
+     * or an interval (e.g. {@code 1h}). An interval is measured from the moment the job is scheduled on the elected master, which
+     * spreads the runs of different clusters rather than aligning them on a wall-clock time.
+     */
     public static final Setting<String> SLM_RETENTION_SCHEDULE_SETTING = Setting.simpleString(
         SLM_RETENTION_SCHEDULE,
         // Default to 1:30am every day
@@ -96,12 +103,12 @@ public class LifecycleSettings {
         str -> {
             try {
                 if (Strings.hasText(str)) {
-                    // Test that the setting is a valid cron syntax
-                    new CronSchedule(str);
+                    // Test that the setting is a valid cron expression or interval
+                    parseRetentionSchedule(str);
                 }
             } catch (Exception e) {
                 throw new IllegalArgumentException(
-                    "invalid cron expression [" + str + "] for SLM retention schedule [" + SLM_RETENTION_SCHEDULE + "]",
+                    "invalid cron expression or interval [" + str + "] for SLM retention schedule [" + SLM_RETENTION_SCHEDULE + "]",
                     e
                 );
             }
@@ -109,6 +116,26 @@ public class LifecycleSettings {
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
+
+    /**
+     * Parses a value of {@link #SLM_RETENTION_SCHEDULE_SETTING}: a cron expression, or failing that a positive interval such as
+     * {@code 1h}, mirroring how the schedule of an SLM policy is interpreted.
+     *
+     * @throws IllegalArgumentException if the value is neither a valid cron expression nor a positive interval
+     */
+    public static SchedulerEngine.Schedule parseRetentionSchedule(String schedule) {
+        try {
+            return new CronSchedule(schedule);
+        } catch (IllegalArgumentException cronException) {
+            try {
+                return new TimeValueSchedule(TimeValue.parseTimeValue(schedule, SLM_RETENTION_SCHEDULE));
+            } catch (IllegalArgumentException intervalException) {
+                intervalException.addSuppressed(cronException);
+                throw intervalException;
+            }
+        }
+    }
+
     public static final Setting<TimeValue> SLM_RETENTION_DURATION_SETTING = Setting.timeSetting(
         SLM_RETENTION_DURATION,
         TimeValue.timeValueHours(1),

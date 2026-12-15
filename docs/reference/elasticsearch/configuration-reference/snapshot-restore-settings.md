@@ -50,7 +50,7 @@ $$$slm-history-index-enabled$$$
 $$$slm-retention-schedule$$$
 
 `slm.retention_schedule`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [cron scheduler value](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron)) Controls when the [retention task](docs-content://deploy-manage/tools/snapshot-and-restore/create-snapshots.md#slm-retention-task) runs. Can be a periodic or absolute time schedule. Supports all values supported by the [cron scheduler](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron). Defaults to daily at 1:30am UTC: `0 30 1 * * ?`.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [cron scheduler value](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron) or [time value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Controls when the [retention task](docs-content://deploy-manage/tools/snapshot-and-restore/create-snapshots.md#slm-retention-task) runs. Can be an absolute time schedule or a periodic interval, like the `schedule` of an {{slm-init}} policy. Supports all values supported by the [cron scheduler](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron), or an interval such as `1h` or `30m`. An interval is measured from the time the elected master schedules the job (when it is elected, or when the setting is updated), so it is not aligned to a wall-clock time. Defaults to daily at 1:30am UTC: `0 30 1 * * ?`.
 
 $$$slm-retention-duration$$$
 

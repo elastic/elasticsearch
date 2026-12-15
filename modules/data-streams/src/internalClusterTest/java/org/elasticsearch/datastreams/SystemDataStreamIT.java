@@ -409,6 +409,11 @@ public class SystemDataStreamIT extends ESIntegTestCase {
             Map<String, Object> settings = entityAsMap(restClient.performRequest(getSettings));
             assertThat(ObjectPath.eval("data_streams.0.name", settings), equalTo(dataStreamName));
             assertThat(ObjectPath.eval("data_streams.0.effective_settings.index.refresh_interval", settings), nullValue());
+            Map<String, Object> simulated = entityAsMap(
+                restClient.performRequest(new Request("POST", "/_index_template/_simulate_index/" + dataStreamName))
+            );
+            assertThat(ObjectPath.eval("template.mappings.properties.second.type", simulated), equalTo("keyword"));
+            assertThat(ObjectPath.eval("template.mappings.properties.broader", simulated), nullValue());
 
             // The template of the data stream can't be removed or stop matching it, even though the broader template matches it
             re = expectThrows(

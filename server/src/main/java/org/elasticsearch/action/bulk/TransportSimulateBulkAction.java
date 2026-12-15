@@ -279,7 +279,7 @@ public class TransportSimulateBulkAction extends TransportAbstractBulkAction {
                 }
                 ProjectMetadata simulatedProjectMetadata = simulatedProjectMetadataBuilder.build();
 
-                String matchingTemplate = findV2Template(simulatedProjectMetadata, request.index(), false);
+                String matchingTemplate = findV2Template(simulatedProjectMetadata, request.index(), false, systemIndices);
                 if (matchingTemplate != null) {
                     /*
                      * The index matches a v2 template (including possibly one or more of the substitutions passed in). So we use this

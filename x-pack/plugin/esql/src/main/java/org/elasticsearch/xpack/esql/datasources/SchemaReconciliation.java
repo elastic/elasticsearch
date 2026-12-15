@@ -195,15 +195,11 @@ public final class SchemaReconciliation {
 
     /**
      * The one read contract every entry of {@code known} was built from, carrying no harvest: statistics and
-     * footer types are the individual file's, and a file nobody listed has neither. A column the entries describe
-     * differently, as a list in one and a map in another, or as lists of different things, is pinned as a column
-     * nothing is said about: no listed file's description is known to be that of a file nobody listed. A column they
-     * describe alike keeps its description.
+     * footer types are the individual file's, and a file nobody listed has neither.
      */
     private static FileSchemaInfo sharedReadContract(Map<StoragePath, FileSchemaInfo> known) {
         Iterator<FileSchemaInfo> entries = known.values().iterator();
         FileSchemaInfo first = entries.next();
-        ExternalSchema pinned = first.fileSchema();
         while (entries.hasNext()) {
             FileSchemaInfo other = entries.next();
             if (sameContract(first, other) == false) {
@@ -214,51 +210,15 @@ public final class SchemaReconciliation {
                         + "read the files resolution did not list under"
                 );
             }
-            pinned = agreedShapes(pinned, other.fileSchema());
         }
-        return new FileSchemaInfo(pinned, first.mapping(), null, null);
-    }
-
-    /**
-     * {@code pinned}, with each list or map that {@code other} describes differently left with nothing below it.
-     */
-    private static ExternalSchema agreedShapes(ExternalSchema pinned, ExternalSchema other) {
-        if (pinned == other || pinned.equals(other)) {
-            return pinned;
-        }
-        List<DatasetField> columns = new ArrayList<>(pinned.size());
-        for (int i = 0; i < pinned.size(); i++) {
-            DatasetField column = pinned.get(i);
-            boolean agreed = column.equals(other.get(i));
-            columns.add(agreed ? column : DatasetField.value(column.name(), DataType.UNSUPPORTED, column.nullable()));
-        }
-        return new ExternalSchema(columns);
+        return new FileSchemaInfo(first.fileSchema(), first.mapping(), null, null);
     }
 
     private static boolean sameContract(FileSchemaInfo a, FileSchemaInfo b) {
         // The rails that build one contract put the same two instances in every entry, so identity answers first
         // and the equality walk is the fallback rather than the cost of each comparison.
-        return (a.fileSchema() == b.fileSchema() || sameColumns(a.fileSchema(), b.fileSchema()))
+        return (a.fileSchema() == b.fileSchema() || a.fileSchema().equals(b.fileSchema()))
             && (a.mapping() == b.mapping() || Objects.equals(a.mapping(), b.mapping()));
-    }
-
-    /**
-     * Compares columns on name, type and nullability only. What a list or a map holds does not change how the column is
-     * read, so files that differ only in that still share a read contract; {@link #sharedReadContract} keeps the
-     * description of a column only where they describe it alike.
-     */
-    private static boolean sameColumns(ExternalSchema a, ExternalSchema b) {
-        if (a.size() != b.size()) {
-            return false;
-        }
-        for (int i = 0; i < a.size(); i++) {
-            DatasetField x = a.get(i);
-            DatasetField y = b.get(i);
-            if (x.name().equals(y.name()) == false || x.dataType() != y.dataType() || x.nullable() != y.nullable()) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**

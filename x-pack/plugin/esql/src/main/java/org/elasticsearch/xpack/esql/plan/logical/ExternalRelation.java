@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerializer;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -75,6 +76,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     private static final TransportVersion ESQL_EXTERNAL_DATASET_NAME = TransportVersion.fromName("esql_external_dataset_name");
     private static final TransportVersion DATASET_DECLARED_SCHEMA = TransportVersion.fromName("dataset_declared_schema");
     private static final TransportVersion ESQL_EXTERNAL_PAGED_LISTING = TransportVersion.fromName("esql_external_paged_listing");
+    private static final TransportVersion ESQL_DATASET_FIELD_CHILDREN = TransportVersion.fromName("esql_dataset_field_children");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -256,10 +258,16 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // contract is "positional column layout for the source", which is the file's actual schema —
         // not the projection. Reusing {@code output} here would mis-align readSchema for any query
         // that triggers projection pushdown on the external source.
-        // A sender without the schema slot falls back to {@code output}, less the virtual columns the metadata bind added.
-        List<DatasetField> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
-            ? ExternalSchema.fieldsOf(in.readNamedWriteableCollectionAsList(Attribute.class))
-            : ExternalSchema.dataAttributesOf(output).attributes();
+        // The slot holds the fields themselves, children included. An older sender wrote them as attributes, which have no
+        // children, and one without the slot falls back to {@code output}, less the virtual columns the metadata bind added.
+        List<DatasetField> sourceSchema;
+        if (in.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN)) {
+            sourceSchema = in.readCollectionAsList(DatasetFieldSerializer::readField);
+        } else if (in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
+            sourceSchema = ExternalSchema.fieldsOf(in.readNamedWriteableCollectionAsList(Attribute.class));
+        } else {
+            sourceSchema = ExternalSchema.dataAttributesOf(output).attributes();
+        }
         String datasetName = in.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME) ? in.readOptionalString() : null;
         DeclaredReadSpec declaredReadSpec = in.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)
             ? DeclaredReadSpec.readFrom(in)
@@ -293,7 +301,10 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeGenericValue(metadata.config());
         out.writeGenericValue(metadata.sourceMetadata());
         // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
-        if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
+        // A peer without children support has no code that reads them, so it gets each column as an attribute, as before.
+        if (out.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN)) {
+            out.writeCollection(metadata.schema(), DatasetFieldSerializer::writeField);
+        } else if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             out.writeNamedWriteableCollection(schemaAttributes());
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {

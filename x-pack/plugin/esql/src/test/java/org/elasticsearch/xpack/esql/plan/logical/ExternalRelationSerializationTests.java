@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -21,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerializerTests;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
@@ -53,8 +55,9 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         List<Attribute> output = randomFieldAttributes(1, 5, false);
         Map<String, Object> config = randomBoolean() ? Map.of() : Map.of("endpoint", "https://s3.example.com");
         Map<String, Object> sourceMetadata = randomBoolean() ? Map.of() : randomSourceMetadataWithStats();
+        List<DatasetField> schema = ExternalSchema.fieldsOf(output);
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            ExternalSchema.fieldsOf(output),
+            randomBoolean() ? DatasetFieldSerializerTests.randomlyWithChildren(schema) : schema,
             sourceType,
             sourcePath,
             null,
@@ -290,11 +293,13 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(roundTripped.output().get(1), instanceOf(ExternalMetadataAttribute.class));
         assertThat(roundTripped.output(), equalTo(output));
 
+        // A peer that predates field children is sent the slot as attributes
+        TransportVersion attributeSlot = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_dataset_field_children"));
         BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(TransportVersion.current());
+        out.setTransportVersion(attributeSlot);
         new PlanStreamOutput(out, configuration()).writeNamedWriteable(original);
         StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), getNamedWriteableRegistry());
-        in.setTransportVersion(TransportVersion.current());
+        in.setTransportVersion(attributeSlot);
         PlanStreamInput pin = new PlanStreamInput(in, in.namedWriteableRegistry(), configuration(), new TestNameIdMapper());
         assertThat(pin.readString(), equalTo(ExternalRelation.ENTRY.name));
         Source.readFrom(pin);
@@ -431,6 +436,81 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     }
 
     /**
+     * Children of schema fields, two levels deep, survive the round trip, including for a schema field outside the
+     * narrowed {@code output}.
+     */
+    public void testSchemaChildrenRoundTrip() throws IOException {
+        ExternalRelation original = relationWithChildren();
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+        assertThat(roundTripped.metadata().schema(), equalTo(original.metadata().schema()));
+        assertThat(roundTripped, equalTo(original));
+    }
+
+    /** A node predating children is sent the schema as attributes, and reads it back without children. */
+    public void testSchemaChildrenDroppedBeforeChildrenVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_dataset_field_children"));
+        ExternalRelation original = relationWithChildren();
+        SimpleSourceMetadata childlessMetadata = new SimpleSourceMetadata(
+            DatasetFieldSerializerTests.withoutChildren(original.metadata().schema()),
+            "parquet",
+            original.sourcePath(),
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
+        ExternalRelation childless = new ExternalRelation(
+            Source.EMPTY,
+            original.sourcePath(),
+            childlessMetadata,
+            original.output(),
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        // Schema columns outside output get fresh attribute ids on every write, so the bytes cannot be compared with
+        // another relation's; instead the older reader must consume the stream exactly.
+        StreamInput in = new NamedWriteableAwareStreamInput(wireBytes(original, before).streamInput(), getNamedWriteableRegistry());
+        in.setTransportVersion(before);
+        PlanStreamInput pin = new PlanStreamInput(in, in.namedWriteableRegistry(), configuration(), new TestNameIdMapper());
+        pin.readNamedWriteable(LogicalPlan.class);
+        assertThat(pin.read(), equalTo(-1));
+
+        ExternalRelation roundTripped = copyInstance(original, before);
+        assertThat(roundTripped.metadata().schema(), equalTo(childlessMetadata.schema()));
+        assertThat(roundTripped, equalTo(childless));
+    }
+
+    private static ExternalRelation relationWithChildren() {
+        DatasetField dims = listOfStructs(
+            "dims",
+            true,
+            Map.of("w", datasetColumn("w", DataType.DOUBLE, true), "h", datasetColumn("h", DataType.DOUBLE, false))
+        );
+        DatasetField items = listOfStructs("items", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true), "dims", dims));
+        DatasetField tags = listOfStructs("tags", true, Map.of("v", datasetColumn("v", DataType.KEYWORD, true)));
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), items, tags);
+        List<Attribute> output = List.of(referenceAttribute("id", DataType.LONG), referenceAttribute("items", DataType.KEYWORD));
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            schema,
+            "parquet",
+            "s3://bucket/x.parquet",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
+        return new ExternalRelation(Source.EMPTY, metadata.location(), metadata, output, FileList.UNRESOLVED, Map.of());
+    }
+
+    private BytesReference wireBytes(ExternalRelation relation, TransportVersion version) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(version);
+        new PlanStreamOutput(out, configuration()).writeNamedWriteable(relation);
+        return out.bytes();
+    }
+
+    /**
      * A 9.6 node reads the schema slot as attributes, so the relation still writes it as attributes carrying each column's
      * name, type and nullability, whether or not the column is also in {@code output}.
      */
@@ -478,5 +558,9 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(slot, everyItem(instanceOf(ReferenceAttribute.class)));
         assertThat("a column in output is written as that output attribute", slot.get(0).id(), equalTo(outputRead.get(0).id()));
         assertSame("a column in output reads back as the output's own instance", outputRead.get(0), slot.get(0));
+    }
+
+    private static DatasetField listOfStructs(String name, boolean nullable, Map<String, DatasetField> fields) {
+        return DatasetField.list(name, nullable, DatasetField.struct("element", true, fields));
     }
 }

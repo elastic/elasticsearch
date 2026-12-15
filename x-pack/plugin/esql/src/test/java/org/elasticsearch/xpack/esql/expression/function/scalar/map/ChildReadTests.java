@@ -205,6 +205,18 @@ public class ChildReadTests extends AbstractScalarFunctionTestCase {
         return new ChildRead(source, args.get(0), BytesRefs.toString(path), DataType.KEYWORD);
     }
 
+    /**
+     * A block whose rows all have at most one value must not look as if one of them could have several: whoever reads the
+     * block would take the slower way that is there for multivalues. A row that failed is left out, because taking back its
+     * values can leave the block prepared for multivalues.
+     */
+    @Override
+    protected void extraBlockTests(Page in, Block out) {
+        if (testCase.getExpectedWarnings() == null) {
+            assertThat(out.mayHaveMultivaluedFields(), equalTo(out.doesHaveMultivaluedFields()));
+        }
+    }
+
     private static void reads(List<TestCaseSupplier> suppliers, String name, List<String> maps, String key, Matcher<?> expected) {
         suppliers.add(supplier(name, () -> testCase(maps, key, expected)));
     }

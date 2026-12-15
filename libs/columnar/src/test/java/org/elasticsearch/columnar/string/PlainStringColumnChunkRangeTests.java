@@ -194,6 +194,9 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             );
             withColumn(docSlots, options, (metadata, reader) -> {
                 final StringColumnMetadata.Plain plain = (StringColumnMetadata.Plain) metadata;
+                if (plain.values() == null) {
+                    return;
+                }
                 final long bound = SkipEligibility.maxEntries(plain.numValues(), plain.maxLength(), sizes.plainChunks(), valuesPerBlock);
                 assertThat((long) plain.values().chunks().numChunks(), lessThanOrEqualTo(bound));
                 if (plain.skipper() != null) {

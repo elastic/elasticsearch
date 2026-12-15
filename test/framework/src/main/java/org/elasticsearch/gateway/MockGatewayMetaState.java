@@ -45,22 +45,22 @@ public class MockGatewayMetaState extends GatewayMetaState {
     private final DiscoveryNode localNode;
 
     @Nullable // if using a real executor for the asynchronous writes of a master-ineligible data node
-    private final ExecutorService asyncPersistedStateExecutor;
+    private final ExecutorService dataOnlyPersistedStateExecutor;
 
-    public MockGatewayMetaState(DiscoveryNode localNode, @Nullable ExecutorService asyncPersistedStateExecutor) {
+    public MockGatewayMetaState(DiscoveryNode localNode, @Nullable ExecutorService dataOnlyPersistedStateExecutor) {
         this.localNode = localNode;
-        this.asyncPersistedStateExecutor = asyncPersistedStateExecutor;
+        this.dataOnlyPersistedStateExecutor = dataOnlyPersistedStateExecutor;
     }
 
     /**
      * Simulates a data-only node writing its first commit synchronously and subsequent commits asynchronously.
      */
-    public static CoordinationState.PersistedState newAsyncPersistedState(
+    public static CoordinationState.PersistedState newDataOnlyPersistedState(
         CoordinationState.PersistedState diskState,
         ExecutorService executor
     ) {
         // The override below routes disk writes to the simulated disk, so no Lucene writer is needed.
-        return new AsyncPersistedState(
+        return new DataOnlyPersistedState(
             null, // only used in writeFirstCommit() which we override
             diskState.getCurrentTerm(),
             diskState.getLastAcceptedState(),
@@ -116,10 +116,10 @@ public class MockGatewayMetaState extends GatewayMetaState {
     }
 
     @Override
-    ExecutorService createAsyncPersistedStateExecutor(Settings settings, ThreadPool threadPool) {
+    ExecutorService createDataOnlyPersistedStateExecutor(Settings settings, ThreadPool threadPool) {
         return Objects.requireNonNullElseGet(
-            asyncPersistedStateExecutor,
-            () -> super.createAsyncPersistedStateExecutor(settings, threadPool)
+            dataOnlyPersistedStateExecutor,
+            () -> super.createDataOnlyPersistedStateExecutor(settings, threadPool)
         );
     }
 

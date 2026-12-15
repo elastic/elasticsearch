@@ -2426,7 +2426,7 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                 // down, so this extra failure possibility is ok.
                 return new SimulatedPersistence(
                     loadedState,
-                    MockGatewayMetaState.newAsyncPersistedState(loadedState, asyncWriteExecutor(threadPool))
+                    MockGatewayMetaState.newDataOnlyPersistedState(loadedState, asyncWriteExecutor(threadPool))
                 );
             } else {
                 return new SimulatedPersistence(

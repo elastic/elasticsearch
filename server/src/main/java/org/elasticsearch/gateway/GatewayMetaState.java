@@ -268,11 +268,11 @@ public class GatewayMetaState implements Closeable {
             persistedClusterStateService.writeFullStateAndLegacyNodeMetadata(0L, emptyState);
         }
 
-        return new AsyncPersistedState(
+        return new DataOnlyPersistedState(
             persistedClusterStateService,
             onDiskState.currentTerm,
             clusterState,
-            createAsyncPersistedStateExecutor(settings, transportService.getThreadPool())
+            createDataOnlyPersistedStateExecutor(settings, transportService.getThreadPool())
         );
     }
 
@@ -507,11 +507,11 @@ public class GatewayMetaState implements Closeable {
      * Persist the first commit before local application can write shard data. This makes the committed cluster UUID durable before
      * any shard writes, so the node cannot restart and join a different cluster with that data. Persist later commits asynchronously.
      */
-    static class AsyncPersistedState extends InMemoryPersistedState {
+    static class DataOnlyPersistedState extends InMemoryPersistedState {
 
-        private static final Logger logger = LogManager.getLogger(AsyncPersistedState.class);
+        private static final Logger logger = LogManager.getLogger(DataOnlyPersistedState.class);
 
-        static final String THREAD_NAME = "AsyncLucenePersistedState#updateTask";
+        static final String THREAD_NAME = "DataOnlyPersistedState#updateTask";
 
         private final PersistedClusterStateService persistedClusterStateService;
         private final ExecutorService threadPoolExecutor;
@@ -522,7 +522,7 @@ public class GatewayMetaState implements Closeable {
         @Nullable
         private ClusterState pendingCommittedState;
 
-        AsyncPersistedState(
+        DataOnlyPersistedState(
             PersistedClusterStateService persistedClusterStateService,
             long currentTerm,
             ClusterState initialState,
@@ -630,13 +630,13 @@ public class GatewayMetaState implements Closeable {
     }
 
     // exposed so it can be overridden by tests
-    ExecutorService createAsyncPersistedStateExecutor(Settings settings, ThreadPool threadPool) {
+    ExecutorService createDataOnlyPersistedStateExecutor(Settings settings, ThreadPool threadPool) {
         final String nodeName = Objects.requireNonNull(Node.NODE_NAME_SETTING.get(settings));
         return EsExecutors.newFixed(
-            nodeName + "/" + AsyncPersistedState.THREAD_NAME,
+            nodeName + "/" + DataOnlyPersistedState.THREAD_NAME,
             1,
             1,
-            daemonThreadFactory(nodeName, AsyncPersistedState.THREAD_NAME),
+            daemonThreadFactory(nodeName, DataOnlyPersistedState.THREAD_NAME),
             threadPool.getThreadContext(),
             EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
         );

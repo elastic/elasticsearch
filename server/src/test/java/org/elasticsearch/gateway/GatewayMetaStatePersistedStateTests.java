@@ -794,7 +794,7 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
         final var disk = newPersistedClusterStateService();
         final var threadPool = new TestThreadPool(getTestName());
         try {
-            final var persistedState = new GatewayMetaState.AsyncPersistedState(
+            final var persistedState = new GatewayMetaState.DataOnlyPersistedState(
                 disk,
                 0L,
                 ClusterState.builder(clusterName).build(),

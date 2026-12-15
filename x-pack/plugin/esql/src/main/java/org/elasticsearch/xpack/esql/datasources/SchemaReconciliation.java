@@ -242,7 +242,7 @@ public final class SchemaReconciliation {
     /**
      * Compares columns on name, type and nullability only. A column's children (the element fields of a list of
      * structs) do not change how the top-level column is read, so files that differ only in them still share a read
-     * contract; {@link #sharedReadContract} then carries no children.
+     * contract; {@link #sharedReadContract} keeps only the children they agree on.
      */
     private static boolean sameColumns(ExternalSchema a, ExternalSchema b) {
         if (a.size() != b.size()) {

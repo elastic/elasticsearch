@@ -213,6 +213,30 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError("FROM ds | STATS c = COUNT(*) BY id | NESTED_EXPAND items", "1:52: Unknown column [items]");
     }
 
+    /**
+     * Another column took the list column's name, so that is said before anything about the list column: that its elements are
+     * not described, that the files name it otherwise, or that an older node cannot read it.
+     */
+    public void testColumnNamedLikeTheCollectionIsSaidFirst() {
+        assertError(
+            "FROM ds | EVAL blob = 1 | NESTED_EXPAND blob",
+            "1:41: NESTED_EXPAND cannot use [blob]: a column of that name replaces it here"
+        );
+        assertError(
+            "FROM ds_renamed | EVAL items = 1 | NESTED_EXPAND items",
+            "1:50: NESTED_EXPAND cannot use [items]: a column of that name replaces it here"
+        );
+        TransportVersion beforeCollection = TransportVersionUtils.getPreviousVersion(COLLECTION);
+        assumeTrue("the collection column is newer than the expansion", beforeCollection.supports(NestedExpand.VERSION));
+        TestAnalyzer older = AnalyzerNestedExpandTests.nestedAnalyzer(beforeCollection)
+            .externalSourceResolution(new ExternalSourceResolution(sources()));
+        assertError(
+            older,
+            "FROM ds | EVAL items = 1 | NESTED_EXPAND items",
+            containsString("1:42: NESTED_EXPAND cannot use [items]: a column of that name replaces it here")
+        );
+    }
+
     /** The list column was dropped, so there are no elements to read: the name is unknown, under every unmapped-fields mode. */
     public void testDroppedCollectionIsUnknown() {
         assertError("FROM ds | DROP items | NESTED_EXPAND items", "1:38: Unknown column [items]");

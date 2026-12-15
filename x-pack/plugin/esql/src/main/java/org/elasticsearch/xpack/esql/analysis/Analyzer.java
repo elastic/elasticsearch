@@ -2092,9 +2092,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Attribute column = null;
             if (columnId != null) {
                 column = childrenOutput.stream().filter(a -> a.id().equals(columnId)).findFirst().orElse(null);
-                if (column == null && replacesTheCollection(childrenOutput, path, columnId) == false) {
-                    // The list column was dropped or renamed: the name is left unresolved, an unknown column as for an index
-                    return resolveExpressions(expand, childrenOutput);
+                if (column == null) {
+                    // The list column is gone, so nothing the scope says about it applies. Dropped or renamed, the name is left
+                    // unresolved, an unknown column as for an index; computed again, the name is that other column's
+                    if (replacesTheCollection(childrenOutput, path, columnId) == false) {
+                        return resolveExpressions(expand, childrenOutput);
+                    }
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
                 }
             }
             if (scope.conflict() != null) {

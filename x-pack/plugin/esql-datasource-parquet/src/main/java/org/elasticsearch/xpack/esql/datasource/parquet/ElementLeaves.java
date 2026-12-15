@@ -33,7 +33,7 @@ import java.util.Set;
  * Finds the children of an expanded list in one file's schema: the Parquet leaf each is read from, the definition level of
  * an element, and the leaf whose levels say where rows and elements start.
  * <p>
- * A child follows the rules of a top-level column. One the file does not have is null. One the file holds at a type that
+ * A child follows the rules of an inferred column, also when its type is declared. One the file does not have is null. One the file holds at a type that
  * does not widen to the requested type is null, with a reason to warn about. A file that holds the column as anything but a
  * list of structs has no elements, with a reason too.
  */
@@ -349,7 +349,7 @@ final class ElementLeaves {
         }
         LogicalTypeAnnotation logical = type.getLogicalTypeAnnotation();
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation) {
-            return "a list whose elements are not structs";
+            return "a list whose elements cannot be read as structs";
         }
         if (logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation) {
             return "a map";

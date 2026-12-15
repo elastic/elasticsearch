@@ -176,7 +176,7 @@ public class ElementLeavesTests extends ESTestCase {
 
         String inElement = collection("standard", "optional int64 x; optional int64 x;", false);
         assertEquals(DataType.UNSUPPORTED, inferred(MessageTypeParser.parseMessageType(inElement), "items").element().dataType());
-        assertNoElements(inElement, "[a list whose elements are not structs]");
+        assertNoElements(inElement, "[a list whose elements cannot be read as structs]");
     }
 
     /** {@code elementFields} for {@code column}'s element, in the form inference describes its children. */
@@ -270,7 +270,7 @@ public class ElementLeavesTests extends ESTestCase {
     public void testListOfListsHasNoElements() {
         assertNoElements(
             "message m { optional group items (LIST) { repeated group list { " + TAGS.replace("%s", "element") + " } } }",
-            "[a list whose elements are not structs]"
+            "[a list whose elements cannot be read as structs]"
         );
     }
 

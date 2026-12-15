@@ -259,7 +259,11 @@ public class RolledLogReaderTests {
         List<String> lines = readLines(RolledLogReader.open(logs, CLUSTER, LogType.SEARCH_SLOW, 3, NO_WAIT, () -> {
             if (checkpoints.incrementAndGet() == 2) {
                 try {
-                    Files.delete(logs.resolve("test-cluster_index_search_slowlog-1.json.gz"));
+                    Path first = logs.resolve("test-cluster_index_search_slowlog-1.json.gz");
+                    Files.delete(first);
+                    // Older Windows versions keep a deleted file's name until every handle to it is closed, and the reader
+                    // holds this one open, so nothing can be renamed into its slot.
+                    assumeFalse("filesystem keeps a deleted file listed while it is open", Files.exists(first));
                     for (int i = 2; i <= 4; i++) {
                         Files.move(
                             logs.resolve("test-cluster_index_search_slowlog-" + i + ".json.gz"),

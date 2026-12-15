@@ -85,6 +85,20 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
     }
 
+    /**
+     * Past the depth limit a count of children is refused as it is read, before the collection read sizes anything from
+     * it: with the stream cut right after that count, the refusal is still the depth one, not the end of the stream.
+     */
+    public void testChildCountPastTheDepthLimitIsRefusedBeforeAnythingIsSized() throws IOException {
+        BytesStreamOutput leaf = new BytesStreamOutput();
+        DatasetFieldSerializer.writeField(leaf, DatasetField.value("leaf", DataType.KEYWORD, true), true);
+        BytesStreamOutput out = new BytesStreamOutput();
+        DatasetFieldSerializer.writeChildren(out, nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1));
+        StreamInput in = out.bytes().slice(0, out.size() - leaf.size()).streamInput();
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+        assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
+    }
+
     /** A field with {@code levels} levels of children below it, one child at each. */
     private static DatasetField nested(int levels) {
         DatasetField field = DatasetField.value("leaf", DataType.KEYWORD, true);

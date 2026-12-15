@@ -81,13 +81,15 @@ public final class DatasetFieldSerializer {
 
     /** {@code depth} is the level of the children being read: 1 for a column's own. */
     private static Map<String, DatasetField> readChildren(StreamInput in, int depth) throws IOException {
-        // The collection read checks the count against the bytes left, so a corrupt count cannot size the map.
-        List<DatasetField> read = in.readCollectionAsList(i -> {
-            if (depth > MAX_CHILD_DEPTH) {
+        if (depth > MAX_CHILD_DEPTH) {
+            // Past the limit only "no children" is read, and it is refused before anything is sized from the count.
+            if (in.readVInt() != 0) {
                 throw new IOException("dataset field children nest deeper than [" + MAX_CHILD_DEPTH + "] levels");
             }
-            return readField(i, true, depth);
-        });
+            return Map.of();
+        }
+        // The collection read checks the count against the bytes left, so a corrupt count cannot size the map.
+        List<DatasetField> read = in.readCollectionAsList(i -> readField(i, true, depth));
         if (read.isEmpty()) {
             return Map.of();
         }

@@ -114,8 +114,9 @@ public final class EscfFillingBatchBuilder implements Releasable {
 
     /**
      * Records the current row as complete and returns its zero-based row index in the built batch. Must be
-     * called exactly once per row, after every field write for that row has succeeded. There is no {@code beginRow()}: writes go directly into the column builders, so there's
-     * no per-row state to set up or flush.
+     * called exactly once per row, after every field write for that row has succeeded. There is no
+     * {@code beginRow()}: writes go directly into the column builders, so there's no per-row state to set up
+     * or flush.
      */
     public int commitRow() {
         int docIndex = docCount();

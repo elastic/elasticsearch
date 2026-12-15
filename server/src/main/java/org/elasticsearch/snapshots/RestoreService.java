@@ -86,6 +86,7 @@ import org.elasticsearch.indices.ShardLimitValidator;
 import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.indices.SystemIndices;
+import org.elasticsearch.indices.SystemIndices.DataStreamTemplateSource;
 import org.elasticsearch.indices.recovery.RecoveryFeatures;
 import org.elasticsearch.plugins.internal.RestoreProjectCustomUpdater;
 import org.elasticsearch.repositories.IndexId;
@@ -1062,18 +1063,19 @@ public final class RestoreService implements ClusterStateApplier {
     /**
      * Fails if the name that a data stream is restored to has no matching index template
      * with a data stream configuration in {@code project}.
-     * System data streams are not checked.
+     * Data streams that use the templates of their system descriptor are not checked.
      *
      * @throws MissingDataStreamTemplateException for the first data stream that has no template
      */
-    private static void ensureDataStreamTemplatesExist(
+    // Visible for testing
+    static void ensureDataStreamTemplatesExist(
         Collection<DataStream> dataStreams,
         RestoreSnapshotRequest request,
         ProjectMetadata project,
         SystemIndices systemIndices
     ) {
         for (DataStream dataStream : dataStreams) {
-            if (dataStream.isSystem() == false) {
+            if (systemIndices.getTemplateSource(dataStream) != DataStreamTemplateSource.DESCRIPTOR) {
                 final String destination = renameDataStream(dataStream.getName(), request);
                 try {
                     MetadataCreateDataStreamService.lookupTemplateForDataStream(destination, project, systemIndices);
@@ -1095,22 +1097,29 @@ public final class RestoreService implements ClusterStateApplier {
             globalMetadata == null ? Stream.empty() : globalMetadata.getProject(projectId).templatesV2().values().stream()
         );
 
-        Set<String> templatePatterns = streams.filter(cit -> cit.getDataStreamTemplate() != null)
-            .flatMap(cit -> cit.indexPatterns().stream())
-            .collect(Collectors.toSet());
-        warnIfIndexTemplateMissing(dataStreamsToRestore, templatePatterns, snapshotInfo);
+        List<ComposableIndexTemplate> templates = streams.filter(cit -> cit.getDataStreamTemplate() != null).toList();
+        warnIfIndexTemplateMissing(dataStreamsToRestore, templates, snapshotInfo, systemIndices);
     }
 
     // Visible for testing
     static void warnIfIndexTemplateMissing(
         Map<String, DataStream> dataStreamsToRestore,
-        Set<String> templatePatterns,
-        SnapshotInfo snapshotInfo
+        Collection<ComposableIndexTemplate> templates,
+        SnapshotInfo snapshotInfo,
+        SystemIndices systemIndices
     ) {
         for (var entry : dataStreamsToRestore.entrySet()) {
             String name = entry.getKey();
             DataStream dataStream = entry.getValue();
-            if (dataStream.isSystem() == false && templatePatterns.stream().noneMatch(pattern -> Regex.simpleMatch(pattern, name))) {
+            final boolean hasMatchingTemplate = switch (systemIndices.getTemplateSource(dataStream)) {
+                case MATCHING_TEMPLATE -> templates.stream()
+                    .flatMap(template -> template.indexPatterns().stream())
+                    .anyMatch(pattern -> Regex.simpleMatch(pattern, name));
+                case EXACT_NAME_TEMPLATE -> templates.stream()
+                    .anyMatch(template -> name.equals(systemIndices.findUnmanagedDataStreamForTemplate(template)));
+                case DESCRIPTOR -> true;
+            };
+            if (hasMatchingTemplate == false) {
                 String warningMessage = format(
                     "Snapshot [%s] contains data stream [%s] but custer does not have a matching index template. This will cause"
                         + " rollover to fail until a matching index template is created",

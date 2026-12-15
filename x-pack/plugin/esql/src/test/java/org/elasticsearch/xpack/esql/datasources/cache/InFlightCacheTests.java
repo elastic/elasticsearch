@@ -441,6 +441,35 @@ public class InFlightCacheTests extends ESTestCase {
         assertEquals("cached-s", store.cache().getIfCompleted("k-disabled-s"));
     }
 
+    /** P3/P2 regression: disabled bypass and cancelled-leader follower retry convert sync loader throws into listener failure. */
+    public void testDisabledBypassCompletesListenerOnSyncLoaderThrow() throws Exception {
+        WeightedStore<String, String> store = newStore();
+        AtomicBoolean enabled = new AtomicBoolean(false);
+        InFlightCache<String, String> cache = new InFlightCache<>(store, String::hashCode, l -> l, k -> {}, enabled::get);
+
+        PlainActionFuture<String> direct = new PlainActionFuture<>();
+        cache.getOrLoad("k-direct-throw", l -> { throw new IllegalStateException("direct-sync-boom"); }, direct);
+        assertTrue(direct.isDone());
+        IllegalStateException directEx = expectThrows(IllegalStateException.class, direct::actionGet);
+        assertEquals("direct-sync-boom", directEx.getMessage());
+
+        enabled.set(true);
+        AtomicReference<ActionListener<String>> parkedLeader = new AtomicReference<>();
+        PlainActionFuture<String> leader = new PlainActionFuture<>();
+        PlainActionFuture<String> follower = new PlainActionFuture<>();
+        cache.getOrLoad("k-retry-throw", parkedLeader::set, leader);
+        cache.getOrLoad("k-retry-throw", l -> { throw new IllegalStateException("retry-sync-boom"); }, follower);
+
+        enabled.set(false);
+        cache.clear();
+        parkedLeader.get().onFailure(new TaskCancelledException("cancelled"));
+        expectThrows(TaskCancelledException.class, leader::actionGet);
+        assertTrue("follower must complete on sync throw after disabled retry", follower.isDone());
+        IllegalStateException retryEx = expectThrows(IllegalStateException.class, follower::actionGet);
+        assertEquals("retry-sync-boom", retryEx.getMessage());
+        assertNull(store.cache().getIfCompleted("k-retry-throw"));
+    }
+
     /** S0b-4 + P3#4 stress: concurrent operations leave zero stranded waiters, leaked flights, or stale residents. */
     public void testConcurrentStressNoStrandedWaitersLeakedFlightsOrStaleGenerations() throws Exception {
         WeightedStore<String, Long> store = WeightedStore.of("stress", 1024 * 1024L, v -> 64L, null);

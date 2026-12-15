@@ -20,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -139,7 +140,7 @@ final class InFlightCache<K, V> {
         Partition<K, V> part = partitionOf(key);
         Probe<V, SubscribableListener<V>> probe = probeOrRegister(part, key, part.asyncFlights, SubscribableListener::new);
         if (probe.disabled()) {
-            loader.accept(listener);
+            invokeDirect(loader, listener);
             return;
         }
         if (probe.hit() != null) {
@@ -267,6 +268,28 @@ final class InFlightCache<K, V> {
             if (flights.remove(key, flight) && store.cache().getIfCompleted(key) == null) {
                 store.put(key, result);
                 onPublish.accept(key);
+            }
+        }
+    }
+
+    private static <V> void invokeDirect(Consumer<ActionListener<V>> loader, ActionListener<V> listener) {
+        AtomicBoolean completed = new AtomicBoolean();
+        try {
+            loader.accept(ActionListener.wrap(result -> {
+                if (completed.compareAndSet(false, true)) {
+                    listener.onResponse(result);
+                }
+            }, e -> {
+                if (completed.compareAndSet(false, true)) {
+                    listener.onFailure(e);
+                }
+            }));
+        } catch (Throwable t) {
+            if (completed.compareAndSet(false, true)) {
+                listener.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
+            }
+            if (t instanceof Error err) {
+                throw err;
             }
         }
     }

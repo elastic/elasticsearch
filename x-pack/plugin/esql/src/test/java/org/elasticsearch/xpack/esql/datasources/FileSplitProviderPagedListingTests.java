@@ -71,7 +71,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -2508,10 +2507,12 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             long snapshotBytes = cache.getListingIfPresent(key).planningBytes();
             FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
             SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
-            AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong();
+            AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong(), minHeldDuringRetry = new AtomicLong(Long.MAX_VALUE);
             AtomicInteger trips = new AtomicInteger();
-            AtomicReference<WeakReference<FileList>> incomingFilesRef = new AtomicReference<>();
-            AtomicBoolean incomingAliveOnRetry = new AtomicBoolean(true);
+            AtomicReference<ExternalSliceQueue.PrefetchedPage> incomingPrefetched = new AtomicReference<>();
+            AtomicReference<FileSplitProvider.ListedPage> incomingListed = new AtomicReference<>();
+            AtomicBoolean sawIncomingBeforePlan = new AtomicBoolean();
+            AtomicBoolean incomingReleasedOnRetry = new AtomicBoolean(true);
             PlanningMemory mem = new PlanningMemory() {
                 private final PlanningMemory inner = cappedPageMemory(cap::get, held, trips);
 
@@ -2523,12 +2524,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 @Override
                 public Releasable reservePage(long bytes) {
                     if (trips.get() > 0) {
-                        WeakReference<FileList> ref = incomingFilesRef.get();
-                        if (ref != null) {
-                            for (int i = 0; i < 10 && ref.get() != null; i++) {
-                                System.gc();
-                            }
-                            incomingAliveOnRetry.set(ref.get() != null);
+                        minHeldDuringRetry.accumulateAndGet(held.get(), Math::min);
+                        ExternalSliceQueue.PrefetchedPage prefetched = incomingPrefetched.get();
+                        if (prefetched != null && prefetched.files() != null) {
+                            incomingReleasedOnRetry.set(false);
+                        }
+                        FileSplitProvider.ListedPage listed = incomingListed.get();
+                        if (listed != null && listed.files() != null) {
+                            incomingReleasedOnRetry.set(false);
                         }
                     }
                     return inner.reservePage(bytes);
@@ -2561,15 +2564,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     io,
                     null,
                     null,
-                    ActionListener.wrap(listed -> {
-                        incomingFilesRef.compareAndSet(null, new WeakReference<>(listed.files()));
-                        listener.onResponse(listed.toPrefetch(cont.resume()));
-                    }, listener::onFailure)
+                    ActionListener.wrap(listed -> listener.onResponse(listed.toPrefetch(cont.resume())), listener::onFailure)
                 )
             );
             queue.setPlanPage((page, cont, cancelled, listener) -> io.execute(() -> {
                 try {
                     planGate.await();
+                    sawIncomingBeforePlan.set(page.files() != null);
+                    incomingPrefetched.compareAndSet(null, page);
                     listener.onResponse(p.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page));
                 } catch (Exception e) {
                     listener.onFailure(e);
@@ -2593,15 +2595,20 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             refillDone.actionGet(10, TimeUnit.SECONDS);
 
             assertEquals(1, trips.get());
-            assertFalse("incoming prefetched FileList must be released before retry reservation", incomingAliveOnRetry.get());
+            assertTrue(sawIncomingBeforePlan.get());
+            assertTrue("incoming prefetched FileList must be released before retry reservation", incomingReleasedOnRetry.get());
+            assertEquals(snapshotBytes, minHeldDuringRetry.get());
             queue.close();
             assertEquals(0L, held.get());
 
             // Also verify async ListedPage refill (wirePagedRefill / discoverSplitsAsync shape): failure
             // callback retains only listingReservation, and ListedPage clears its FileList before refund.
             trips.set(0);
-            incomingFilesRef.set(null);
-            incomingAliveOnRetry.set(true);
+            incomingPrefetched.set(null);
+            incomingListed.set(null);
+            sawIncomingBeforePlan.set(false);
+            incomingReleasedOnRetry.set(true);
+            minHeldDuringRetry.set(Long.MAX_VALUE);
             cap.set(Long.MAX_VALUE);
             SplitDiscoveryResult p1Refill = p.discoverSplits(ctx);
             assertNotNull(p1Refill.resume());
@@ -2610,7 +2617,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             SplitDiscoveryContext refillCtx = ctx.withResume(p1Refill.resume());
             PlainActionFuture<SplitDiscoveryResult> refillAsync = new PlainActionFuture<>();
             p.listListingPageAsync(refillCtx, 0, io, null, null, ActionListener.wrap(listed -> {
-                incomingFilesRef.compareAndSet(null, new WeakReference<>(listed.files()));
+                sawIncomingBeforePlan.set(listed.files() != null);
+                incomingListed.compareAndSet(null, listed);
                 Releasable listedRes = listed.listingReservation();
                 ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(refillAsync::onResponse, e -> {
                     Releasables.close(listedRes);
@@ -2621,7 +2629,9 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             }, refillAsync::onFailure));
             SplitDiscoveryResult p2Refill = refillAsync.actionGet(10, TimeUnit.SECONDS);
             assertEquals(1, trips.get());
-            assertFalse("incoming async ListedPage FileList must be released before retry reservation", incomingAliveOnRetry.get());
+            assertTrue(sawIncomingBeforePlan.get());
+            assertTrue("incoming async ListedPage FileList must be released before retry reservation", incomingReleasedOnRetry.get());
+            assertEquals(snapshotBytes, minHeldDuringRetry.get());
             Releasables.close(p2Refill.planningReservation(), p1Refill.resume().fanOut());
             assertEquals(0L, held.get());
         } finally {

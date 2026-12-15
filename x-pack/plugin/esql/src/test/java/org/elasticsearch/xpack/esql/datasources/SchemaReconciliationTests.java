@@ -1845,6 +1845,34 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /** A disagreement between any two listed files drops the children, however the files after them describe the list. */
+    public void testADisagreementAmongThreeListedFilesIsNotForgotten() {
+        StoragePath unlisted = StoragePath.of("s3://b/d.parquet");
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = new LinkedHashMap<>();
+        List<DataType> types = List.of(DataType.LONG, DataType.KEYWORD, DataType.LONG);
+        List<StoragePath> listed = new ArrayList<>();
+        for (int i = 0; i < types.size(); i++) {
+            StoragePath path = StoragePath.of("s3://b/" + i + ".parquet");
+            listed.add(path);
+            known.put(
+                path,
+                new SchemaReconciliation.FileSchemaInfo(
+                    listColumnSchema(Map.of("a", DatasetField.value("a", types.get(i), true))),
+                    null,
+                    null
+                )
+            );
+        }
+        listed.add(unlisted);
+
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(
+            known,
+            GlobExpander.fileListOf(listed.stream().map(path -> new StorageEntry(path, 1, Instant.EPOCH)).toList(), "s3://b/*.parquet")
+        );
+
+        assertEquals(listColumnSchema(Map.of()), pinned.get(unlisted).fileSchema());
+    }
+
     /** Where every listed file describes the element alike, a file resolution did not list reads under that description. */
     public void testAgreedElementFieldsArePinnedOverAnUnlistedFile() {
         StoragePath first = StoragePath.of("s3://b/a.parquet");

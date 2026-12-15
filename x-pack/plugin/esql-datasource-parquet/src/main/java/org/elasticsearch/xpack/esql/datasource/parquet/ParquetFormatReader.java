@@ -5045,31 +5045,38 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return element.asGroupType();
     }
 
-    /**
-     * The fields of a struct inside a list's element, by name. A primitive is typed as the same Parquet type is typed as
-     * a column. A struct carries its own fields as children, from this same walk, down to
-     * {@link #MAX_STRUCT_FLATTENING_DEPTH}. Anything that is not one value per element (a list, a map, a variant, a
-     * repeated field) is {@link DataType#UNSUPPORTED}, as is a struct past the depth cap. Every field is nullable, and
-     * every field counts towards the field cap as a column does.
-     */
-    private static Map<String, DatasetField> elementFields(GroupType struct, int depth, SchemaBudget budget) {
-        Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(struct.getFieldCount());
-        for (Type field : struct.getFields()) {
-            String name = field.getName();
-            budget.visit(name);
+    /** The fields of a record inside a list's element, by name. Each counts towards the field cap as a column does. */
+    private static Map<String, DatasetField> elementFields(GroupType record, int depth, SchemaBudget budget) {
+        Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(record.getFieldCount());
+        for (Type field : record.getFields()) {
+            budget.visit(field.getName());
             budget.fieldAdded();
-            if (single(field) == false || depth > MAX_STRUCT_FLATTENING_DEPTH) {
-                fields.put(name, DatasetField.value(name, DataType.UNSUPPORTED, true));
-            } else if (field.isPrimitive()) {
-                fields.put(name, DatasetField.value(name, convertParquetTypeToEsql(field), true));
-            } else if (isListMapOrVariant(field.asGroupType())) {
-                fields.put(name, DatasetField.value(name, DataType.UNSUPPORTED, true));
-            } else {
-                Map<String, DatasetField> children = elementFields(field.asGroupType(), depth + 1, budget);
-                fields.put(name, new DatasetField(name, DataType.UNSUPPORTED, true, children));
-            }
+            fields.put(field.getName(), elementField(field, depth, budget));
         }
         return fields;
+    }
+
+    /**
+     * One field of a list's element, which is one of three things. A single value is typed as the same Parquet type is
+     * typed as a column. A record carries its own fields as children. Anything else is {@link DataType#UNSUPPORTED}: a
+     * list, a map, a variant, a repeated field, or any field nested deeper than {@link #MAX_STRUCT_FLATTENING_DEPTH}.
+     * Every field is nullable.
+     */
+    private static DatasetField elementField(Type field, int depth, SchemaBudget budget) {
+        String name = field.getName();
+        boolean withinDepth = depth <= MAX_STRUCT_FLATTENING_DEPTH;
+        if (withinDepth && single(field) && field.isPrimitive()) {
+            return DatasetField.value(name, convertParquetTypeToEsql(field), true);
+        }
+        if (withinDepth && isRecord(field)) {
+            return new DatasetField(name, DataType.UNSUPPORTED, true, elementFields(field.asGroupType(), depth + 1, budget));
+        }
+        return DatasetField.value(name, DataType.UNSUPPORTED, true);
+    }
+
+    /** Whether {@code field} is one plain record where it sits: a group that is not a list, a map or a variant. */
+    private static boolean isRecord(Type field) {
+        return single(field) && field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false;
     }
 
     static DataType convertParquetTypeToEsql(Type parquetType) {

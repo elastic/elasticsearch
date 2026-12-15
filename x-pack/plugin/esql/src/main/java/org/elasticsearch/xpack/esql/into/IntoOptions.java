@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.into;
 
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -33,8 +32,6 @@ import java.util.Optional;
  *                    an estimate is one thing to show and another to store, where nothing says that it was estimated
  */
 public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisions, boolean approximate) implements Writeable {
-    private static final TransportVersion ESQL_INTO_APPROXIMATE = TransportVersion.fromName("esql_into_approximate");
-
     /** The options that users can write in {@code WITH { ... }}. */
     public enum Option {
         REFRESH,
@@ -91,12 +88,7 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
     }
 
     public IntoOptions(StreamInput in) throws IOException {
-        this(
-            in.readBoolean(),
-            in.readBoolean(),
-            in.readEnum(Collisions.class),
-            in.getTransportVersion().supports(ESQL_INTO_APPROXIMATE) && in.readBoolean()
-        );
+        this(in.readBoolean(), in.readBoolean(), in.readEnum(Collisions.class), in.readBoolean());
     }
 
     @Override
@@ -104,10 +96,7 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
         out.writeBoolean(refresh);
         out.writeBoolean(keepGoing);
         out.writeEnum(collisions);
-        // Only the coordinator reads it, when it plans the query, so a node that cannot take it misses nothing.
-        if (out.getTransportVersion().supports(ESQL_INTO_APPROXIMATE)) {
-            out.writeBoolean(approximate);
-        }
+        out.writeBoolean(approximate);
     }
 
     /** Appends each option that differs from {@link #DEFAULT}, so a plan that sets none keeps its existing rendering. */

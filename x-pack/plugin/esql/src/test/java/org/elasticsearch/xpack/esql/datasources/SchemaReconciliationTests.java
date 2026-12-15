@@ -2173,6 +2173,23 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(merged, unionOf(List.of(id, DatasetField.list("x", false, element)), List.of(id)));
     }
 
+    /** The same one level further down: a field is compared with the structs, lists and maps it can be in, not with the files. */
+    public void testUnionKeepsNullabilityBelowAFieldAFileLacks() {
+        DatasetField a = DatasetField.value("a", DataType.LONG, false);
+        DatasetField struct = DatasetField.struct("s", false, Map.of("a", a));
+        DatasetField list = DatasetField.list("l", false, DatasetField.value(DatasetField.ELEMENT_NAME, DataType.LONG, false));
+        DatasetField map = DatasetField.map(
+            "m",
+            false,
+            DatasetField.value(DatasetField.KEY_NAME, DataType.KEYWORD, false),
+            DatasetField.value(DatasetField.VALUE_NAME, DataType.LONG, false)
+        );
+        DatasetField full = listOfStructs("x", a, struct, list, map);
+        DatasetField merged = listOfStructs("x", a, struct.withNullability(true), list.withNullability(true), map.withNullability(true));
+        assertEquals(new ExternalSchema(List.of(merged)), unionOf(List.of(full), List.of(listOfStructs("x", a))));
+        assertEquals(new ExternalSchema(List.of(merged)), unionOf(List.of(listOfStructs("x", a)), List.of(full)));
+    }
+
     /** A list or a map only one file has is kept as that file describes it. */
     public void testUnionKeepsAColumnOnlyOneFileHas() {
         DatasetField list = listOfStructs("items", below("a", DataType.LONG));

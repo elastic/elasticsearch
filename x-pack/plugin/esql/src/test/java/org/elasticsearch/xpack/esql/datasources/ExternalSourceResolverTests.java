@@ -2730,6 +2730,32 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
+    /** Files that disagree on one column change nothing for another: a declared type no value of it converts to is refused. */
+    public void testNonStrictOverlayStillChecksTheColumnsTheFilesAgreeOn() throws Exception {
+        String first = "s3://bucket/data/a.parquet";
+        String second = "s3://bucket/data/b.parquet";
+        Map<String, List<DatasetField>> schemas = Map.of(
+            first,
+            List.of(attr("x", DataType.LONG), attr("other", DataType.KEYWORD)),
+            second,
+            List.of(attr("x", DataType.LONG), attr("other", DataType.UNSUPPORTED))
+        );
+        ThreeFileStats stats = new ThreeFileStats(schemas, Map.of(first, 2L, second, 2L));
+        List<StorageEntry> listing = List.of(entry(first, 100), entry(second, 200));
+        CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+        ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, null);
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("ip", null)))
+        );
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+        config.put("error_mode", "null_field");
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), future);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("declared type [ip] for column [x] cannot be read from the file's type [long]"));
+    }
+
     /** A declared column that is unsupported in every file is refused whatever the error mode: no file can be read as declared. */
     public void testNonStrictOverlayUnsupportedInEveryFileIsRefused() throws Exception {
         Map<String, List<DatasetField>> schemas = Map.of(

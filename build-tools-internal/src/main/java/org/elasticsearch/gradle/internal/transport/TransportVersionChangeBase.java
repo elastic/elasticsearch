@@ -12,6 +12,7 @@ package org.elasticsearch.gradle.internal.transport;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -22,8 +23,9 @@ import java.util.function.Supplier;
 /**
  * The git state which transport version resources are compared against, to decide what the current work changed.
  *
- * <p>Callers only see which resources changed, which existed before the current work, and where to read the original content of a
- * resource. Whether that comes from one git base or two is an implementation detail resolved by {@link #resolve}.
+ * <p>Callers only see which resources changed, which existed before the current work, where to read the original content of a
+ * resource, and which upper bound new ids are generated after. Whether that comes from one git base or two is an implementation
+ * detail resolved by {@link #resolve}.
  *
  * <p>Normally the base is the merge-base of the target branch and HEAD. That breaks for a change which merges main into a long-lived
  * branch, such as a mirror of a lucene snapshot. The target branch has not seen the transport versions added to main since the last
@@ -53,6 +55,7 @@ final class TransportVersionChangeBase {
     private final int diffChunkSize;
 
     private Set<String> originalFiles;
+    private Set<String> firstBaseFiles;
     private Set<String> changed;
 
     private TransportVersionChangeBase(Git git, String firstBase, String secondBase, int diffChunkSize) {
@@ -136,15 +139,52 @@ final class TransportVersionChangeBase {
         return getOriginalFiles().contains(path) ? originalBase : null;
     }
 
+    /**
+     * Return the upper bound at the given path which new ids are generated after, or null if the path did not exist before the current
+     * work. This is the latest upper bound from before the work, which may be newer than the original version of the path, so that a
+     * new id never reuses one the target branch has already allocated.
+     */
+    synchronized TransportVersionUpperBound upperBoundToGenerateFrom(String path) {
+        if (getOriginalFiles().contains(path) == false) {
+            return null;
+        }
+        TransportVersionUpperBound upperBound = readUpperBound(originalBase, path);
+        if (secondBase != null && getFirstBaseFiles().contains(path)) {
+            // the target branch may have allocated ids main has not seen yet
+            TransportVersionUpperBound targetUpperBound = readUpperBound(firstBase, path);
+            if (targetUpperBound.definitionId().complete() > upperBound.definitionId().complete()) {
+                upperBound = targetUpperBound;
+            }
+        }
+        return upperBound;
+    }
+
+    private TransportVersionUpperBound readUpperBound(String ref, String path) {
+        String content = git.run("show", ref + ":./" + path).strip();
+        return TransportVersionUpperBound.fromString(Path.of(path), content);
+    }
+
+    // Return the transport version resources paths that exist in the first base, only needed when there is a second base
+    private Set<String> getFirstBaseFiles() {
+        if (firstBaseFiles == null) {
+            firstBaseFiles = listFiles(firstBase);
+        }
+        return firstBaseFiles;
+    }
+
     // Return the transport version resources paths that exist in the base holding the original versions
     private Set<String> getOriginalFiles() {
         if (originalFiles == null) {
-            String output = git.run("ls-tree", "--name-only", "-r", originalBase, ".");
-
-            originalFiles = new HashSet<>();
-            Collections.addAll(originalFiles, output.split("\n")); // git always outputs LF
+            originalFiles = listFiles(originalBase);
         }
         return originalFiles;
+    }
+
+    private Set<String> listFiles(String ref) {
+        String output = git.run("ls-tree", "--name-only", "-r", ref, ".");
+        Set<String> files = new HashSet<>();
+        Collections.addAll(files, output.split("\n")); // git always outputs LF
+        return files;
     }
 
     /*

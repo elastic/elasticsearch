@@ -692,4 +692,57 @@ class TransportVersionGenerationFuncTest extends AbstractTransportVersionFuncTes
         assertReferableDefinition("branch_own", "8126000")
         assertUpperBound("9.2", "branch_own,8126000")
     }
+
+    def "generation after a merge of main numbers after the definitions only on the target"() {
+        given:
+        setupSyncWithTargetDefinition()
+        referencedTransportVersion("branch_own")
+
+        when:
+        def result = gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot"),
+            ":myserver:generateTransportVersion", ":myserver:validateTransportVersionResources").build()
+
+        then:
+        assertGenerateAndValidateSuccess(result)
+        assertReferableDefinition("target_tv", "8124000")
+        assertReferableDefinition("branch_own", "8125000")
+        assertUpperBound("9.2", "branch_own,8125000")
+    }
+
+    def "renaming after a merge of main still numbers after the definitions only on the target"() {
+        given:
+        setupSyncWithTargetDefinition()
+        def env = Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot")
+        referencedTransportVersion("branch_own", "TestOwn")
+        gradleRunnerWithEnv(env, ":myserver:generateTransportVersion").build()
+        referencedTransportVersion("renamed_own", "TestOwn")
+
+        when:
+        // the upper bound now differs from both bases, but must still not be numbered after main's upper bound alone
+        def result = gradleRunnerWithEnv(env, ":myserver:generateTransportVersion", ":myserver:validateTransportVersionResources").build()
+
+        then:
+        assertGenerateAndValidateSuccess(result)
+        assertReferableDefinitionDoesNotExist("branch_own")
+        assertReferableDefinition("renamed_own", "8125000")
+        assertUpperBound("9.2", "renamed_own,8125000")
+    }
+
+    /**
+     * Sets up a branch syncing main into a long-lived target branch which has a definition main lacks, while main only has a change
+     * without transport versions, so the merge-bases have diverged and main's upper bound is older than the target's.
+     */
+    void setupSyncWithTargetDefinition() {
+        execute("git checkout -b lucene_snapshot main")
+        referableAndReferencedTransportVersion("target_tv", "8124000")
+        transportVersionUpperBound("9.2", "target_tv", "8124000")
+        commitAll("target-definition")
+
+        execute("git checkout main")
+        file("main.txt").text = "main"
+        commitAll("main-only")
+
+        execute("git checkout -b test-sync lucene_snapshot")
+        execute("git merge --no-edit main")
+    }
 }

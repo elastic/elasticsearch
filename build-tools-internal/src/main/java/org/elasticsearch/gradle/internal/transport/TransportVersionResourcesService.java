@@ -269,7 +269,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         return TransportVersionUpperBound.fromString(resourcePath, output.strip());
     }
 
-    /** Retrieve all upper bounds that exist in the merge base ref in git */
+    /** Retrieve all upper bounds that existed before the current work, which new ids are generated after */
     List<TransportVersionUpperBound> getUpperBoundsFromGitBase() throws IOException {
         List<TransportVersionUpperBound> upperBounds = new ArrayList<>();
         for (String upstreamPathString : getUpstreamResources()) {
@@ -277,8 +277,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
             if (upstreamPath.startsWith(UPPER_BOUNDS_DIR) == false) {
                 continue;
             }
-            TransportVersionUpperBound upperBound = getUpstreamFile(upstreamPath, TransportVersionUpperBound::fromString);
-            upperBounds.add(upperBound);
+            upperBounds.add(getChangeBase().upperBoundToGenerateFrom(upstreamPathString));
         }
         return upperBounds;
     }

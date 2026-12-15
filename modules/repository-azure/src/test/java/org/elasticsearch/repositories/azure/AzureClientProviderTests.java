@@ -379,9 +379,15 @@ public class AzureClientProviderTests extends ESTestCase {
         final String sdkUserAgent = "azsdk-java-azure-storage-blob/12.0.0 (17.0.1; Linux 5.15)";
         final String tagged = AzureClientProvider.withPartnerAttribution(sdkUserAgent);
         assertEquals(prefix + " " + sdkUserAgent, tagged);
+    }
 
-        // applying it again (e.g. on a retried request) does not add the tokens twice
-        assertEquals(tagged, AzureClientProvider.withPartnerAttribution(tagged));
+    public void testPartnerAttributionIsEnabledByDefault() {
+        assertTrue(AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED.get(Settings.EMPTY));
+        assertFalse(
+            AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED.get(
+                Settings.builder().put(AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED.getKey(), false).build()
+            )
+        );
     }
 
     private AzureStorageSettings createStorageSettings(String clientName, String account, Settings.Builder builder) {

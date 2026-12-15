@@ -84,11 +84,13 @@ class AzureClientProvider extends AbstractLifecycleComponent {
     private static final int PENDING_CONNECTION_QUEUE_SIZE = -1; // see ConnectionProvider.ConnectionPoolSpec.pendingAcquireMaxCount
 
     /**
-     * Microsoft Azure partner attribution tokens ("APN/1.0 &lt;ISV&gt;/&lt;version&gt; &lt;product&gt;/&lt;version&gt;") that are prepended to the User-Agent header
-     * of every request sent to Azure Blob Storage. This lets Microsoft attribute the Azure Blob Storage usage that Elasticsearch drives in a
-     * customer's Azure tenant to Elastic, as part of the Microsoft + Elastic partnership. The tokens must not contain spaces, and the APN
-     * token must come first. Note that the Azure SDK's {@code ClientOptions#setApplicationId} cannot be used for this since it truncates
-     * the application id to 24 characters.
+     * Microsoft Azure partner attribution tokens, in the form {@code APN/1.0 <isv>/<version> <product>/<version>}, that are prepended to
+     * the User-Agent header of every request sent to Azure Blob Storage. This lets Microsoft attribute the Azure Blob Storage usage that
+     * Elasticsearch drives in a customer's Azure tenant to Elastic, as part of the Microsoft + Elastic partnership. The tokens must not
+     * contain spaces, and the APN token must come first. Note that the Azure SDK's {@code ClientOptions#setApplicationId} cannot be used
+     * for this since it truncates the application id to 24 characters.
+     * <p>
+     * The tokens are only added if {@link #PARTNER_ATTRIBUTION_ENABLED} is {@code true}, which is the default.
      */
     static final String APN_USER_AGENT_PREFIX = "APN/1.0 Elastic/1.0 Elasticsearch/" + Build.current().version();
 
@@ -130,12 +132,23 @@ class AzureClientProvider extends AbstractLifecycleComponent {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Whether to add the Microsoft partner attribution tokens ({@link #APN_USER_AGENT_PREFIX}) to the User-Agent header of requests sent to
+     * Azure Blob Storage. Enabled by default; set to {@code false} to send only the Azure SDK's own user agent.
+     */
+    static final Setting<Boolean> PARTNER_ATTRIBUTION_ENABLED = Setting.boolSetting(
+        "repository.azure.partner_attribution.enabled",
+        true,
+        Setting.Property.NodeScope
+    );
+
     private final ThreadPool threadPool;
     private final String reactorExecutorName;
     private final EventLoopGroup eventLoopGroup;
     private final ByteBufAllocator byteBufAllocator;
     private final LoopResources nioLoopResources;
     private final int multipartUploadMaxConcurrency;
+    private final boolean partnerAttributionEnabled;
     private volatile boolean closed = false;
 
     private final TimeValue openConnectionTimeout;
@@ -150,6 +163,29 @@ class AzureClientProvider extends AbstractLifecycleComponent {
         ByteBufAllocator byteBufAllocator,
         int multipartUploadMaxConcurrency
     ) {
+        this(
+            threadPool,
+            reactorExecutorName,
+            eventLoopGroup,
+            openConnectionTimeout,
+            maxIdleTime,
+            byteBufAllocator,
+            multipartUploadMaxConcurrency,
+            true
+        );
+    }
+
+    AzureClientProvider(
+        ThreadPool threadPool,
+        String reactorExecutorName,
+        EventLoopGroup eventLoopGroup,
+        TimeValue openConnectionTimeout,
+        TimeValue maxIdleTime,
+        ByteBufAllocator byteBufAllocator,
+        int multipartUploadMaxConcurrency,
+        boolean partnerAttributionEnabled
+    ) {
+        this.partnerAttributionEnabled = partnerAttributionEnabled;
         this.threadPool = threadPool;
         this.reactorExecutorName = reactorExecutorName;
         this.eventLoopGroup = eventLoopGroup;
@@ -313,7 +349,8 @@ class AzureClientProvider extends AbstractLifecycleComponent {
             OPEN_CONNECTION_TIMEOUT.get(settings),
             MAX_IDLE_TIME.get(settings),
             NettyAllocator.getAllocator(),
-            threadPool.info(REPOSITORY_THREAD_POOL_NAME).getMax()
+            threadPool.info(REPOSITORY_THREAD_POOL_NAME).getMax(),
+            PARTNER_ATTRIBUTION_ENABLED.get(settings)
         );
     }
 
@@ -368,7 +405,9 @@ class AzureClientProvider extends AbstractLifecycleComponent {
             }
 
             // Microsoft partner attribution: tag every request with the APN tokens, see APN_USER_AGENT_PREFIX
-            builder.addPolicy(PartnerAttributionPolicy.INSTANCE);
+            if (partnerAttributionEnabled) {
+                builder.addPolicy(PartnerAttributionPolicy.INSTANCE);
+            }
 
             if (requestMetricsHandler != null) {
                 builder.addPolicy(new RequestMetricsTracker(purpose, requestMetricsHandler));
@@ -519,21 +558,21 @@ class AzureClientProvider extends AbstractLifecycleComponent {
     }
 
     /**
-     * Returns {@code userAgent} with the {@link #APN_USER_AGENT_PREFIX} partner attribution tokens prepended, leaving it unchanged if they
-     * are already present.
+     * Returns {@code userAgent} with the {@link #APN_USER_AGENT_PREFIX} partner attribution tokens prepended.
      */
     // package-private for testing
     static String withPartnerAttribution(@Nullable String userAgent) {
         if (userAgent == null || userAgent.isEmpty()) {
             return APN_USER_AGENT_PREFIX;
         }
-        return userAgent.startsWith(APN_USER_AGENT_PREFIX) ? userAgent : APN_USER_AGENT_PREFIX + " " + userAgent;
+        return APN_USER_AGENT_PREFIX + " " + userAgent;
     }
 
     /**
      * Prepends the {@link #APN_USER_AGENT_PREFIX} to the User-Agent header that the Azure SDK's own {@code UserAgentPolicy} has already
-     * set. It runs {@link HttpPipelinePosition#PER_RETRY} so that it is applied after that per-call policy, and it is idempotent so that
-     * retried requests are not tagged more than once.
+     * set. It runs {@link HttpPipelinePosition#PER_RETRY} so that it is applied after that per-call policy. The SDK's retry policy sends
+     * each attempt using a fresh copy of the original request (see {@code RequestRetryPolicy}), so this policy always sees an unmodified
+     * header and the prefix is prepended exactly once per request, however many times it is retried.
      */
     private enum PartnerAttributionPolicy implements HttpPipelinePolicy {
         INSTANCE;

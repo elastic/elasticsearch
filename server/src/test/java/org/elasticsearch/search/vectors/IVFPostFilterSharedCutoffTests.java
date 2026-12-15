@@ -30,7 +30,7 @@ import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.TestIvfQueryConfigResolver;
-import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.ArrayList;
@@ -70,8 +70,9 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
         Arrays.fill(segmentSizes, 150);
         segmentSizes[0] = 12000;
         segmentSizes[1] = 8000;
-        IndexWriterConfig iwc = new IndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(new ES950DiskBBQVectorsFormat(128, 4)))
-            .setMergePolicy(NoMergePolicy.INSTANCE);
+        IndexWriterConfig iwc = new IndexWriterConfig().setCodec(
+            TestUtil.alwaysKnnVectorsFormat(new ESNextDiskBBQVectorsFormat(128, 4, null))
+        ).setMergePolicy(NoMergePolicy.INSTANCE);
         List<ExecutorService> executors = List.of(
             Executors.newFixedThreadPool(2),
             Executors.newFixedThreadPool(4),
@@ -97,6 +98,14 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
                 writer.commit();
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                // compile the scoring kernels on every thread first: interpreted and compiled SIMD scores differ by a few ulps
+                float[] warmup = near(centers[0]);
+                for (int w = 0; w < 3; w++) {
+                    search(new IndexSearcher(reader), warmup);
+                    for (ExecutorService executor : executors) {
+                        search(new IndexSearcher(reader, executor), warmup);
+                    }
+                }
                 List<String> differing = new ArrayList<>();
                 for (int q = 0; q < 40; q++) {
                     float[] queryVector = near(centers[5 * randomInt(numCenters / 5 - 1)]);

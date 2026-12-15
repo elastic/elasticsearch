@@ -58,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -483,6 +484,61 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         future.actionGet(10, TimeUnit.SECONDS);
         assertThat(seen.get(), containsInAnyOrder("left warned", "right warned"));
+    }
+
+    /**
+     * A warning one function raised is kept when another function's bind fails on a different thread: a failed query's
+     * response carries warnings too, and restoring the caller's context keeps only the failing thread's headers.
+     */
+    public void testAWarningSurvivesWhenAnotherFunctionFails() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        SourceFunction warnsInline = new SourceFunction() {
+            @Override
+            public String name() {
+                return "left";
+            }
+
+            @Override
+            public SourceFunctionSignature signature() {
+                return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+            }
+
+            @Override
+            public void toRelation(
+                SourceFunctionInvocation call,
+                List<NamedExpression> metadataFields,
+                ProjectMetadata projectMetadata,
+                ActionListener<LeafPlan> listener
+            ) {
+                threadContext.addResponseHeader("Warning", "left warned");
+                listener.onResponse(counting(call.source(), 1));
+            }
+        };
+        Deferred later = new Deferred("right");
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(warnsInline, later)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            threadContext,
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        AtomicReference<List<String>> seen = new AtomicReference<>();
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+
+        try (var ignored = threadContext.stashContext()) {
+            resolver.resolveSourceFunctions(
+                new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of()),
+                null,
+                null,
+                ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
+            );
+        }
+        Thread elsewhere = new Thread(() -> later.fail(new IllegalArgumentException("right failed")));
+        elsewhere.start();
+        elsewhere.join();
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), equalTo("right failed"));
+        assertThat(seen.get(), contains("left warned"));
     }
 
     /** A function that warns on the caller's thread and completes on another still has its warning kept. */
@@ -1757,6 +1813,99 @@ public class SourceFunctionResolverTests extends ESTestCase {
             }
             listener.onResponse(found);
         };
+    }
+
+    /**
+     * One call's exclusion does not hide a view another call named. View resolution applies an exclusion to every name
+     * before it in its list, so asking about both calls' patterns at once would let {@code -v} cancel the first call's
+     * {@code v}; each call's patterns are asked about on their own.
+     */
+    public void testOneCallsExclusionDoesNotHideAnotherCallsView() {
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(new Echoing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            viewVExcludingInOrder()
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(echo("v"), echo("logs,-v")), List.of());
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        ParsingException e = expectThrows(ParsingException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("source function [echoing] cannot read view [v]"));
+    }
+
+    /** A call whose own exclusion removes the view it named reads nothing that is a view, and is left alone. */
+    public void testACallsOwnExclusionStillRemovesItsView() {
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(new Echoing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            viewVExcludingInOrder()
+        );
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(echo("v,logs,-v"), null, null, future);
+        assertThat(future.actionGet(), instanceOf(UnresolvedRelation.class));
+    }
+
+    /**
+     * Answers as view resolution does for a project holding the view {@code v}: an exclusion removes every match of its
+     * name earlier in the list it was asked about, which is what makes asking about several calls at once unsafe.
+     */
+    private static SourceFunctionResolver.ViewLookup viewVExcludingInOrder() {
+        return (patterns, projectRouting, listener) -> {
+            Map<String, String> found = new LinkedHashMap<>();
+            for (String pattern : patterns) {
+                String name = pattern.trim();
+                if (name.startsWith("-")) {
+                    found.remove(name.substring(1));
+                } else if (name.equals("v")) {
+                    found.put(name, "v");
+                }
+            }
+            listener.onResponse(found);
+        };
+    }
+
+    private static UnresolvedSourceFunctionRelation echo(String pattern) {
+        Source source = Source.EMPTY;
+        return new UnresolvedSourceFunctionRelation(
+            source,
+            new SourceFunctionInvocation(source, "echoing", List.of(new SourceFunctionArgument.Value(source, DataType.KEYWORD, pattern))),
+            List.of()
+        );
+    }
+
+    /** Hands back its argument as the index pattern to read, as a function reading what the user named would. */
+    private static class Echoing implements SourceFunction {
+        @Override
+        public String name() {
+            return "echoing";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            String pattern = (String) ((SourceFunctionArgument.Value) call.arguments().get(0)).value();
+            listener.onResponse(
+                new UnresolvedRelation(
+                    call.source(),
+                    new IndexPattern(call.source(), pattern),
+                    false,
+                    metadataFields,
+                    IndexMode.STANDARD,
+                    null
+                )
+            );
+        }
     }
 
     /** Hands back an index pattern of the test's choosing, which is the shape a view name would arrive in. */

@@ -31,7 +31,6 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -170,7 +169,7 @@ public class SourceFunctionResolver {
         // What the functions added to the response, read on the thread that completed each one and, in the last
         // slot, on the caller's thread once every bind has started. Restoring the context below keeps only the
         // headers of the thread that completed last, so a warning raised anywhere else would be lost; these are
-        // added back once planning resumes, as AllocationActionListener does.
+        // added back once planning resumes, or before the query fails, as AllocationActionListener does both.
         List<Map<String, List<String>>> raised = new ArrayList<>(Collections.nCopies(leaves.size() + 1, null));
         // Forked here and not on the early return above: a query naming no function never leaves the caller's
         // thread, so it pays nothing for this.
@@ -184,11 +183,22 @@ public class SourceFunctionResolver {
             executor,
             new ContextPreservingActionListener<>(
                 threadContext.newRestorableContext(true),
-                PlanningCpuTracker.inheritMeteredCpu(releasingOnFailure(relations, listener.delegateFailureAndWrap((l, ignored) -> {
-                    raised.forEach(this::addResponseHeaders);
-                    checkShapes(leaves, functions, relations);
-                    refuseViews(functions, relations, projectRouting, l.map(none -> substitute(parsed, leaves, functions, relations)));
-                })))
+                PlanningCpuTracker.inheritMeteredCpu(
+                    releasingOnFailure(
+                        relations,
+                        () -> raised.forEach(this::addResponseHeaders),
+                        listener.delegateFailureAndWrap((l, ignored) -> {
+                            raised.forEach(this::addResponseHeaders);
+                            checkShapes(leaves, functions, relations);
+                            refuseViews(
+                                functions,
+                                relations,
+                                projectRouting,
+                                l.map(none -> substitute(parsed, leaves, functions, relations))
+                            );
+                        })
+                    )
+                )
             )
         );
         try (var refs = new RefCountingListener(onPlanningPool)) {
@@ -256,10 +266,12 @@ public class SourceFunctionResolver {
 
     /**
      * When a bind fails, or the hand-off to the planning pool is rejected, the shapes are never looked at, so the pages
-     * the other functions already returned are released here instead.
+     * the other functions already returned are released here instead, and the warnings they raised are added back
+     * by {@code replayWarnings}, since a failed query's response carries them too.
      */
-    private static ActionListener<Void> releasingOnFailure(LeafPlan[] relations, ActionListener<Void> delegate) {
+    private static ActionListener<Void> releasingOnFailure(LeafPlan[] relations, Runnable replayWarnings, ActionListener<Void> delegate) {
         return ActionListener.wrap(delegate::onResponse, e -> {
+            replayWarnings.run();
             // The query is failing anyway; a release that fails too must not stop the failure being answered.
             RuntimeException releasing = releaseChargedPages(relations).failure();
             if (releasing != null) {
@@ -423,38 +435,33 @@ public class SourceFunctionResolver {
      * left alone rather than refused on a setting its author never saw.
      */
     private void refuseViews(List<SourceFunction> functions, LeafPlan[] relations, String projectRouting, ActionListener<Void> listener) {
-        List<String> patterns = new ArrayList<>();
-        for (LeafPlan relation : relations) {
-            if (relation instanceof UnresolvedRelation unresolved) {
-                patterns.addAll(Arrays.asList(unresolved.indexPattern().indexPattern().split(",")));
-            }
-        }
-        if (patterns.isEmpty()) {
-            listener.onResponse(null);
-            return;
-        }
-        views.viewsNamedIn(patterns.toArray(String[]::new), projectRouting, listener.delegateFailureAndWrap((l, found) -> {
-            for (int i = 0; i < relations.length && found.isEmpty() == false; i++) {
+        // One lookup per relation, not one for all of them: view resolution applies an exclusion to every name before
+        // it in the list, so one call's "-v" would otherwise hide the view another call named.
+        try (var refs = new RefCountingListener(listener)) {
+            for (int i = 0; i < relations.length; i++) {
                 if (relations[i] instanceof UnresolvedRelation unresolved) {
-                    for (String pattern : unresolved.indexPattern().indexPattern().split(",")) {
-                        String view = found.get(pattern.trim());
-                        if (view != null) {
-                            // A ParsingException rather than an IllegalStateException, because a user reaches this: a
-                            // function that hands its argument back as the pattern is refused for the name the user
-                            // wrote. Raised against the relation's own source, which for such a function is the call.
-                            throw new ParsingException(
-                                relations[i].source(),
-                                "source function [{}] cannot read view [{}]: nothing after this point expands a view,"
-                                    + " so a function returns the relation it wants read rather than a view standing for one",
-                                functions.get(i).name(),
-                                view
-                            );
+                    String[] patterns = unresolved.indexPattern().indexPattern().split(",");
+                    int slot = i;
+                    views.viewsNamedIn(patterns, projectRouting, refs.acquire(found -> {
+                        for (String pattern : patterns) {
+                            String view = found.get(pattern.trim());
+                            if (view != null) {
+                                // A ParsingException rather than an IllegalStateException, because a user reaches this: a
+                                // function that hands its argument back as the pattern is refused for the name the user
+                                // wrote. Raised against the relation's own source, which for such a function is the call.
+                                throw new ParsingException(
+                                    relations[slot].source(),
+                                    "source function [{}] cannot read view [{}]: nothing after this point expands a view,"
+                                        + " so a function returns the relation it wants read rather than a view standing for one",
+                                    functions.get(slot).name(),
+                                    view
+                                );
+                            }
                         }
-                    }
+                    }));
                 }
             }
-            l.onResponse(null);
-        }));
+        }
     }
 
     /**

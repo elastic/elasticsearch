@@ -106,7 +106,7 @@ final class TimeSeriesMetadataSetEvaluator extends AbstractTimeSeriesMetadataFun
             } else if (isLabel(key, label, name)) {
                 parser.skipChildren();
             } else {
-                writer.field(name).copyCurrentStructure(parser);
+                copyAsText(parser, writer.field(name));
             }
         }
         if (write) {

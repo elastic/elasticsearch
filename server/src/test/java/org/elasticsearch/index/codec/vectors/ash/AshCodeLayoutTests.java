@@ -30,16 +30,12 @@ import static org.hamcrest.Matchers.equalTo;
 public class AshCodeLayoutTests extends ESTestCase {
 
     /**
-     * Packs a block of codes, scores it as {@link AshPostingsVisitor} does and checks the dot products it reconstructs against
-     * the float codes, within the error of the layout's query quantization.
+     * Packs a block of levels, reads it back through the layout's scorer and checks the dot products the prepared query gives
+     * against the centered levels, within the error of the layout's query quantization.
      */
-    public void testReconstructedDotProductMatchesFloatCodes() throws IOException {
-        AshCodeLayout layout = randomFrom(AshCodeLayout.values());
-        int bitsPerDim = switch (layout) {
-            case FASTSCAN_1_BIT -> 1;
-            case FASTSCAN_2_BIT -> 2;
-            case D4Q8 -> 4;
-        };
+    public void testDotProductsMatchCenteredLevels() throws IOException {
+        int bitsPerDim = randomFrom(1, 2, 4);
+        AshCodeLayout layout = AshCodeLayout.forBits(bitsPerDim);
         int maxLevel = (1 << bitsPerDim) - 1;
         float center = maxLevel / 2f;
         int nDims = randomIntBetween(1, 1100);
@@ -66,16 +62,13 @@ public class AshCodeLayoutTests extends ESTestCase {
             }
         }
 
-        float queryDotCentroid = randomFloat();
         float[] codes = new float[nDims];
         for (int i = 0; i < count; i++) {
             for (int d = 0; d < nDims; d++) {
                 codes[d] = levels[i * nDims + d] - center;
             }
-            float scale = randomFloatBetween(0.01f, 1f, true);
-            float offset = randomFloat();
-            float expected = Math.fma(ESVectorUtil.dotProduct(q, codes, nDims), scale, queryDotCentroid + offset);
-            float actual = Math.fma(prepared.dotProduct(scores[i]), scale, queryDotCentroid + offset);
+            float expected = ESVectorUtil.dotProduct(q, codes, nDims);
+            float actual = prepared.dotProduct(scores[i]);
             float dotError = switch (layout) {
                 // at most half a quantization step of each group's table entry
                 case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> AshFastScan.pairs(nDims, bitsPerDim) * prepared.scale();
@@ -88,7 +81,7 @@ public class AshCodeLayoutTests extends ESTestCase {
                     yield (float) Math.abs(error);
                 }
             };
-            float tolerance = dotError * scale + 1e-4f * (1 + Math.abs(expected));
+            float tolerance = dotError + 1e-4f * (1 + Math.abs(expected));
             assertThat("vector " + i, (double) actual, closeTo(expected, tolerance));
         }
     }

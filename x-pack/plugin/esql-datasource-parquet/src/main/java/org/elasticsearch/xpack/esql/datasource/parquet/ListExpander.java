@@ -75,6 +75,7 @@ final class ListExpander implements Releasable {
     private int rows;
     private boolean continuesRow;
     private boolean rowMayContinue;
+    private int removedRows;
 
     /** Whether the last row read was kept, and whether it has given an output row yet. */
     private boolean lastRowKept;
@@ -253,6 +254,13 @@ final class ListExpander implements Releasable {
     }
 
     /**
+     * How many output rows the last batch lost to rows that were not kept, null elements included. Valid after {@link #read}.
+     */
+    int removedRows() {
+        return removedRows;
+    }
+
+    /**
      * Reads the children of the batch.
      *
      * @param keptRows  ascending positions, among the {@link #rows} of the batch, of the ones to keep. Not read when all or
@@ -262,6 +270,7 @@ final class ListExpander implements Releasable {
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         started = true;
         if (entries == 0) {
+            removedRows = 0;
             lastRowGiven = true;
             return new Expanded(nullBlocks(1, blockFactory), new int[1]);
         }
@@ -269,6 +278,7 @@ final class ListExpander implements Releasable {
         int[] rowOf = new int[entries];
         int[] kept = keepsAll ? null : new int[entries];
         int keptEntries = keepsAll ? allEntries(rowOf) : continuesRow ? 0 : entriesOf(keptRows, keptCount, kept, rowOf);
+        removedRows = entries - keptEntries;
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {

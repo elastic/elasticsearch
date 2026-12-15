@@ -87,9 +87,9 @@ public final class SchemaInterner {
 
     /**
      * Bytes of one file's schema list, charged as if the file held it privately; on a schema-cache hit the list is the
-     * cache entry's shared list and is still charged. {@link HeapEstimates#columnBytes(DatasetField)} per column, which includes the
-     * column name and its children, plus the list shell. Charged on a resolve-scoped run for the gather, not on {@code queryHeld}.
-     * Not a measured deep size.
+     * cache entry's shared list and is still charged. {@link HeapEstimates#columnBytes(DatasetField)} per column, which
+     * includes the column name and its children, plus the list shell. Charged on a resolve-scoped run for the gather, not
+     * on {@code queryHeld}. Not a measured deep size.
      */
     static long privateListBytes(List<DatasetField> columns) {
         long bytes = SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * columns.size();

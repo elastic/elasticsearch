@@ -335,6 +335,9 @@ public class SchemaCacheEntryTests extends ESTestCase {
      */
     public void testEntriesWithEqualContentAreNotEqual() {
         assertNotEquals(entry(List.of(withChildren("items"))), entry(List.of(withChildren("items"))));
+        // The constructor's copy returns an immutable list as it is, so these two entries hold the same list.
+        List<DatasetField> shared = List.of(withChildren("items"));
+        assertNotEquals(entry(shared), entry(shared));
     }
 
     public void testConstructorCopiesSchema() {

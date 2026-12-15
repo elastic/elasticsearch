@@ -2948,8 +2948,9 @@ public class ExternalSourceResolver {
         // Each file's schema list is charged on this run, as if private, until gatherPerFile's completion
         // drops it; on a schema-cache hit the list is the cache entry's shared list, which the cache keeps
         // reachable after that. The completion runs after this listener returns, so overlay and the next
-        // path's listing still run under the charge. queryHeld keeps the listing credit and the unique-schema overflow until query
-        // close. Stats gathers, first-file-wins, and declared strict do not open a run.
+        // path's listing still run under the charge. queryHeld keeps the listing credit and the
+        // unique-schema overflow until query close. Stats gathers, first-file-wins, and declared strict do
+        // not open a run.
         ExternalPlanningReservation.Run privateLists = planningReservation == null ? null : planningReservation.openRun();
         ActionListener<Map<StoragePath, SourceMetadata>> metadataListener = new ActionListener<>() {
             @Override

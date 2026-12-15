@@ -322,12 +322,19 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals(childBytes, withChildren.estimatedBytes() - without.estimatedBytes());
     }
 
-    public void testEntriesDifferingOnlyInChildrenDiffer() {
+    public void testSchemasDifferingOnlyInChildrenDiffer() {
         SchemaCacheEntry withChildren = entry(List.of(withChildren("items")));
         SchemaCacheEntry without = entry(List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)));
-        assertNotEquals(withChildren, without);
-        assertEquals(withChildren, entry(List.of(withChildren("items"))));
-        assertEquals(withChildren.hashCode(), entry(List.of(withChildren("items"))).hashCode());
+        assertNotEquals(withChildren.schema(), without.schema());
+        assertEquals(withChildren.schema(), entry(List.of(withChildren("items"))).schema());
+    }
+
+    /**
+     * Entries compare by identity. {@code Cache} evicts an entry by comparing its value with the one mapped now, so an entry
+     * equal to its replacement would take the replacement's mapping with it.
+     */
+    public void testEntriesWithEqualContentAreNotEqual() {
+        assertNotEquals(entry(List.of(withChildren("items"))), entry(List.of(withChildren("items"))));
     }
 
     public void testConstructorCopiesSchema() {

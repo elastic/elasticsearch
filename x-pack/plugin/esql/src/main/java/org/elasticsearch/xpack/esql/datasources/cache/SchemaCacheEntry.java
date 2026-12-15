@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * Cache entry for schema inference results: the schema as the {@link DatasetField}s the source described, children
@@ -103,28 +102,8 @@ public final class SchemaCacheEntry {
         return widenedColumns;
     }
 
-    /** Component-wise and by content, the fields included: two entries holding equal fields in different lists are equal. */
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (o instanceof SchemaCacheEntry other) {
-            return schema.equals(other.schema)
-                && Objects.equals(sourceType, other.sourceType)
-                && Objects.equals(location, other.location)
-                && Objects.equals(safeMetadata, other.safeMetadata)
-                && Objects.equals(connectorConfig, other.connectorConfig)
-                && Objects.equals(warnings, other.warnings)
-                && Objects.equals(widenedColumns, other.widenedColumns);
-        }
-        return false;
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(schema, sourceType, location, safeMetadata, connectorConfig, warnings, widenedColumns);
-    }
+    // No equals or hashCode: entries compare by identity. The cache evicts an entry by comparing its value with the one
+    // currently mapped, so two entries with equal content would let the eviction of one remove the other's mapping.
 
     /**
      * An identical entry whose {@code safeMetadata} is replaced with {@code metadata} — the schema-cache

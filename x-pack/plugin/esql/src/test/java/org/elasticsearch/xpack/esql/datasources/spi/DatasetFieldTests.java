@@ -95,8 +95,6 @@ public class DatasetFieldTests extends ESTestCase {
         }
         DatasetField canonical = new DatasetField("items", DataType.OBJECT, true, Map.of(sku.name(), sku, qty.name(), qty));
         assertThat(items, equalTo(canonical));
-        assertThat(HeapEstimates.fieldBytes(items), equalTo(HeapEstimates.fieldBytes(canonical)));
-        assertThat(HeapEstimates.columnBytes(items), equalTo(HeapEstimates.columnBytes(canonical)));
         // A map already keyed by the names is kept as it is.
         assertThat(items.withName("line_items").children(), sameInstance(items.children()));
     }

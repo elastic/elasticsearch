@@ -7,7 +7,7 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [ flattened_keys, map_value_reads, join_lookup_v12 ]
+          capabilities: [ flattened_keys, flattened_key_reads, join_lookup_v12 ]
       reason: "A name under a flattened column is read from that column"
   - do:
       indices.create:

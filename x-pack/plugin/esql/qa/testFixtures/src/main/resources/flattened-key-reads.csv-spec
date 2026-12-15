@@ -11,7 +11,7 @@
 // Naming a child reads it and adds no column
 whereOnAChildAddsNoColumn
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
@@ -25,7 +25,7 @@ f1         | "{""env"":""prod"",""host"":""a""}"
 
 evalMakesTheChildOfARenamedMapAColumn
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
@@ -41,7 +41,7 @@ f2         | c
 
 readFromACopy
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | EVAL x = attributes
@@ -58,7 +58,7 @@ f2         | c
 // The fields of one EVAL work like a chain of EVALs, so this is the same as the spec before it
 readFromACopyInTheSameEval
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | EVAL x = attributes, h = x.host
@@ -74,7 +74,7 @@ f2         | c
 // The map is in scope after a SORT and a LIMIT
 readAfterSortAndLimit
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | SORT id
@@ -89,7 +89,7 @@ f1         | a
 
 sortByAChildOfARenamedMap
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
@@ -104,7 +104,7 @@ f1
 
 groupByAChildOfARenamedMap
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
@@ -120,7 +120,7 @@ c:long | a.host:keyword
 // In an aggregate the name of a grouping is the grouping, and every other name under the map is read from it
 aggregateOverChildrenOfARenamedMap
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
@@ -135,7 +135,7 @@ c:long | m:keyword | e:keyword | a.host:keyword
 
 groupByAnAliasWithTheNameOfAChild
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
@@ -150,7 +150,7 @@ c         | c
 
 readAfterStats
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | STATS v = VALUES(attributes) BY id
@@ -167,7 +167,7 @@ f2         | c
 // A row with several maps has the children of all of them
 readFromSeveralMapsAfterStats
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 
 FROM flattened_paths_mapped
 | STATS v = VALUES(attributes)
@@ -183,7 +183,7 @@ h:keyword | e:keyword | z:keyword
 // the map that the join brought in.
 readFromTheMapOfALookupIndex
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
 FROM flattened_paths_keyword
@@ -199,7 +199,7 @@ k1         | k                       | L
 // After the DROP the only map in scope is the one of the lookup index
 readFromTheMapOfALookupIndexAfterADrop
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
 FROM flattened_paths_mapped
@@ -218,7 +218,7 @@ f2         | null         | null
 // Under load too, the map in scope answers. The name is not the source field literally named [a.host], which no document has.
 nameUnderARenamedMapIsItsChildUnderLoad
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;
@@ -237,7 +237,7 @@ f2         | c
 // Under nullify a name that no index answers is null, but not when it is under a map in scope: the value is there, and is read
 nullifyReadsTheChildOfARenamedMap
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: optional_fields_nullify_tech_preview
 
 SET unmapped_fields="nullify"\;
@@ -255,7 +255,7 @@ f1         | a            | null            | null
 // The name is not loaded from _source, where u1 has "d": the map that the join brings in answers, and it has no row for u1.
 loadReadsTheMapOfALookupIndexAndNotSource
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: optional_fields_v5
 required_capability: join_lookup_v12
 
@@ -274,7 +274,7 @@ u1         | null
 loadReadsTheMapOfAnEnrichPolicyAndNotSource
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: optional_fields_v5
 required_capability: enrich_load
 
@@ -292,7 +292,7 @@ u1         | null
 // Without a map in scope the name is unmapped, and load reads it from _source as before
 loadReadsSourceWithoutAMapInScope
 required_capability: flattened_keys
-required_capability: map_value_reads
+required_capability: flattened_key_reads
 required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;

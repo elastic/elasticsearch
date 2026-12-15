@@ -130,10 +130,15 @@ record IntegerDictionaryIds(Block block, ChunkDictionary dictionary, int[] ids, 
             return null;
         }
 
+        /** Drops the ids, which reference their readers' buffers: called as those readers close and refund them. */
+        void clearIds() {
+            idsByColumn.clear();
+        }
+
         @Override
         public void clear() {
             super.clear();
-            idsByColumn.clear();
+            clearIds();
         }
     }
 }

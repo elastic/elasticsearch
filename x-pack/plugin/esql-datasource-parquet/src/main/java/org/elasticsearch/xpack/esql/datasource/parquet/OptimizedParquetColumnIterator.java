@@ -2780,6 +2780,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (pageColumnReaders != null) {
                 PageColumnReader[] readers = pageColumnReaders;
                 pageColumnReaders = null;
+                clearDictionaryIds();
                 ParquetReadFailures.closePreservingCause(e, readers);
             }
             if (rowGroup != null) {
@@ -5304,7 +5305,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return;
         }
         pageColumnReaders = null;
+        clearDictionaryIds();
         Releasables.close(readers);
+    }
+
+    /** The memo's integer dictionary ids hold buffers charged to the readers, so they go when those readers close. */
+    private void clearDictionaryIds() {
+        if (dictionaryBitmaps != null) {
+            dictionaryBitmaps.clearIds();
+        }
     }
 
     /**

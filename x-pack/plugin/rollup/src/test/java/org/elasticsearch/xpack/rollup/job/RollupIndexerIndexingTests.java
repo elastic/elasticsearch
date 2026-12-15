@@ -853,8 +853,10 @@ public class RollupIndexerIndexingTests extends AggregatorTestCase {
             InternalComposite result = null;
             try {
                 result = searchAndReduce(reader, new AggTestConfig(aggBuilder, fieldTypes).withQuery(query));
-            } catch (IOException e) {
+            } catch (Exception e) {
+                // Any failure must reach the listener, otherwise the latch is never released and the test only times out
                 listener.onFailure(e);
+                return;
             }
             ActionListener.respondAndRelease(
                 listener,

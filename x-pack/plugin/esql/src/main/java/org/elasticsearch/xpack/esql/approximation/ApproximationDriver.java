@@ -25,6 +25,7 @@ public interface ApproximationDriver {
         // Verification has already been done before (in SubstituteApproximationPlan)
         // with the minimum transport version for this plan. Therefore, we can just
         // use the current version here instead.
+        logicalPlan = ApproximationVerifier.approximated(logicalPlan);
         ApproximationVerifier.QueryProperties queryProperties = ApproximationVerifier.verifyPlanOrThrow(
             logicalPlan,
             TransportVersion.current()

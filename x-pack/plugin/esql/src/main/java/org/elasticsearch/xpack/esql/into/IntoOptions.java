@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.into;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -28,13 +29,18 @@ import java.util.Optional;
  * @param keepGoing when {@code true}, a row the destination refuses is counted as a failure and the query continues;
  *                  when {@code false}, the first refused row fails the query
  * @param collisions what a writer does with a row whose {@code _id} already exists in the destination
+ * @param approximate whether the rows may be those of an approximated query. A query with approximation on is refused otherwise:
+ *                    an estimate is one thing to show and another to store, where nothing says that it was estimated
  */
-public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisions) implements Writeable {
+public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisions, boolean approximate) implements Writeable {
+    private static final TransportVersion ESQL_INTO_APPROXIMATE = TransportVersion.fromName("esql_into_approximate");
+
     /** The options that users can write in {@code WITH { ... }}. */
     public enum Option {
         REFRESH,
         KEEP_GOING,
-        COLLISIONS;
+        COLLISIONS,
+        APPROXIMATE;
 
         /** The names of every option, in the order that error messages list them. */
         public static final List<String> NAMES = Arrays.stream(values()).map(Option::optionName).toList();
@@ -85,7 +91,12 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
     }
 
     public IntoOptions(StreamInput in) throws IOException {
-        this(in.readBoolean(), in.readBoolean(), in.readEnum(Collisions.class));
+        this(
+            in.readBoolean(),
+            in.readBoolean(),
+            in.readEnum(Collisions.class),
+            in.getTransportVersion().supports(ESQL_INTO_APPROXIMATE) && in.readBoolean()
+        );
     }
 
     @Override
@@ -93,6 +104,10 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
         out.writeBoolean(refresh);
         out.writeBoolean(keepGoing);
         out.writeEnum(collisions);
+        // Only the coordinator reads it, when it plans the query, so a node that cannot take it misses nothing.
+        if (out.getTransportVersion().supports(ESQL_INTO_APPROXIMATE)) {
+            out.writeBoolean(approximate);
+        }
     }
 
     /** Appends each option that differs from {@link #DEFAULT}, so a plan that sets none keeps its existing rendering. */
@@ -107,6 +122,9 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
         if (collisions != DEFAULT.collisions) {
             nonDefault.add(Option.COLLISIONS.optionName() + "=" + collisions.optionValue());
         }
+        if (approximate != DEFAULT.approximate) {
+            nonDefault.add(Option.APPROXIMATE.optionName() + "=" + approximate);
+        }
         if (nonDefault.isEmpty() == false) {
             sb.append(',').append(Strings.collectionToCommaDelimitedString(nonDefault));
         }
@@ -119,7 +137,7 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
 
     /** Starts from these options, so a caller names only the options it changes. */
     public Builder toBuilder() {
-        return builder().refresh(refresh).keepGoing(keepGoing).collisions(collisions);
+        return builder().refresh(refresh).keepGoing(keepGoing).collisions(collisions).approximate(approximate);
     }
 
     /** The initial values here are the defaults: {@link #DEFAULT} is built from them. */
@@ -127,6 +145,7 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
         private boolean refresh = true;
         private boolean keepGoing = false;
         private Collisions collisions = Collisions.ABORT;
+        private boolean approximate = false;
 
         private Builder() {}
 
@@ -145,8 +164,13 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
             return this;
         }
 
+        public Builder approximate(boolean approximate) {
+            this.approximate = approximate;
+            return this;
+        }
+
         public IntoOptions build() {
-            return new IntoOptions(refresh, keepGoing, collisions);
+            return new IntoOptions(refresh, keepGoing, collisions, approximate);
         }
     }
 }

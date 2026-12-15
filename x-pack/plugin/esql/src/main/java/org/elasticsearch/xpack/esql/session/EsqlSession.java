@@ -139,6 +139,7 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.into.IntoDestinationAuthorizer;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
@@ -802,6 +803,13 @@ public class EsqlSession {
         ExemplarsRewriter.verifyMetricsQuery(viewResolution.plan());
     }
 
+    /** Whether the caller, and not an operator's default, turned approximation on for this query. */
+    private static boolean approximationRequested(EsqlQueryRequest request, EsqlStatement statement, ResolvedSettings resolved) {
+        return ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(resolved))
+            && (request.requestSettings().containsKey(QuerySettings.APPROXIMATION)
+                || statement.setting(QuerySettings.APPROXIMATION.name()) != null);
+    }
+
     private void analyseAndExecute(
         EsqlQueryRequest request,
         EsqlExecutionInfo executionInfo,
@@ -845,6 +853,19 @@ public class EsqlSession {
         } catch (Exception e) {
             listener.onFailure(e);
             return;
+        }
+        if (hasInto && approximationRequested(request, statement, resolved)) {
+            Into into = viewResolution.plan().collect(Into.class).getFirst();
+            if (into.options().approximate() == false) {
+                // An operator's default is not refused: it then does not apply, as for any query that cannot be approximated.
+                listener.onFailure(
+                    new VerificationException(
+                        "INTO cannot be used with approximation unless \"{}\": true, since the rows written would be based on a sample",
+                        IntoOptions.Option.APPROXIMATE.optionName()
+                    )
+                );
+                return;
+            }
         }
         if (hasInto && request.allowPartialResultsRequested()) {
             HeaderWarning.addWarning("INTO does not return partial results, so [allow_partial_results] is ignored");

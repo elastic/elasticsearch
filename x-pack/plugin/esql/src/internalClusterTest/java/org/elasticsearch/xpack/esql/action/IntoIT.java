@@ -52,6 +52,7 @@ import org.junit.Before;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -69,6 +70,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResp
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
@@ -350,6 +352,65 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             assertThat(e.getMessage(), containsString("ingest pipelines"));
         });
         assertThat(dataNodeRequests, equalTo(0));
+    }
+
+    public void testApproximationRequestedForIntoNeedsOptingIn() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSource();
+        expectThrows(
+            VerificationException.class,
+            containsString("INTO cannot be used with approximation unless \"approximate\": true"),
+            () -> run("SET approximation=true; FROM " + SOURCE + " | STATS l = SUM(l) BY k | INTO " + DESTINATION).close()
+        );
+        assertReadBack("STATS c = COUNT(*)", List.of(List.of(0L)));
+
+        // Three rows are far too few to sample, so the rows are exact, but the query may now run
+        assertInto("SET approximation=true; FROM " + SOURCE + " | STATS l = SUM(l) BY k", "{\"approximate\": true}", 3);
+        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 1L), List.of("b", 2L), List.of("c", 3L)));
+    }
+
+    /** An operator's default is not something the caller asked for, so it does not apply and the rows are exact. */
+    public void testApproximationByDefaultDoesNotApplyToInto() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSource();
+        updateClusterSettings(Settings.builder().put("esql.query.settings.approximation", "true"));
+        try {
+            assertInto("FROM " + SOURCE + " | STATS l = SUM(l) BY k", 3);
+            assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 1L), List.of("b", 2L), List.of("c", 3L)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.query.settings.approximation"));
+        }
+    }
+
+    public void testApproximatedRowsAreWritten() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        // 200,000 rows of 1 in four groups, of which approximation reads 10,000: a group's sum is 50,000 and its estimate is
+        // twenty times the rows that were sampled from it, which are about 2,500
+        String source = "src-into-large";
+        int groups = 4;
+        int rowsPerGroup = 50_000;
+        assertAcked(indicesAdmin().prepareCreate(source).setSettings(indexSettings(between(1, 3), 0)).setMapping(MAPPING));
+        for (int batch = 0; batch < 10; batch++) {
+            var bulk = client().prepareBulk();
+            for (int i = 0; i < groups * rowsPerGroup / 10; i++) {
+                bulk.add(client().prepareIndex(source).setSource("k", "g" + i % groups, "l", 1));
+            }
+            assertFalse(bulk.get().hasFailures());
+        }
+        refresh(source);
+
+        // The destination is strict, so it also shows that the confidence intervals of the estimates are not written
+        assertInto("SET approximation={\"rows\": 10000}; FROM " + source + " | STATS l = SUM(l) BY k", "{\"approximate\": true}", groups);
+        refresh(DESTINATION);
+        try (EsqlQueryResponse written = run("FROM " + DESTINATION + " | KEEP k, l | SORT k")) {
+            List<List<Object>> rows = getValuesList(written);
+            assertThat(rows.stream().map(List::getFirst).toList(), equalTo(List.of("g0", "g1", "g2", "g3")));
+            List<Long> sums = rows.stream().map(row -> (Long) row.get(1)).toList();
+            for (long sum : sums) {
+                assertThat((double) sum, closeTo(rowsPerGroup, rowsPerGroup * 0.25));
+            }
+            assertThat("the sums are estimates", sums, not(equalTo(Collections.nCopies(groups, (long) rowsPerGroup))));
+        }
     }
 
     public void testAllowPartialResultsRequestedForIntoIsIgnoredWithAWarning() {
@@ -1238,6 +1299,12 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     private void assertInto(String producer, long rows) {
         assertIntoTarget(producer, DESTINATION, rows);
+    }
+
+    private void assertInto(String producer, String options, long rows) {
+        try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH " + options)) {
+            assertStats(response, IntoStats.builder().total(rows).created(rows).build());
+        }
     }
 
     private void assertIntoThenReadBack(String producer, String readBack, List<List<Object>> expected) {

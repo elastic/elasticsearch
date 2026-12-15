@@ -678,6 +678,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         boolean refresh = booleanOption(optionExpressionsByName, Option.REFRESH, IntoOptions.DEFAULT.refresh());
         boolean keepGoing = booleanOption(optionExpressionsByName, Option.KEEP_GOING, IntoOptions.DEFAULT.keepGoing());
+        boolean approximate = booleanOption(optionExpressionsByName, Option.APPROXIMATE, IntoOptions.DEFAULT.approximate());
 
         Collisions collisions = IntoOptions.DEFAULT.collisions();
         Expression collisionsExpr = optionExpressionsByName.remove(Option.COLLISIONS.optionName());
@@ -694,7 +695,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
                 Option.NAMES
             );
         }
-        return IntoOptions.builder().refresh(refresh).keepGoing(keepGoing).collisions(collisions).build();
+        return IntoOptions.builder().refresh(refresh).keepGoing(keepGoing).collisions(collisions).approximate(approximate).build();
     }
 
     /** Removes {@code name} from {@code optionExpressionsByName}, so that whatever remains afterwards is an unknown option. */

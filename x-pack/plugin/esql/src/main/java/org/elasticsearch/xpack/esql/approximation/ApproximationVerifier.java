@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.InsertEmptyBuckets;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.IpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -284,6 +285,15 @@ public class ApproximationVerifier {
      */
     private static boolean isStats(LogicalPlan plan) {
         return plan instanceof Aggregate && plan instanceof TimeSeriesAggregate == false;
+    }
+
+    /**
+     * The part of a plan that approximation applies to: the rows that an {@code INTO} writes, when it takes approximated rows,
+     * and the whole plan otherwise. The {@code INTO} itself is never approximated, and is not part of the plans that calibrate
+     * the sample, which would otherwise write their rows too.
+     */
+    public static LogicalPlan approximated(LogicalPlan logicalPlan) {
+        return logicalPlan instanceof Into into && into.options().approximate() ? into.child() : logicalPlan;
     }
 
     /**

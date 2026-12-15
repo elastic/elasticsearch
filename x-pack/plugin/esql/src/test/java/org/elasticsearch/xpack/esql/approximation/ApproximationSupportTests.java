@@ -153,6 +153,7 @@ import java.util.stream.Collectors;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * These tests verify that each LogicalPlan and AggregateFunction is either explicitly
@@ -386,6 +387,15 @@ public class ApproximationSupportTests extends ESTestCase {
             () -> ApproximationVerifier.verifyPlanOrThrow(into, TransportVersion.current())
         );
         assertThat(e.getMessage(), containsString("cannot be approximated"));
+    }
+
+    public void testIntoThatTakesApproximatedRowsIsLeftOutOfWhatIsApproximated() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        Row row = new Row(Source.EMPTY, List.of());
+        Into exact = new Into(Source.EMPTY, row, "dst", IntoOptions.DEFAULT);
+        assertThat(ApproximationVerifier.approximated(exact), sameInstance(exact));
+        Into approximate = new Into(Source.EMPTY, row, "dst", IntoOptions.builder().approximate(true).build());
+        assertThat(ApproximationVerifier.approximated(approximate), sameInstance(row));
     }
 
     public void testAllCommandsWhitelistedOrBlacklisted() throws Exception {

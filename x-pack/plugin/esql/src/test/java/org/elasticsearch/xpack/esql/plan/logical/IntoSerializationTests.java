@@ -42,16 +42,18 @@ public class IntoSerializationTests extends AbstractLogicalPlanSerializationTest
             .refresh(randomBoolean())
             .keepGoing(randomBoolean())
             .collisions(randomFrom(IntoOptions.Collisions.values()))
+            .approximate(randomBoolean())
             .build();
     }
 
     public static IntoOptions mutateIntoOptions(IntoOptions options) {
-        return switch (between(0, 2)) {
+        return switch (between(0, 3)) {
             case 0 -> options.toBuilder().refresh(options.refresh() == false).build();
             case 1 -> options.toBuilder().keepGoing(options.keepGoing() == false).build();
             case 2 -> options.toBuilder()
                 .collisions(randomValueOtherThan(options.collisions(), () -> randomFrom(IntoOptions.Collisions.values())))
                 .build();
+            case 3 -> options.toBuilder().approximate(options.approximate() == false).build();
             default -> throw new AssertionError("Unexpected case");
         };
     }

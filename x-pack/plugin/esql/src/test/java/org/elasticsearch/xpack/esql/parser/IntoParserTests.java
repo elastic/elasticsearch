@@ -82,7 +82,7 @@ public class IntoParserTests extends AbstractStatementParserTests {
     public void testMultipleUnknownOptionsRejected() {
         expectError(
             "ROW a = 1 | INTO dst WITH {\"Foo\": 1, \"BAR\": 2}",
-            "Invalid options [Foo, BAR] in INTO, expected one of [refresh, keep_going, collisions]"
+            "Invalid options [Foo, BAR] in INTO, expected one of [refresh, keep_going, collisions, approximate]"
         );
     }
 
@@ -173,8 +173,24 @@ public class IntoParserTests extends AbstractStatementParserTests {
     }
 
     public void testAllOptionsTogether() {
-        Into into = as(query("ROW a = 1 | INTO dst WITH {\"refresh\": false, \"keep_going\": true, \"collisions\": \"keep\"}"), Into.class);
-        assertThat(into.options(), equalTo(IntoOptions.builder().refresh(false).keepGoing(true).collisions(Collisions.KEEP).build()));
+        Into into = as(
+            query("ROW a = 1 | INTO dst WITH {\"refresh\": false, \"keep_going\": true, \"collisions\": \"keep\", \"approximate\": true}"),
+            Into.class
+        );
+        assertThat(
+            into.options(),
+            equalTo(IntoOptions.builder().refresh(false).keepGoing(true).collisions(Collisions.KEEP).approximate(true).build())
+        );
+    }
+
+    public void testApproximateDefaultsToFalse() {
+        assertFalse(intoOptions("ROW a = 1 | INTO dst").approximate());
+        assertFalse(intoOptions("ROW a = 1 | INTO dst WITH {\"approximate\": false}").approximate());
+        assertTrue(intoOptions("ROW a = 1 | INTO dst WITH {\"approximate\": true}").approximate());
+    }
+
+    public void testApproximateMustBeBoolean() {
+        expectError("ROW a = 1 | INTO dst WITH {\"approximate\": \"yes\"}", "Option [approximate] must be a boolean literal");
     }
 
     public void testExplainInto() {

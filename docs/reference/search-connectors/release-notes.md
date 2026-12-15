@@ -46,6 +46,37 @@ It includes detailed steps, tooling, and resources to help you transition to sup
 ### Deprecations [connectors-9.6.0-deprecations]
 * The Outlook connector is deprecated and receives no new features. Outlook Cloud mode depends on EWS, which Exchange Online shuts down permanently on April 1, 2027. Until then it requires `EWSEnabled` and `EWSAllowedAppIDs`. Use `exchange_server` for on-premises Exchange. [#4595](https://github.com/elastic/connectors/pull/4595), [#4348](https://github.com/elastic/connectors/issues/4348)
 
+## 9.5.8 [connectors-9.5.8-release-notes]
+
+### Features and enhancements [connectors-9.5.8-features-enhancements]
+* Added support for self-managed GitLab instances to the GitLab connector. Set a GitLab URL, with optional custom SSL certificate support. [#4986](https://github.com/elastic/connectors/pull/4986)
+* Added an **Attempt extraction for all file types** option to the Network Drive connector that skips file-extension filtering. The maximum file size limit still applies. [#4984](https://github.com/elastic/connectors/pull/4984)
+
+### Fixes [connectors-9.5.8-fixes]
+* Fix the Network Drive connector sending files again when a connection closed during a scan. Only the folder that failed is now retried, not the whole share. [#5124](https://github.com/elastic/connectors/pull/5124)
+* Fix the GitHub connector leaving files out of the index in large repositories when GitHub truncated the recursive file tree. The connector now walks the sub-trees. [#5111](https://github.com/elastic/connectors/pull/5111)
+* Fix the OneDrive connector missing groups of users who belong to more than 20 groups when DLS is on. The connector now pages through a user's groups. [#5101](https://github.com/elastic/connectors/pull/5101)
+* Fix the Outlook connector (Outlook Cloud) starting over from the first page of users and sending mailboxes twice when a page of users failed. Only the failed page is now retried. [#5093](https://github.com/elastic/connectors/pull/5093)
+* Fix the Sandfly Security connector indexing only the first page of hosts and SSH keys. The connector now follows `more_results`. [#5092](https://github.com/elastic/connectors/pull/5092)
+* Fix the Outlook connector in Outlook Server mode skipping mailboxes past the first 1,000 Active Directory users. The connector now pages through the results. [#5081](https://github.com/elastic/connectors/pull/5081)
+* Fix the Notion connector not waiting for the `Retry-After` time when file downloads were rate limited. [#5056](https://github.com/elastic/connectors/pull/5056)
+* Fix the ServiceNow connector skipping or repeating records between pages, which could delete records from the index, when records shared the same creation time. Pages are now ordered by `sys_id` after `sys_created_on`. [#5055](https://github.com/elastic/connectors/pull/5055)
+* Fix the SharePoint Online connector failing requests for lists whose title contains an apostrophe. [#5054](https://github.com/elastic/connectors/pull/5054)
+* Fix Elastic Agent-based connectors not passing the output `headers` to the Elasticsearch client, which stopped agentless connectors from reaching Elastic Cloud Hosted deployments that use traffic filters. [#5003](https://github.com/elastic/connectors/pull/5003)
+* Fix Outlook Server fetching the raw message from Exchange on every sync. It is now fetched only when **Index full raw email** is enabled. The default trimmed email may show bare email addresses and the received time instead of the original From and To display names and Date header. [#4943](https://github.com/elastic/connectors/pull/4943)
+* Fix Outlook Server loading whole folders into memory. Folders are now read in batches, which fixes memory growth and out-of-memory kills during full syncs of large mailboxes. [#4942](https://github.com/elastic/connectors/pull/4942)
+* Fix SharePoint Online site pages not being found on non-English sites. Site pages are now fetched by URL. [#4926](https://github.com/elastic/connectors/pull/4926)
+* Fix the SharePoint Online connector dropping the permissions of the other drive items in a batch when one drive item no longer existed. [#4923](https://github.com/elastic/connectors/pull/4923)
+* Fix the Google Drive connector not applying the file size limit to exported Google Docs, Sheets, and Slides. [#4922](https://github.com/elastic/connectors/pull/4922)
+* Fix the OneDrive connector not retrying throttled batch requests. Requests throttled with a 429 or 503 are now retried after their `Retry-After` time. [#4921](https://github.com/elastic/connectors/pull/4921)
+* Fix the SharePoint Server connector failing to fetch list item attachments whose name contains an apostrophe. [#4920](https://github.com/elastic/connectors/pull/4920)
+* Fix the GitLab connector overwriting epics of different groups whose paths map to the same document ID. Document IDs now use the full group path. [#4919](https://github.com/elastic/connectors/pull/4919)
+* Fix the Google Drive connector processing a file shared with several users once for each user instead of once. [#4902](https://github.com/elastic/connectors/pull/4902)
+* Fix the Redis connector failing to connect when the username or password contains URL-special characters. [#4901](https://github.com/elastic/connectors/pull/4901)
+* Fix basic sync rules with an invalid regular expression passing validation. These rules are now rejected. [#4882](https://github.com/elastic/connectors/pull/4882)
+* Fix Salesforce SOQL advanced sync rules not adding `Id` and `LastModifiedDate` to the `SELECT` clause when the field name appears only elsewhere in the query. [#4880](https://github.com/elastic/connectors/pull/4880)
+* Fix the Box connector failing on large folders and enterprise user lists because of the offset limit. Folder items and users are now paged by marker. [#4870](https://github.com/elastic/connectors/pull/4870)
+
 ## 9.5.7 [connectors-9.5.7-release-notes]
 
 ### Fixes [connectors-9.5.7-fixes]

@@ -633,13 +633,16 @@ public final class SchemaReconciliation {
                 globalToLocal[i] = -1;
                 casts[i] = null;
             } else {
-                globalToLocal[i] = localIdx;
                 DataType fileType = fileColumnType.get(unifiedAttr.name());
-                if (fileType != unifiedAttr.dataType()) {
+                if (fileType == unifiedAttr.dataType()) {
+                    globalToLocal[i] = localIdx;
+                } else if (unifiedAttr.dataType() == DataType.UNSUPPORTED) {
+                    // Nothing casts to unsupported: the file's values are not read, as for a column it lacks.
+                    globalToLocal[i] = -1;
+                } else {
+                    globalToLocal[i] = localIdx;
                     casts[i] = unifiedAttr.dataType();
                     anyCasts = true;
-                } else {
-                    casts[i] = null;
                 }
             }
         }

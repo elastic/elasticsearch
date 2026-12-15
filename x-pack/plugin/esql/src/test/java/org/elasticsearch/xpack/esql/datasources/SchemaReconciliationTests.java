@@ -1902,6 +1902,28 @@ public class SchemaReconciliationTests extends ESTestCase {
         return SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema();
     }
 
+    /** A file whose column is a value where the merged column is unsupported is not asked to cast it: it reads as missing. */
+    public void testFileIsNotCastToAnUnsupportedColumn() {
+        StoragePath values = path("s3://b/a.parquet");
+        StoragePath lists = path("s3://b/b.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            values,
+            meta(List.of(attr("id", DataType.LONG), below("x", DataType.INTEGER))),
+            lists,
+            meta(List.of(attr("id", DataType.LONG), listOfStructs("x", below("a", DataType.LONG))))
+        );
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+        assertEquals(DataType.UNSUPPORTED, result.unifiedSchema().get(1).dataType());
+        for (StoragePath file : List.of(values, lists)) {
+            ColumnMapping mapping = result.perFileInfo().get(file).mapping();
+            assertEquals(0, mapping.localIndex(0));
+            assertNull(mapping.cast(0));
+            assertNull(mapping.cast(1));
+        }
+        assertEquals(-1, result.perFileInfo().get(values).mapping().localIndex(1));
+        assertEquals(1, result.perFileInfo().get(lists).mapping().localIndex(1));
+    }
+
     /** Below a column the same holds field by field: the rest of the description is kept. */
     public void testUnionOfDifferentKindsBelowAColumnIsUnsupportedThere() {
         DatasetField first = listOfStructs("x", below("a", DataType.LONG), below("b", DataType.LONG));

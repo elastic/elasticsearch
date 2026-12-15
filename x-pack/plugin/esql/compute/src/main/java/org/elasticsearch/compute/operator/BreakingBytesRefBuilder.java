@@ -73,18 +73,11 @@ public class BreakingBytesRefBuilder implements Accountable, Releasable {
     /**
      * Make sure that the underlying bytes has a capacity of at least
      * {@code capacity}.
-     * <p>
-     *     Callers typically pass {@code length() + extra}. If the buffer is already
-     *     close to the maximum array size, that sum overflows to a negative number.
-     *     We reject it here rather than treating it as "already big enough", because
-     *     callers that write directly into {@link #bytes()} would then write past the
-     *     end of the array.
-     * </p>
      */
     public void grow(int capacity) {
-        if (capacity < 0) {
+        if (capacity < 0 || capacity > ArrayUtil.MAX_ARRAY_LENGTH) {
             throw new IllegalArgumentException(
-                "can't grow [" + label + "] beyond the maximum array size [" + ArrayUtil.MAX_ARRAY_LENGTH + "]"
+                "Requested capacity for byte buffer [" + label + "] is outside the supported range [0, " + ArrayUtil.MAX_ARRAY_LENGTH + "] bytes"
             );
         }
         int oldCapacity = bytes.bytes.length;

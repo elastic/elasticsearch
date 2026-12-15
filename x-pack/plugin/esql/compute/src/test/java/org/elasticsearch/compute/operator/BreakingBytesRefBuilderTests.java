@@ -160,16 +160,23 @@ public class BreakingBytesRefBuilderTests extends ESTestCase {
     }
 
     /**
-     * {@code length() + extra} overflowing to a negative capacity must not be treated
-     * as "already big enough".
+     * {@link BreakingBytesRefBuilder#grow} validates its argument: negative capacities
+     * (e.g. due to integer overflow) and capacities above
+     * {@link ArrayUtil#MAX_ARRAY_LENGTH} are rejected rather than treated as
+     * "already big enough".
      */
-    public void testGrowRejectsOverflowedCapacity() {
+    public void testGrowRejectsInvalidCapacity() {
         CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofBytes(1024));
         try (BreakingBytesRefBuilder builder = new BreakingBytesRefBuilder(breaker, "test")) {
-            builder.setLength(Integer.MAX_VALUE - between(0, 5));
-            int capacity = builder.length() + between(10, 100);
-            Exception e = expectThrows(IllegalArgumentException.class, () -> builder.grow(capacity));
-            assertThat(e.getMessage(), equalTo("can't grow [test] beyond the maximum array size [" + ArrayUtil.MAX_ARRAY_LENGTH + "]"));
+            String expected = "Requested capacity for byte buffer [test] is outside the supported range [0, "
+                + ArrayUtil.MAX_ARRAY_LENGTH
+                + "] bytes";
+            int negative = randomIntBetween(Integer.MIN_VALUE, -1);
+            int tooBig = randomIntBetween(ArrayUtil.MAX_ARRAY_LENGTH + 1, Integer.MAX_VALUE);
+            for (int capacity : new int[] { negative, tooBig }) {
+                Exception e = expectThrows(IllegalArgumentException.class, () -> builder.grow(capacity));
+                assertThat(e.getMessage(), equalTo(expected));
+            }
         }
         assertThat(breaker.getUsed(), equalTo(0L));
     }

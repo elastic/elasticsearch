@@ -9,6 +9,7 @@ package org.elasticsearch.compute.operator.topn;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 
@@ -56,7 +57,7 @@ public abstract class AbstractUtf8TopNEncoderTests extends AbstractSortableTopNE
      */
     public void testEncodeOverflowingLengthFailsCleanly() {
         BreakingBytesRefBuilder builder = ExtractorTests.nonBreakingBytesRefBuilder();
-        builder.setLength(Integer.MAX_VALUE - between(0, 5));
+        builder.setLength(ArrayUtil.MAX_ARRAY_LENGTH - between(0, 5));
         BytesRef value = new BytesRef(randomAlphaOfLength(between(10, 100)));
         expectThrows(IllegalArgumentException.class, () -> encoder().encodeBytesRef(value, builder));
     }

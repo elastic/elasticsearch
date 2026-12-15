@@ -1,4 +1,5 @@
 import unittest
+import urllib.error
 from dependency_validation import validate_dependencies
 
 
@@ -54,6 +55,38 @@ class DependencyValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_dependencies(lambda *args: self.fail("unexpected call"), [ref(), ref()])
 
+
+    def test_chunking_and_routing(self):
+        calls = []
+        def call(method, path, body):
+            calls.append((method, path, body))
+            if method == "GET":
+                return settings()
+            return {"docs": [observed(found=True, _seq_no=4, _primary_term=2)
+                             for _ in body["docs"]]}
+        result = validate_dependencies(call, [ref("a", routing="x"), ref("b", routing="y")], max_chunk=1)
+        self.assertEqual(["valid", "valid"], [x["status"] for x in result["dependencies"]])
+        self.assertEqual(["x", "y"], [body["docs"][0]["routing"] for method, _, body in calls if method == "POST"])
+
+    def test_transient_chunk_failure_is_unknown(self):
+        def call(method, path, body):
+            if method == "GET":
+                return settings()
+            raise urllib.error.HTTPError("http://localhost", 503, "unavailable", {}, None)
+        result = validate_dependencies(call, [ref()])
+        self.assertEqual("unknown", result["dependencies"][0]["status"])
+
+    def test_missing_version_metadata_is_unsupported(self):
+        replies = iter([settings(), {"docs": [observed(found=True)]}, settings()])
+        result = validate_dependencies(lambda *a: next(replies), [ref()])
+        self.assertEqual("unsupported", result["dependencies"][0]["status"])
+
+    def test_recreation_invalidates_preceding_chunks(self):
+        replies = iter([settings(), {"docs": [observed(found=True, _seq_no=4, _primary_term=2)]},
+                        settings(), {"docs": [observed(found=True, _seq_no=4, _primary_term=2)]},
+                        settings("new")])
+        result = validate_dependencies(lambda *a: next(replies), [ref("a", routing="x"), ref("b", routing="y")], max_chunk=1)
+        self.assertEqual(["unknown", "unknown"], [x["status"] for x in result["dependencies"]])
 
 if __name__ == "__main__":
     unittest.main()

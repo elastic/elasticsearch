@@ -2021,7 +2021,8 @@ public class LocalExecutionPlanner {
                 rerankFieldsEvaluators,
                 scoreChannel,
                 RerankOperator.DEFAULT_BATCH_SIZE,
-                rerank.timeout()
+                rerank.timeout(),
+                rerank.scoring()
             ),
             outputLayout
         );

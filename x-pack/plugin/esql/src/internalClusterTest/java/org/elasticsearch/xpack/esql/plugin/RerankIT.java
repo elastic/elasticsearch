@@ -7,10 +7,14 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.inference.action.PutInferenceModelAction;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
+import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.junit.After;
 import org.junit.Before;
@@ -36,16 +40,40 @@ public class RerankIT extends InferenceCommandIntegTestCase {
 
     private static final String TEST_INDEX = "test_rerank";
     private static final String RERANK_MODEL_ID = "test-rerank-model";
+    private static final String LISTWISE_RERANK_MODEL_ID = "test-listwise-rerank-model";
 
     @Before
     public void setupIndexAndInferenceModel() throws IOException {
         createAndPopulateTestIndex(TEST_INDEX);
         createTestInferenceEndpoint(RERANK_MODEL_ID, TaskType.RERANK, "test_reranking_service");
+        createListwiseRerankEndpoint(LISTWISE_RERANK_MODEL_ID);
+    }
+
+    /**
+     * Creates a rerank endpoint whose metadata says its reranker is listwise. Unlike the endpoint behind
+     * {@link #RERANK_MODEL_ID}, which says nothing about how it scores.
+     */
+    private void createListwiseRerankEndpoint(String modelId) {
+        String config = """
+            {
+              "service": "test_reranking_service",
+              "service_settings": {
+                "model_id": "test-rerank",
+                "api_key": "test-key",
+                "scoring": "listwise"
+              }
+            }
+            """;
+        client().execute(
+            PutInferenceModelAction.INSTANCE,
+            new PutInferenceModelAction.Request(TaskType.RERANK, modelId, new BytesArray(config), XContentType.JSON, TEST_REQUEST_TIMEOUT)
+        ).actionGet();
     }
 
     @After
     public void cleanup() {
         deleteTestInferenceEndpoint(RERANK_MODEL_ID, TaskType.RERANK);
+        deleteTestInferenceEndpoint(LISTWISE_RERANK_MODEL_ID, TaskType.RERANK);
         cleanupClusterSettings(InferenceSettings.RERANK_ENABLED_SETTING, InferenceSettings.RERANK_ROW_LIMIT_SETTING);
     }
 
@@ -151,10 +179,33 @@ public class RerankIT extends InferenceCommandIntegTestCase {
         }
     }
 
-    public void testRerankSendsAllRowsInOneRequest() {
+    public void testRerankSendsAllRowsInOneRequestToListwiseEndpoint() {
         // More rows than fit in one batch of the batched operator
-        int rowCount = between(11, 100);
+        int rowCount = between(RerankOperator.DEFAULT_BATCH_SIZE + 1, 100);
         final String testIndex = "test_rerank_one_request";
+        createAndPopulateTestIndex(testIndex, rowCount);
+
+        var query = String.format(Locale.ROOT, """
+            FROM %s
+            | RERANK "search query" ON title WITH { "inference_id": "%s" }
+            | KEEP id, _score
+            """, testIndex, LISTWISE_RERANK_MODEL_ID);
+
+        try (var resp = run(query)) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(rowCount));
+
+            // The test reranking service scores a document by its position in the request, so the scores are only all
+            // distinct when every row was sent in the same request.
+            Set<Object> scores = values.stream().map(row -> row.get(1)).collect(Collectors.toSet());
+            assertThat(scores, hasSize(rowCount));
+        }
+    }
+
+    public void testRerankBatchesRowsWhenEndpointDoesNotSayHowItScores() {
+        // More rows than fit in one batch of the batched operator
+        int rowCount = between(RerankOperator.DEFAULT_BATCH_SIZE + 1, 100);
+        final String testIndex = "test_rerank_batched";
         createAndPopulateTestIndex(testIndex, rowCount);
 
         var query = String.format(Locale.ROOT, """
@@ -167,10 +218,10 @@ public class RerankIT extends InferenceCommandIntegTestCase {
             List<List<Object>> values = getValuesList(resp);
             assertThat(values, hasSize(rowCount));
 
-            // The test reranking service scores a document by its position in the request, so the scores are only all
-            // distinct when every row was sent in the same request.
+            // The test reranking service scores a document by its position in the request, so a request of at most one
+            // batch can only produce that many distinct scores.
             Set<Object> scores = values.stream().map(row -> row.get(1)).collect(Collectors.toSet());
-            assertThat(scores, hasSize(rowCount));
+            assertThat(scores, hasSize(lessThanOrEqualTo(RerankOperator.DEFAULT_BATCH_SIZE)));
         }
     }
 

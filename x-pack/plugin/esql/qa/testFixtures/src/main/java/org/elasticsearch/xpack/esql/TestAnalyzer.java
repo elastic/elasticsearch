@@ -16,6 +16,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
@@ -648,6 +649,14 @@ public class TestAnalyzer {
      */
     public TestAnalyzer addInferenceResolution(String inferenceId, TaskType taskType, SimilarityMeasure similarity) {
         this.inferenceResolution.withResolvedInference(new ResolvedInference(inferenceId, taskType, similarity));
+        return this;
+    }
+
+    /**
+     * Add an inference resolution for a rerank endpoint that says how its reranker scores documents.
+     */
+    public TestAnalyzer addRerankInferenceResolution(String inferenceId, RerankScoring scoring) {
+        this.inferenceResolution.withResolvedInference(new ResolvedInference(inferenceId, TaskType.RERANK, null, scoring));
         return this;
     }
 

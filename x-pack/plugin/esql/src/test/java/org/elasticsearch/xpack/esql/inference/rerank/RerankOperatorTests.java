@@ -22,11 +22,11 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.results.RankedDocsResults;
 import org.elasticsearch.xpack.esql.inference.InferenceOperatorTestCase;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
-import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.hamcrest.Matcher;
 import org.junit.Before;
 
@@ -44,7 +44,6 @@ import static org.hamcrest.Matchers.hasSize;
 
 public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsResults> {
     private static final String SIMPLE_INFERENCE_ID = "test_rerank";
-    private static final String DEFAULT_INFERENCE_ID = Rerank.DEFAULT_INFERENCE_ID;
     private static final String QUERY_TEXT = "test query";
     private static final int BATCH_SIZE = 20;
     private static final Exception NEVER_THROWN = new IllegalStateException("never thrown");
@@ -54,10 +53,10 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
     private int scoreChannel;
 
     /**
-     * The endpoint for the tests shared by both RERANK operators. The default endpoint gets the batched
-     * {@link RerankOperator} and any other endpoint gets the {@link SingleRequestRerankOperator}.
+     * The endpoint's scoring for the tests shared by both RERANK operators. A listwise or unknown scoring gets the
+     * {@link SingleRequestRerankOperator}; a pointwise scoring, or none at all, gets the batched {@link RerankOperator}.
      */
-    private String inferenceId;
+    private RerankScoring scoring;
 
     @Before
     public void initRerankChannels() {
@@ -65,19 +64,20 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
         inputChannels = List.of(inputChannel);
         // Score channel can be anywhere in the page
         scoreChannel = between(0, inputsCount);
-        inferenceId = randomFrom(SIMPLE_INFERENCE_ID, DEFAULT_INFERENCE_ID);
+        scoring = randomBoolean() ? null : randomFrom(RerankScoring.values());
     }
 
     @Override
     protected Operator.OperatorFactory simple(SimpleOptions options) {
         return new RerankOperator.Factory(
             mockedInferenceService(),
-            inferenceId,
+            SIMPLE_INFERENCE_ID,
             QUERY_TEXT,
             inputChannels.stream().map(this::evaluatorFactory).toList(),
             scoreChannel,
             BATCH_SIZE,
-            null
+            null,
+            scoring
         );
     }
 
@@ -213,12 +213,13 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
                 // Create a simple factory with multiple input evaluators
                 Operator.OperatorFactory factory = new RerankOperator.Factory(
                     mockedInferenceService(),
-                    inferenceId,
+                    SIMPLE_INFERENCE_ID,
                     QUERY_TEXT,
                     inputChannels.stream().map(this::evaluatorFactory).toList(),
                     2,
                     BATCH_SIZE,
-                    null
+                    null,
+                    scoring
                 );
 
                 // Verify factory is created correctly
@@ -300,12 +301,13 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
             try {
                 Operator.OperatorFactory factory = new RerankOperator.Factory(
                     mockedInferenceService(),
-                    inferenceId,
+                    SIMPLE_INFERENCE_ID,
                     QUERY_TEXT,
                     inputChannels.stream().map(this::evaluatorFactory).toList(),
                     scoreChannel,
                     BATCH_SIZE,
-                    null
+                    null,
+                    scoring
                 );
 
                 List<Page> results = runner.run(factory);
@@ -424,13 +426,35 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
         );
     }
 
-    public void testDefaultEndpointKeepsBatchedRequests() {
+    public void testPointwiseEndpointKeepsBatchedRequests() {
+        assertBatchedRequests(RerankScoring.POINTWISE);
+    }
+
+    public void testEndpointWithoutScoringKeepsBatchedRequests() {
+        assertBatchedRequests(null);
+    }
+
+    public void testUnknownScoringSendsOneRequest() {
+        AtomicInteger requestCount = new AtomicInteger();
+        var runner = new TestDriverRunner().builder(driverContext());
+        runner.input(docsPage(runner.blockFactory(), docRange(1, 100)));
+
+        List<Page> results = runner.run(rerankFactory(RerankScoring.UNKNOWN, listwiseInferenceService(requestCount)));
+        try {
+            assertThat(requestCount.get(), equalTo(1));
+            assertListwiseScores(results);
+        } finally {
+            Releasables.closeExpectNoException(Releasables.wrap(() -> Iterators.map(results.iterator(), p -> p::releaseBlocks)));
+        }
+    }
+
+    private void assertBatchedRequests(RerankScoring scoring) {
         AtomicInteger requestCount = new AtomicInteger();
         var runner = new TestDriverRunner().builder(driverContext());
         runner.input(docsPage(runner.blockFactory(), docRange(1, 100)));
         InferenceService countingService = mockedInferenceService(inputs -> false, NEVER_THROWN, requestCount);
 
-        List<Page> results = runner.run(rerankFactory(DEFAULT_INFERENCE_ID, countingService));
+        List<Page> results = runner.run(rerankFactory(scoring, countingService));
         try {
             assertThat(requestCount.get(), equalTo(100 / BATCH_SIZE));
         } finally {
@@ -469,12 +493,24 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
         assertThat(requestCount.get(), equalTo(0));
     }
 
+    /**
+     * A factory for an endpoint that advertises a listwise reranker.
+     */
     private Operator.OperatorFactory rerankFactory(InferenceService inferenceService) {
-        return rerankFactory(SIMPLE_INFERENCE_ID, inferenceService);
+        return rerankFactory(RerankScoring.LISTWISE, inferenceService);
     }
 
-    private Operator.OperatorFactory rerankFactory(String inferenceId, InferenceService inferenceService) {
-        return new RerankOperator.Factory(inferenceService, inferenceId, QUERY_TEXT, List.of(evaluatorFactory(0)), 1, BATCH_SIZE, null);
+    private Operator.OperatorFactory rerankFactory(RerankScoring scoring, InferenceService inferenceService) {
+        return new RerankOperator.Factory(
+            inferenceService,
+            SIMPLE_INFERENCE_ID,
+            QUERY_TEXT,
+            List.of(evaluatorFactory(0)),
+            1,
+            BATCH_SIZE,
+            null,
+            scoring
+        );
     }
 
     private InferenceService listwiseInferenceService(AtomicInteger requestCount) {
@@ -604,14 +640,24 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
 
     @Override
     protected Matcher<String> expectedDescriptionOfSimple() {
-        return expectedToStringOfSimple();
+        return equalTo(describe("RerankOperator"));
     }
 
     @Override
     protected Matcher<String> expectedToStringOfSimple() {
-        return equalTo(
-            "RerankOperator[inference_id=[" + inferenceId + "], query=[" + QUERY_TEXT + "], score_channel=[" + scoreChannel + "]]"
-        );
+        boolean singleRequest = scoring == RerankScoring.LISTWISE || scoring == RerankScoring.UNKNOWN;
+        return equalTo(describe(singleRequest ? "SingleRequestRerankOperator" : "RerankOperator"));
+    }
+
+    private String describe(String operatorName) {
+        return operatorName
+            + "[inference_id=["
+            + SIMPLE_INFERENCE_ID
+            + "], query=["
+            + QUERY_TEXT
+            + "], score_channel=["
+            + scoreChannel
+            + "]]";
     }
 
     public void testInferenceFailure() {
@@ -621,12 +667,13 @@ public class RerankOperatorTests extends InferenceOperatorTestCase<RankedDocsRes
 
         Operator.OperatorFactory factory = new RerankOperator.Factory(
             failingService,
-            inferenceId,
+            SIMPLE_INFERENCE_ID,
             QUERY_TEXT,
             List.of(evaluatorFactory(inputChannel)),
             scoreChannel,
             BATCH_SIZE,
-            null
+            null,
+            scoring
         );
 
         var runner = new TestDriverRunner().builder(driverContext());

@@ -11,17 +11,17 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.action.RerankAction;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.inference.InferenceOperator;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
-import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 
 import java.util.List;
-import java.util.Set;
 
 /**
  * {@link RerankOperator} is an {@link InferenceOperator} that computes relevance scores for rows using a reranking model.
@@ -33,8 +33,8 @@ import java.util.Set;
  * </p>
  * <p>
  * Batches are formed within each input page and sent concurrently, so scores from different batches are only comparable
- * for pointwise rerankers. {@link Factory} therefore uses this operator only for endpoints known to be pointwise, and
- * {@link SingleRequestRerankOperator} for every other endpoint.
+ * for pointwise rerankers. {@link Factory} therefore uses {@link SingleRequestRerankOperator} instead for endpoints that
+ * need every document in one request (see {@link #requiresSingleRequest}).
  * </p>
  */
 public class RerankOperator extends InferenceOperator {
@@ -42,18 +42,24 @@ public class RerankOperator extends InferenceOperator {
     public static final int DEFAULT_BATCH_SIZE = 10;
 
     /**
-     * Inference endpoints known to use a pointwise reranker, which scores each document on its own. Scores from separate
-     * requests are comparable for these, so they keep the batched, concurrent {@link RerankOperator}. Every other endpoint
-     * may be listwise and uses {@link SingleRequestRerankOperator}.
-     * <p>
-     * Endpoints don't say whether their reranker is pointwise or listwise, so this lists them by ID until they do.
-     * {@link Rerank#DEFAULT_INFERENCE_ID}, the default {@code RERANK} endpoint, runs Elastic's reranker, a cross-encoder.
-     * </p>
+     * Whether an endpoint must get every document in one request for its scores to be comparable with each other.
+     * <ul>
+     *   <li>A {@link RerankScoring#POINTWISE} reranker scores each document on its own, so the documents can be split
+     *   across requests.</li>
+     *   <li>A {@link RerankScoring#LISTWISE} reranker scores each document relative to the others in the same request, so
+     *   these rerankers must get all documents in a single request.</li>
+     *   <li>{@link RerankScoring#UNKNOWN} is a scoring this node doesn't know about. It's treated like listwise, in the
+     *   interest of correctness.</li>
+     *   <li>{@code null} means the endpoint doesn't say how it scores. These endpoints get batched requests since that
+     *   used to be the behavior for all endpoints.</li>
+     * </ul>
      */
-    private static final Set<String> KNOWN_POINTWISE_INFERENCE_IDS = Set.of(Rerank.DEFAULT_INFERENCE_ID);
-
-    static boolean isKnownPointwise(String inferenceId) {
-        return KNOWN_POINTWISE_INFERENCE_IDS.contains(inferenceId);
+    static boolean requiresSingleRequest(@Nullable RerankScoring scoring) {
+        return switch (scoring) {
+            case LISTWISE, UNKNOWN -> true;
+            case POINTWISE -> false;
+            case null -> false;
+        };
     }
 
     private final String queryText;
@@ -108,10 +114,12 @@ public class RerankOperator extends InferenceOperator {
     }
 
     /**
-     * Factory for the {@code RERANK} operator. Creates a batched {@link RerankOperator} for endpoints known to be pointwise
-     * (see {@link #isKnownPointwise}), and a {@link SingleRequestRerankOperator} for every other endpoint.
+     * Factory for the {@code RERANK} operator. Creates a {@link SingleRequestRerankOperator} for endpoints that need every
+     * document in one request (see {@link #requiresSingleRequest}), and a batched {@link RerankOperator} for every other
+     * endpoint.
      *
-     * @param batchSize The number of documents per request for pointwise endpoints. Ignored for other endpoints.
+     * @param batchSize The number of documents per request for the batched operator. Ignored for the single-request one.
+     * @param scoring   How the endpoint's reranker scores documents, or {@code null} when the endpoint doesn't say.
      */
     public record Factory(
         InferenceService inferenceService,
@@ -120,7 +128,8 @@ public class RerankOperator extends InferenceOperator {
         List<ExpressionEvaluator.Factory> inputEvaluatorFactories,
         int scoreChannel,
         int batchSize,
-        TimeValue timeout
+        TimeValue timeout,
+        @Nullable RerankScoring scoring
     ) implements OperatorFactory {
 
         @Override
@@ -130,7 +139,7 @@ public class RerankOperator extends InferenceOperator {
 
         @Override
         public Operator get(DriverContext driverContext) {
-            if (isKnownPointwise(inferenceId) == false) {
+            if (requiresSingleRequest(scoring)) {
                 return new SingleRequestRerankOperator(
                     driverContext,
                     inferenceService,

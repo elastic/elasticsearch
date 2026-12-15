@@ -14,6 +14,7 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.LazyInitializable;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.ChunkInferenceInput;
 import org.elasticsearch.inference.ChunkedInference;
@@ -34,7 +35,9 @@ import org.elasticsearch.inference.TaskSettings;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.TopNProvider;
 import org.elasticsearch.inference.UnifiedCompletionRequest;
+import org.elasticsearch.inference.UnparsedModel;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
+import org.elasticsearch.inference.metadata.EndpointMetadata;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -95,7 +98,46 @@ public class TestRerankingServiceExtension implements InferenceServiceExtension 
             var taskSettingsMap = getTaskSettingsMap(config);
             var taskSettings = TestRerankingServiceExtension.TestTaskSettings.fromMap(taskSettingsMap);
 
-            parsedModelListener.onResponse(new TestServiceModel(modelId, taskType, name(), serviceSettings, taskSettings, secretSettings));
+            parsedModelListener.onResponse(model(modelId, taskType, serviceSettings, taskSettings, secretSettings));
+        }
+
+        @Override
+        public TestServiceModel parsePersistedConfig(UnparsedModel unparsedModel) {
+            TestServiceModel model = super.parsePersistedConfig(unparsedModel);
+            return model(
+                model.getInferenceEntityId(),
+                model.getTaskType(),
+                (TestServiceSettings) model.getServiceSettings(),
+                model.getTaskSettings(),
+                model.getSecretSettings()
+            );
+        }
+
+        /**
+         * Builds the model, with endpoint metadata that advertises the reranker's scoring when the service settings name one.
+         */
+        private TestServiceModel model(
+            String modelId,
+            TaskType taskType,
+            TestServiceSettings serviceSettings,
+            TaskSettings taskSettings,
+            TestSecretSettings secretSettings
+        ) {
+            EndpointMetadata metadata = serviceSettings.scoring() == null
+                ? null
+                : new EndpointMetadata(
+                    EndpointMetadata.ModelIdentity.EMPTY_INSTANCE,
+                    EndpointMetadata.Heuristics.EMPTY_INSTANCE,
+                    EndpointMetadata.Internal.EMPTY_INSTANCE,
+                    EndpointMetadata.Display.EMPTY_INSTANCE,
+                    List.of(),
+                    false,
+                    new EndpointMetadata.Capabilities(null, null, null, new EndpointMetadata.RerankCapability(serviceSettings.scoring()))
+                );
+            return new TestServiceModel(
+                new ModelConfigurations(modelId, taskType, name(), serviceSettings, taskSettings, null, metadata),
+                new ModelSecrets(secretSettings)
+            );
         }
 
         protected TaskSettings getTasksSettingsFromMap(Map<String, Object> taskSettingsMap) {
@@ -412,9 +454,17 @@ public class TestRerankingServiceExtension implements InferenceServiceExtension 
         }
     }
 
-    public record TestServiceSettings(String modelId) implements ServiceSettings {
+    /**
+     * @param scoring how the endpoint should say its reranker scores documents, or {@code null} for an endpoint that doesn't
+     *                say. It only changes the endpoint's metadata, not the scores this service returns.
+     */
+    public record TestServiceSettings(String modelId, @Nullable EndpointMetadata.RerankScoring scoring) implements ServiceSettings {
 
         static final String NAME = "test_reranking_service_settings";
+
+        public TestServiceSettings(String modelId) {
+            this(modelId, null);
+        }
 
         public static TestServiceSettings fromMap(Map<String, Object> map) {
             ValidationException validationException = new ValidationException();
@@ -428,19 +478,24 @@ public class TestRerankingServiceExtension implements InferenceServiceExtension 
                 }
             }
 
+            String scoring = (String) map.remove("scoring");
+
             validationException.throwIfValidationErrorsExist();
 
-            return new TestServiceSettings(model);
+            return new TestServiceSettings(model, scoring == null ? null : EndpointMetadata.RerankScoring.fromString(scoring));
         }
 
         public TestServiceSettings(StreamInput in) throws IOException {
-            this(in.readString());
+            this(in.readString(), in.readOptionalEnum(EndpointMetadata.RerankScoring.class));
         }
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
             builder.field("model_id", modelId);
+            if (scoring != null) {
+                builder.field("scoring", scoring.toString());
+            }
             builder.endObject();
             return builder;
         }
@@ -458,6 +513,7 @@ public class TestRerankingServiceExtension implements InferenceServiceExtension 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeString(modelId);
+            out.writeOptionalEnum(scoring);
         }
 
         @Override
@@ -467,12 +523,7 @@ public class TestRerankingServiceExtension implements InferenceServiceExtension 
 
         @Override
         public ToXContentObject getFilteredXContentObject() {
-            return (builder, params) -> {
-                builder.startObject();
-                builder.field("model_id", modelId);
-                builder.endObject();
-                return builder;
-            };
+            return this;
         }
     }
 }

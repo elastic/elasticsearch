@@ -41,8 +41,8 @@ import java.util.stream.IntStream;
  * input page and, once its input is finished, sends every row in a single request, like the
  * {@code text_similarity_reranker} retriever does for its rank window. The input is bounded by the implicit limit that
  * {@code RERANK} adds below itself ({@code esql.command.rerank.limit}). {@link RerankOperator.Factory} uses this operator
- * for every endpoint that isn't known to be pointwise; pointwise endpoints keep the batched, concurrent
- * {@link RerankOperator}.
+ * for endpoints that say their reranker is listwise (see {@link RerankOperator#requiresSingleRequest}); every other
+ * endpoint keeps the batched, concurrent {@link RerankOperator}.
  * </p>
  * <p>
  * Each input page is emitted unchanged except for the score block, in input order. Rows are turned into documents and

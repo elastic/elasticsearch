@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.logical.inference;
 
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -37,7 +38,8 @@ public class RerankSerializationTests extends AbstractLogicalPlanSerializationTe
             string(randomIdentifier()),
             randomFields(),
             scoreAttribute(),
-            randomTimeout()
+            randomTimeout(),
+            randomScoring()
         );
     }
 
@@ -49,16 +51,22 @@ public class RerankSerializationTests extends AbstractLogicalPlanSerializationTe
         Expression queryText = instance.queryText();
         List<Alias> fields = instance.rerankFields();
         TimeValue timeout = instance.timeout();
+        RerankScoring scoring = instance.scoring();
 
-        switch (between(0, 5)) {
+        switch (between(0, 6)) {
             case 0 -> child = randomValueOtherThan(child, () -> randomChild(0));
             case 1 -> inferenceId = randomValueOtherThan(inferenceId, () -> string(RerankSerializationTests.randomIdentifier()));
             case 2 -> rowLimit = randomValueOtherThan(rowLimit, this::randomRowLimit);
             case 3 -> queryText = randomValueOtherThan(queryText, () -> string(RerankSerializationTests.randomIdentifier()));
             case 4 -> fields = randomValueOtherThan(fields, this::randomFields);
             case 5 -> timeout = randomValueOtherThan(timeout, this::randomTimeout);
+            case 6 -> scoring = randomValueOtherThan(scoring, RerankSerializationTests::randomScoring);
         }
-        return new Rerank(instance.source(), child, inferenceId, rowLimit, queryText, fields, instance.scoreAttribute(), timeout);
+        return new Rerank(instance.source(), child, inferenceId, rowLimit, queryText, fields, instance.scoreAttribute(), timeout, scoring);
+    }
+
+    private static RerankScoring randomScoring() {
+        return randomBoolean() ? null : randomFrom(RerankScoring.values());
     }
 
     private TimeValue randomTimeout() {

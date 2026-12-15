@@ -161,33 +161,7 @@ public final class AshFastScan {
         if (count < 1 || count > BLOCK_SIZE) {
             throw new IllegalArgumentException("block of " + count + " vectors, must be in [1, " + BLOCK_SIZE + "]");
         }
-        final int pairs = computePairs(nDims, bitsPerDim);
-        final int dimsPerGroup = GROUP_BITS / bitsPerDim;
-        for (int i = 0; i < count; i++) {
-            final int base = i * nDims;
-            for (int p = 0; p < pairs; p++) {
-                // pair p holds groups 2p (low nibble) and 2p + 1 (high nibble); its bytes for the block's vectors are
-                // stored together, vector i at p * count + i
-                int lo = group(levels, base, nDims, 2 * p * dimsPerGroup, dimsPerGroup, bitsPerDim);
-                int hi = group(levels, base, nDims, (2 * p + 1) * dimsPerGroup, dimsPerGroup, bitsPerDim);
-                out[p * count + i] = (byte) (lo | (hi << GROUP_BITS));
-            }
-        }
-    }
-
-    /**
-     * The nibble of the group starting at dimension {@code firstDim}, with the level of dimension {@code s} of the group in
-     * bits {@code s * bitsPerDim}.
-     */
-    private static int group(byte[] levels, int base, int nDims, int firstDim, int dimsPerGroup, int bitsPerDim) {
-        int v = 0;
-        // dimensions past nDims (padding of the last group) are left at 0
-        for (int s = 0; s < dimsPerGroup && firstDim + s < nDims; s++) {
-            int level = levels[base + firstDim + s] & 0xFF;
-            assert level < (1 << bitsPerDim) : "level " + level + " does not fit in " + bitsPerDim + " bits";
-            v |= level << (s * bitsPerDim);
-        }
-        return v;
+        ESVectorUtil.packFastScanBlock(levels, count, nDims, bitsPerDim, out);
     }
 
     /**

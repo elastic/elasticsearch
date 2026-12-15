@@ -17,6 +17,24 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class AshD4Q8Tests extends ESTestCase {
 
+    /** Check both halves, the odd dimension and bytes outside a row, including at vector boundaries. */
+    public void testPackRow() {
+        for (int nDims : new int[] { 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, randomIntBetween(130, 2048) }) {
+            int offset = randomIntBetween(0, 17);
+            int outOffset = randomIntBetween(0, 17);
+            int half = (nDims + 1) / 2;
+            byte[] levels = AshTestUtils.randomLevels(random(), offset + nDims, AshD4Q8.BITS_PER_DIM);
+            byte[] row = randomByteArrayOfLength(outOffset + half + 5);
+            byte[] expected = row.clone();
+            for (int i = 0; i < half; i++) {
+                int low = i + half < nDims ? levels[offset + half + i] : 0;
+                expected[outOffset + i] = (byte) ((levels[offset + i] << 4) | low);
+            }
+            AshD4Q8.packRow(levels, offset, nDims, row, outOffset);
+            assertArrayEquals(expected, row);
+        }
+    }
+
     /** A vector's raw score maps back to the dot product of the query with its centered levels, to within the query rounding. */
     public void testQueryApproximatesDotProduct() {
         int nDims = randomIntBetween(1, 1100);

@@ -106,7 +106,7 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
-import org.elasticsearch.plugins.internal.ShardGenerationListener;
+import org.elasticsearch.plugins.internal.ShardGenerationSizeListener;
 import org.elasticsearch.repositories.FinalizeSnapshotContext;
 import org.elasticsearch.repositories.IndexId;
 import org.elasticsearch.repositories.IndexMetaDataGenerations;
@@ -207,7 +207,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     private final ProjectId projectId;
     protected volatile RepositoryMetadata metadata;
 
-    private volatile ShardGenerationListener shardGenerationListener = ShardGenerationListener.NOOP;
+    private volatile ShardGenerationSizeListener shardGenerationSizeListener = ShardGenerationSizeListener.NOOP;
 
     protected final ThreadPool threadPool;
 
@@ -745,7 +745,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             INDEX_SHARD_SNAPSHOTS_FORMAT.write(clonedSnapshots, shardContainer, newGen.getGenerationUUID(), compress);
             if (shardGeneration != null) {
                 // only UUID generations; a null shardGeneration means the legacy numeric generation
-                notifyShardGenerationWritten(index, shardNum, newGen, clonedSnapshots);
+                reportShardGenerationSize(index, shardNum, newGen, clonedSnapshots);
             }
             return new ShardSnapshotResult(
                 newGen,
@@ -1516,7 +1516,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                                     writtenGeneration.getGenerationUUID(),
                                     compress
                                 );
-                                notifyShardGenerationWritten(indexId, shardId, writtenGeneration, updatedSnapshots);
+                                reportShardGenerationSize(indexId, shardId, writtenGeneration, updatedSnapshots);
                             } else {
                                 writtenGeneration = new ShardGeneration(indexGeneration);
                                 writeShardIndexBlobAtomic(shardContainer, indexGeneration, updatedSnapshots, Collections.emptyMap());
@@ -2777,10 +2777,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 } else {
                     final RepositoryData loaded = getRepositoryData(genToLoad);
                     if (cached == null || cached.getGenId() < genToLoad) {
-                        // We can cache in the most recent version here without regard to the actual repository metadata version since
-                        // we're only caching the information that we just wrote and thus won't accidentally cache any information that
-                        // isn't safe
-                        cacheRepositoryData(loaded, IndexVersion.current());
+                        cacheRepositoryData(loaded);
                     }
                     if (loaded.getUuid().equals(metadata.uuid())) {
                         listener.onResponse(loaded);
@@ -2840,31 +2837,18 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * Cache repository data if repository data caching is enabled.
      *
      * @param repositoryData repository data to cache
-     * @param version        repository metadata version used when writing the data to the repository
      */
-    private void cacheRepositoryData(RepositoryData repositoryData, IndexVersion version) {
+    private void cacheRepositoryData(RepositoryData repositoryData) {
         if (cacheRepositoryData == false) {
             return;
         }
-        final RepositoryData toCache;
-        if (SnapshotsServiceUtils.useShardGenerations(version)) {
-            toCache = repositoryData;
-        } else {
-            // don't cache shard generations here as they may be unreliable
-            toCache = repositoryData.withoutShardGenerations();
-            assert repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
-                : "repository data should not contain index generations at version ["
-                    + version.toReleaseVersion()
-                    + "] but saw ["
-                    + repositoryData.indexMetaDataGenerations()
-                    + "]";
-        }
-        assert toCache.getGenId() >= 0 : "No need to cache abstract generations but attempted to cache [" + toCache.getGenId() + "]";
+        assert repositoryData.getGenId() >= 0
+            : "No need to cache abstract generations but attempted to cache [" + repositoryData.getGenId() + "]";
         latestKnownRepositoryData.updateAndGet(known -> {
-            if (known.getGenId() > toCache.getGenId()) {
+            if (known.getGenId() > repositoryData.getGenId()) {
                 return known;
             }
-            return toCache;
+            return repositoryData;
         });
     }
 
@@ -3266,8 +3250,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 @Override
                 public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
                     logger.trace("[{}] successfully set safe repository generation to [{}]", metadata.name(), newGen);
-                    cacheRepositoryData(newRepositoryData, version);
-                    delegate.onResponse(newRepositoryData);
+                    // Legacy root blobs omit shard generations, so expose the same generations a reader would see.
+                    final RepositoryData writtenRepositoryData = SnapshotsServiceUtils.useShardGenerations(version)
+                        ? newRepositoryData
+                        : newRepositoryData.withoutShardGenerations();
+                    cacheRepositoryData(writtenRepositoryData);
+                    delegate.onResponse(writtenRepositoryData);
                 }
 
                 @Override
@@ -3284,6 +3272,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     }
 
     private RepositoryData updateRepositoryData(RepositoryData repositoryData, IndexVersion repositoryMetaversion, long newGen) {
+        assert SnapshotsServiceUtils.useShardGenerations(repositoryMetaversion)
+            || repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
+            : "repository data should not contain index generations at version ["
+                + repositoryMetaversion.toReleaseVersion()
+                + "] but saw ["
+                + repositoryData.indexMetaDataGenerations()
+                + "]";
         if (SnapshotsServiceUtils.includesUUIDs(repositoryMetaversion)) {
             final String clusterUUID = clusterService.state().metadata().clusterUUID();
             if (repositoryData.getClusterUUID().equals(clusterUUID) == false) {
@@ -3521,20 +3516,25 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     }
 
     @Override
-    public void setShardGenerationListener(ShardGenerationListener listener) {
-        this.shardGenerationListener = listener;
+    public void setShardGenerationSizeListener(ShardGenerationSizeListener listener) {
+        this.shardGenerationSizeListener = listener;
     }
 
-    private void notifyShardGenerationWritten(
+    private void reportShardGenerationSize(
         IndexId indexId,
         int shardId,
         ShardGeneration generation,
         BlobStoreIndexShardSnapshots shardSnapshots
     ) {
+        final ShardGenerationSizeListener listener = shardGenerationSizeListener;
+        if (listener == ShardGenerationSizeListener.NOOP) {
+            return; // nothing is listening, so do not add up the sizes for nothing
+        }
         try {
-            shardGenerationListener.onShardGenerationWritten(getProjectRepo(), indexId, shardId, generation, shardSnapshots);
+            // Pass the number and not shardSnapshots, so that the listener cannot hold on to the history.
+            listener.onShardGenerationSize(getProjectRepo(), indexId, shardId, generation, shardSnapshots.retainedBlobBytes());
         } catch (Exception e) {
-            logger.warn(() -> format("[%s][%s][%s] shard generation listener failed", metadata.name(), indexId, shardId), e);
+            logger.warn(() -> format("[%s][%s][%s] shard generation size listener failed", metadata.name(), indexId, shardId), e);
         }
     }
 
@@ -3617,40 +3617,46 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 // TODO apparently we don't use the MetadataSnapshot#.recoveryDiff(...) here but we should
                 metadataFromStore = context.metadataSnapshot();
                 fileNames = context.fileNames();
-                for (String fileName : fileNames) {
+
+                if (!fileNames.isEmpty()) {
+                    ensureNotAborted(shardId, snapshotId, snapshotStatus, fileNames.iterator().next());
+                }
+                indexTotalNumberOfFiles = fileNames.size();
+                final var filesForSnapshot = snapshots.partitionSnapshotFiles(fileNames, metadataFromStore);
+
+                // a commit point file with the same name, size and checksum was already copied to repository
+                // we will reuse it for this snapshot
+                for (BlobStoreIndexShardSnapshot.FileInfo existingFileInfo : filesForSnapshot.reusableFiles()) {
+                    final String fileName = existingFileInfo.physicalName();
                     ensureNotAborted(shardId, snapshotId, snapshotStatus, fileName);
-
                     logger.trace("[{}] [{}] Processing [{}]", shardId, snapshotId, fileName);
-                    final StoreFileMetadata md = metadataFromStore.get(fileName);
-                    BlobStoreIndexShardSnapshot.FileInfo existingFileInfo = snapshots.findPhysicalIndexFile(md);
+                    indexTotalFileSize += existingFileInfo.length();
+                    indexCommitPointFiles.add(existingFileInfo);
+                }
 
+                for (StoreFileMetadata md : filesForSnapshot.newFiles()) {
+                    final String fileName = md.name();
+                    ensureNotAborted(shardId, snapshotId, snapshotStatus, fileName);
+                    logger.trace("[{}] [{}] Processing [{}]", shardId, snapshotId, fileName);
                     // We can skip writing blobs where the metadata hash is equal to the blob's contents because we store the hash/contents
                     // directly in the shard level metadata in this case
                     final boolean needsWrite = md.hashEqualsContents() == false;
                     indexTotalFileSize += md.length();
-                    indexTotalNumberOfFiles++;
-
-                    if (existingFileInfo == null) {
-                        indexIncrementalFileCount++;
-                        indexIncrementalSize += md.length();
-                        // create a new FileInfo
-                        BlobStoreIndexShardSnapshot.FileInfo snapshotFileInfo = new BlobStoreIndexShardSnapshot.FileInfo(
-                            (needsWrite ? UPLOADED_DATA_BLOB_PREFIX : VIRTUAL_DATA_BLOB_PREFIX) + UUIDs.randomBase64UUID(),
-                            md,
-                            chunkSize()
-                        );
-                        indexCommitPointFiles.add(snapshotFileInfo);
-                        if (needsWrite) {
-                            filesToSnapshot.add(snapshotFileInfo);
-                        } else {
-                            assert context.assertFileContentsMatchHash(snapshotFileInfo);
-                            filesInShardMetadataCount += 1;
-                            filesInShardMetadataSize += md.length();
-                        }
+                    indexIncrementalFileCount++;
+                    indexIncrementalSize += md.length();
+                    // create a new FileInfo
+                    BlobStoreIndexShardSnapshot.FileInfo snapshotFileInfo = new BlobStoreIndexShardSnapshot.FileInfo(
+                        (needsWrite ? UPLOADED_DATA_BLOB_PREFIX : VIRTUAL_DATA_BLOB_PREFIX) + UUIDs.randomBase64UUID(),
+                        md,
+                        chunkSize()
+                    );
+                    indexCommitPointFiles.add(snapshotFileInfo);
+                    if (needsWrite) {
+                        filesToSnapshot.add(snapshotFileInfo);
                     } else {
-                        // a commit point file with the same name, size and checksum was already copied to repository
-                        // we will reuse it for this snapshot
-                        indexCommitPointFiles.add(existingFileInfo);
+                        assert context.assertFileContentsMatchHash(snapshotFileInfo);
+                        filesInShardMetadataCount += 1;
+                        filesInShardMetadataSize += md.length();
                     }
                 }
             } else {
@@ -3708,6 +3714,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         e
                     );
                 }
+                // Notify here and not from allFilesUploadedListener: that listener lives until every file of this shard is uploaded, so
+                // referencing updatedBlobStoreIndexShardSnapshots (the history of every retained snapshot of the shard) from it would keep
+                // that history reachable for the whole upload. All shards of a node run this step before any file is uploaded, so that
+                // would hold every shard's history in memory at once.
+                reportShardGenerationSize(context.indexId(), shardId.id(), indexGeneration, updatedBlobStoreIndexShardSnapshots);
                 afterWriteSnapBlob = () -> {};
             } else {
                 // When not using shard generations we can only write the index-${N} blob after all other work for this shard has
@@ -3797,9 +3808,6 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     throw new IndexShardSnapshotFailedException(shardId, "Failed to write commit point", e);
                 }
                 afterWriteSnapBlob.run();
-                if (writeShardGens) {
-                    notifyShardGenerationWritten(context.indexId(), shardId.id(), indexGeneration, updatedBlobStoreIndexShardSnapshots);
-                }
                 final ShardSnapshotResult shardSnapshotResult = new ShardSnapshotResult(
                     indexGeneration,
                     ByteSizeValue.ofBytes(blobStoreIndexShardSnapshot.totalSize()),

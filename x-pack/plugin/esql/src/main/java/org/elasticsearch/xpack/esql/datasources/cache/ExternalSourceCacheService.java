@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -628,6 +629,29 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     /**
+     * Stores {@code listing} at {@code key} only when that address is empty. A bounded listing that drained
+     * untruncated is the whole glob, and {@link org.elasticsearch.xpack.esql.datasources.DatasetListingService}
+     * offers it here so a later query that asked for the whole glob does not list again.
+     * <p>
+     * Does not start a compute and does not complete async in-flight waiters: those belong to a leader
+     * already listing this key. Uses {@link Cache#computeIfAbsent} so a concurrent unbounded listing that
+     * already occupies this key, or is mid-{@link #getOrComputeListing}, is not replaced with an older
+     * snapshot. A failed in-flight compute is treated as absent; that wait must not fail the listing being
+     * aliased, which is why this method swallows {@link ExecutionException} and {@link RuntimeException}.
+     * No-op when the cache is disabled.
+     */
+    public void publishListingIfAbsent(ListingCacheKey key, FileList listing) {
+        if (enabled == false) {
+            return;
+        }
+        try {
+            listingStore.cache().computeIfAbsent(key, ignored -> listing);
+        } catch (ExecutionException | RuntimeException e) {
+            logger.debug("skipping listing-cache alias for [{}]", key, e);
+        }
+    }
+
+    /**
      * Coordinator-side entry point. Takes the {@code DriverCompletionInfo.capturedSourceMetadata}
      * payload — raw per-file contribution lists shipped back from every data node — merges each
      * list via {@code SourceStatisticsSerializer.mergeStatistics} (Parquet's existing multi-row-
@@ -860,7 +884,7 @@ public class ExternalSourceCacheService implements Closeable {
             // fold branch. Losing it would leave a chunked FAIL_FAST read unable to license the crossing an
             // unchunked one can — a safe-miss, but one with no reason behind it.
             if (rowCountReadConfigIndependent) {
-                whole.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+                whole.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
             }
         }
         return whole;
@@ -898,7 +922,7 @@ public class ExternalSourceCacheService implements Closeable {
             String expectedReadConfig = pending.pathToReadConfig().get(expected.getKey());
             if (expectedReadConfig != null) {
                 Object contributionReadConfig = stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
-                boolean licensed = Boolean.TRUE.equals(stats.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+                boolean licensed = ExternalStats.rowCountCrossesReadConfigs(stats);
                 if (Objects.equals(contributionReadConfig, expectedReadConfig) == false && licensed == false) {
                     return null;
                 }
@@ -1033,6 +1057,8 @@ public class ExternalSourceCacheService implements Closeable {
      * {@link ExternalStats#ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY}) because a committed count there is the same number for
      * every way of reading the file. That licence is what keeps the strict warm {@code COUNT(*)} rail alive across
      * differently-declared datasets, and for a file every declaration can read to completion it is exactly right.
+     * It is honoured only where the licence was granted under the decode semantics this node reads by, since what a
+     * reader makes of the same bytes is code rather than configuration.
      * <p>
      * It carries one known exception, pre-existing and deliberately preserved: "the same number for every way of
      * reading the file" assumes every way of reading it SUCCEEDS. Both bindings carry a row-width tripwire, but they
@@ -1059,7 +1085,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (Objects.equals(entryReadConfig, contributionReadConfig)) {
             return contribution;
         }
-        if (Boolean.TRUE.equals(contribution.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY))
+        if (ExternalStats.rowCountCrossesReadConfigs(contribution)
             && contribution.get(SourceStatisticsSerializer.STATS_ROW_COUNT) instanceof Number rowCount) {
             return Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, rowCount);
         }
@@ -1120,7 +1146,7 @@ public class ExternalSourceCacheService implements Closeable {
             base.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
         }
         if (rowCountReadConfigIndependent) {
-            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
         }
         return stats == null ? base : SourceStatisticsSerializer.embedStatistics(base, stats);
     }
@@ -1411,12 +1437,7 @@ public class ExternalSourceCacheService implements Closeable {
                 // precisely because the gate above established that this delta's read IS that record's read.
                 // dropUnrepresentable=false: an unrepresentable value is left for that fold's POISON to
                 // safe-miss the whole column (a per-stripe drop would fold a subset).
-                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(
-                    stripe.getValue(),
-                    schemaRecord.columnNames(),
-                    schemaRecord.columnTypes(),
-                    false
-                );
+                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(stripe.getValue(), schemaRecord.schema(), false);
                 enriched.put(ExternalStats.STRIPE_ENTRY_PREFIX + stripe.getKey(), stripeStats);
             }
             if (delta.lastStripeOrdinal() >= 0) {
@@ -1438,7 +1459,7 @@ public class ExternalSourceCacheService implements Closeable {
     /**
      * Normalizes a contribution's per-column {@code min}/{@code max} to the cache entry's RESOLVED column
      * type before it is merged in. This pushes the aggregate's type down to the stats layer: a column's
-     * resolved {@link DataType} (the entry's {@code columnTypes}) is exactly the type the query's MIN/MAX
+     * resolved {@link DataType} (each field's type in the entry's {@code schema}) is exactly the type the query's MIN/MAX
      * aggregate reads the column as ({@code af.dataType()}), so once every contribution's min/max is in that
      * type, the merge only ever folds same-typed values and the served value is bit-identical to a full scan.
      *
@@ -1462,27 +1483,25 @@ public class ExternalSourceCacheService implements Closeable {
      */
     static Map<String, Object> coerceColumnStatsToResolvedTypes(
         Map<String, Object> statsMap,
-        String[] columnNames,
-        DataType[] columnTypes,
+        List<DatasetField> columns,
         boolean dropUnrepresentable
     ) {
-        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnTypes == null) {
+        if (statsMap == null || statsMap.isEmpty() || columns == null) {
             return statsMap;
         }
         Map<String, Object> out = null; // copied lazily, only if some column actually needs a change
-        int n = Math.min(columnNames.length, columnTypes.length);
-        for (int i = 0; i < n; i++) {
-            DataType type = columnTypes[i];
+        for (DatasetField column : columns) {
+            DataType type = column.dataType();
             if (isNumericStatType(type) == false) {
                 continue; // BYTESREF / BOOLEAN min/max carry no Long-vs-Double ambiguity
             }
             for (String[] pair : List.of(
                 new String[] {
-                    SourceStatisticsSerializer.columnMinKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMinUnservableKey(columnNames[i]) },
+                    SourceStatisticsSerializer.columnMinKey(column.name()),
+                    SourceStatisticsSerializer.columnMinUnservableKey(column.name()) },
                 new String[] {
-                    SourceStatisticsSerializer.columnMaxKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMaxUnservableKey(columnNames[i]) }
+                    SourceStatisticsSerializer.columnMaxKey(column.name()),
+                    SourceStatisticsSerializer.columnMaxUnservableKey(column.name()) }
             )) {
                 String key = pair[0];
                 Object value = statsMap.get(key);
@@ -1815,12 +1834,7 @@ public class ExternalSourceCacheService implements Closeable {
                     // types precisely because this address IS this record's read. A strict licence admits the
                     // physical row count alone, so that is all this address takes.
                     if (applicable != null) {
-                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(
-                            applicable,
-                            existing.columnNames(),
-                            existing.columnTypes(),
-                            true
-                        );
+                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(applicable, existing.schema(), true);
                         pending.put(StatisticsKey.of(key, ownRead), new PendingStatistics(statisticsIdentity(existing), coerced));
                     }
 

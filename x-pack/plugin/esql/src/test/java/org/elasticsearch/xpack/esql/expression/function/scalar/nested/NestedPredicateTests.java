@@ -1,0 +1,304 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
+
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
+import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
+import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
+import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
+import org.elasticsearch.xpack.esql.planner.Layout;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.sameInstance;
+
+public class NestedPredicateTests extends ESTestCase {
+    private static final String QUERY = "FROM ne | WHERE NESTED_ANY(CLAMP(items.qty, 1, 5) > 2) | LIMIT 10";
+    private static final String EVALUABLE_QUERY = "FROM ne | WHERE NESTED_ANY(items.qty > 2) | LIMIT 10";
+
+    public void testBodyIsTheOnlyChild() {
+        NestedPredicate predicate = analyzedPredicate(QUERY);
+        assertThat(predicate.children(), equalTo(List.of(predicate.body())));
+    }
+
+    public void testExpressionRewritesReachTheBody() {
+        NestedPredicate predicate = analyzedPredicate(QUERY);
+        assertThat(predicate.body().anyMatch(SurrogateExpression.class::isInstance), is(true));
+
+        Expression rewritten = predicate.transformDown(Expression.class, SubstituteSurrogateExpressions::rule);
+
+        assertThat(rewritten, instanceOf(NestedPredicate.class));
+        NestedPredicate rewrittenPredicate = (NestedPredicate) rewritten;
+        assertThat(rewrittenPredicate.body().anyMatch(SurrogateExpression.class::isInstance), is(false));
+        assertThat(rewrittenPredicate.body(), not(equalTo(predicate.body())));
+        assertThat(rewrittenPredicate.path(), equalTo(predicate.path()));
+        assertThat(rewrittenPredicate.inputs(), equalTo(predicate.inputs()));
+        assertThat(rewrittenPredicate.relativePaths(), equalTo(predicate.relativePaths()));
+        assertThat(rewrittenPredicate.configuration(), equalTo(predicate.configuration()));
+    }
+
+    public void testInputsAreNotReferencesOfTheParentRow() {
+        NestedPredicate predicate = analyzedPredicate(QUERY);
+        assertThat(predicate.body().references(), is(not(empty())));
+        assertThat(predicate.references(), is(empty()));
+    }
+
+    public void testAPredicateOverAChildFieldCanBeNull() {
+        assertThat(analyzedPredicate(EVALUABLE_QUERY).nullable(), is(Nullability.TRUE));
+    }
+
+    public void testAPredicateThatIsNeverNullIsNeverNull() {
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.qty IS NULL) | LIMIT 10").nullable(), is(Nullability.FALSE));
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, true) | LIMIT 10").nullable(), is(Nullability.FALSE));
+    }
+
+    public void testAPredicateThatIsNeverNullButCanBeMultivaluedCanBeNull() {
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, [true, false]) | LIMIT 10").nullable(), is(Nullability.TRUE));
+        assertThat(
+            analyzedPredicate("FROM ne | WHERE NESTED_ANY(COALESCE(items.qty > 2, [true, false])) | LIMIT 10").nullable(),
+            is(Nullability.TRUE)
+        );
+    }
+
+    public void testReplacingTheChildKeepsEveryOtherArgument() {
+        NestedPredicate predicate = analyzedPredicate(QUERY).withQueryBuilder(QueryBuilders.matchAllQuery());
+        Expression newBody = new Literal(Source.EMPTY, true, DataType.BOOLEAN);
+
+        NestedPredicate replaced = predicate.replaceChildren(List.of(newBody));
+
+        assertThat(replaced.body(), equalTo(newBody));
+        assertThat(replaced.path(), equalTo(predicate.path()));
+        assertThat(replaced.inputs(), equalTo(predicate.inputs()));
+        assertThat(replaced.relativePaths(), equalTo(predicate.relativePaths()));
+        assertThat(replaced.queryBuilder(), equalTo(predicate.queryBuilder()));
+        assertThat(replaced.configuration(), equalTo(predicate.configuration()));
+    }
+
+    public void testAQueryChangesWhatThePredicateEqualsAndHashes() {
+        NestedPredicate predicate = analyzedPredicate(QUERY);
+        NestedPredicate withQuery = predicate.withQueryBuilder(QueryBuilders.matchAllQuery());
+
+        assertThat(withQuery, not(equalTo(predicate)));
+        assertThat(withQuery.hashCode(), not(equalTo(predicate.hashCode())));
+        assertThat(withQuery, equalTo(predicate.withQueryBuilder(QueryBuilders.matchAllQuery())));
+        assertThat(withQuery.hashCode(), equalTo(predicate.withQueryBuilder(QueryBuilders.matchAllQuery()).hashCode()));
+    }
+
+    public void testRewritingTheChildrenToTheSameExpressionsChangesNothing() {
+        NestedPredicate predicate = analyzedPredicate(QUERY);
+        assertThat(predicate.replaceChildren(predicate.children()), equalTo(predicate));
+    }
+
+    public void testChildrenAreReadWithThePlannerSettingsOfTheContext() {
+        NestedPredicate predicate = analyzedPredicate(EVALUABLE_QUERY);
+        Holder<Integer> requested = new Holder<>(0);
+        EvaluatorMapper.ToEvaluator context = new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+
+            @Override
+            public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
+                return EmptyIndexedByShardId.instance();
+            }
+
+            @Override
+            public PlannerSettings plannerSettings() {
+                requested.set(requested.get() + 1);
+                return PlannerSettings.DEFAULTS;
+            }
+        };
+
+        assertThat(predicate.toEvaluator(context), is(notNullValue()));
+        assertThat(requested.get(), equalTo(1));
+    }
+
+    public void testTheBodyIsBuiltThroughTheAnalyzerLookupOfTheContext() {
+        NestedPredicate predicate = analyzedPredicate(
+            "FROM ne | WHERE NESTED_ANY(LENGTH(TOP_SNIPPETS(items.sku, \"a\", {\"analyzer\": \"whitespace\"})) > 0) | LIMIT 10"
+        );
+        List<String> requested = new ArrayList<>();
+        EvaluatorMapper.ToEvaluator context = new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+
+            @Override
+            public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
+                return EmptyIndexedByShardId.instance();
+            }
+
+            @Override
+            public PlannerSettings plannerSettings() {
+                return PlannerSettings.DEFAULTS;
+            }
+
+            @Override
+            public Analyzer getAnalyzer(String name) {
+                requested.add(name);
+                return new StandardAnalyzer();
+            }
+        };
+
+        assertThat(predicate.toEvaluator(context), is(notNullValue()));
+        assertThat(requested, equalTo(List.of("whitespace")));
+    }
+
+    public void testAContextWithoutPlannerSettingsIsAnError() {
+        NestedPredicate predicate = analyzedPredicate(EVALUABLE_QUERY);
+        EvaluatorMapper.ToEvaluator context = new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+
+            @Override
+            public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
+                return EmptyIndexedByShardId.instance();
+            }
+        };
+
+        expectThrows(UnsupportedOperationException.class, () -> predicate.toEvaluator(context));
+    }
+
+    public void testEveryConjunctOverChildFieldsIsKeptOverTheChildFieldsThemselves() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > 1) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        assertThat(childConjuncts.conjuncts(), hasSize(2));
+        assertThat(
+            childConjuncts.conjuncts().stream().flatMap(conjunct -> conjunct.references().stream()).map(Object::getClass).toList(),
+            contains(FieldAttribute.class, FieldAttribute.class)
+        );
+    }
+
+    public void testOnlyTopLevelConjunctsAreSplit() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\" OR items.qty > 1) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+    }
+
+    public void testAConjunctOverAnAttributeThatIsNotAChildFieldIsLeftOut() {
+        NestedPredicate predicate = withParentFieldConjunct(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10"));
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(false));
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+        assertThat(
+            childConjuncts.conjuncts().getFirst().references().stream().map(r -> ((FieldAttribute) r).name()).toList(),
+            contains("items.sku")
+        );
+    }
+
+    public void testNoConjunctIsKeptWhenEveryOneReadsAnAttributeThatIsNotAChildField() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10");
+        NestedPredicate onlyTheParent = new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            parentFieldConjunct(),
+            predicate.inputs(),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
+
+        NestedPredicate.ChildConjuncts childConjuncts = onlyTheParent.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(false));
+        assertThat(childConjuncts.conjuncts(), is(empty()));
+    }
+
+    public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {
+        return new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            new And(Source.EMPTY, predicate.body(), parentFieldConjunct()),
+            predicate.inputs(),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
+    }
+
+    private static Expression parentFieldConjunct() {
+        return new Equals(Source.EMPTY, new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD), Literal.keyword(Source.EMPTY, "x"));
+    }
+
+    public void testTheMapperPassesTheSettingsItWasGiven() {
+        PlannerSettings settings = PlannerSettings.DEFAULTS;
+        EvaluatorMapper.ToEvaluator withSettings = EvalMapper.toEvaluatorContext(
+            FoldContext.small(),
+            new Layout.Builder().build(),
+            EmptyIndexedByShardId.instance(),
+            null,
+            settings
+        );
+        assertThat(withSettings.plannerSettings(), sameInstance(settings));
+
+        EvaluatorMapper.ToEvaluator without = EvalMapper.toEvaluatorContext(
+            FoldContext.small(),
+            new Layout.Builder().build(),
+            EmptyIndexedByShardId.instance(),
+            null
+        );
+        expectThrows(UnsupportedOperationException.class, without::plannerSettings);
+    }
+}

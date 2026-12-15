@@ -11,11 +11,14 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -45,7 +48,15 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     public static final String SPLIT_DISCOVERY = "split_discovery_nanos";
     public static final String SPLIT_DISCOVERY_CPU = "split_discovery_cpu_nanos";
     public static final String PLANNING_CPU = "planning_cpu_nanos";
+    /**
+     * External storage bytes read during coordinator planning, including schema resolution,
+     * Page-1 split discovery, and refill-time planning I/O performed while execution runs.
+     */
     public static final String PLANNING_BYTES_READ = "planning_bytes_read";
+    /**
+     * External storage requests issued during coordinator planning, including schema resolution,
+     * Page-1 split discovery, and refill-time planning I/O performed while execution runs.
+     */
     public static final String PLANNING_REQUESTS = "planning_requests";
     public static final String RESOLUTION_BYTES_READ = "external_resolution_bytes_read";
     public static final String RESOLUTION_REQUESTS = "external_resolution_requests";
@@ -71,6 +82,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         .required("field_caps_calls", ProfileSchema.integer())
         .optional("files_scanned", ProfileSchema.integer())
         .optional("splits_scanned", ProfileSchema.integer())
+        .optional("bytes_planned", ProfileSchema.integer())
         .optional("bytes_scanned", ProfileSchema.integer())
         .required(
             "unmapped_fields",
@@ -79,8 +91,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             )
         )
         .optional("external_warm_aggregates", ProfileSchema.integer())
-        .optional(SPLIT_DISCOVERY, ProfileSchema.integer())
-        .optional(SPLIT_DISCOVERY_CPU, ProfileSchema.integer())
+        .required(SPLIT_DISCOVERY, ProfileSchema.integer())
+        .required(SPLIT_DISCOVERY_CPU, ProfileSchema.integer())
         .optional(PLANNING_BYTES_READ, ProfileSchema.integer())
         .optional(PLANNING_REQUESTS, ProfileSchema.integer())
         .optional(RESOLUTION_BYTES_READ, ProfileSchema.integer())
@@ -116,7 +128,13 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     private final AtomicInteger filesScanned;
     /** Total external splits scanned across all external sources. */
     private final AtomicInteger splitsScanned;
-    /** Estimated bytes scanned across the discovered external splits. */
+    /** Sum of the planned sizes of the discovered external splits: an estimate made before execution, not bytes read. */
+    private final AtomicLong bytesPlanned;
+    /**
+     * Bytes external-source operators actually read from storage, on every node of the query. Reflects pruning,
+     * projection and early termination; excludes Lucene and planning reads (see {@link #externalPlanningBytesRead}).
+     * Also excludes, as they are not metered, the columns {@code ExternalFieldExtractOperator} reads after a TopN.
+     */
     private final AtomicLong bytesScanned;
     /** Time elapsed discovering external splits (external source footer/metadata reads) */
     private final AtomicLong splitDiscoveryNanos;
@@ -130,9 +148,9 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     private final AtomicLong planningCpuNanos;
     /** Record-boundary probe GETs issued during split discovery. */
     private final AtomicInteger splitDiscoveryProbes;
-    /** Physical bytes received during coordinator schema resolution and split-discovery probes. */
+    /** Physical bytes received during coordinator schema resolution, split-discovery probes, and refill-time planning I/O. */
     private final AtomicLong externalPlanningBytesRead;
-    /** Storage requests issued during coordinator schema resolution and split-discovery probes. */
+    /** Storage requests issued during coordinator schema resolution, split-discovery probes, and refill-time planning I/O. */
     private final AtomicLong externalPlanningRequests;
     /** First planning-I/O fold: schema resolution only, before split-discovery probes. */
     private final AtomicLong externalResolutionBytesRead;
@@ -189,7 +207,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int fieldCapsCalls,
         int filesScanned,
         int splitsScanned,
-        long bytesScanned,
+        long bytesPlanned,
         UnmappedResolution unmappedResolution,
         int externalWarmAggregates,
         long splitDiscoveryNanos,
@@ -209,7 +227,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             fieldCapsCalls,
             filesScanned,
             splitsScanned,
-            bytesScanned,
+            bytesPlanned,
             unmappedResolution,
             externalWarmAggregates,
             splitDiscoveryNanos,
@@ -234,7 +252,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int fieldCapsCalls,
         int filesScanned,
         int splitsScanned,
-        long bytesScanned,
+        long bytesPlanned,
         UnmappedResolution unmappedResolution,
         int externalWarmAggregates,
         long splitDiscoveryNanos,
@@ -256,7 +274,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             fieldCapsCalls,
             filesScanned,
             splitsScanned,
-            bytesScanned,
+            bytesPlanned,
             unmappedResolution,
             externalWarmAggregates,
             splitDiscoveryNanos,
@@ -283,7 +301,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int fieldCapsCalls,
         int filesScanned,
         int splitsScanned,
-        long bytesScanned,
+        long bytesPlanned,
         UnmappedResolution unmappedResolution,
         int externalWarmAggregates,
         long splitDiscoveryNanos,
@@ -307,7 +325,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             fieldCapsCalls,
             filesScanned,
             splitsScanned,
-            bytesScanned,
+            bytesPlanned,
             unmappedResolution,
             externalWarmAggregates,
             splitDiscoveryNanos,
@@ -317,6 +335,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             externalResolutionBytesRead,
             externalResolutionRequests,
             0,
+            0L,
             0L
         );
     }
@@ -336,7 +355,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int fieldCapsCalls,
         int filesScanned,
         int splitsScanned,
-        long bytesScanned,
+        long bytesPlanned,
         UnmappedResolution unmappedResolution,
         int externalWarmAggregates,
         long splitDiscoveryNanos,
@@ -346,7 +365,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         long externalResolutionBytesRead,
         long externalResolutionRequests,
         int splitDiscoveryProbes,
-        long planningCpuNanos
+        long planningCpuNanos,
+        long bytesScanned
     ) {
         this.totalMarker = new TimeSpanMarker(QUERY, true, query);
         this.planningMarker = new TimeSpanMarker(PLANNING, false, planning);
@@ -361,6 +381,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         this.fieldCapsCalls = new AtomicInteger(fieldCapsCalls);
         this.filesScanned = new AtomicInteger(filesScanned);
         this.splitsScanned = new AtomicInteger(splitsScanned);
+        this.bytesPlanned = new AtomicLong(bytesPlanned);
         this.bytesScanned = new AtomicLong(bytesScanned);
         this.unmappedResolution = unmappedResolution;
         this.externalWarmAggregates = new AtomicInteger(externalWarmAggregates);
@@ -407,11 +428,11 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         }
         int filesScanned = 0;
         int splitsScanned = 0;
-        long bytesScanned = 0L;
+        long bytesPlanned = 0L;
         if (in.getTransportVersion().supports(ESQL_EXTERNAL_SCAN_PROFILE)) {
             filesScanned = in.readVInt();
             splitsScanned = in.readVInt();
-            bytesScanned = in.readVLong();
+            bytesPlanned = in.readVLong();
         }
         UnmappedResolution unmappedResolution = UnmappedResolution.DEFAULT;
         if (in.getTransportVersion().supports(ESQL_PROFILE_UNMAPPED_FIELDS_MODE)) {
@@ -447,6 +468,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (in.getTransportVersion().supports(ESQL_PLANNING_CPU_NANOS)) {
             planningCpuNanos = in.readVLong();
         }
+        long bytesScanned = in.getTransportVersion().supports(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED) ? in.readVLong() : 0L;
         return new EsqlQueryProfile(
             query,
             planning,
@@ -461,7 +483,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             fieldCapsCalls,
             filesScanned,
             splitsScanned,
-            bytesScanned,
+            bytesPlanned,
             unmappedResolution,
             externalWarmAggregates,
             splitDiscoveryNanos,
@@ -471,7 +493,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             externalResolutionBytesRead,
             externalResolutionRequests,
             splitDiscoveryProbes,
-            planningCpuNanos
+            planningCpuNanos,
+            bytesScanned
         );
     }
 
@@ -509,7 +532,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SCAN_PROFILE)) {
             out.writeVInt(filesScanned.get());
             out.writeVInt(splitsScanned.get());
-            out.writeVLong(bytesScanned.get());
+            out.writeVLong(bytesPlanned.get());
         }
         if (out.getTransportVersion().supports(ESQL_PROFILE_UNMAPPED_FIELDS_MODE)) {
             out.writeEnum(unmappedResolution);
@@ -535,6 +558,9 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (out.getTransportVersion().supports(ESQL_PLANNING_CPU_NANOS)) {
             out.writeVLong(planningCpuNanos.get());
         }
+        if (out.getTransportVersion().supports(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED)) {
+            out.writeVLong(bytesScanned.get());
+        }
     }
 
     @Override
@@ -557,6 +583,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             && Objects.equals(fieldCapsCalls.get(), that.fieldCapsCalls.get())
             && filesScanned.get() == that.filesScanned.get()
             && splitsScanned.get() == that.splitsScanned.get()
+            && bytesPlanned.get() == that.bytesPlanned.get()
             && bytesScanned.get() == that.bytesScanned.get()
             && unmappedResolution == that.unmappedResolution
             && externalWarmAggregates.get() == that.externalWarmAggregates.get()
@@ -586,6 +613,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             fieldCapsCalls.get(),
             filesScanned.get(),
             splitsScanned.get(),
+            bytesPlanned.get(),
             bytesScanned.get(),
             unmappedResolution,
             externalWarmAggregates.get(),
@@ -632,6 +660,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             + filesScanned.get()
             + ", splitsScanned="
             + splitsScanned.get()
+            + ", bytesPlanned="
+            + bytesPlanned.get()
             + ", bytesScanned="
             + bytesScanned.get()
             + ", unmappedResolution="
@@ -746,8 +776,20 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         return splitsScanned.get();
     }
 
+    public long bytesPlanned() {
+        return bytesPlanned.get();
+    }
+
     public long bytesScanned() {
         return bytesScanned.get();
+    }
+
+    /**
+     * Records the bytes external-source operators read from storage. A set rather than an add: the completion info
+     * it is taken from is already the total of the query.
+     */
+    public void bytesScanned(long bytes) {
+        bytesScanned.set(bytes);
     }
 
     public int externalWarmAggregates() {
@@ -755,13 +797,33 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     }
 
     /**
-     * Records the post-prune external scan accounting discovered for the query. Adds to any
-     * previously recorded counts so multiple split-discovery paths can contribute.
+     * Records post-prune, pre-coalesce external scan accounting discovered for the query across
+     * Page 1 and any appended paged-listing refill pages. Adds to previously recorded counts so
+     * multiple split-discovery paths and paged refills accumulate. Exact on full scans; under early
+     * stop ({@code LIMIT}, async STOP), refill counts reflect only pages appended before
+     * the completion fold and may observe a torn snapshot or miss late post-fold appends.
      */
-    public void addExternalScanStats(int files, int splits, long bytes) {
-        filesScanned.addAndGet(files);
-        splitsScanned.addAndGet(splits);
-        bytesScanned.addAndGet(bytes);
+    public void addExternalScanStats(int files, int splits, long plannedBytes) {
+        saturatingAdd(filesScanned, files);
+        saturatingAdd(splitsScanned, splits);
+        saturatingAdd(bytesPlanned, plannedBytes);
+    }
+
+    private static void saturatingAdd(AtomicInteger target, int delta) {
+        if (delta <= 0) {
+            return;
+        }
+        target.getAndUpdate(current -> {
+            long sum = (long) current + delta;
+            return sum >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) sum;
+        });
+    }
+
+    private static void saturatingAdd(AtomicLong target, long delta) {
+        if (delta <= 0) {
+            return;
+        }
+        target.getAndUpdate(current -> current > Long.MAX_VALUE - delta ? Long.MAX_VALUE : current + delta);
     }
 
     /**
@@ -831,12 +893,10 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
 
     /**
      * Adds coordinator planning I/O (schema resolution + split-discovery probes). Distinct from
-     * estimated {@code bytes_scanned}.
+     * the estimated {@code bytes_planned} and from {@code bytes_scanned}, which is execution only.
      */
     public void addExternalPlanningIo(long bytes, long requests) {
-        if (bytes > 0) {
-            externalPlanningBytesRead.addAndGet(bytes);
-        }
+        saturatingAdd(externalPlanningBytesRead, bytes);
         if (requests > 0) {
             externalPlanningRequests.addAndGet(requests);
         }
@@ -846,9 +906,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
      * Adds the end-of-planning fold (schema resolution) next to the running planning totals.
      */
     public void addExternalResolutionIo(long bytes, long requests) {
-        if (bytes > 0) {
-            externalResolutionBytesRead.addAndGet(bytes);
-        }
+        saturatingAdd(externalResolutionBytesRead, bytes);
         if (requests > 0) {
             externalResolutionRequests.addAndGet(requests);
         }
@@ -874,6 +932,20 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         }
         long[] snap = reservation.planningIo().snapshotAndReset();
         addExternalPlanningIo(snap[0], snap[1]);
+    }
+
+    /**
+     * Completion-time fold of remaining query-scoped planning I/O and streamed-refill scan stats
+     * from {@code reservation}. Snapshots and resets both tallies so Page-1 counts are not
+     * double-counted and repeat calls are idempotent.
+     */
+    public void foldCompletionExternalStats(@Nullable ExternalPlanningReservation reservation) {
+        if (reservation == null) {
+            return;
+        }
+        foldPlanningIo(reservation);
+        ExternalPlanningIo.RefillScanStats snap = reservation.planningIo().snapshotAndResetRefillScanStats();
+        addExternalScanStats(snap.filesScanned(), snap.splitsScanned(), snap.bytesPlanned());
     }
 
     public Collection<TimeSpanMarker> timeSpanMarkers() {
@@ -924,7 +996,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         builder.field(PLANNING_CPU, profile.planningCpuNanos.get());
         builder.field("field_caps_calls", profile.fieldCapsCalls.get());
         // Only emit external scan accounting for queries that actually scanned an external source.
-        // files_scanned and bytes_scanned are source-specific; omit them when the source cannot
+        // files_scanned and bytes_planned are source-specific; omit them when the source cannot
         // report them (e.g. connector sources like Arrow Flight have no file or byte accounting).
         int splits = profile.splitsScanned.get();
         if (splits > 0) {
@@ -933,10 +1005,14 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
                 builder.field("files_scanned", files);
             }
             builder.field("splits_scanned", splits);
-            long bytes = profile.bytesScanned.get();
-            if (bytes > 0) {
-                builder.field("bytes_scanned", bytes);
+            long planned = profile.bytesPlanned.get();
+            if (planned > 0) {
+                builder.field("bytes_planned", planned);
             }
+        }
+        long scanned = profile.bytesScanned.get();
+        if (scanned > 0) {
+            builder.field("bytes_scanned", scanned);
         }
         builder.field("unmapped_fields", profile.unmappedResolution.name().toLowerCase(Locale.ROOT));
         // The affirmative warm signal: emitted only when at least one external aggregate was served from
@@ -947,14 +1023,11 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (warm > 0) {
             builder.field("external_warm_aggregates", warm);
         }
-        long splitDiscovery = profile.splitDiscoveryNanos.get();
-        if (splitDiscovery > 0) {
-            builder.field(SPLIT_DISCOVERY, splitDiscovery);
-        }
-        long splitDiscoveryCpu = profile.splitDiscoveryCpuNanos.get();
-        if (splitDiscoveryCpu > 0) {
-            builder.field(SPLIT_DISCOVERY_CPU, splitDiscoveryCpu);
-        }
+        // Always emitted, with its CPU sibling and like planning_cpu_nanos: the CPU is one of the four billed CPU components, and a
+        // consumer that sums them, or compares the CPU with the wall time, cannot tell a zero (e.g. a Parquet query answered from
+        // the footer, or thread CPU time not measurable) from an absent field.
+        builder.field(SPLIT_DISCOVERY, profile.splitDiscoveryNanos.get());
+        builder.field(SPLIT_DISCOVERY_CPU, profile.splitDiscoveryCpuNanos.get());
         long planningBytes = profile.externalPlanningBytesRead.get();
         if (planningBytes > 0) {
             builder.field(PLANNING_BYTES_READ, planningBytes);

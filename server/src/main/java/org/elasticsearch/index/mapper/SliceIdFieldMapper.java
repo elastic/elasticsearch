@@ -16,6 +16,7 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -48,6 +49,11 @@ public class SliceIdFieldMapper extends IdFieldMapper {
         return columnar;
     }
 
+    @Override
+    public StringColumnOptions columnarStringOptions() {
+        return columnar ? COLUMNAR_STRING_OPTIONS : null;
+    }
+
     static final class SliceIdFieldType extends AbstractIdFieldType {
 
         SliceIdFieldType(boolean columnar) {
@@ -75,7 +81,7 @@ public class SliceIdFieldMapper extends IdFieldMapper {
 
         /**
          * Seek the slice-free search term {@code encodeId(id + "#")} for each value. This is derived only from the
-         * id, so {@code ids}/{@code term} search needs no slice context and works across slices (incl. {@code slice=_all}).
+         * id, so {@code ids}/{@code term} search needs no slice context and works across slices (including a search that names no slice).
          */
         @Override
         public Query termsQuery(Collection<?> values, SearchExecutionContext context) {

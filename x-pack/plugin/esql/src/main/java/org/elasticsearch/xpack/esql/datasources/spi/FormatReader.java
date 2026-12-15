@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 
 import java.io.Closeable;
@@ -40,7 +42,9 @@ import java.util.concurrent.Executor;
  * skipping) are set via {@link #withPushedFilter(Object)} from the plan and reminted per
  * file. Per-read execution
  * parameters (projection, batch size, limit, error policy, split config) are bundled in
- * {@link FormatReadContext}.
+ * {@link FormatReadContext}. Page and per-read sample allocations bind through
+ * {@link #withBlockFactory(BlockFactory)} immediately before each read; node-level caches
+ * stay on the factory the reader was constructed with.
  * <p>
  * Lifecycle: the registry holds one prototype per format for the node lifetime and closes it
  * when the data-source module closes. {@code with*} methods that return a new object mint a
@@ -142,7 +146,7 @@ public interface FormatReader extends Closeable {
         });
     }
 
-    default List<Attribute> schema(StorageObject object) throws IOException {
+    default List<DatasetField> schema(StorageObject object) throws IOException {
         return metadata(object).schema();
     }
 
@@ -258,6 +262,15 @@ public interface FormatReader extends Closeable {
     }
 
     /**
+     * Returns a format reader configured with optional metadata-only pruning conditions.
+     * Conditions are opportunistic and safely ignorable; readers that do not implement metadata
+     * pruning return {@code this}.
+     */
+    default FormatReader withPruningConditions(List<Expression> pruningConditions) {
+        return this;
+    }
+
+    /**
      * Returns the aggregate pushdown support for this format.
      * Only format readers with column statistics in their metadata (Parquet, ORC) override this.
      */
@@ -266,7 +279,7 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a format reader configured with the schema attributes, letting the reader skip
+     * Returns a format reader configured with the schema fields, letting the reader skip
      * re-reading/inferring the schema from the file header on every read — especially important for
      * split-based reads where the split may start mid-file (no header available).
      * <p>
@@ -282,10 +295,10 @@ public interface FormatReader extends Closeable {
      * Formats with embedded schemas (Parquet, ORC) may ignore this since they always read
      * the schema from the file metadata.
      *
-     * @param schema the schema attributes, or null to clear. NOT necessarily planning-phase — see above.
+     * @param schema the schema fields, or null to clear. NOT necessarily planning-phase — see above.
      * @return a new reader with the schema set, or {@code this} if the schema is not needed
      */
-    default FormatReader withSchema(List<Attribute> schema) {
+    default FormatReader withSchema(List<DatasetField> schema) {
         return this;
     }
 
@@ -381,6 +394,27 @@ public interface FormatReader extends Closeable {
      * Default no-op: a format that harvests no statistics has nothing to stamp.
      */
     default FormatReader withReadConfig(String readConfig) {
+        return this;
+    }
+
+    /**
+     * Returns a reader that allocates pages and per-read scratch against {@code blockFactory}.
+     * Node-level caches (Parquet/ORC footers) stay on the receiver: a copy forwards those
+     * instances and must not close them. The operator applies this immediately before each
+     * {@link #read}, {@link #readAsync}, or {@code readRange} so a query factory charges that
+     * query. CSV, NDJSON, Parquet, and ORC override this; other formats keep this no-op default.
+     * <p>
+     * A copy must not share closeable state with the receiver ({@link DynamicThreshold}, a
+     * footer handle). The operator closes the pre-bind mint when this returns a distinct object;
+     * identity ({@code this}) is not a mint. Sharing a releasable with the receiver would close
+     * it under the copy.
+     * <p>
+     * {@code blockFactory} must be safe for concurrent allocations: parallel-parsing workers and
+     * {@code esql_external_io} threads may allocate from it at the same time. The default returns
+     * {@code this} for every factory. An override must treat {@code null} and the already-bound
+     * factory as identity.
+     */
+    default FormatReader withBlockFactory(@Nullable BlockFactory blockFactory) {
         return this;
     }
 
@@ -481,8 +515,7 @@ public interface FormatReader extends Closeable {
      * #readsHeaderLine} is false: headerless text, NDJSON, columnar formats). Passed to the splits of a file through
      * {@link FormatReadContext#fileHeaderColumns}, so that none reads it from its own bytes.
      * <p>
-     * Must abort its stream ({@link StorageObject#abortStream}) rather than close it: a provider that drains the
-     * remaining bytes on close would transfer the whole object.
+     * Must close the sample stream when done; the leaf decides drain vs drop.
      *
      * @param file the whole file, positioned at its first byte (not a range of it)
      */

@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -108,7 +111,13 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
-    public FormatReader withSchema(List<Attribute> schema) {
+    public FormatReader withPruningConditions(List<Expression> pruningConditions) {
+        FormatReader configured = inner.withPruningConditions(pruningConditions);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
+    public FormatReader withSchema(List<DatasetField> schema) {
         FormatReader configured = inner.withSchema(schema);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
@@ -136,6 +145,14 @@ final class CompressionDelegatingFormatReader implements FormatReader {
         // contribution can no longer match the entry the resolver seeded — the warm rail dies for compressed files
         // only.
         FormatReader configured = inner.withReadConfig(readConfig);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
+    public FormatReader withBlockFactory(@Nullable BlockFactory blockFactory) {
+        // Delegate: a compressed .csv.gz builds pages on the same factory as the plain file. Without this the
+        // interface default returns the wrapper and per-read allocations stay on the node ctor factory.
+        FormatReader configured = inner.withBlockFactory(blockFactory);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
 

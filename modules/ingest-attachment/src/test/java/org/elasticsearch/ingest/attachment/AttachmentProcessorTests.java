@@ -11,7 +11,9 @@ package org.elasticsearch.ingest.attachment;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.lucene.util.SetOnce;
+import org.apache.tika.langdetect.tika.LanguageIdentifier;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RatioValue;
@@ -45,6 +47,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -70,6 +73,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
     }
@@ -129,6 +133,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -390,6 +395,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         processor.execute(ingestDocument);
@@ -413,6 +419,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         processor.execute(ingestDocument);
@@ -439,6 +446,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
@@ -462,6 +470,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
@@ -513,6 +522,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -538,6 +548,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -582,6 +593,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -640,6 +652,7 @@ public class AttachmentProcessorTests extends ESTestCase {
                 -1,
                 new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
                 "",
+                new SetOnce<>(),
                 new SetOnce<>()
             );
             Map<String, Object> document = new HashMap<>();
@@ -665,6 +678,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             randomIntBetween(1, 4),
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         ElasticsearchParseException ex = expectThrows(
@@ -690,6 +704,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             100,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         // Each "QQ==" is four bytes and decodes to two bytes; raw field size exceeds the cap while decoded size stays modest.
@@ -719,6 +734,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             100,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         Map<String, Object> document = new HashMap<>();
@@ -747,6 +763,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             8,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         // 8 characters is exactly at the limit (and decodes to just 6 bytes)
@@ -791,6 +808,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             randomIntBetween(100000, 200000),
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         final var attachmentData = parseDocument("text-in-english.txt", processor);
@@ -818,6 +836,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             bytes,
             nodeLimit,
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -854,6 +873,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             final var expectedRelativeByteSizeValue = new RelativeByteSizeValue(ByteSizeValue.ofBytes(bytes));
             final var testFactory = new AttachmentProcessor.Factory(
                 Settings.builder().put("ingest.attachment.max_field_size", bytes + "b").build(),
+                new SetOnce<>(),
                 new SetOnce<>()
             );
             int expectedProcessorBytes = -1;
@@ -891,6 +911,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             final var expectedRelativeByteSizeValue = new RelativeByteSizeValue(new RatioValue(percent * 1.0));
             final var testFactory = new AttachmentProcessor.Factory(
                 Settings.builder().put("ingest.attachment.max_field_size", percent + "%").build(),
+                new SetOnce<>(),
                 new SetOnce<>()
             );
             long heapMaxBytes = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
@@ -946,6 +967,7 @@ public class AttachmentProcessorTests extends ESTestCase {
                 .put(AttachmentProcessor.MAX_FIELD_SIZE_SETTING.getKey(), "1b")
                 .put(AttachmentProcessor.MAX_FIELD_SIZE_MESSAGE_SUFFIX_SETTING.getKey(), customMessage)
                 .build(),
+            new SetOnce<>(),
             new SetOnce<>()
         ).create(null, "t", null, config, null);
 
@@ -977,7 +999,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         int bytes = randomIntBetween(1, 100);
         assertThat(parseRandomStringAttachmentAndGetTargetField(bytes, processor), notNullValue());
@@ -1003,7 +1026,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         int bytes = 1_048_576;
         assertThat(parseRandomStringAttachmentAndGetTargetField(bytes, processor), notNullValue());
@@ -1029,7 +1053,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), Collections.emptyMap());
         processor.execute(ingestDocument);
@@ -1063,7 +1088,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             0,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
 
         int bytes = randomIntBetween(1, 100);
@@ -1095,7 +1121,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         expectThrows(ElasticsearchParseException.class, () -> parseDocument("encrypted.pdf", processor));
         assertThat(
@@ -1165,6 +1192,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -1174,5 +1202,61 @@ public class AttachmentProcessorTests extends ESTestCase {
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> processor.execute(ingestDocument));
         assertThat(e.getMessage(), equalTo("path [a..b] is not valid"));
+    }
+
+    /** Tika passes an {@code indexed_chars} below -1 on as a negative length, which the writer rejects. */
+    public void testIndexedCharsBelowMinusOneFails() {
+        int indexedChars = between(-100, -2);
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), indexedChars);
+        ElasticsearchParseException e = expectThrows(
+            ElasticsearchParseException.class,
+            () -> parseDocument("text-in-english.txt", processor)
+        );
+        assertThat(ExceptionsHelper.unwrap(e, IndexOutOfBoundsException.class), instanceOf(IndexOutOfBoundsException.class));
+    }
+
+    /** With the default {@code indexed_chars}, the language is detected from exactly the 100000 extracted chars, untrimmed. */
+    public void testLanguageOfLargeDocumentIsDetectedFromExtractedChars() throws Exception {
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), 100000);
+        String english = "God Save the Queen, alternatively God Save the King. ";
+        // ASCII only, so that Tika does not have to guess the charset
+        String french = "Allons enfants de la Patrie, le jour de gloire est arrive. Contre nous de la tyrannie. ";
+        String text = english.repeat(100_000 / english.length() - 10) + french.repeat(1000);
+        Map<String, Object> attachmentData = parseText(text, processor);
+
+        String extracted = text.substring(0, 100000);
+        assertThat(attachmentData.get("content_length"), is(100000L));
+        assertThat(attachmentData.get("content"), is(extracted.trim()));
+        assertThat(attachmentData.get("language"), is(new LanguageIdentifier(extracted).getLanguage()));
+    }
+
+    private Map<String, Object> parseText(String text, Processor processor) throws Exception {
+        Map<String, Object> document = new HashMap<>();
+        document.put("source_field", Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8)));
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        processor.execute(ingestDocument);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> attachmentData = (Map<String, Object>) ingestDocument.getSource().get("target_field");
+        return attachmentData;
+    }
+
+    private static Processor newProcessor(String targetField, Set<AttachmentProcessor.Property> properties, int indexedChars) {
+        return new AttachmentProcessor(
+            randomAlphaOfLength(10),
+            null,
+            "source_field",
+            targetField,
+            properties,
+            indexedChars,
+            false,
+            null,
+            null,
+            false,
+            -1,
+            new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
+            "",
+            new SetOnce<>(),
+            new SetOnce<>()
+        );
     }
 }

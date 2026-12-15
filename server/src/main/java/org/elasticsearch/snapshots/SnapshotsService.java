@@ -164,13 +164,6 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     private final Map<String, List<ActionListener<Void>>> snapshotDeletionListeners = new ConcurrentHashMap<>();
 
     /// Set of repositories currently running a [RepositoryData] write task (either a snapshot finalization or a snapshot delete).
-    ///
-    /// Also used as a monitor to ensure mutual exclusion between the processes of acquiring listeners for completion on the master-service
-    /// and cluster-applier threads. Some amount of mutual exclusion is required in this area, at least to protect against double-completing
-    /// entries in [#snapshotDeletionListeners].
-    // It is unclear whether such a broad mutex is needed any more, and certainly looks odd to use this field as the monitor as there's no
-    // obvious reason to block changes to [#repositoriesRunningRepositoryDataWriteTasks] while acquiring the listeners to be completed.
-    // TODO tighten this up.
     private final Set<ProjectRepo> repositoriesRunningRepositoryDataWriteTasks = Collections.synchronizedSet(new HashSet<>());
 
     /** Set of currently initializing clone operations */
@@ -362,33 +355,27 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             );
             return;
         }
-        submitCreateSnapshotTask(
-            request,
-            snapshotStartListener,
-            repository,
-            new Snapshot(projectId, repositoryName, snapshotId),
-            repository.getMetadata()
-        );
+        submitCreateSnapshotTask(request, snapshotStartListener, repository, new Snapshot(projectId, repositoryName, snapshotId));
     }
 
     /// Creates and submits a task to the [MasterService] to insert into the [ClusterState] a [SnapshotsInProgress.Entry] for the given
-    /// [CreateSnapshotRequest]. This task carries the repository's [RepositoryData] captured at submission time. If the [RepositoryData]
-    /// changes before the task is executed, it will resubmit itself.
+    /// [CreateSnapshotRequest]. This task carries the repository's [RepositoryData] and [RepositoryMetadata] captured at submission time.
+    /// If the metadata changes before the task is executed, it will look up the repository again and resubmit itself.
     ///
     /// @param listener Completed successfully when the new [SnapshotsInProgress.Entry] has been committed in the [ClusterState].
     private void submitCreateSnapshotTask(
         CreateSnapshotRequest request,
         ActionListener<Snapshot> listener,
         Repository repository,
-        Snapshot snapshot,
-        RepositoryMetadata initialRepositoryMetadata
+        Snapshot snapshot
     ) {
+        final RepositoryMetadata repositoryMetadata = repository.getMetadata();
         repository.getRepositoryData(
             EsExecutors.DIRECT_EXECUTOR_SERVICE, // Listener is lightweight, only submits a cluster state update task, no need to fork
             listener.delegateFailure(
                 (l, repositoryData) -> masterServiceTaskQueue.submitTask(
                     "create_snapshot [" + snapshot.getSnapshotId().getName() + ']',
-                    new CreateSnapshotTask(repository, repositoryData, l, snapshot, request, initialRepositoryMetadata),
+                    new CreateSnapshotTask(repositoryData, l, snapshot, request, repositoryMetadata),
                     request.masterNodeTimeout()
                 )
             )
@@ -397,12 +384,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
     /// [ClusterState] update task to insert a [SnapshotsInProgress.Entry] for the given [CreateSnapshotRequest].
     private record CreateSnapshotTask(
-        Repository repository,
         RepositoryData repositoryData,
         ActionListener<Snapshot> listener,
         Snapshot snapshot,
         CreateSnapshotRequest createSnapshotRequest,
-        RepositoryMetadata initialRepositoryMetadata
+        RepositoryMetadata repositoryMetadata
     ) implements SnapshotTask {
 
         @Override
@@ -413,7 +399,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
         @Override
         public String toString() {
-            return "CreateSnapshotTask{repository=" + repository.getMetadata().name() + ", snapshot=" + snapshot + '}';
+            return "CreateSnapshotTask{repository=" + snapshot.getRepository() + ", snapshot=" + snapshot + '}';
         }
     }
 
@@ -461,7 +447,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             public ClusterState execute(ClusterState currentState) {
                 final var projectMetadata = currentState.metadata().getProject(projectId);
                 SnapshotsServiceUtils.ensureRepositoryExists(repositoryName, projectMetadata);
-                SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repository);
+                SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repositoryName);
                 SnapshotsServiceUtils.ensureNoCleanupInProgress(currentState, repositoryName, snapshotName, "clone snapshot");
                 SnapshotsServiceUtils.ensureNotReadOnly(projectMetadata, repositoryName);
                 final SnapshotsInProgress snapshots = SnapshotsInProgress.get(currentState);
@@ -973,7 +959,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
     private void notifyAbortedByDeletion(Snapshot snapshot) {
         logger.info("snapshot [{}] aborted", snapshot);
-        failSnapshotCompletionListeners(snapshot, new SnapshotException(snapshot, SnapshotsInProgress.ABORTED_FAILURE_TEXT), Runnable::run);
+        failSnapshotCompletionListeners(snapshot, new SnapshotException(snapshot, SnapshotsInProgress.ABORTED_FAILURE_TEXT));
     }
 
     private void completeOrAddDeleteListener(@Nullable String deleteUUID, ActionListener<Void> listener) {
@@ -1166,12 +1152,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
         @Override
         public final void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
-            final List<ActionListener<Void>> deleteListeners;
-            synchronized (repositoriesRunningRepositoryDataWriteTasks) {
-                deleteListeners = snapshotDeletionListeners.remove(deleteEntry.uuid());
-            }
-            // resolve listeners outside mutex
-            handleListeners(deleteListeners);
+            handleListeners(snapshotDeletionListeners.remove(deleteEntry.uuid()));
 
             // This task still holds the repository's RepositoryData write slot, even if the entry was already removed (for example by
             // another master while this deletion was writing to the repository). Choose the next task from the current cluster state.
@@ -1361,7 +1342,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             if (event.localNodeMaster()) {
                 // We don't remove old master when master flips anymore. So, we need to check for change in master
                 SnapshotsInProgress snapshotsInProgress = SnapshotsInProgress.get(event.state());
-                final boolean newMaster = event.previousState().nodes().isLocalNodeElectedMaster() == false;
+                final boolean newMaster = event.localNodeIsNewMaster();
                 externalChangesBatcher.processExternalChanges(
                     newMaster || SnapshotsServiceUtils.removedNodesCleanupNeeded(snapshotsInProgress, event.nodesDelta().removedNodes()),
                     snapshotsInProgress.nodeIdsForRemovalChanged(SnapshotsInProgress.get(event.previousState()))
@@ -1433,10 +1414,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         submitUnbatchedTask("assertConsistentWithClusterStateAtEndOfPublish", new ClusterStateUpdateTask(Priority.IMMEDIATE) {
             @Override
             public ClusterState execute(ClusterState state) {
-                final Set<Snapshot> runningSnapshots = SnapshotsInProgress.get(state)
-                    .asStream()
-                    .map(SnapshotsInProgress.Entry::snapshot)
-                    .collect(Collectors.toSet());
+                final Set<Snapshot> runningSnapshots = SnapshotsInProgress.get(state).asStream().peek(e -> {
+                    assert state.metadata().hasProject(e.projectId())
+                        && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
+                        : e.repository();
+                }).map(SnapshotsInProgress.Entry::snapshot).collect(Collectors.toSet());
                 final Set<Snapshot> snapshotListenerKeys = snapshotFinalizationListeners.keySet();
                 assert runningSnapshots.containsAll(snapshotListenerKeys)
                     : "Saw completion listeners for unknown snapshots in "
@@ -1445,10 +1427,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                         + runningSnapshots;
                 final SnapshotDeletionsInProgress snapshotDeletionsInProgress = SnapshotDeletionsInProgress.get(state);
                 if (snapshotDeletionsInProgress.hasDeletionsInProgress()) {
-                    final Set<String> runningDeletes = snapshotDeletionsInProgress.getEntries()
-                        .stream()
-                        .map(SnapshotDeletionsInProgress.Entry::uuid)
-                        .collect(Collectors.toSet());
+                    final Set<String> runningDeletes = snapshotDeletionsInProgress.getEntries().stream().peek(e -> {
+                        assert state.metadata().hasProject(e.projectId())
+                            && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
+                            : e.repository();
+                    }).map(SnapshotDeletionsInProgress.Entry::uuid).collect(Collectors.toSet());
                     final Set<String> deleteListenerKeys = snapshotDeletionListeners.keySet();
                     assert runningDeletes.containsAll(deleteListenerKeys)
                         : "Saw deletions listeners for unknown uuids in "
@@ -2074,31 +2057,35 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 if (taskContext.getTask() instanceof CreateSnapshotTask task) {
                     try {
                         final var projectMetadata = state.metadata().getProject(task.snapshot.getProjectId());
-                        final var repoMeta = RepositoriesMetadata.get(projectMetadata).repository(task.snapshot.getRepository());
+                        final var repoMeta = SnapshotsServiceUtils.getRepositoryMetadataSafe(
+                            task.snapshot.getRepository(),
+                            projectMetadata
+                        );
                         if (RepositoriesService.isReadOnly(repoMeta.settings())) {
                             taskContext.onFailure(new IllegalArgumentException("[" + repoMeta.name() + "] repository is readonly"));
                             continue;
                         }
 
-                        registeredPolicySnapshotsBuilders.computeIfAbsent(
-                            projectMetadata.id(),
-                            ignored -> projectMetadata.custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY).builder()
-                        ).addIfSnapshotIsSLMInitiated(task.createSnapshotRequest.userMetadata(), task.snapshot.getSnapshotId());
-                        if (Objects.equals(task.initialRepositoryMetadata, repoMeta)) {
+                        if (task.repositoryMetadata.equals(repoMeta)) {
+                            registeredPolicySnapshotsBuilders.computeIfAbsent(
+                                projectMetadata.id(),
+                                ignored -> projectMetadata.custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY).builder()
+                            ).addIfSnapshotIsSLMInitiated(task.createSnapshotRequest.userMetadata(), task.snapshot.getSnapshotId());
                             snapshotsInProgress = createSnapshot(task, taskContext, state, snapshotsInProgress);
                             if (task.createSnapshotRequest.encryptedData() != null && snapshotsInProgress.snapshot(task.snapshot) != null) {
                                 encryptedData.put(task.snapshot, task.createSnapshotRequest.encryptedData());
                             }
                         } else {
-                            // Repository data changed in between starting the task and executing this cluster state update.
-                            // Register a callback to resubmit the task after the cluster state is successfully published.
+                            // The repository may have been replaced. Resolve it again after publication and reload its data.
                             taskContext.success(
-                                () -> submitCreateSnapshotTask(
-                                    task.createSnapshotRequest,
+                                () -> ActionListener.run(
                                     task.listener,
-                                    task.repository,
-                                    task.snapshot,
-                                    repoMeta
+                                    listener -> submitCreateSnapshotTask(
+                                        task.createSnapshotRequest,
+                                        listener,
+                                        repositoriesService.repository(task.snapshot.getProjectId(), task.snapshot.getRepository()),
+                                        task.snapshot
+                                    )
                                 )
                             );
                         }
@@ -2139,11 +2126,9 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             final String repositoryName = snapshot.getRepository();
             final String snapshotName = snapshot.getSnapshotId().getName();
             final var projectState = currentState.projectState(snapshot.getProjectId());
-            SnapshotsServiceUtils.ensureRepositoryExists(repositoryName, projectState.metadata());
-            final Repository repository = createSnapshotTask.repository;
-            SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repository);
+            SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repositoryName);
             SnapshotsServiceUtils.ensureSnapshotNameNotRunning(snapshotsInProgress, snapshot.getProjectId(), repositoryName, snapshotName);
-            SnapshotsServiceUtils.validate(repositoryName, snapshotName, projectState.metadata());
+            SnapshotsServiceUtils.validate(repositoryName, snapshotName);
             final SnapshotDeletionsInProgress deletionsInProgress = SnapshotDeletionsInProgress.get(currentState);
             SnapshotsServiceUtils.ensureNoCleanupInProgress(currentState, repositoryName, snapshotName, "create snapshot");
             ensureBelowConcurrencyLimit(repositoryName, snapshotName, snapshotsInProgress, deletionsInProgress);
@@ -2309,7 +2294,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 logger.info("snapshot [{}] started", snapshot);
                 final Map<String, Object> attributes = SnapshotMetrics.createAttributesMap(
                     snapshot.getProjectId(),
-                    repository.getMetadata()
+                    createSnapshotTask.repositoryMetadata
                 );
                 snapshotMetrics.snapshotsStartedCounter().incrementBy(1, attributes);
                 createSnapshotTask.listener.onResponse(snapshot);
@@ -2672,8 +2657,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             logger.debug(() -> "[" + snapshot + "] failed to update cluster state during snapshot finalization", e);
             failSnapshotCompletionListeners(
                 snapshot,
-                new SnapshotException(snapshot, "Failed to update cluster state during snapshot finalization", e),
-                Runnable::run
+                new SnapshotException(snapshot, "Failed to update cluster state during snapshot finalization", e)
             );
             failAllListenersOnMasterFailOver(e);
             endRepositoryDataWriteTask(snapshot.getProjectId(), snapshot.getRepository());
@@ -2735,8 +2719,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 );
                 failSnapshotCompletionListeners(
                     snapshot,
-                    new SnapshotException(snapshot, "Failed to remove snapshot from cluster state", e),
-                    Runnable::run
+                    new SnapshotException(snapshot, "Failed to remove snapshot from cluster state", e)
                 );
                 failAllListenersOnMasterFailOver(e);
                 if (repositoryData != null) {
@@ -2747,7 +2730,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
             @Override
             public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
-                failSnapshotCompletionListeners(snapshot, failure, Runnable::run);
+                failSnapshotCompletionListeners(snapshot, failure);
                 if (repositoryData != null) {
                     runNextRepositoryDataWriteTask(snapshot.getProjectId(), snapshot.getRepository(), repositoryData);
                 }
@@ -2915,9 +2898,8 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     // Failure handling
     // ------------------------------------------------------------------------------------------------------------------------------------
 
-    private void failSnapshotCompletionListeners(Snapshot snapshot, Exception e, Consumer<Runnable> failingListenersConsumer) {
-        final List<ActionListener<SnapshotInfo>> listeners = snapshotFinalizationListeners.remove(snapshot);
-        failingListenersConsumer.accept(() -> SnapshotsServiceUtils.failListenersIgnoringException(listeners, e));
+    private void failSnapshotCompletionListeners(Snapshot snapshot, Exception e) {
+        SnapshotsServiceUtils.failListenersIgnoringException(snapshotFinalizationListeners.remove(snapshot), e);
     }
 
     /**
@@ -2994,21 +2976,15 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                     failure
                 )
             );
-            final List<Runnable> readyToResolveListeners = new ArrayList<>();
-            synchronized (repositoriesRunningRepositoryDataWriteTasks) {
-                // Every snapshot and delete for this repository was removed from the cluster state, so the write slot must be released.
-                // A later cluster state (or re-election) starts anything that is ready then.
-                endRepositoryDataWriteTask(projectId, repository);
-                for (Snapshot snapshot : snapshotsToFail) {
-                    failSnapshotCompletionListeners(snapshot, failure, readyToResolveListeners::add);
-                }
-                for (String delete : deletionsToFail) {
-                    final List<ActionListener<Void>> listeners = snapshotDeletionListeners.remove(delete);
-                    readyToResolveListeners.add(() -> SnapshotsServiceUtils.failListenersIgnoringException(listeners, failure));
-                }
+            // Every snapshot and delete for this repository was removed from the cluster state, so the write slot must be released.
+            // A later cluster state (or re-election) starts anything that is ready then.
+            endRepositoryDataWriteTask(projectId, repository);
+            for (Snapshot snapshot : snapshotsToFail) {
+                failSnapshotCompletionListeners(snapshot, failure);
             }
-            // fail snapshot listeners outside mutex
-            readyToResolveListeners.forEach(Runnable::run);
+            for (String delete : deletionsToFail) {
+                SnapshotsServiceUtils.failListenersIgnoringException(snapshotDeletionListeners.remove(delete), failure);
+            }
         }
     }
 
@@ -3022,31 +2998,20 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
      */
     private void failAllListenersOnMasterFailOver(Exception e) {
         logger.debug("Failing all snapshot operation listeners because this node is not master any longer", e);
-        final List<Runnable> readyToResolveListeners = new ArrayList<>();
-        synchronized (repositoriesRunningRepositoryDataWriteTasks) {
-            if (ExceptionsHelper.unwrap(e, NotMasterException.class, FailedToCommitClusterStateException.class) != null) {
-                for (final Snapshot snapshot : snapshotFinalizationListeners.keySet()) {
-                    failSnapshotCompletionListeners(
-                        snapshot,
-                        new SnapshotException(snapshot, "no longer master"),
-                        readyToResolveListeners::add
-                    );
-                }
-                final Exception wrapped = new RepositoryException("_all", "Failed to update cluster state during repository operation", e);
-                for (final Iterator<List<ActionListener<Void>>> it = snapshotDeletionListeners.values().iterator(); it.hasNext();) {
-                    final List<ActionListener<Void>> listeners = it.next();
-                    readyToResolveListeners.add(() -> SnapshotsServiceUtils.failListenersIgnoringException(listeners, wrapped));
-                    it.remove();
-                }
-                assert snapshotDeletionListeners.isEmpty() : "No new listeners should have been added but saw " + snapshotDeletionListeners;
-            } else {
-                assert false
-                    : new AssertionError("Modifying snapshot state should only ever fail because we failed to publish new state", e);
-                logger.error("Unexpected failure during cluster state update", e);
+        if (ExceptionsHelper.unwrap(e, NotMasterException.class, FailedToCommitClusterStateException.class) != null) {
+            for (final Snapshot snapshot : snapshotFinalizationListeners.keySet()) {
+                failSnapshotCompletionListeners(snapshot, new SnapshotException(snapshot, "no longer master"));
             }
+            final Exception wrapped = new RepositoryException("_all", "Failed to update cluster state during repository operation", e);
+            for (final String delete : snapshotDeletionListeners.keySet()) {
+                // Atomically claim the listeners so concurrent completion or failover cannot complete them twice.
+                SnapshotsServiceUtils.failListenersIgnoringException(snapshotDeletionListeners.remove(delete), wrapped);
+            }
+            assert snapshotDeletionListeners.isEmpty() : "No new listeners should have been added but saw " + snapshotDeletionListeners;
+        } else {
+            assert false : new AssertionError("Modifying snapshot state should only ever fail because we failed to publish new state", e);
+            logger.error("Unexpected failure during cluster state update", e);
         }
-        // fail snapshot listeners outside mutex
-        readyToResolveListeners.forEach(Runnable::run);
     }
 
     // ------------------------------------------------------------------------------------------------------------------------------------

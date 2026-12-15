@@ -1071,6 +1071,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
      * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
      */
     public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
+        assumeTrue("the query snapshot is behind a feature flag", Build.current().isSnapshot());
         ResponseException e = expectThrows(
             ResponseException.class,
             () -> runESQLCommand(

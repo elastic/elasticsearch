@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.common.Strings.format;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.anyOf;
@@ -135,13 +136,13 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
     public void testSameSubqueryRunsInOnePhase() {
         createIndex();
         String subquery = "(FROM emps | WHERE id < 5 | KEEP id)";
-        String query = """
+        String query = format("""
             FROM emps
             | WHERE id IN %s
             | WHERE lang NOT IN %s
             | KEEP id
             | SORT id
-            """.formatted(subquery, subquery);
+            """, subquery, subquery);
         EsqlQueryResponse.Profile twice = profileTakingAResult(query, 1);
         // The second filter's own phase would have been subplan-1
         assertThat(phases(twice), contains("subplan-0", "main"));
@@ -175,13 +176,13 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
     public void testSameSubqueryInForkBranchesRunsInOnePhase() {
         createIndex();
         String subquery = "(FROM emps | WHERE id < 5 | KEEP id)";
-        String query = """
+        String query = format("""
             FROM emps
             | FORK (WHERE id IN %s)
                    (WHERE id NOT IN %s | EVAL lang = -1)
             | STATS c = COUNT(*) BY lang
             | SORT lang
-            """.formatted(subquery, subquery);
+            """, subquery, subquery);
         EsqlQueryResponse.Profile twice = profileTakingAResult(query, 1);
         assertThat(phases(twice), contains("subplan-0", "main"));
         assertThat(planPhases(twice), contains("subplan-0", "main"));
@@ -198,13 +199,13 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
         createIndex();
         String subquery = """
             (FROM emps | STATS c = COUNT(*) BY lang, b = BUCKET(id, 10, 0, 10, {"include_empty_buckets": true}) | KEEP c)""";
-        String query = """
+        String query = format("""
             FROM emps
             | EVAL a = id::long, z = lang::long
             | WHERE a IN %s
             | WHERE z IN %s
             | STATS n = COUNT(*)
-            """.formatted(subquery, subquery);
+            """, subquery, subquery);
         // Every count is 1, or 0 for an empty bucket. Only id 1 is one of them, and its lang, 1, is too.
         try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(1L))));
@@ -219,11 +220,7 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
         createIndex();
         String fuse = "(FROM emps | EVAL s = id::double, k = id::keyword, g = lang::keyword | SORT id | LIMIT 10"
             + " | FUSE RRF SCORE BY s KEY BY k GROUP BY g WITH {\"rank_constant\": %s} | WHERE s > 0.1 | KEEP id)";
-        String query = "FROM emps | WHERE id IN "
-            + fuse.formatted(1)
-            + " | WHERE id NOT IN "
-            + fuse.formatted(100)
-            + " | STATS n = COUNT(*)";
+        String query = "FROM emps | WHERE id IN " + format(fuse, 1) + " | WHERE id NOT IN " + format(fuse, 100) + " | STATS n = COUNT(*)";
         assertThat(phases(profile(query)), contains("subplan-0", "subplan-1", "main"));
         try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(10L))));

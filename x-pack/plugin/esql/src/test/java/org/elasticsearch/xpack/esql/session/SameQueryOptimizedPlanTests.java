@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 import java.util.List;
 
+import static org.elasticsearch.common.Strings.format;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -82,8 +83,8 @@ public class SameQueryOptimizedPlanTests extends AbstractLogicalPlanOptimizerTes
     public void testFuseWithOtherOptionsIsNotShared() {
         String fuse = "FROM test | EVAL s = emp_no::double, k = emp_no::keyword, g = languages::keyword | SORT emp_no | LIMIT 10"
             + " | FUSE RRF SCORE BY s KEY BY k GROUP BY g WITH {\"rank_constant\": %s} | WHERE s > 0.1 | KEEP emp_no";
-        assertShared(fuse.formatted(1));
-        assertThat(sharedWithFirst(fuse.formatted(1), fuse.formatted(100)), empty());
+        assertShared(format(fuse, 1));
+        assertThat(sharedWithFirst(format(fuse, 1), format(fuse, 100)), empty());
     }
 
     public void testSubqueriesThatDiffer() {

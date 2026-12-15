@@ -363,13 +363,12 @@ public final class QuerySettings {
         name = "param_any_value",
         type = { "keyword" },
         since = "9.7+",
-        description = "The value of a query parameter that stands for \"Any\", meaning that the parameter matches everything. "
-            + "It is only interpreted in the query: a parameter used as the value of a setting is always used as a plain value. "
-            + "A condition of a `WHERE` with such a parameter, like `emp_no == ?x`, "
-            + "is evaluated as true, alone or combined with others by `AND` and `OR`. "
-            + "Using it as a condition anywhere else, like in an `EVAL`, "
-            + "or negating it, like in `NOT emp_no == ?x` or `emp_no != ?x`, is an error. "
-            + "Defaults to `__ANY__`."
+        description = "Sets the parameter value that makes supported `WHERE` conditions match all documents. "
+            + "This value can also be used to omit an optional grouping key. "
+            + "Must be a non-empty string. Defaults to `__ANY__`.\n\n"
+            + "Parameters used as setting values are always treated as ordinary values.\n\n"
+            + "For supported uses and examples, see "
+            + "[Parameters that match everything](/reference/query-languages/esql/esql-rest.md#esql-rest-any-params)."
     )
     public static final QuerySettingDef<String> PARAM_ANY_VALUE = QuerySettingDef.string("param_any_value")
         .withDefault(PARAM_ANY_VALUE_DEFAULT)

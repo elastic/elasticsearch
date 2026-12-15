@@ -46,7 +46,10 @@ public final class DatasetSourceFunction implements SourceFunction {
 
     public static final String NAME = "dataset";
 
-    /** Whether the function is registered. Enabled by default on snapshot builds only. */
+    /**
+     * Whether the function is registered: by default on a snapshot build, and on a release build only when
+     * {@code es.esql_dataset_function_feature_flag_enabled} is set.
+     */
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("esql_dataset_function");
 
     /** The definition field the shorthand form supplies on its own. */
@@ -57,7 +60,7 @@ public final class DatasetSourceFunction implements SourceFunction {
 
     /**
      * Constructed only where federation is available, so with federation switched off the function is not registered and a
-     * call is answered as any unknown function is, as {@code FROM <dataset>} answers as an unknown index.
+     * call is refused as a call to any unregistered function is.
      */
     public DatasetSourceFunction(DatasetDefinitionValidator definitionValidator, FederationLicense federationLicense) {
         this.definitionValidator = definitionValidator;

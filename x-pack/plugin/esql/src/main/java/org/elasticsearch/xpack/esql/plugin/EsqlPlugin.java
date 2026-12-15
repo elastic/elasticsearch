@@ -747,11 +747,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             crudValidators,
             dataSourceModule.externalSourceMetrics()
         );
+        FederationLicense federationLicense = new FederationLicense(this::getLicenseState);
         // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
         // registry acquiring one on every function's behalf.
         List<SourceFunction> released = new ArrayList<>(sourceFunctions());
         if (DatasetSourceFunction.FEATURE_FLAG.isEnabled() && Federation.isAvailable(settings)) {
-            released.add(new DatasetSourceFunction(datasetService.definitionValidator(), new FederationLicense(this::getLicenseState)));
+            released.add(new DatasetSourceFunction(datasetService.definitionValidator(), federationLicense));
         }
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(released, snapshotSourceFunctions()),
@@ -823,7 +824,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             viewResolver,
             viewService,
             new MlAnomaliesView(viewService),
-            new FederationLicense(this::getLicenseState),
+            federationLicense,
             dataSourceService,
             datasetService,
             inventoryCounters,

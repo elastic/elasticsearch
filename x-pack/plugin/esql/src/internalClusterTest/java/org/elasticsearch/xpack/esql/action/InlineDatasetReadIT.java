@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.junit.Before;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
@@ -49,6 +50,12 @@ import static org.hamcrest.Matchers.notNullValue;
 public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
 
     private static final String DATA_SOURCE = "inline_ds";
+
+    /** Where the function is not registered there is nothing here to read, and every query would be refused. */
+    @Before
+    public void requireTheFunction() {
+        assumeTrue("requires the DATASET source function", EsqlCapabilities.Cap.DATASET_SOURCE_FUNCTION.isEnabled());
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
@@ -178,9 +185,9 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
 
     /**
      * The same beside an index <i>pattern</i> rather than a concrete name, which is the form the facility is meant
-     * to serve: {@code FROM foo, bar*, DATASET(...)}. A pattern reaches the leaf through the dataset rewrite and the
-     * branch plan rather than the concrete-name path, so it is a different route to the same heterogeneous source
-     * list, and the two indices prove the pattern expanded rather than matching one by luck.
+     * to serve: {@code FROM foo, bar*, DATASET(...)}. A pattern is expanded by index resolution rather than looked up
+     * by name, so it is a different route to the same heterogeneous source list, and the two indices prove the pattern
+     * expanded rather than matching one by luck.
      */
     public void testItReadsBesideAnIndexPattern() throws IOException {
         Path dir = csvFixture();

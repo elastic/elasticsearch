@@ -126,8 +126,33 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         assertInQueryTerms(e);
     }
 
+    /** A typo inside a column's mapping is refused without the name of the inner parser that caught it. */
+    public void testATypoInAColumnMappingIsRefusedWithoutItsParsersName() {
+        InlineDataset inline = new InlineDataset(
+            DATA_SOURCE,
+            Map.of("resource", RESOURCE, "mappings", Map.of("properties", Map.of("c", Map.of("tpye", "keyword"))))
+        );
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
+        assertThat(e.getMessage(), equalTo("failed to parse field [mappings]: unknown field [tpye]"));
+        assertInQueryTerms(e);
+    }
+
+    /** A reason that is not an argument error is still shown after the field it was found under. */
+    public void testAReasonOfAnotherKindIsKept() {
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "mappings", Map.of("properties", "x")));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "failed to parse field [mappings]: Failed to parse object: expecting token of type [START_OBJECT] but found [VALUE_STRING]"
+            )
+        );
+        assertInQueryTerms(e);
+    }
+
     private static void assertInQueryTerms(VerificationException e) {
         assertThat(e.getMessage(), not(containsString(PutDatasetAction.Request.PARSER_NAME)));
+        assertThat(e.getMessage(), not(containsString("dataset_field_mapping")));
         assertFalse(e.getMessage(), e.getMessage().matches("(?s).*\\[\\d+:\\d+\\].*"));
     }
 

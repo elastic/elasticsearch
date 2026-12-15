@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Decides what a dataset definition means, or refuses it: which data source it reads through, which settings survive
@@ -93,28 +94,36 @@ public final class DatasetDefinitionValidator {
     }
 
     /**
-     * A refusal as the query's author can read it. The registration parser reads JSON built from the query rather than
-     * written by its author, so its positions in that JSON and its own name mean nothing to them and are dropped; a field
-     * that failed to parse is followed by why, which the parser keeps in the cause.
+     * A refusal as the query's author can read it. The registration parsers read JSON built from the query rather than
+     * written by its author, so a parse failure's position in that JSON and the name of the parser that raised it mean
+     * nothing to them and are dropped. A parse failure under a field is followed by the reason it carries, whatever kind
+     * of failure that reason is.
      */
     static String inQueryTerms(IllegalArgumentException refused) {
         StringBuilder message = new StringBuilder();
         Throwable t = refused;
-        while (t instanceof IllegalArgumentException e) {
-            String part = e.getMessage();
-            if (e instanceof XContentParseException parse && parse.getLocation() != null) {
-                part = part.substring(("[" + parse.getLocation() + "] ").length());
+        while (t != null) {
+            String part = t.getMessage();
+            if (part != null && t instanceof XContentParseException parse) {
+                if (parse.getLocation() != null) {
+                    part = part.substring(("[" + parse.getLocation() + "] ").length());
+                }
+                part = PARSER_NAME.matcher(part).replaceFirst("");
             }
-            part = part.replace("[" + PutDatasetAction.Request.PARSER_NAME + "] ", "");
-            if (message.isEmpty() == false) {
-                message.append(": ");
+            if (part != null) {
+                if (message.isEmpty() == false) {
+                    message.append(": ");
+                }
+                message.append(part);
             }
-            message.append(part);
-            // Only the parser nests: a cause it attached says why the field failed. Anything else is already the reason.
-            t = e instanceof XContentParseException && e.getCause() != e ? e.getCause() : null;
+            // Only a parse failure nests the reason under the field it was parsing; anything else is the reason itself.
+            t = t instanceof XContentParseException ? t.getCause() : null;
         }
         return message.toString();
     }
+
+    /** The {@code [name] } an object parser puts at the head of what it raises. */
+    private static final Pattern PARSER_NAME = Pattern.compile("^\\[[a-z_]+\\] ");
 
     /** The data source a definition reads through, as {@code project} has it. */
     public static DataSource requireDataSource(ProjectMetadata project, String name) {

@@ -92,7 +92,6 @@ import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 
@@ -176,8 +175,31 @@ public class ParquetListExpandTests extends ESTestCase {
         });
         List<String> expected = IntStream.range(0, 20).mapToObj(i -> i + ",null").toList();
         assertEquals(expected, read(reader(X), storage(file), context(List.of("id", "items.x"), 7)));
-        assertThat(warnings, hasItem("column [items]: [long] in the file, [a list of structs] in the query"));
+        String reason = "column [items]: [long] in the file, [a list of structs] in the query";
+        assertEquals(2, warnings.size());
+        assertThat(warnings.get(0), containsString("returning null"));
+        assertEquals(reason, warnings.get(1));
+
+        warnings.clear();
         assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
+        assertEquals(2, warnings.size());
+        assertEquals(reason, warnings.get(1));
+    }
+
+    /** A declared column the file cannot give drops its rows under {@code skip_row}, so nothing is said to read null. */
+    public void testNoNullWarningForDroppedRows() throws IOException {
+        String schema = "message m { optional int64 id; optional group items (LIST) { repeated int64 element; } }";
+        byte[] file = writeSchema(schema, 5, 5, (g, i) -> g.add("id", (long) i));
+        ParquetFormatReader reader = (ParquetFormatReader) reader(X).withDeclaredTypeColumns(Set.of("id"));
+        List<DatasetField> query = List.of(
+            DatasetField.value("id", DataType.BOOLEAN, true),
+            DatasetField.value("items.x", DataType.LONG, true)
+        );
+        List<String> columns = List.of("id", "items.x");
+        RangeReadContext ctx = new RangeReadContext(columns, 7, 0, file.length, query, ErrorPolicy.LENIENT, warnings::add);
+        assertEquals(List.of(), drain(reader.readRange(storage(file), ctx)));
+        assertThat(String.join(";", warnings), containsString("[id]"));
+        assertThat(String.join(";", warnings), not(containsString("items")));
     }
 
     /** Every row group has the null elements, and the list is named once. */

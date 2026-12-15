@@ -136,6 +136,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -3484,9 +3485,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
             ElementLeaves.Plan expansionPlan = null;
+            List<String> nullReasons = new ArrayList<>();
             if (expansion != null) {
                 checkExpansion(useOptimized, projectedColumns);
-                expansionPlan = ElementLeaves.resolve(parquetSchema, expansion, safeObjectName(object.path()), warningSink);
+                String fileLocation = safeObjectName(object.path());
+                expansionPlan = ElementLeaves.resolve(parquetSchema, expansion, fileLocation, nullReasons);
+                nullReasons.forEach(reason -> logger.warn("In [{}], {}", fileLocation, reason));
             }
             ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);
             FilterPredicate filterPredicate = translatedFilter.predicate();
@@ -3543,6 +3547,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 && filterPredicate == null
                 && pushedExpressions == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
+                // The count depends on the list even though no column of it is read.
+                warnReadsNull(safeObjectName(object.path()), nullReasons, warningSink);
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
                 if (counters != null && pruningSurvivors != null) {
@@ -3566,6 +3572,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     projectedAttributes,
                     columnInfos,
                     expansionPlan,
+                    nullReasons,
                     batchSize,
                     rowLimit,
                     createdBy,
@@ -3616,6 +3623,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         List<DatasetField> projectedAttributes,
         @Nullable ColumnInfo[] precomputedColumnInfos,
         @Nullable ElementLeaves.Plan expansionPlan,
+        List<String> nullReasons,
         int batchSize,
         int rowLimit,
         String createdBy,
@@ -3645,7 +3653,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ColumnInfo[] columnInfos = precomputedColumnInfos != null
             ? precomputedColumnInfos
             : buildRowColumnInfos(projectedSchema, projectedAttributes);
-        String[] absentColumnWarnings = buildAbsentColumnWarnings(projectedAttributes, columnInfos, expansionPlan);
+        // Without a plan, a reason means that the file has the list in another shape.
+        Predicate<String> childInFile = name -> isExpanded(name)
+            && (expansionPlan != null ? expansionPlan.isInFile(name) : nullReasons.isEmpty() == false);
+        String[] absentColumnWarnings = buildAbsentColumnWarnings(projectedAttributes, columnInfos, childInFile);
         String fileLocation = safeObjectName(storageObject.path());
         String dropReason = validatePlannerTypesAgainstFile(
             logger,
@@ -3655,6 +3666,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             columnInfos,
             declaredTypeColumns,
             errorPolicy,
+            nullReasons,
             warningSink
         );
         if (dropReason != null) {
@@ -4485,13 +4497,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private static String[] buildAbsentColumnWarnings(
         List<DatasetField> attributes,
         ColumnInfo[] columnInfos,
-        @Nullable ElementLeaves.Plan expansionPlan
+        Predicate<String> childInFile
     ) {
         List<String> names = null;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] == null) {
                 DatasetField attr = attributes.get(i);
-                if (expansionPlan != null && expansionPlan.isInFile(attr.name())) {
+                if (childInFile.test(attr.name())) {
                     continue;
                 }
                 if (attr.dataType() != DataType.NULL
@@ -5388,6 +5400,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * read, {@code null_field} nulls the column as above, and {@code skip_row} drops every row of the file, which the
      * caller does when this returns non-{@code null}.
      *
+     * @param nullDetails why other columns read null, reported together with the columns found here, which are added to it
      * @return under {@code skip_row}, why every row of the file must be dropped; otherwise {@code null}
      */
     @Nullable
@@ -5399,12 +5412,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ColumnInfo[] columnInfos,
         Set<String> declaredTypeColumns,
         ErrorPolicy errorPolicy,
+        List<String> nullDetails,
         @Nullable Consumer<String> warningSink
     ) {
         MessageType fullSchema = reader.getFileMetaData().getSchema();
-        // Reported once the loop is done, and only if no declared column drops the file's rows: a column of rows
-        // that never reach the page does not read null.
-        List<String> nullDetails = null;
         SkipWarnings dropWarnings = null;
         String dropReason = null;
         for (int i = 0; i < attributes.size(); i++) {
@@ -5437,9 +5448,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     }
                     outcome = "skipping the file's rows";
                 } else {
-                    if (nullDetails == null) {
-                        nullDetails = new ArrayList<>();
-                    }
                     nullDetails.add(DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, attr.dataType()));
                 }
                 logger.warn(
@@ -5453,11 +5461,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 columnInfos[i] = null;
             }
         }
-        if (nullDetails != null && dropReason == null) {
-            SkipWarnings nullWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
-            nullDetails.forEach(nullWarnings::add);
+        // Only if no declared column drops the file's rows: a column of rows that never reach the page does not read null.
+        if (dropReason == null) {
+            warnReadsNull(fileLocation, nullDetails, warningSink);
         }
         return dropReason;
+    }
+
+    private static void warnReadsNull(String fileLocation, List<String> details, @Nullable Consumer<String> warningSink) {
+        SkipWarnings warnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
+        details.forEach(warnings::add);
     }
 
     /** The rows of every row group this reader covers: the whole file, or the row groups of its range. */
@@ -5662,7 +5675,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             reader.setRequestedSchema(projectedSchema);
 
             this.columnInfos = buildColumnInfos(projectedSchema, attributes, declaredDateFormats);
-            String[] absentWarnings = buildAbsentColumnWarnings(attributes, this.columnInfos, null);
+            String[] absentWarnings = buildAbsentColumnWarnings(attributes, this.columnInfos, name -> false);
             if (absentWarnings.length > 0 && warningSink != null) {
                 this.pendingAbsentWarnings = absentWarnings;
                 this.pendingAbsentWarnSink = warningSink;
@@ -5721,6 +5734,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 columnInfos,
                 declaredTypeColumns,
                 errorPolicy,
+                new ArrayList<>(),
                 warningSink
             );
             if (dropReason != null) {

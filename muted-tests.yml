@@ -399,9 +399,6 @@ tests:
   issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
   issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
-  method: testSignificantTermsBackgroundFilters
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -448,11 +445,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:subquery_with_ts_source.subqueryInFromWithTsSubqueryAndInlineStatsInSubquery}
   issue: https://github.com/elastic/elasticsearch/issues/168280
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
-  issue: https://github.com/elastic/elasticsearch/issues/168351
 - class: org.elasticsearch.xpack.stateless.recovery.StatelessDirectRecoveryCancellationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -572,11 +564,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testHiveWhereRejectKeepLimitTenListsOnePage
   issue: https://github.com/elastic/elasticsearch/issues/169574
-- class: org.elasticsearch.xpack.esql.action.ExternalListingPassCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testPagedSortFansOutAcrossMatchingFolders
-  issue: https://github.com/elastic/elasticsearch/issues/169681
 - class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
   tasks:
   - :server:internalClusterTest
@@ -676,3 +663,12 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testPolicyFailure
+  issue: https://github.com/elastic/elasticsearch/issues/170273
+- class: org.elasticsearch.escf.EscfEncoderMapTests
+  tasks:
+  - :server:test
+  issue: https://github.com/elastic/elasticsearch/issues/170276

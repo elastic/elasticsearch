@@ -661,31 +661,90 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         }
     }
 
-    public void testQueryStringOverACollectionWithARuntimeFieldIsRejected() {
+    public void testQueryStringOnAFieldOutsideTheCollectionIsRejected() {
+        for (String query : List.of("id:1", "items.sku:a OR id:1", "_exists_:id", "id:[1 TO 2]", "id:1*", "id:1~", "id:/1.*/")) {
+            queryStringAnalyzer().error(
+                "FROM ne | WHERE NESTED_ANY(items, QSTR(\"" + query + "\"))",
+                containsString("Field [id] is outside the nested scope")
+            );
+        }
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.nope:a\"))",
+            containsString("Field [items.nope] is outside the nested scope")
+        );
+    }
+
+    public void testQueryStringOnARuntimeFieldUnderTheCollectionIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne_rt | WHERE NESTED_ANY(items, QSTR(\"items.calc:1\"))",
+            containsString("Field [items.calc] is outside the nested scope")
+        );
+        queryStringAnalyzer().error(
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items, QSTR(\"items.calc:1\")) | KEEP id",
+            containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices")
+        );
+    }
+
+    public void testQueryStringBesideARuntimeFieldItDoesNotSearchIsRead() {
+        NestedPredicate predicate = predicate(
+            queryStringAnalyzer().query("FROM ne_rt | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id")
+        );
+        assertThat(predicate.path(), equalTo("items"));
+    }
+
+    public void testQueryStringOnAFieldOfAnotherCollectionIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"events.start:1\"))",
+            containsString("NESTED_ANY requires one nested path")
+        );
+    }
+
+    public void testQueryStringOnTheCollectionItselfIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"_exists_:items\"))",
+            containsString("NESTED_ANY requires a predicate over nested fields, not [items]")
+        );
+    }
+
+    public void testQueryStringThatDoesNotNameEachFieldIsRejected() {
         for (String query : List.of(
-            "FROM ne_rt | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id",
-            "FROM ne_rt | EVAL hit = NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id, hit",
-            "FROM ne_rt | WHERE NESTED_ANY(QSTR(\"items.sku:a\") AND items.sku == \"a\") | KEEP id",
-            "FROM ne_rt_mix | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id",
-            "FROM ne_rt_mix | DROP items.calc | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id"
+            "NESTED_ANY(items, QSTR(\"a\"))",
+            "NESTED_ANY(items, QSTR(\"items.sku:a OR b\"))",
+            "NESTED_ANY(items, QSTR(\"items.\\\\*:a\"))",
+            "NESTED_ANY(items, QSTR(\"*:a\"))",
+            "NESTED_ANY(items, QSTR(\"_exists_:items.s*\"))",
+            "NESTED_ANY(items, QSTR(\"a\", {\"default_field\": \"items.*\"}))"
         )) {
             queryStringAnalyzer().error(
-                query,
-                containsString(
-                    "NESTED_ANY cannot search [items] with [QSTR]: [items.calc] is a runtime field in some indices; "
-                        + "exclude those indices to search the nested objects"
-                )
+                "FROM ne | WHERE " + query,
+                containsString("NESTED_ANY requires QSTR to name each nested field it searches")
             );
         }
     }
 
-    public void testQueryStringIsReadWhenOnlyTheIndexOfASubqueryHasARuntimeFieldUnderThePath() {
+    public void testQueryStringWithADefaultFieldOfTheCollectionIsRead() {
         NestedPredicate predicate = predicate(
-            queryStringAnalyzer().query(
-                "FROM ne | WHERE id IN (FROM ne_rt_qty | KEEP id) | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id"
-            )
+            queryStringAnalyzer().query("FROM ne | WHERE NESTED_ANY(items, QSTR(\"a\", {\"default_field\": \"items.sku\"}))")
         );
         assertThat(predicate.path(), equalTo("items"));
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"a\", {\"default_field\": \"id\"}))",
+            containsString("Field [id] is outside the nested scope")
+        );
+    }
+
+    public void testQueryStringWithAQuoteFieldSuffixIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\", {\"quote_field_suffix\": \".exact\"}))",
+            containsString("NESTED_ANY does not support [quote_field_suffix] in QSTR")
+        );
+    }
+
+    public void testQueryStringThatDoesNotParseIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:(a\"))",
+            containsString("NESTED_ANY cannot read the fields of QSTR [items.sku:(a]")
+        );
     }
 
     public void testNameThatIsARuntimeFieldInSomeIndicesIsRejectedAfterItsColumnIsDroppedOrRenamed() {

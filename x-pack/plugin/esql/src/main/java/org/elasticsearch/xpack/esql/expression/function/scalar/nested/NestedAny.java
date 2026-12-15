@@ -41,9 +41,9 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isBoo
  * </p>
  * <p>
  * {@code MATCH}, {@code MATCH_PHRASE} and the {@code :} operator may search a nested field, as its mapping searches it in each nested
- * object. {@code QSTR} searches each nested object with its query string; as it names no field, the collection is named before it
- * or by another field of the predicate. They are never {@code null}: a nested object without the field does not match. They add
- * nothing to {@code _score}.
+ * object. {@code QSTR} searches each nested object with its query string, which must name each field it searches, and each must be
+ * a field of the nested objects; as it takes no field argument, the collection is named before it or by another field of the
+ * predicate. They are never {@code null}: a nested object without the field does not match. They add nothing to {@code _score}.
  * </p>
  */
 public final class NestedAny extends Function implements OptionalArgument {
@@ -61,9 +61,9 @@ public final class NestedAny extends Function implements OptionalArgument {
         description = "Returns, for each input parent row, whether at least one of its nested objects matches the predicate. "
             + "A parent without nested objects does not match. The result is null when no nested object matches and "
             + "the predicate is null for at least one of them. MATCH, MATCH_PHRASE and the match operator can search a "
-            + "nested field as its mapping does. QSTR searches each nested object with its query string, so the collection "
-            + "must be named before it or by another field of the predicate. Full-text functions are never null and add "
-            + "nothing to the score."
+            + "nested field as its mapping does. QSTR searches each nested object with its query string, which must name "
+            + "each nested field it searches; the collection must be named before it or by another field of the predicate. "
+            + "Full-text functions are never null and add nothing to the score."
     )
     public NestedAny(
         Source source,

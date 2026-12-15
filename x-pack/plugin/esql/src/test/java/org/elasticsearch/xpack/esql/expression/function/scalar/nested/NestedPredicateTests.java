@@ -378,14 +378,14 @@ public class NestedPredicateTests extends ESTestCase {
         }
     }
 
-    public void testQueryStringOverACollectionWithARuntimeFieldOnTheShardIsRefused() throws IOException {
-        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | LIMIT 10");
-        // The shard defines a runtime field under the planned collection, as it does when one is added after the query is planned.
+    public void testSearchingAChildThatIsARuntimeFieldOnTheShardWithAQueryStringIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(items, QSTR(\"items.note:a\")) | LIMIT 10");
+        // The shard defines the planned text child as a runtime field, as it does when one is added after the query is planned.
         MapperService mapperService = mappers.createMapperService("""
             {
               "_doc": {
-                "runtime": { "items.calc": { "type": "keyword" } },
-                "properties": { "items": { "type": "nested", "properties": { "sku": { "type": "keyword" } } } }
+                "runtime": { "items.note": { "type": "keyword" } },
+                "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } }
               }
             }
             """);
@@ -407,9 +407,7 @@ public class NestedPredicateTests extends ESTestCase {
 
                 assertThat(
                     e.getMessage(),
-                    equalTo(
-                        "NESTED_ANY cannot search [items] with [QSTR]: [items.calc] is a runtime field in [" + shard.shardIdentifier() + "]"
-                    )
+                    equalTo("NESTED_ANY cannot search [items.note] with [QSTR]: it is a runtime field in [" + shard.shardIdentifier() + "]")
                 );
             }
         } finally {

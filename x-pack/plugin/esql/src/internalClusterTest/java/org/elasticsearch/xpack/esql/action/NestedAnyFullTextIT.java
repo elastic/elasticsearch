@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentType;
@@ -15,6 +17,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -29,6 +32,11 @@ import static org.hamcrest.Matchers.equalTo;
  */
 @ESIntegTestCase.ClusterScope(numDataNodes = 1)
 public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), EsqlActionRuntimeFieldIT.TestRuntimeFieldPlugin.class);
+    }
+
     @Before
     public void createNotes() {
         assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
@@ -185,36 +193,58 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         assertSameParents("NESTED_ANY(QSTR(\"items.note:hello\") AND items.tag == \"x1\")", "a");
     }
 
-    public void testQueryStringOnAFieldOutsideTheNestedObjectsMatchesNoChild() {
-        assertSameParents("NESTED_ANY(items, QSTR(\"id:a\"))");
+    public void testQueryStringOnAFieldOutsideTheNestedObjectsIsRejected() {
+        assertRejected("NESTED_ANY(items, QSTR(\"id:a\"))", "Field [id] is outside the nested scope");
     }
 
-    public void testQueryStringWithoutAFieldSearchesTheFieldsOfEachChild() {
-        assertSameParents("NESTED_ANY(items, QSTR(\"goodbye\"))", "a");
+    public void testQueryStringWithoutAFieldIsRejected() {
+        assertRejected("NESTED_ANY(items, QSTR(\"goodbye\"))", "NESTED_ANY requires QSTR to name each nested field it searches");
     }
 
-    public void testQueryStringOverACollectionWithARuntimeFieldIsRefused() {
+    public void testQueryStringWithADefaultFieldOfTheNestedObjectsSearchesIt() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"goodbye\", {\"default_field\": \"items.note\"}))", "a");
+    }
+
+    public void testQueryStringOnARuntimeFieldIsRejected() {
+        createRuntimeNotes();
+        assertRejected("runtime_notes", "NESTED_ANY(items, QSTR(\"flag:const\"))", "Field [flag] is outside the nested scope");
+        assertRejected("runtime_notes", "NESTED_ANY(items, QSTR(\"items.calc:x\"))", "Field [items.calc] is outside the nested scope");
+    }
+
+    public void testQueryStringBesideRuntimeFieldsItDoesNotSearchGivesTheSameParents() {
+        createRuntimeNotes();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows("FROM runtime_notes | WHERE NESTED_ANY(items, QSTR(\"items.qty:1\")) | KEEP id | SORT id", List.of(List.of("a")));
+        }
+    }
+
+    /** {@code flag} is a runtime field whose script emits the same value for every document it runs on. */
+    private void createRuntimeNotes() {
         assertAcked(prepareCreate("runtime_notes").setMapping("""
-            {"runtime": {"items.calc": {"type": "keyword"}},
+            {"runtime": {
+               "flag": {"type": "keyword", "script": {"source": "", "lang": "dummy"}},
+               "items.calc": {"type": "keyword"}
+             },
              "properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"qty": {"type": "long"}}}}}
             """));
         prepareIndex("runtime_notes").setId("a").setSource("""
             {"id": "a", "items": [{"calc": "x", "qty": 1}]}""", XContentType.JSON).get();
+        prepareIndex("runtime_notes").setId("b").setSource("""
+            {"id": "b", "items": [{"calc": "x", "qty": 2}]}""", XContentType.JSON).get();
         refresh("runtime_notes");
+    }
+
+    private void assertRejected(String condition, String message) {
+        assertRejected("notes", condition, message);
+    }
+
+    private void assertRejected(String index, String condition, String message) {
+        String query = "FROM " + index + " | WHERE " + condition + " | KEEP id";
         for (boolean expensive : new boolean[] { true, false }) {
             allowExpensiveQueries(expensive);
-            for (String query : List.of(
-                "FROM runtime_notes | WHERE NESTED_ANY(items, QSTR(\"items.calc:x\")) | KEEP id",
-                "FROM runtime_notes | WHERE NESTED_ANY(QSTR(\"items.qty:1\") AND items.qty == 1) | KEEP id",
-                "FROM runtime_notes | EVAL h = NESTED_ANY(items, QSTR(\"items.calc:x\")) | KEEP id, h"
-            )) {
-                Exception e = expectThrows(Exception.class, () -> run(query).close());
-                assertThat(
-                    query,
-                    e.getMessage(),
-                    containsString("NESTED_ANY cannot search [items] with [QSTR]: [items.calc] is a runtime field in some indices")
-                );
-            }
+            Exception e = expectThrows(Exception.class, () -> run(query).close());
+            assertThat(query, e.getMessage(), containsString(message));
         }
     }
 

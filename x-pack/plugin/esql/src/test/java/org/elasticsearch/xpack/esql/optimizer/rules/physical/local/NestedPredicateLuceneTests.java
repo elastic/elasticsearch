@@ -560,13 +560,36 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
             predicate,
             CHILDREN,
-            statsSearchable(Map.of())
+            statsSearchable(Map.of("items.sku", DataType.KEYWORD))
         );
 
         assertThat(translation.exact(), is(true));
         QueryBuilder child = childQuery(translation.query());
         assertThat(child, instanceOf(QueryStringQueryBuilder.class));
         assertThat(((QueryStringQueryBuilder) child).queryString(), equalTo("items.sku:a"));
+    }
+
+    public void testAQueryStringOnAChildTheShardsCannotSearchDoesNotTranslate() {
+        NestedPredicate predicate = analyzedPredicate(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a AND items.qty:1\")) | LIMIT 10"
+        );
+
+        assertThat(
+            PushNestedPredicateToSource.translate(predicate, CHILDREN, statsSearchable(Map.of("items.sku", DataType.KEYWORD))),
+            is(nullValue())
+        );
+    }
+
+    public void testEvalOfAQueryStringOnAChildTheShardsCannotSearchReadsTheChildren() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | LIMIT 10");
+        EvalExec eval = eval(predicate);
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(eval, context(statsSearchable(Map.of()))), equalTo(eval));
+        PhysicalPlan searched = new EvaluateNestedPredicateInLucene().apply(
+            eval,
+            context(statsSearchable(Map.of("items.sku", DataType.KEYWORD)))
+        );
+        assertThat(only(searched).queryBuilder(), is(notNullValue()));
     }
 
     public void testAMatchOnAChildTheShardsCannotSearchDoesNotTranslate() {
@@ -819,6 +842,11 @@ public class NestedPredicateLuceneTests extends ESTestCase {
             @Override
             public boolean nestedFieldIsSearchableAs(FieldAttribute.FieldName field, DataType type) {
                 return searchable.get(field.string()) == type;
+            }
+
+            @Override
+            public boolean nestedFieldIsSearchable(FieldAttribute.FieldName field) {
+                return searchable.containsKey(field.string());
             }
         };
     }

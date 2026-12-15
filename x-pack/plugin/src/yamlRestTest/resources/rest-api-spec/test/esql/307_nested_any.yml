@@ -431,11 +431,31 @@ setup:
                   note:
                     type: text
   - do:
-      catch: bad_request
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_qstr_runtime", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "hello world", "calc": "x" } ] }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
       esql.query:
         body:
           query: 'FROM nested_any_qstr_runtime | WHERE NESTED_ANY(items, QSTR("items.note:hello")) | KEEP id'
-  - match: { error.reason: "/(?s).*NESTED_ANY\\scannot\\ssearch\\s\\[items\\]\\swith\\s\\[QSTR\\]:\\s\\[items\\.calc\\]\\sis\\sa\\sruntime\\sfield.*/" }
+  - match: { values: [["a"]] }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr_runtime | WHERE NESTED_ANY(items, QSTR("items.calc:x")) | KEEP id'
+  - match: { error.reason: "/(?s).*Field\\s\\[items\\.calc\\]\\sis\\soutside\\sthe\\snested\\sscope.*/" }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr_runtime | WHERE NESTED_ANY(items, QSTR("id:a")) | KEEP id'
+  - match: { error.reason: "/(?s).*Field\\s\\[id\\]\\sis\\soutside\\sthe\\snested\\sscope.*/" }
 
 ---
 "NESTED_ANY searches a numeric child and a text child with an index-local analyzer as their mappings do":

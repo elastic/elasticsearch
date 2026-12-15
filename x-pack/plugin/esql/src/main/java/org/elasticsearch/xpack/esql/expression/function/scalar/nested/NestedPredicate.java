@@ -55,7 +55,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.TreeSet;
 
 /**
  * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
@@ -313,44 +312,40 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     /**
      * A full-text function of the body runs its query on the child documents, which a runtime field under the nested path is not
      * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing. Analysis refuses
-     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned. {@code QSTR} names its
-     * fields in its query string, so it is refused on a shard with any runtime field under the nested path.
+     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned. {@code QSTR} searches
+     * the fields its query string names.
      */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
-        if (body.anyMatch(QueryString.class::isInstance)) {
-            for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
-                for (String name : new TreeSet<>(shard.mappingLookup().getMatchingFieldNames(path + ".*"))) {
-                    if (shard.fieldType(name) instanceof AbstractScriptFieldType) {
-                        throw new IllegalArgumentException(
-                            "NESTED_ANY cannot search ["
-                                + path
-                                + "] with [QSTR]: ["
-                                + name
-                                + "] is a runtime field in ["
-                                + shard.shardIdentifier()
-                                + "]"
-                        );
-                    }
-                }
-            }
-        }
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
-                for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
-                    if (shard.fieldType(child.fieldName().string()) instanceof AbstractScriptFieldType) {
-                        throw new IllegalArgumentException(
-                            "NESTED_ANY cannot search ["
-                                + child.fieldName().string()
-                                + "] with ["
-                                + function.functionName()
-                                + "]: it is a runtime field in ["
-                                + shard.shardIdentifier()
-                                + "]"
-                        );
-                    }
-                }
+                checkIndexed(shards, child.fieldName().string(), function.functionName());
             }
         });
+        body.forEachDown(QueryString.class, function -> {
+            for (String field : QueryStringFields.of(function)) {
+                checkIndexed(shards, field, function.functionName());
+            }
+        });
+    }
+
+    private static void checkIndexed(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards,
+        String field,
+        String functionName
+    ) {
+        for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
+            if (shard.fieldType(field) instanceof AbstractScriptFieldType) {
+                throw new IllegalArgumentException(
+                    "NESTED_ANY cannot search ["
+                        + field
+                        + "] with ["
+                        + functionName
+                        + "]: it is a runtime field in ["
+                        + shard.shardIdentifier()
+                        + "]"
+                );
+            }
+        }
     }
 
     /**

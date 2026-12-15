@@ -103,6 +103,32 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("[formt]"));
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
+        assertInQueryTerms(e);
+    }
+
+    /**
+     * A field of the wrong type is named with why it failed, and without the positions in, or the parser of, the JSON
+     * the definition was turned into, which the query's author never wrote.
+     */
+    public void testAFieldOfTheWrongTypeIsNamedWithItsReason() {
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "settings", "not an object"));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
+        assertThat(e.getMessage(), equalTo("settings doesn't support values of type: VALUE_STRING"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
+        assertInQueryTerms(e);
+    }
+
+    /** A field whose contents failed to parse is named, followed by why its contents failed. */
+    public void testANestedFailureKeepsItsReason() {
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "mappings", Map.of("f", "not a mapping")));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
+        assertThat(e.getMessage(), equalTo("failed to parse field [mappings]: unknown mappings field [f]"));
+        assertInQueryTerms(e);
+    }
+
+    private static void assertInQueryTerms(VerificationException e) {
+        assertThat(e.getMessage(), not(containsString(PutDatasetAction.Request.PARSER_NAME)));
+        assertFalse(e.getMessage(), e.getMessage().matches("(?s).*\\[\\d+:\\d+\\].*"));
     }
 
     /** A definition with no resource cannot name anything to read; the registration body's own requirement. */

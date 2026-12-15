@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 167677
 pr: 170206
-summary: Fix `include_empty_buckets` on NULL-typed field
+summary: Fix `BUCKET` `include_empty_buckets` error on `null` or unmapped fields
 type: bug

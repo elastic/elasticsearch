@@ -7,7 +7,6 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
-import java.util.List;
 import java.util.function.Function;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
@@ -35,20 +34,16 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
   private final BytesRef scratch;
 
-  private final List<BytesRef> children;
-
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
   public ChildReadEvaluator(Source source, ExpressionEvaluator maps,
-      MapLike.BytesChildReader reader, BytesRef scratch, List<BytesRef> children,
-      DriverContext driverContext) {
+      MapLike.BytesChildReader reader, BytesRef scratch, DriverContext driverContext) {
     this.source = source;
     this.maps = maps;
     this.reader = reader;
     this.scratch = scratch;
-    this.children = children;
     this.driverContext = driverContext;
   }
 
@@ -78,7 +73,7 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
           continue position;
         }
         try {
-          ChildRead.process(result, p, mapsBlock, this.reader, this.scratch, this.children);
+          ChildRead.process(result, p, mapsBlock, this.reader, this.scratch);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -114,21 +109,17 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
     private final Function<DriverContext, BytesRef> scratch;
 
-    private final Function<DriverContext, List<BytesRef>> children;
-
     public Factory(Source source, ExpressionEvaluator.Factory maps, MapLike.BytesChildReader reader,
-        Function<DriverContext, BytesRef> scratch,
-        Function<DriverContext, List<BytesRef>> children) {
+        Function<DriverContext, BytesRef> scratch) {
       this.source = source;
       this.maps = maps;
       this.reader = reader;
       this.scratch = scratch;
-      this.children = children;
     }
 
     @Override
     public ChildReadEvaluator get(DriverContext context) {
-      return new ChildReadEvaluator(source, maps.get(context), reader, scratch.apply(context), children.apply(context), context);
+      return new ChildReadEvaluator(source, maps.get(context), reader, scratch.apply(context), context);
     }
 
     @Override

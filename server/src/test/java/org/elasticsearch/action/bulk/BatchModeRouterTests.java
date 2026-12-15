@@ -57,6 +57,7 @@ import java.util.Set;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -228,6 +229,11 @@ public class BatchModeRouterTests extends ESTestCase {
         Map<ShardId, List<BulkItemRequest>> requestsByShard = new HashMap<>();
         int slot = 0;
         for (DocWriteRequest<?> docWriteRequest : bulkRequest.requests) {
+            if (docWriteRequest == null) {
+                // an item that had already failed, which the real loop passes over as well
+                slot++;
+                continue;
+            }
             IndexRequest request = (IndexRequest) docWriteRequest;
             BulkItemRequest item = new BulkItemRequest(slot++, request);
             if (skipRows.contains(request.indexSource().rowIndex())) {
@@ -917,7 +923,73 @@ public class BatchModeRouterTests extends ESTestCase {
         bulkRequest.requests().set(0, null);
         bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
         var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
-        assertThat(e.getMessage(), containsString("items hold only " + (numDocs - 2) + " of them"));
+        assertThat(e.getMessage(), containsString("have 2 rows that no item holds, but only 1 of its items failed"));
+        assertFalse("the bulk no longer holds the batch", bulkRequest.hasPreBuiltBatches());
+    }
+
+    /**
+     * An index that cannot be created fails every item that targets it, so the usual shape is a bulk with a batch that no item
+     * is left for, next to batches that are whole. The items of the others are routed, and no row of that batch is.
+     */
+    public void testRoutesTheOtherBatchesWhenEveryItemOfABatchAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch failedBatch = buildBatch(numDocs);
+        EscfBatch otherBatch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("index-a", failedBatch, row));
+            bulkRequest.add(rowRequest("index-b", otherBatch, row));
+        }
+        for (int slot = 0; slot < bulkRequest.requests().size(); slot += 2) {
+            bulkRequest.requests().set(slot, null);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("index-a", failedBatch, "index-b", otherBatch));
+        int numShards = randomIntBetween(1, 3);
+        ProjectMetadata project = project(plainMetadata("index-a", numShards), plainMetadata("index-b", numShards));
+
+        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
+        try {
+            var requestsByShard = routeAll(router, bulkRequest, project);
+            Map<ShardId, SourceBatch> batches = takeShardBatches(router);
+            assertShardsAligned(requestsByShard, batches);
+            int routed = 0;
+            for (Map.Entry<ShardId, List<BulkItemRequest>> entry : requestsByShard.entrySet()) {
+                assertThat(entry.getKey().getIndexName(), equalTo("index-b"));
+                routed += entry.getValue().size();
+            }
+            assertThat(routed, equalTo(numDocs));
+        } finally {
+            router.close();
+        }
+    }
+
+    /**
+     * When items have already failed, the rows without an item are counted over all the batches, as the batch of a failed item
+     * is not known. So the bulk is rejected for the count, without blaming the batch whose items failed.
+     */
+    public void testRejectsGapNextToABatchWhoseItemsAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch failedBatch = buildBatch(numDocs);
+        EscfBatch gapBatch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("failedindex", failedBatch, row));
+        }
+        // the producer left the first row of this batch without an item
+        for (int row = 1; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("gapindex", gapBatch, row));
+        }
+        for (int slot = 0; slot < numDocs; slot++) {
+            bulkRequest.requests().set(slot, null);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("failedindex", failedBatch, "gapindex", gapBatch));
+
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(
+            e.getMessage(),
+            containsString("have " + (numDocs + 1) + " rows that no item holds, but only " + numDocs + " of its items failed")
+        );
+        assertThat(e.getMessage(), not(containsString("failedindex")));
     }
 
     /**

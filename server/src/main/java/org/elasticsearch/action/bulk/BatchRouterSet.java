@@ -94,7 +94,8 @@ final class BatchRouterSet implements Releasable {
      * @throws IllegalArgumentException if any item is not an {@link IndexRequest} carrying a source-row reference, if
      *                                  any batch is not an {@link EscfBatch}, if one batch is supplied under several
      *                                  keys, if an item holds a row of a batch that was not supplied, if two items
-     *                                  hold the same row of a batch, or if a row of a batch is held by no item
+     *                                  hold the same row of a batch, or if a row of a batch is held by no item, beyond
+     *                                  one row for each item that had already failed and is {@code null} in the bulk
      */
     @Nullable
     static BatchRouterSet create(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
@@ -270,9 +271,11 @@ final class BatchRouterSet implements Releasable {
      *
      * <p>An item that failed before the bulk got here, because the index it needed could not be created or rolled over, has
      * been taken out of the bulk, and the row it held is one without an item on purpose. Which row that was is no longer
-     * known, so {@code itemsThatAlreadyFailed} of the rows may be without an item.
+     * known, nor which batch it was a row of, so {@code itemsThatAlreadyFailed} of the rows of all the batches together may be
+     * without an item. That is weaker than the check of a bulk that lost no item: a row that the producer left without an item
+     * goes unnoticed when an item of the bulk has failed and its own row is not counted, as that of a batch that is left out.
      *
-     * @throws IllegalArgumentException if a row of a batch is held by no item
+     * @throws IllegalArgumentException if a row of a batch is held by no item, beyond one for each item that already failed
      */
     private static void checkEveryRowIsHeld(
         Map<BatchModeRouter, BitSet> rowsTaken,
@@ -289,7 +292,7 @@ final class BatchRouterSet implements Releasable {
             int held = taken == null ? 0 : taken.cardinality();
             int rows = router.source().docCount();
             rowsWithoutAnItem += rows - held;
-            if (rowsWithoutAnItem > itemsThatAlreadyFailed) {
+            if (itemsThatAlreadyFailed == 0 && held != rows) {
                 throw new IllegalArgumentException(
                     "the pre-built batch for ["
                         + router.indexAbstractionName
@@ -301,6 +304,16 @@ final class BatchRouterSet implements Releasable {
                         + (taken == null ? 0 : taken.nextClearBit(0))
                 );
             }
+        }
+        if (rowsWithoutAnItem > itemsThatAlreadyFailed) {
+            // which of the rows are those of the items that failed is not known, so no batch or row can be named
+            throw new IllegalArgumentException(
+                "the pre-built batches of the bulk have "
+                    + rowsWithoutAnItem
+                    + " rows that no item holds, but only "
+                    + itemsThatAlreadyFailed
+                    + " of its items failed before it was routed; every other row of a pre-built batch needs an item"
+            );
         }
     }
 

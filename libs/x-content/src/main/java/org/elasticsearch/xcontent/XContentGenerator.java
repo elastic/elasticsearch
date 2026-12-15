@@ -126,6 +126,19 @@ public interface XContentGenerator extends Closeable, Flushable {
     void writeRawValue(InputStream value, XContentType xContentType) throws IOException;
 
     /**
+     * Writes a raw value taken from the bytes in the stream, like {@link #writeRawValue(InputStream, XContentType)}, and copies
+     * the bytes as they are in one more case: when the output is pretty printed. The value is then not indented, while what precedes
+     * and follows it is laid out as usual. Every other case, such as a filtered generator or a value of another content type than the
+     * output, is the same as for {@link #writeRawValue(InputStream, XContentType)}.
+     * <p>
+     * Use it where a pretty printed value would only be parsed and written again at a cost that matters, and nobody reads its
+     * indentation. The default is {@link #writeRawValue(InputStream, XContentType)}.
+     */
+    default void writeRawValueUnindented(InputStream value, XContentType xContentType) throws IOException {
+        writeRawValue(value, xContentType);
+    }
+
+    /**
      * Writes a raw value taken from a pre-rendered string representation
      */
     void writeRawValue(String value) throws IOException;

@@ -521,6 +521,19 @@ public class JsonXContentGenerator implements XContentGenerator {
     }
 
     @Override
+    public void writeRawValueUnindented(InputStream stream, XContentType xContentType) throws IOException {
+        if (prettyPrint && supportsRawWrites() && isFiltered() == false && xContentType == contentType()) {
+            // Raw bytes bypass the pretty printer, which writes the separator and the indentation that precede a value. Have it write them
+            // by writing an empty raw value, which also moves the write context past the value, and then copy the bytes as they are.
+            generator.writeRawValue("");
+            flush();
+            Streams.copy(stream, os, false);
+        } else {
+            writeRawValue(stream, xContentType);
+        }
+    }
+
+    @Override
     public void writeRawValue(String value) throws IOException {
         try {
             if (supportsRawWrites()) {

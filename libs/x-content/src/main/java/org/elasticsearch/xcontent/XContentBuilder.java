@@ -1397,6 +1397,16 @@ public final class XContentBuilder implements Closeable, Flushable {
     }
 
     /**
+     * Writes a value with the source coming directly from the bytes in the stream, like {@link #rawValue(InputStream, XContentType)},
+     * but also when the output is pretty printed: the bytes are copied as they are, so the value itself is not indented. See
+     * {@link XContentGenerator#writeRawValueUnindented}.
+     */
+    public XContentBuilder rawValueUnindented(InputStream stream, XContentType contentType) throws IOException {
+        generator.writeRawValueUnindented(stream, contentType);
+        return this;
+    }
+
+    /**
      * Writes a value with the source coming directly from a pre-rendered string representation
      */
     public XContentBuilder rawValue(String value) throws IOException {

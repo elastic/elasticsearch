@@ -28,7 +28,6 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.TestBlockFactory;
-import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.license.License;
 import org.elasticsearch.license.XPackLicenseState;
@@ -64,7 +63,6 @@ import org.hamcrest.Matchers;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.AssumptionViolatedException;
-import org.junit.Before;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -107,22 +105,6 @@ import static org.hamcrest.Matchers.nullValue;
 @ESTestCase.EntitledTestPackages({ "sun.font", "sun.awt" }) // For renderDocs
 public abstract class AbstractFunctionTestCase extends ESTestCase {
     protected TestCaseSupplier.TestCase testCase;
-
-    /**
-     * TEMPORARY, DO NOT MERGE: in about one class in twenty, fails about one
-     * test in fifty on the first Buildkite attempt, so that a retry has to
-     * exclude thousands of passed tests from those classes one by one.
-     * Every test passes on a retry, and outside Buildkite.
-     */
-    @Before
-    @SuppressForbidden(reason = "temporary smart retry exercise reads BUILDKITE_RETRY_COUNT")
-    public void failOnFirstBuildkiteAttempt() {
-        if ("0".equals(System.getenv("BUILDKITE_RETRY_COUNT"))
-            && Math.floorMod(getClass().getName().hashCode(), 20) == 0
-            && Math.floorMod(getTestName().hashCode(), 50) == 0) {
-            fail("temporary failure on the first Buildkite attempt; passes on retry");
-        }
-    }
 
     /**
      * Converts typed test suppliers to parameterized test parameters.

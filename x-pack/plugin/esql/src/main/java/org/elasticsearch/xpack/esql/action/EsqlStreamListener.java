@@ -11,12 +11,12 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 
-import java.util.concurrent.Flow;
-
 /**
  * Receives the result of an ES|QL stream query without the REST layer.
  * The stream ends with one call to {@link #onComplete} or one call to {@link #onError}.
  * If the listener cancels the subscription, the stream makes no more calls to the listener.
+ * If the request fails before the action starts, for example at validation, the stream makes no calls to the listener.
+ * Only the {@code ActionListener} of the action gets that failure.
  */
 public interface EsqlStreamListener {
 
@@ -25,7 +25,7 @@ public interface EsqlStreamListener {
      * The stream sends pages and calls {@link #onComplete} only after the listener calls {@code subscription.request(n)}.
      * If this method throws an exception, the stream fails and calls {@link #onError}.
      */
-    void onStart(StreamHeader header, Flow.Subscription subscription);
+    void onStart(StreamHeader header, EsqlStreamSubscription subscription);
 
     /**
      * The stream calls this method one time for each page that the listener requests with {@code subscription.request(n)}.

@@ -13,9 +13,8 @@ import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlStreamListener;
+import org.elasticsearch.xpack.esql.action.EsqlStreamSubscription;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
-
-import java.util.concurrent.Flow;
 
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
@@ -33,7 +32,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
 
     private static final EsqlStreamListener NOOP_LISTENER = new EsqlStreamListener() {
         @Override
-        public void onStart(StreamHeader header, Flow.Subscription subscription) {}
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
         @Override
         public void onNext(Page page) {}

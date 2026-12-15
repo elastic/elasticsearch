@@ -46,7 +46,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -118,7 +117,7 @@ public final class StreamQueryTestUtils {
         );
         var streamListener = new EsqlStreamListener() {
             @Override
-            public void onStart(StreamHeader header, Flow.Subscription subscription) {
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
                 onStreamStarted.accept(header);
                 listener.onStart(header, subscription);
             }
@@ -155,7 +154,7 @@ public final class StreamQueryTestUtils {
     public static Exception executeStreamExpectingFailure(Client client, EsqlQueryRequest queryRequest) {
         var unreadStream = new EsqlStreamListener() {
             @Override
-            public void onStart(StreamHeader header, Flow.Subscription subscription) {}
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
             @Override
             public void onNext(Page page) {
@@ -244,10 +243,10 @@ public final class StreamQueryTestUtils {
         public final CountDownLatch completed = new CountDownLatch(1);
         public volatile StreamHeader header;
         public volatile StreamFooter footer;
-        private volatile Flow.Subscription subscription;
+        private volatile EsqlStreamSubscription subscription;
 
         @Override
-        public void onStart(StreamHeader header, Flow.Subscription subscription) {
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
             this.header = header;
             this.subscription = subscription;
             subscription.request(1);

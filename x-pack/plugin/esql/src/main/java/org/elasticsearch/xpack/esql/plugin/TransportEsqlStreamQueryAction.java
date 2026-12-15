@@ -233,10 +233,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
         streamTask(task).setOriginHeaders(originHeaders);
-        ActionListener<ActionResponse.Empty> failingStream = listener.delegateResponse((l, e) -> {
-            request.streamSubscriber().failBeforeStart(null, e);
-            l.onFailure(e);
-        });
+        ActionListener<ActionResponse.Empty> failingStream = listener.delegateResponse(
+            (l, e) -> request.streamSubscriber().failBeforeStart(null, e, l)
+        );
         requestExecutor.execute(ActionRunnable.wrap(failingStream, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
     }
 
@@ -561,10 +560,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
+                    listener.onFailure(ex);
                 } else {
-                    request.streamSubscriber().failBeforeStart(footer, ex);
+                    request.streamSubscriber().failBeforeStart(footer, ex, listener);
                 }
-                listener.onFailure(ex);
             })
         );
     }

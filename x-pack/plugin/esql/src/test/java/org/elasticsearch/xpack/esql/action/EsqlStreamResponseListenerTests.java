@@ -921,7 +921,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         producer.addPage(buildSimplePage(1, "first"));
         assertThat("the 200 OK write must be attempted exactly once", channel.okAttempts, equalTo(1));
         assertThat("exactly one error response must be sent", channel.errorResponses, equalTo(1));
-        assertTrue("publisher must be closed after a failed send", publisher.isClosed());
+        assertThat(publisher.failure().getMessage(), equalTo("simulated channel failure on 200 OK write"));
         assertTrue(
             "publisher gate must be open after a failed send so the driver is not stuck",
             publisher.waitForWriting().listener().isDone()

@@ -118,9 +118,10 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
     protected void doExecute(Task task, GetStreamResultRequest request, ActionListener<ActionResponse.Empty> actionListener) {
         ActionListener<ActionResponse.Empty> listener = actionListener.delegateResponse((l, e) -> {
             if (request.streamSubscriber() != null) {
-                request.streamSubscriber().failBeforeStart(null, e);
+                request.streamSubscriber().failBeforeStart(null, e, l);
+            } else {
+                l.onFailure(e);
             }
-            l.onFailure(e);
         });
         if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled() == false) {
             listener.onFailure(new ResourceNotFoundException(request.streamId()));

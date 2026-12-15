@@ -52,7 +52,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -171,7 +170,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      */
     private final AtomicLong firstRowMillis = new AtomicLong(-1);
     private volatile boolean subscribed = false;
-    private volatile Flow.Subscription subscription;
+    private volatile EsqlStreamSubscription subscription;
 
     private final Object continuationMonitor = new Object();
     private ActionListener<ChunkedRestResponseBodyPart> nextBodyPartListener;
@@ -448,7 +447,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     @Override
-    public void onStart(StreamHeader header, Flow.Subscription subscription) {
+    public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
         this.subscription = subscription;
         this.columns = header.columns();
         this.nullColumns = header.nullColumns();
@@ -489,7 +488,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         storeFailure = e;
         if (limitReached()) {
             finishAtLimit();
-            Flow.Subscription subscription = this.subscription;
+            EsqlStreamSubscription subscription = this.subscription;
             if (subscription != null) {
                 subscription.cancel();
             }
@@ -497,7 +496,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void requestNextPage() {
-        Flow.Subscription subscription = this.subscription;
+        EsqlStreamSubscription subscription = this.subscription;
         if (storeFailure != null && limitReached()) {
             finishAtLimit();
             subscription.cancel();
@@ -513,7 +512,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }
-        Flow.Subscription subscription = this.subscription;
+        EsqlStreamSubscription subscription = this.subscription;
         try {
             if (subscription != null && writer == null) {
                 subscription.cancel();
@@ -604,8 +603,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             pendingTerminalPart = null;
         }
         release();
-        markStoreFailed(e);
-        subscription.cancel();
+        subscription.fail(e);
         if (status != RestStatus.OK) {
             return;
         }
@@ -641,7 +639,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             // onNext() acquires continuationMonitor. If request(1) were called while holding
             // continuationMonitor the lock order would be continuationMonitor → publisher-monitor in this
             // direction but publisher-monitor → continuationMonitor in deliverPages(), creating a deadlock.
-            Flow.Subscription subscription = this.subscription;
+            EsqlStreamSubscription subscription = this.subscription;
             assert subscription != null : "requestNextChunk before onStart; onStart must run before sendResponse";
             requestNextPage();
         }

@@ -42,4 +42,8 @@ public record StreamHeader(
     BooleanSupplier isPartial,
     Supplier<Set<String>> completedWarnings,
     Map<String, String> originHeaders
-) {}
+) {
+    public StreamHeader {
+        originHeaders = originHeaders == null ? Map.of() : Map.copyOf(originHeaders);
+    }
+}

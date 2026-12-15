@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 
 import java.io.IOException;
 import java.util.Map;
-import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -125,11 +124,11 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
 
     private static class DrainingSubscriber implements EsqlStreamListener {
 
-        private volatile Flow.Subscription subscription;
+        private volatile EsqlStreamSubscription subscription;
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
         @Override
-        public void onStart(StreamHeader header, Flow.Subscription subscription) {
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
             this.subscription = subscription;
             subscription.request(1);
         }

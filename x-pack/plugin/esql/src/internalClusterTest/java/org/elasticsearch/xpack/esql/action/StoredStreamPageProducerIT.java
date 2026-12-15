@@ -71,7 +71,6 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Flow;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1027,7 +1026,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         /** When set, {@code onNext} counts down {@link #inNext} and waits for it. */
         volatile CountDownLatch blockNext;
         volatile boolean completed;
-        volatile Flow.Subscription subscription;
+        volatile EsqlStreamSubscription subscription;
         volatile StreamFooter footer;
 
         ManualRead(String streamId) {
@@ -1076,7 +1075,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onStart(StreamHeader header, Flow.Subscription subscription) {
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
             this.subscription = subscription;
         }
 

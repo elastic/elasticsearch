@@ -339,13 +339,18 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a reader that expands a list column: one row per element, with the other columns repeated, and one row with
-     * null children where the list is empty or null. The projection names a child {@code <column>.<path>}, where the path is
-     * a key of the element's {@link DatasetField#leaves()}.
+     * Returns a reader that expands a column that is a list of structs: one row per element, with the other columns
+     * repeated, and one row with null children where the list is empty or null. A null element beside others is dropped with
+     * a warning. The projection names a child {@code <column>.<path>}, where the path is a key of the element's
+     * {@link DatasetField#leaves()}; it does not name the list itself.
+     * <p>
+     * Batch sizes and row limits count the rows after expanding. A pushed filter is on the other columns only, and drops a
+     * row with all its elements. The row position repeats like any other column.
      * <p>
      * A reader that ignored this would return the wrong number of rows without an error, so the default refuses.
      *
-     * @param column the list from the source's schema, {@link DatasetField#prune pruned} to the children to read
+     * @param column the list from the source's schema, {@link DatasetField#prune pruned} to the children to read. Its name is
+     *               the column's full name, also when the list is inside a struct.
      * @throws UnsupportedOperationException when this reader cannot expand {@code column}
      */
     default FormatReader withExpansion(DatasetField column) {

@@ -18,6 +18,7 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
@@ -100,8 +101,31 @@ public class RowRepeaterTests extends ComputeTestCase {
         ) {
             assertThat(((OrdinalBytesRefBlock) repeatedFirst).getDictionaryVector(), sameInstance(first.asVector()));
             assertThat(((OrdinalBytesRefBlock) repeatedSecond).getDictionaryVector(), sameInstance(second.asVector()));
+            assertThat(
+                "the columns share their ordinals",
+                ((OrdinalBytesRefBlock) repeatedFirst).getOrdinalsBlock().asVector(),
+                sameInstance(((OrdinalBytesRefBlock) repeatedSecond).getOrdinalsBlock().asVector())
+            );
             assertMatchesFilter(repeater, first, rows);
             assertMatchesFilter(repeater, second, rows);
+        }
+    }
+
+    /** An optional dictionary-encoded column has null rows, and a list of strings several values in one. */
+    public void testDictionaryWithNullAndMultiValuedRows() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 1, 1, 2, 3, 3 };
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "b");
+            IntBlock.Builder ordinals = factory.newIntBlockBuilder(4);
+            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 4)
+        ) {
+            ordinals.appendInt(1).appendNull().beginPositionEntry().appendInt(0).appendInt(1).endPositionEntry().appendInt(0);
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
+                assertThat(((OrdinalBytesRefBlock) repeated).getDictionaryVector(), sameInstance(dictionary.asVector()));
+                assertMatchesFilter(repeater, block, rows);
+            }
         }
     }
 

@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.hamcrest.Matchers.containsString;
 
 /**
  * The lifecycle gate over {@link CsvFormatReader}'s mutable state — the CSV/TSV twin of
@@ -219,7 +220,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
         UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
+        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     /**

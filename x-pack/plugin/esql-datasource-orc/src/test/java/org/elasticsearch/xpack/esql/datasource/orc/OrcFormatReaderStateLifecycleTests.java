@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.containsString;
+
 /**
  * Lifecycle gate over {@link OrcFormatReader}'s mutable state. Counters are now passed via
  * {@code FormatReadContext} rather than carried as reader fields, so all ordinary withers are stateless copies.
@@ -204,7 +206,7 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
         OrcFormatReader receiver = new OrcFormatReader(BLOCK_FACTORY);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
         UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
+        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     private static List<Method> witherMethods() {

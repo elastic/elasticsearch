@@ -36,7 +36,8 @@ public final class RowRepeater implements Releasable {
     private IntVector rowOrdinals;
 
     /**
-     * @param rows for each output row, the batch row to take. Kept by the blocks this returns, so it must not change.
+     * @param rows for each output row, the batch row to take. Kept by the blocks this returns, so it must not change. It should
+     *             name nearly every row of the batch: strings keep the whole batch's values alive.
      * @param length how many entries of {@code rows} are used
      * @param rowCount how many rows the batch has
      */

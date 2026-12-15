@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.hamcrest.Matchers.containsString;
 
 /**
  * The lifecycle gate over {@link NdJsonFormatReader}'s mutable state. Counters are now passed via
@@ -226,7 +227,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         NdJsonFormatReader receiver = new NdJsonFormatReader(null, BLOCK_FACTORY);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
         UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
+        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     private static List<Method> witherMethods() {

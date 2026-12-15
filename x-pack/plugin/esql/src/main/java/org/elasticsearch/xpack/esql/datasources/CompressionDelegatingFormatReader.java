@@ -140,7 +140,8 @@ final class CompressionDelegatingFormatReader implements FormatReader {
 
     @Override
     public FormatReader withExpansion(DatasetField column) {
-        return new CompressionDelegatingFormatReader(inner.withExpansion(column), codec, maxDecompressionRatio);
+        FormatReader configured = inner.withExpansion(column);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
 
     @Override

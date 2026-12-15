@@ -26,7 +26,7 @@ import java.util.TreeMap;
  * <li>A {@link Kind#STRUCT} is {@link DataType#OBJECT}; its children are its fields. It is never a column: a source gives
  *     a top-level struct's fields as columns under dotted names.</li>
  * <li>A {@link Kind#LIST} has one child, its {@link #element()}.</li>
- * <li>A {@link Kind#MAP} has two, its {@link #key()} and its {@link #value()}.</li>
+ * <li>A {@link Kind#MAP} has two, its {@link #key()} and its {@link #value()}, unless {@link #prune} left one out.</li>
  * </ul>
  * Elasticsearch has no type for a list or a map, so both are {@link DataType#UNSUPPORTED}.
  */

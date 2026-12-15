@@ -285,7 +285,10 @@ public class CohereServiceTests extends InferenceServiceTestCase {
                 getSecretSettingsMap(API_KEY_VALUE)
             );
 
-            var failureListener = getModelListenerForException(XContentParseException.class, "[task_settings] unknown field [extra_key]");
+            var failureListener = getModelListenerForException(
+                ElasticsearchStatusException.class,
+                "Configuration contains unknown settings [{extra_key=value}] while parsing field [cohere] for settings [task_settings]"
+            );
             service.parseRequestConfig(INFERENCE_ENTITY_ID, TaskType.TEXT_EMBEDDING, config, failureListener);
 
         }

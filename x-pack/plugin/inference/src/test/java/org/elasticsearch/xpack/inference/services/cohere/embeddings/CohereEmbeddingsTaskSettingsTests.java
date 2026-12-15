@@ -7,13 +7,14 @@
 
 package org.elasticsearch.xpack.inference.services.cohere.embeddings;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.InputType;
 import org.elasticsearch.test.AbstractBWCSerializationTestCase;
-import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.inference.common.model.Truncation;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
@@ -24,7 +25,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.InputTypeTests.randomWithoutUnspecified;
-import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 
 public class CohereEmbeddingsTaskSettingsTests extends AbstractBWCSerializationTestCase<CohereEmbeddingsTaskSettings> {
@@ -100,7 +101,7 @@ public class CohereEmbeddingsTaskSettingsTests extends AbstractBWCSerializationT
 
     public void testFromMap_ReturnsFailure_WhenInputTypeIsInvalid() {
         var exception = expectThrows(
-            XContentParseException.class,
+            ValidationException.class,
             () -> CohereEmbeddingsTaskSettings.fromMap(
                 new HashMap<>(Map.of(CohereEmbeddingsTaskSettings.INPUT_TYPE, "abc")),
                 ConfigurationParseContext.REQUEST
@@ -108,24 +109,69 @@ public class CohereEmbeddingsTaskSettingsTests extends AbstractBWCSerializationT
         );
 
         assertThat(
-            exception.getCause().getMessage(),
-            equalTo("Invalid value [abc]; expected one of [ingest, search, classification, clustering]")
+            exception.getMessage(),
+            containsString(
+                "[task_settings] Invalid value [abc] received. "
+                    + "[input_type] must be one of [classification, clustering, ingest, internal_ingest, internal_search, search]"
+            )
         );
     }
 
     public void testFromMap_ReturnsFailure_WhenInputTypeIsUnspecified() {
         var exception = expectThrows(
-            XContentParseException.class,
+            ValidationException.class,
             () -> CohereEmbeddingsTaskSettings.fromMap(
                 new HashMap<>(Map.of(CohereEmbeddingsTaskSettings.INPUT_TYPE, InputType.UNSPECIFIED.toString())),
                 ConfigurationParseContext.REQUEST
             )
         );
 
-        assertThat(
-            exception.getCause().getMessage(),
-            equalTo("Invalid value [unspecified]; expected one of [ingest, search, classification, clustering]")
+        assertThat(exception.getMessage(), containsString("Invalid value [unspecified] received."));
+    }
+
+    public void testFromMap_ReturnsFailure_WhenTruncationIsInvalid() {
+        var exception = expectThrows(
+            ValidationException.class,
+            () -> CohereEmbeddingsTaskSettings.fromMap(
+                new HashMap<>(Map.of(CohereServiceFields.TRUNCATE, "abc")),
+                ConfigurationParseContext.REQUEST
+            )
         );
+
+        assertThat(exception.getMessage(), containsString("Invalid value [abc] received."));
+    }
+
+    public void testFromMap_ReturnsFailure_WhenFieldHasWrongType() {
+        var exception = expectThrows(
+            ValidationException.class,
+            () -> CohereEmbeddingsTaskSettings.fromMap(
+                new HashMap<>(Map.of(CohereServiceFields.TRUNCATE, 123)),
+                ConfigurationParseContext.REQUEST
+            )
+        );
+
+        assertThat(
+            exception.getMessage(),
+            containsString("field [truncate] is not of the expected type. The value [123] cannot be converted to a [String]")
+        );
+    }
+
+    public void testFromMap_ThrowsOnUnknownField_WhenRequestContext() {
+        var exception = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> CohereEmbeddingsTaskSettings.fromMap(new HashMap<>(Map.of("unknown", "value")), ConfigurationParseContext.REQUEST)
+        );
+
+        assertThat(exception.getMessage(), containsString("Configuration contains unknown settings [{unknown=value}]"));
+    }
+
+    public void testFromMap_IgnoresUnknownField_WhenPersistentContext() {
+        var settings = CohereEmbeddingsTaskSettings.fromMap(
+            new HashMap<>(Map.of("unknown", "value", CohereServiceFields.TRUNCATE, Truncation.END.toString())),
+            ConfigurationParseContext.PERSISTENT
+        );
+
+        assertThat(settings, is(new CohereEmbeddingsTaskSettings(null, Truncation.END)));
     }
 
     public void testXContent_ThrowsAssertionFailure_WhenInputTypeIsUnspecified() {
@@ -166,7 +212,10 @@ public class CohereEmbeddingsTaskSettingsTests extends AbstractBWCSerializationT
 
     @Override
     protected CohereEmbeddingsTaskSettings doParseInstance(XContentParser parser) throws IOException {
-        return CohereEmbeddingsTaskSettings.createParser(supportsUnknownFields).apply(parser, null);
+        return CohereEmbeddingsTaskSettings.fromMap(
+            parser.map(),
+            supportsUnknownFields ? ConfigurationParseContext.PERSISTENT : ConfigurationParseContext.REQUEST
+        );
     }
 
     @Override

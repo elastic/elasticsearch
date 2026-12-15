@@ -340,7 +340,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
          * small, bitsPerDim-dependent bias -- but the pairs are tightly clustered around the line).
          *
          * Thresholds below are about 1.5x the maximum relative RMSE observed over 1000 seeds
-         * (1.17 for 1 bit, 0.62 for 2 bits, 0.17 for 4 bits).
+         * (1.17 for 1 bit, 0.62 for 2 bits, 0.17 for 4 bits). At 1 bit the error is larger than the dot products
+         * themselves, so that threshold only guards against regressions; the format tests check the recall it gives.
          */
         int dim = 128;
         int nVectors = 200;

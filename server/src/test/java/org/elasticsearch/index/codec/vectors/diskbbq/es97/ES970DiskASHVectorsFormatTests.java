@@ -139,18 +139,14 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
         if (format == null) {
             if (random().nextInt(4) == 0) {
                 // the configuration the mapping uses by default, which mostly means 1 bit and no reduction at these sizes
-                format = ashFormat(
-                    AshConfigResolver.dimsDerived(null),
-                    MIN_VECTORS_PER_CLUSTER,
-                    ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
-                    null
-                );
+                format = ashDimsDerivedFormat();
             } else if (rarely()) {
                 int vectorPerCluster = random().nextInt(2 * MIN_VECTORS_PER_CLUSTER, MAX_VECTORS_PER_CLUSTER);
                 format = ashFormat(
                     AshConfigResolver.fixed(randomBitsConfig()),
                     vectorPerCluster,
                     random().nextInt(MIN_CENTROIDS_PER_PARENT_CLUSTER, MAX_CENTROIDS_PER_PARENT_CLUSTER),
+                    ES970DiskASHVectorsFormat.defaultFlatThreshold(vectorPerCluster),
                     null
                 );
             } else {
@@ -160,6 +156,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
                     AshConfigResolver.fixed(randomBitsConfig()),
                     vectorPerCluster,
                     random().nextInt(MIN_CENTROIDS_PER_PARENT_CLUSTER, MAX_CENTROIDS_PER_PARENT_CLUSTER),
+                    ES970DiskASHVectorsFormat.defaultFlatThreshold(vectorPerCluster),
                     null
                 );
             }
@@ -1430,10 +1427,20 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
         return ashDimsDerivedFormat(null);
     }
 
+    private static ES970DiskASHVectorsFormat ashDimsDerivedFormat(Integer bits) {
+        return ashFormat(AshConfigResolver.dimsDerived(bits));
+    }
+
+    /** An ASH format resolving each field's configuration with {@code resolver}, otherwise with the test defaults. */
+    private static ES970DiskASHVectorsFormat ashFormat(AshConfigResolver resolver) {
+        return ashFormat(resolver, MIN_VECTORS_PER_CLUSTER, ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER, -1, null);
+    }
+
     private static ES970DiskASHVectorsFormat ashFormat(
         AshConfigResolver resolver,
         int vectorPerCluster,
         int centroidsPerParentCluster,
+        int flatThreshold,
         String sliceField
     ) {
         return new ES970DiskASHVectorsFormat(
@@ -1445,31 +1452,8 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
             null,
             1,
             null,
-            ES970DiskASHVectorsFormat.defaultFlatThreshold(vectorPerCluster),
+            flatThreshold,
             sliceField,
-            IvfFlushConfigSource.empty(),
-            IvfMergeConfigResolver.useCodecDefault(),
-            false
-        );
-    }
-
-    private static ES970DiskASHVectorsFormat ashDimsDerivedFormat(Integer bits) {
-        return ashFormat(AshConfigResolver.dimsDerived(bits));
-    }
-
-    /** An ASH format resolving each field's configuration with {@code resolver}, otherwise with the test defaults. */
-    private static ES970DiskASHVectorsFormat ashFormat(AshConfigResolver resolver) {
-        return new ES970DiskASHVectorsFormat(
-            resolver,
-            MIN_VECTORS_PER_CLUSTER,
-            ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
-            DenseVectorFieldMapper.ElementType.FLOAT,
-            false,
-            null,
-            1,
-            null,
-            -1,
-            null,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
             false
@@ -1481,6 +1465,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
             AshConfigResolver.fixed(randomBitsConfig()),
             MIN_VECTORS_PER_CLUSTER,
             ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+            ES970DiskASHVectorsFormat.defaultFlatThreshold(MIN_VECTORS_PER_CLUSTER),
             sliceField
         );
     }

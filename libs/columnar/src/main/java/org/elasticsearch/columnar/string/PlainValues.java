@@ -231,8 +231,12 @@ final class PlainValues {
 
         private void store(BytesRef value, boolean repeat) throws IOException {
             startSlot();
+            final boolean storesBytes = lengths == null || repeat == false || count % lengthBlockSize == 0;
+            if (storesBytes) {
+                chunks.fit(value.length);
+            }
             recordOwnerChunk();
-            if (lengths != null && repeat && count % lengthBlockSize != 0) {
+            if (storesBytes == false) {
                 lengths.add(REPEAT);
             } else {
                 chunks.append(value.bytes, value.offset, value.length);
@@ -259,8 +263,12 @@ final class PlainValues {
             }
             assert repeat == false || (count > 0 && previousNull == false) : "only a value can be repeated";
             startSlot();
+            final boolean storesBytes = lengths == null || repeat == false || count % lengthBlockSize == 0;
+            if (storesBytes) {
+                chunks.fit(length);
+            }
             recordOwnerChunk();
-            if (lengths != null && repeat && count % lengthBlockSize != 0) {
+            if (storesBytes == false) {
                 lengths.add(REPEAT);
             } else {
                 final long before = chunks.uncompressedLength();

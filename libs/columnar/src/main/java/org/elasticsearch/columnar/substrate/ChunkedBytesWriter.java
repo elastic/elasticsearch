@@ -16,8 +16,8 @@ import java.io.IOException;
 
 /**
  * Writes a column's byte stream as chunks: values are appended in order, and a chunk is emitted once it
- * reaches either of its {@link ChunkBounds}. A chunk is cut wherever the byte bound falls, including inside
- * a value, so no chunk is ever larger than the bound however large a single value is.
+ * reaches either of its {@link ChunkBounds}. A chunk is cut wherever the byte bound falls, inside a value
+ * unless the caller {@link #fit}s each value first, so no chunk is ever larger than the bound.
  *
  * <p>Two tables locate a value. Callers record each value's offset in the <em>uncompressed</em> stream
  * themselves, which is what {@link #uncompressedLength()} returns after each append; this class records
@@ -89,6 +89,16 @@ public final class ChunkedBytesWriter {
             flushChunk();
         }
         pendingValues += values;
+    }
+
+    /**
+     * Closes the pending chunk if a value of {@code length} bytes does not fit in what is left of it, so the value starts
+     * the next chunk. A value larger than a chunk still spreads over as many as it takes.
+     */
+    public void fit(int length) throws IOException {
+        if (pendingLength > 0 && length > bounds.targetBytes() - pendingLength) {
+            flushChunk();
+        }
     }
 
     /**

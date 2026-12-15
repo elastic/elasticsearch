@@ -21,19 +21,20 @@ public class PlainSkipChunkAlignmentTests extends ColumnarStringTestCase {
 
     private static final int NO_VALUE_CAP = Integer.MAX_VALUE;
 
-    public void testEntriesStartWhereTheByteCapCutsTheChunks() throws IOException {
+    public void testEntriesStartWhereTheByteCapClosesTheChunks() throws IOException {
         final int length = 8;
         final int chunkBytes = 100;
         final int numDocs = 1000;
+        // Values are kept whole, so a chunk holds as many as fit in the cap.
+        final int valuesPerChunk = chunkBytes / length;
         final BytesRef[][] docSlots = descending(numDocs, length);
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, chunkBytes, NO_VALUE_CAP);
         withColumnAndSkipIndex(docSlots, PlainStringColumnSkipperTests.plain(true, sizes), (metadata, reader, skip) -> {
             final List<PlainSkipFixture.Parsed> parsed = PlainSkipFixture.parse(skip, ((StringColumnMetadata.Plain) metadata).skipper());
-            final int totalBytes = numDocs * length;
-            assertEquals((totalBytes + chunkBytes - 1) / chunkBytes, parsed.size());
+            assertEquals((numDocs + valuesPerChunk - 1) / valuesPerChunk, parsed.size());
             for (int chunk = 0; chunk < parsed.size(); chunk++) {
-                final int first = (chunk * chunkBytes + length - 1) / length;
-                final int end = chunk + 1 < parsed.size() ? ((chunk + 1) * chunkBytes + length - 1) / length : numDocs;
+                final int first = chunk * valuesPerChunk;
+                final int end = chunk + 1 < parsed.size() ? (chunk + 1) * valuesPerChunk : numDocs;
                 final PlainSkipFixture.Parsed entry = parsed.get(chunk);
                 assertEquals(first, entry.firstSlot());
                 assertEquals(first, entry.firstDoc());
@@ -53,14 +54,8 @@ public class PlainSkipChunkAlignmentTests extends ColumnarStringTestCase {
         final BytesRef[][] docSlots = descending(numDocs, length);
         final int termSlot = numDocs / 2;
         final BytesRef term = docSlots[termSlot][0];
-        final int totalChunks = (numDocs * length + chunkBytes - 1) / chunkBytes;
-        final int ownerChunk = termSlot * length / chunkBytes;
-        final int firstOwnedSlot = (ownerChunk * chunkBytes + length - 1) / length;
-        final int lastOwnedSlot = ((ownerChunk + 1) * chunkBytes - 1) / length;
-        // A block of values lying across two chunks is read a value at a time, so only the chunks holding the bytes of
-        // the owned values are decompressed: the owner, and the next one where its last value runs over.
-        final int firstChunkRead = firstOwnedSlot * length / chunkBytes;
-        final int lastChunkRead = ((lastOwnedSlot + 1) * length - 1) / chunkBytes;
+        final int valuesPerChunk = chunkBytes / length;
+        final int totalChunks = (numDocs + valuesPerChunk - 1) / valuesPerChunk;
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(valuesPerBlock, chunkBytes, NO_VALUE_CAP);
         final long[] chunksRead = new long[2];
         for (int arm = 0; arm < 2; arm++) {
@@ -78,7 +73,9 @@ public class PlainSkipChunkAlignmentTests extends ColumnarStringTestCase {
                 }
             );
         }
-        assertEquals("with the bounds", lastChunkRead - firstChunkRead + 1, chunksRead[0]);
+        // Values are kept whole and a block lying across two chunks is read a value at a time, so the kept entry's chunk
+        // is the only one decompressed.
+        assertEquals("with the bounds", 1, chunksRead[0]);
         assertEquals("without the bounds", totalChunks, chunksRead[1]);
     }
 

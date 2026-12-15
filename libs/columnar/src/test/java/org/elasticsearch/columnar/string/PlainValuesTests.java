@@ -58,7 +58,8 @@ public class PlainValuesTests extends ESTestCase {
 
     public void testTheChunkOwningEachSlotIsTheOneTheChunkWriterIsFilling() throws IOException {
         final String[] values = { "aaaa", "bbbbbbbbbb", "cc", "dddddddd", "eeeeeeeeee", "", null, "ffffffffff", "ffffffffff", "g" };
-        final int[] expected = { 0, 0, 1, 1, 2, 3, 3, 3, 4, 4 };
+        // A value that does not fit in what is left of the chunk starts the next one.
+        final int[] expected = { 0, 1, 2, 2, 3, 4, 4, 4, 5, 5 };
         final int[] actual = new int[values.length];
         final int chunks = writeChunks(values.length, new ChunkBounds(10, Integer.MAX_VALUE), 128, 128, (writer, slot) -> {
             if (values[slot] == null) {
@@ -69,12 +70,12 @@ public class PlainValuesTests extends ESTestCase {
             actual[slot] = writer.ownerChunk();
         });
         assertArrayEquals(expected, actual);
-        assertEquals(5, chunks);
+        assertEquals(6, chunks);
     }
 
     public void testASlotAfterAnExactFillIsOwnedByTheNextChunk() throws IOException {
         final String[] values = { "aaaaaaaaaa", null, "bbb", "cccccccccccccccccccccccccccccc", "d" };
-        final int[] expected = { 0, 1, 1, 1, 4 };
+        final int[] expected = { 0, 1, 1, 2, 5 };
         final int[] actual = new int[values.length];
         writeChunks(values.length, new ChunkBounds(10, Integer.MAX_VALUE), 128, 128, (writer, slot) -> {
             if (values[slot] == null) {

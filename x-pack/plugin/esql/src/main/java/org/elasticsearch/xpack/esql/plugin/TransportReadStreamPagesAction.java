@@ -63,7 +63,9 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.lucene.queries.BinaryDocValuesQueries;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.LeakTracker;
 import org.elasticsearch.transport.TransportService;
@@ -196,9 +198,10 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     }
 
     @Override
-    protected void asyncShardOperation(Request request, ShardId shardId, ActionListener<Response> listener) {
+    protected void asyncShardOperation(Task task, Request request, ShardId shardId, ActionListener<Response> listener) {
         IndexShard shard = indicesService.indexServiceSafe(shardId.getIndex()).getShard(shardId.id());
         waitingReader.read(
+            (CancellableTask) task,
             shardId,
             request.streamId,
             request.waitTimeout,
@@ -564,9 +567,6 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
      * A read of the pages of a result from a given page or from the page that holds a row, up to a number of rows and bytes.
      */
     public static class Request extends SingleShardRequest<Request> {
-        /**
-         * A wait is not cancelled when the client disconnects, so it is bounded.
-         */
         public static final TimeValue MAX_WAIT_TIMEOUT = GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 
         static final TransportVersion ESQL_STREAM_READ_WAIT_TIMEOUT = TransportVersion.fromName("esql_stream_read_wait_timeout");
@@ -617,6 +617,11 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             if (out.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT)) {
                 out.writeTimeValue(waitTimeout);
             }
+        }
+
+        @Override
+        public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+            return new CancellableTask(id, type, action, "", parentTaskId, headers);
         }
 
         TimeValue waitTimeout() {

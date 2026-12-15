@@ -16,6 +16,10 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -27,6 +31,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
@@ -197,8 +202,47 @@ public class WaitingPageReaderTests extends ESTestCase {
     public void testShardClosedBeforeTheWaitFailsWaitingRead() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
         PlainActionFuture<Response> future = new PlainActionFuture<>();
-        reader.read(shardId, streamId, LONG_WAIT, () -> true, source, future);
+        reader.read(newTask(), shardId, streamId, LONG_WAIT, () -> true, source, future);
         expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
+    }
+
+    public void testCancellingTaskFailsWaitingRead() throws Exception {
+        CancellableTask task = newTask();
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
+        PlainActionFuture<Response> future = read(source, LONG_WAIT, task);
+        assertBusy(() -> assertThat(source.reads.get(), equalTo(2)));
+
+        TaskCancelHelper.cancel(task, "client left");
+        expectThrows(TaskCancelledException.class, containsString("client left"), future::actionGet);
+        assertBusy(() -> assertThat(reader.waitingReads(), equalTo(0)));
+
+        notifier.streamWritten(streamId);
+        assertThat(refreshes.get(), equalTo(1));
+        assertThat(source.reads.get(), equalTo(2));
+    }
+
+    public void testCancellingTaskAfterWakesFailsWaitingRead() throws Exception {
+        CancellableTask task = newTask();
+        ScriptedSource source = new ScriptedSource(Read.NOTHING);
+        PlainActionFuture<Response> future = read(source, LONG_WAIT, task);
+        int wakes = between(1, 5);
+        for (int i = 1; i <= wakes; i++) {
+            notifier.streamWritten(streamId);
+            int reads = 2 + i;
+            assertBusy(() -> assertThat(source.reads.get(), equalTo(reads)));
+        }
+
+        TaskCancelHelper.cancel(task, "client left");
+        expectThrows(TaskCancelledException.class, containsString("client left"), future::actionGet);
+        assertBusy(() -> assertThat(reader.waitingReads(), equalTo(0)));
+    }
+
+    public void testCancelledTaskDoesNotWait() throws Exception {
+        CancellableTask task = newTask();
+        TaskCancelHelper.cancel(task, "client left");
+        PlainActionFuture<Response> future = read(new ScriptedSource(Read.NOTHING, Read.NOTHING), LONG_WAIT, task);
+        expectThrows(TaskCancelledException.class, containsString("client left"), future::actionGet);
+        assertBusy(() -> assertThat(reader.waitingReads(), equalTo(0)));
     }
 
     public void testWaitingReadsPastTheLimitAreRejected() throws Exception {
@@ -225,9 +269,24 @@ public class WaitingPageReaderTests extends ESTestCase {
     }
 
     private PlainActionFuture<Response> read(WaitingPageReader.Source source, TimeValue wait) {
+        return read(source, wait, newTask());
+    }
+
+    private PlainActionFuture<Response> read(WaitingPageReader.Source source, TimeValue wait, CancellableTask task) {
         PlainActionFuture<Response> future = new PlainActionFuture<>();
-        reader.read(shardId, streamId, wait, () -> false, source, future);
+        reader.read(task, shardId, streamId, wait, () -> false, source, future);
         return future;
+    }
+
+    private static CancellableTask newTask() {
+        return new CancellableTask(
+            randomNonNegativeLong(),
+            "transport",
+            TransportReadStreamPagesAction.NAME,
+            "",
+            TaskId.EMPTY_TASK_ID,
+            Map.of()
+        );
     }
 
     private static TimeValue randomWait() {

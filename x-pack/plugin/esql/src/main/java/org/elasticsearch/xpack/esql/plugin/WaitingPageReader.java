@@ -13,6 +13,7 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction.Response;
 import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
@@ -72,6 +73,7 @@ final class WaitingPageReader {
      * before any wait.
      */
     void read(
+        CancellableTask task,
         ShardId shardId,
         String streamId,
         TimeValue waitTimeout,
@@ -86,17 +88,18 @@ final class WaitingPageReader {
                 return;
             }
             response.decRef();
-            long deadline = threadPool.relativeTimeInMillis() + waitTimeout.millis();
             if (waitTimeout.millis() == 0) {
-                refreshAndRead(shardId, streamId, deadline, shardClosed, source, l);
+                refreshAndRespond(shardId, source, l);
             } else if (waitingReads.incrementAndGet() > maxWaitingReads) {
                 waitingReads.decrementAndGet();
                 l.onFailure(new EsRejectedExecutionException("too many reads wait for stream pages on this node", false));
             } else {
-                ActionListener.run(
-                    ActionListener.runAfter(l, waitingReads::decrementAndGet),
-                    waiting -> refreshAndRead(shardId, streamId, deadline, shardClosed, source, waiting)
-                );
+                ActionListener.run(ActionListener.runAfter(l, waitingReads::decrementAndGet), waiting -> {
+                    long deadline = threadPool.relativeTimeInMillis() + waitTimeout.millis();
+                    WaitCancellation cancellation = new WaitCancellation(task);
+                    task.addListener(cancellation::cancel);
+                    refreshAndRead(shardId, streamId, deadline, shardClosed, source, cancellation, waiting);
+                });
             }
         }));
     }
@@ -111,11 +114,12 @@ final class WaitingPageReader {
         long deadline,
         BooleanSupplier shardClosed,
         Source source,
+        WaitCancellation cancellation,
         ActionListener<Response> listener
     ) {
         long remaining = deadline - threadPool.relativeTimeInMillis();
         if (remaining <= 0) {
-            refresher.refresh(shardId, listener.delegateFailureAndWrap((l, ignored) -> readAndRespond(source, l)));
+            refreshAndRespond(shardId, source, listener);
             return;
         }
         SubscribableListener<Boolean> written = new SubscribableListener<>();
@@ -126,6 +130,7 @@ final class WaitingPageReader {
             shardClosed,
             written
         );
+        cancellation.track(registration, written);
         ActionListener<Response> cancelling = listener.delegateResponse((l, e) -> {
             registration.cancel();
             l.onFailure(e);
@@ -142,7 +147,7 @@ final class WaitingPageReader {
                 response.decRef();
                 written.addListener(l2.delegateFailureAndWrap((l3, wasWritten) -> {
                     if (wasWritten) {
-                        refreshAndRead(shardId, streamId, deadline, shardClosed, source, l3);
+                        refreshAndRead(shardId, streamId, deadline, shardClosed, source, cancellation, listener);
                     } else {
                         readAndRespond(source, l3);
                     }
@@ -151,11 +156,55 @@ final class WaitingPageReader {
         }));
     }
 
+    private void refreshAndRespond(ShardId shardId, Source source, ActionListener<Response> listener) {
+        refresher.refresh(shardId, listener.delegateFailureAndWrap((l, ignored) -> readAndRespond(source, l)));
+    }
+
     private void readAndRespond(Source source, ActionListener<Response> listener) {
         readExecutor.execute(ActionRunnable.wrap(listener, l -> ActionListener.respondAndRelease(l, source.read())));
     }
 
     private static boolean isAnswer(Response response) {
         return response.pages().isEmpty() == false || response.resultEnded();
+    }
+
+    private static final class WaitCancellation {
+        private final CancellableTask task;
+        private StreamWriteNotifier.Registration registration;
+        private SubscribableListener<Boolean> written;
+        private boolean cancelled;
+
+        WaitCancellation(CancellableTask task) {
+            this.task = task;
+        }
+
+        void track(StreamWriteNotifier.Registration registration, SubscribableListener<Boolean> written) {
+            synchronized (this) {
+                if (cancelled == false) {
+                    this.registration = registration;
+                    this.written = written;
+                    return;
+                }
+            }
+            stop(registration, written);
+        }
+
+        void cancel() {
+            StreamWriteNotifier.Registration registration;
+            SubscribableListener<Boolean> written;
+            synchronized (this) {
+                cancelled = true;
+                registration = this.registration;
+                written = this.written;
+            }
+            if (registration != null) {
+                stop(registration, written);
+            }
+        }
+
+        private void stop(StreamWriteNotifier.Registration registration, SubscribableListener<Boolean> written) {
+            registration.cancel();
+            task.notifyIfCancelled(written);
+        }
     }
 }

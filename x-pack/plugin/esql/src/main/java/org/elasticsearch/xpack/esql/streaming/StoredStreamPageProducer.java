@@ -15,7 +15,9 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
@@ -44,7 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>
  * The caller reads the metadata and checks the owner before the producer starts. The producer reads the metadata again only for a
  * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, when
- * everything is handed to the publisher, or earlier if the subscriber cancels.
+ * everything is handed to the publisher, or earlier if the subscriber cancels, and never before the reads under way end.
  * <p>
  * A response without rows waits up to {@code wait_timeout} for the stream to store pages. Once it has rows, it does not wait for more:
  * a read that finds no more pages of a running stream ends the response, and the client comes back with {@code next_offset}.
@@ -62,6 +64,8 @@ public class StoredStreamPageProducer {
     private final PageStreamPublisher publisher = new PageStreamPublisher();
     private final PageStreamPublisher.Producer producer = publisher.registerProducer();
     private final AtomicBoolean actionListenerCompleted = new AtomicBoolean();
+    private final RefCounted pendingWork = AbstractRefCounted.of(this::notifyActionListener);
+    private volatile Exception actionFailure;
     /**
      * Set by the first of {@link #finish} and {@link #failRequest} to end the stream. The other one then does nothing, so the last
      * line always belongs to what ended the stream: the end of the read or a failure of the read, such as a cancelled task.
@@ -200,7 +204,13 @@ public class StoredStreamPageProducer {
         TransportReadStreamPagesAction.Request read = nextSeq < 0
             ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, maxBatchRows, maxBatchBytes, waitTimeout)
             : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq, maxBatchRows, maxBatchBytes);
-        reader.getStreamPages(read, ActionListener.wrap(this::onPages, this::failRequest));
+        if (pendingWork.tryIncRef() == false) {
+            return;
+        }
+        reader.getStreamPages(
+            read,
+            ActionListener.releaseAfter(ActionListener.wrap(this::onPages, this::failRequest), pendingWork::decRef)
+        );
     }
 
     /**
@@ -290,10 +300,13 @@ public class StoredStreamPageProducer {
             finish(true, true);
             return;
         }
-        reader.getStreamMetadata(request.streamId(), ActionListener.wrap(fresh -> {
+        if (pendingWork.tryIncRef() == false) {
+            return;
+        }
+        reader.getStreamMetadata(request.streamId(), ActionListener.releaseAfter(ActionListener.wrap(fresh -> {
             latest = fresh;
             finish(true, true);
-        }, this::failRequest));
+        }, this::failRequest), pendingWork::decRef));
     }
 
     /**
@@ -378,8 +391,8 @@ public class StoredStreamPageProducer {
     }
 
     /**
-     * Completes the listener of the action, once: the first call wins, because the stream can end in several racing ways (a failed read,
-     * a cancelled task, a subscriber that went away, the end of the result).
+     * Completes the listener of the action, once the reads under way end: the first call wins, because the stream can end in several
+     * racing ways (a failed read, a cancelled task, a subscriber that went away, the end of the result).
      *
      * @param failure {@code null} for a success, as {@code POST /_query/stream} ends even when its last line carries an error, or the
      *                exception to fail the action with
@@ -388,6 +401,12 @@ public class StoredStreamPageProducer {
         if (actionListenerCompleted.compareAndSet(false, true) == false) {
             return;
         }
+        actionFailure = failure;
+        pendingWork.decRef();
+    }
+
+    private void notifyActionListener() {
+        Exception failure = actionFailure;
         if (failure != null) {
             actionListener.onFailure(failure);
         } else {

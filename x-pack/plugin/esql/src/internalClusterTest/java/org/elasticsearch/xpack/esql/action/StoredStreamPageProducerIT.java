@@ -640,14 +640,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         TaskCancelHelper.cancel(read.task, "test");
 
         assertThat("the stream ends without waiting for the read", read.error.get(), instanceOf(TaskCancelledException.class));
-        assertThat(read.completions, hasSize(1));
-        assertThat(read.completions.getFirst(), instanceOf(TaskCancelledException.class));
+        assertThat("the action waits for its read", read.completions, empty());
 
-        // the read returns its pages after the stream ended: they are released, and nothing else happens
         read.heldRead.get().run();
         safeAwait(read.readReturned);
         assertThat("the pages of the late read were released", pageFactory.breaker().getUsed(), equalTo(0L));
-        assertThat("the action completes once", read.completions, hasSize(1));
+        assertThat("the action completes once its read returned", read.completions, hasSize(1));
+        assertThat(read.completions.getFirst(), instanceOf(TaskCancelledException.class));
         assertThat(read.reads.get(), equalTo(1));
         assertThat(read.rows.get(), equalTo(0));
     }

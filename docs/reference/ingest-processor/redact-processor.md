@@ -213,7 +213,7 @@ The watchdog interrupts each individual search for a pattern match that exceeds 
 
 Slow patterns that completed in earlier versions can fail after an upgrade. Test your pipelines with representative input and optimize slow patterns. For the impact and mitigation available for your deployment type, refer to [Redact processor enforces the Grok watchdog timeout](/release-notes/breaking-changes/redact-watchdog.md).
 
-Elastic manages the watchdog timeout in {{serverless-full}}. For deployments that allow you to configure it, refer to the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
+Elastic manages the watchdog timeout in {{serverless-full}}. For self-managed and {{eck}} deployments, refer to the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
 
 
 ## Licensing [redact-licensing]

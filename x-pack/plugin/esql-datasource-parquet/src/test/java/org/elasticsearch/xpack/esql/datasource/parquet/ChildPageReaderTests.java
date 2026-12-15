@@ -213,7 +213,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
     }
 
     private Plan plan(File file, DatasetField... read) {
-        return ElementLeaves.resolve(file.schema(), request(read), FILE, warnings::add);
+        return ElementLeaves.resolve(file.schema(), request(read), FILE, warnings);
     }
 
     private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, Plan referenceOf) {

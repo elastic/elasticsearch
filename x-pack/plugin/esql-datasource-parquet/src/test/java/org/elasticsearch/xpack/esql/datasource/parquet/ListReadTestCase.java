@@ -101,7 +101,7 @@ public abstract class ListReadTestCase extends ESTestCase {
     /** x is the reference: both are longs, and it comes first. */
     static Plan plan() {
         MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x; optional int64 y;"));
-        Plan plan = ElementLeaves.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.LONG)), FILE, null);
+        Plan plan = ElementLeaves.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.LONG)), FILE, new ArrayList<>());
         assertSame(plan.fields().get(0).info(), plan.reference());
         return plan;
     }

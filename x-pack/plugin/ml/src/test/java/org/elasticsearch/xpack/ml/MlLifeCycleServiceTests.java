@@ -69,7 +69,9 @@ import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_IN_FLIGHT_TIM
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_NODE_STALE_TIMEOUT;
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_RECHECK_INTERVAL;
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.isNodeSafeToShutdown;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -587,6 +589,11 @@ public class MlLifeCycleServiceTests extends ESTestCase {
 
         service.signalGracefulShutdown(state, List.of("node-2", "node-3"), fixedClock(now.plus(VACATE_NODE_STALE_TIMEOUT)));
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testStaleNodeTimeoutShouldBeBetweenInFlightTimeoutAndGracefulShutdownCutoff() {
+        assertThat(VACATE_NODE_STALE_TIMEOUT, greaterThan(VACATE_IN_FLIGHT_TIMEOUT));
+        assertThat(VACATE_NODE_STALE_TIMEOUT, lessThan(MAX_GRACEFUL_SHUTDOWN_TIME));
     }
 
     public void testVacatedJobsGivenDatafeedFinishedStartingLaterShouldVacateItOnNextPass() {

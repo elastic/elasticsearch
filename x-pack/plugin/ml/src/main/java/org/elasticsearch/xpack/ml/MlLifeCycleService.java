@@ -66,9 +66,11 @@ public class MlLifeCycleService {
     static final Duration VACATE_IN_FLIGHT_TIMEOUT = Duration.of(5, ChronoUnit.MINUTES);
     /**
      * How long a shutting down node can keep the same number of jobs before it stops sharing the free slots. This is longer
-     * than {@link #VACATE_IN_FLIGHT_TIMEOUT}, so that slots released by that timeout are still shared between all nodes.
+     * than {@link #VACATE_IN_FLIGHT_TIMEOUT}, so that slots released by that timeout are still shared between all nodes, and
+     * shorter than {@link #MAX_GRACEFUL_SHUTDOWN_TIME}, so that a node waiting behind a stuck node gets a share before the
+     * shutdown times out.
      */
-    static final Duration VACATE_NODE_STALE_TIMEOUT = VACATE_IN_FLIGHT_TIMEOUT.multipliedBy(2);
+    static final Duration VACATE_NODE_STALE_TIMEOUT = VACATE_IN_FLIGHT_TIMEOUT.multipliedBy(3).dividedBy(2);
 
     static final TimeValue VACATE_RECHECK_INTERVAL = TimeValue.timeValueSeconds(30);
 

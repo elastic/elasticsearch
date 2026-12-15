@@ -651,6 +651,13 @@ public class ExternalSourceCacheService implements Closeable {
         }
     }
 
+    /** Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
+     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock. */
+    @Nullable
+    public FileList getListingIfPresent(ListingCacheKey key) {
+        return enabled ? listingStore.cache().getIfCompleted(key) : null;
+    }
+
     /**
      * Coordinator-side entry point. Takes the {@code DriverCompletionInfo.capturedSourceMetadata}
      * payload — raw per-file contribution lists shipped back from every data node — merges each

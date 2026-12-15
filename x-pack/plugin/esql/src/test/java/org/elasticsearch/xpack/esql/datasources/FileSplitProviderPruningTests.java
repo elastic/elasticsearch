@@ -277,18 +277,29 @@ public class FileSplitProviderPruningTests extends ESTestCase {
             assertEquals(List.of(p2025), splitPaths(provider.discoverSplits(ctx2025)));
             assertEquals("listing cache must be reused across disjoint pruning hints", eagerRequests, harness.listObjectsRequests());
 
-            // Active paged listing: page 1 (year=2024) is pruned with non-null resume; refilling yields year=2025.
+            // Active paged listing (uncached so warm listing cache does not short-circuit page 1):
+            // page 1 (year=2024) is pruned with non-null resume; refilling yields year=2025.
+            FileSplitProvider coldPagedProvider = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                new DecompressionCodecRegistry(),
+                storageRegistry,
+                null,
+                Settings.EMPTY,
+                null,
+                new DatasetListingService(Settings.EMPTY, null, null, null, null),
+                null
+            );
             Map<String, Object> ffwConfig = Map.of("schema_resolution", "first_file_wins");
             SplitDiscoveryContext pagedPruned = discoveryCtx(schema, FileList.EMPTY, yearMeta, ffwConfig, true, List.of(eq2025));
-            assertTrue(provider.listingShapeAllowsPaging(pagedPruned));
-            SplitDiscoveryResult page1 = provider.discoverSplits(pagedPruned);
+            assertTrue(coldPagedProvider.listingShapeAllowsPaging(pagedPruned));
+            SplitDiscoveryResult page1 = coldPagedProvider.discoverSplits(pagedPruned);
             assertNotNull("paged listing must return resume token on page 1", page1.resume());
             assertTrue("page 1 year=2024 must be pruned by attached hint", page1.splits().isEmpty());
-            assertEquals(List.of(p2025), splitPaths(provider.discoverSplits(pagedPruned.withResume(page1.resume()))));
+            assertEquals(List.of(p2025), splitPaths(coldPagedProvider.discoverSplits(pagedPruned.withResume(page1.resume()))));
 
             // Control: without pruning hints, page 1 keeps year=2024.
             SplitDiscoveryContext pagedNoHints = discoveryCtx(schema, FileList.EMPTY, yearMeta, ffwConfig, true, List.of());
-            assertEquals(List.of(p2024), splitPaths(provider.discoverSplits(pagedNoHints)));
+            assertEquals(List.of(p2024), splitPaths(coldPagedProvider.discoverSplits(pagedNoHints)));
         }
     }
 

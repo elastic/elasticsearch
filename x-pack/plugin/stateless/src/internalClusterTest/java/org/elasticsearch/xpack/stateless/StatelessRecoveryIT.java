@@ -71,9 +71,11 @@ import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_
 import static org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type.SIGTERM;
 import static org.elasticsearch.discovery.PeerFinder.DISCOVERY_FIND_PEERS_INTERVAL_SETTING;
 import static org.elasticsearch.index.MergePolicyConfig.INDEX_MERGE_ENABLED;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.stateless.commits.BccBlob.blobNameFromGeneration;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -151,6 +153,45 @@ public class StatelessRecoveryIT extends AbstractStatelessPluginIntegTestCase {
         updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1), indexName);
         ensureGreen(indexName);
         assertHitCount(prepareSearch(indexName).setQuery(QueryBuilders.termQuery("custom", "value")), customDocs);
+    }
+
+    public void testFewerReplicasRemoveTheSearchShardOnALeavingNode() {
+        startMasterAndIndexNode();
+        startSearchNodes(3);
+        final String indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 3).build());
+        ensureGreen(indexName);
+
+        final var replicas = clusterService().state().routingTable().index(indexName).shard(0).replicaShards();
+        assertAcked(
+            clusterAdmin().execute(
+                PutShutdownNodeAction.INSTANCE,
+                new PutShutdownNodeAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    replicas.getLast().currentNodeId(),
+                    SIGTERM,
+                    "node sigterm",
+                    null,
+                    null,
+                    TimeValue.timeValueSeconds(30)
+                )
+            )
+        );
+        setReplicaCount(2, indexName);
+
+        ensureGreen(indexName);
+        assertThat(
+            clusterService().state()
+                .routingTable()
+                .index(indexName)
+                .shard(0)
+                .replicaShards()
+                .stream()
+                .map(shard -> shard.allocationId().getId())
+                .toList(),
+            containsInAnyOrder(replicas.get(0).allocationId().getId(), replicas.get(1).allocationId().getId())
+        );
     }
 
     public void testTranslogRecoveryWithHeavyIndexing() throws Exception {

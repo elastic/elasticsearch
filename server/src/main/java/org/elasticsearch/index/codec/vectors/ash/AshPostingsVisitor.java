@@ -61,9 +61,6 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
  */
 public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
 
-    /** Bytes of the largest per-vector corrections: scale, offset, and for EUCLIDEAN vecCentroidDot and vecCentroidSqDist. */
-    static final int MAX_CORRECTION_BYTES = 4 * Float.BYTES;
-
     /** Bytes of correction data per vector: scale and offset, plus vecCentroidDot and vecCentroidSqDist for EUCLIDEAN. */
     public static int correctionBytes(VectorSimilarityFunction similarityFunction) {
         return similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? 4 * Float.BYTES : 2 * Float.BYTES;
@@ -109,8 +106,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
             indexInput,
             acceptDocs,
             layout.codeBytes(projection.nDims()),
-            correctionBytes(similarityFunction),
-            similarityConverter(similarityFunction),
             centroidReader
         );
     }
@@ -221,7 +216,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     final int[] docIdsScratch = new int[BULK_SIZE];
     private final float[] scores = new float[BULK_SIZE];
     // Per-vector corrections in SoA layout: [scales][offsets][vecCentroidDots][vecCentroidSqDists]
-    private final byte[] bulkCorrectionsBuf = new byte[BULK_SIZE * MAX_CORRECTION_BYTES];
+    private final byte[] bulkCorrectionsBuf;
 
     // SoA base offsets into bulkCorrectionsBuf, recomputed per block (depend on blockSize)
     private int corrOffsetBase;
@@ -245,8 +240,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
      * @param indexInput input for reading posting list data (doc IDs, corrections)
      * @param acceptDocs live docs filter
      * @param packedCodeBytes bytes of packed codes per vector
-     * @param correctionBytes bytes of corrections per vector
-     * @param similarityConverter conversion of approximate dot products to scores
      * @param centroidReader function mapping centroid ordinal to float[] centroid vector
      */
     AshPostingsVisitor(
@@ -257,20 +250,19 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         IndexInput indexInput,
         Bits acceptDocs,
         int packedCodeBytes,
-        int correctionBytes,
-        ScoreTransform similarityConverter,
         CheckedIntFunction<float[], IOException> centroidReader
     ) {
         this.indexInput = indexInput;
         this.acceptDocs = acceptDocs;
         this.packedCodeBytes = packedCodeBytes;
-        this.correctionBytes = correctionBytes;
+        this.correctionBytes = correctionBytes(similarityFunction);
+        this.bulkCorrectionsBuf = new byte[BULK_SIZE * correctionBytes];
         this.similarityFunction = similarityFunction;
         this.query = query;
         this.centroidReader = centroidReader;
         this.scorer = scorer;
         this.preparedQuery = preparedQuery;
-        this.similarityConverter = similarityConverter;
+        this.similarityConverter = similarityConverter(similarityFunction);
     }
 
     @Override
@@ -442,8 +434,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
                 delegate.indexInput,
                 delegate.acceptDocs,
                 delegate.packedCodeBytes,
-                delegate.correctionBytes,
-                delegate.similarityConverter,
                 delegate.centroidReader
             );
             this.startDocId = startDocId;

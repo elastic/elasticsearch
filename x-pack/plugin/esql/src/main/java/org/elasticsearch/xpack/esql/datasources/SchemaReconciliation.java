@@ -51,7 +51,7 @@ import java.util.function.Function;
  * promotion (integers above {@code 2^53} are not exact), and {@link DataType#KEYWORD} as the
  * cross-type top. {@link #schemaWiden} is the lossless form and stays {@code null} for
  * {@code LONG + DOUBLE}. {@code schema_resolution = "strict"} still rejects on exact type
- * inequality, and on any difference in what a list, map or struct holds
+ * inequality, and on any difference other than nullability in what a list, map or struct holds
  * ({@link #validateStrictTypeMatch}); it does not call {@link #schemaWiden}.
  * <p>
  * Under {@code UNION_BY_NAME}, a {@code LONG + DOUBLE} column becomes {@code DOUBLE} with a
@@ -372,7 +372,7 @@ public final class SchemaReconciliation {
                         + STRICT_MISMATCH_FIX
                 );
             }
-            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, label);
+            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), label);
         }
     }
 
@@ -401,7 +401,7 @@ public final class SchemaReconciliation {
                         + STRICT_MISMATCH_FIX
                 );
             }
-            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, label);
+            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), label);
         }
     }
 
@@ -443,16 +443,6 @@ public final class SchemaReconciliation {
     private static final String WITHIN_FILE_WIDENING_FIX =
         "; declare the column's type to avoid inference, or set [schema_resolution] to a value other than [strict] to allow it";
 
-    private static void validateStrictTypeMatch(
-        StoragePath refPath,
-        DatasetField refAttr,
-        StoragePath filePath,
-        DatasetField fileAttr,
-        Function<StoragePath, String> label
-    ) {
-        validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), label);
-    }
-
     /**
      * Compares one field and what is below it, and names the first field that differs by its path below the column
      * ({@code answers.ttl}), so the message stays short however much the column holds. Nullability is tolerated
@@ -485,18 +475,19 @@ public final class SchemaReconciliation {
         if (refAttr.children().equals(fileAttr.children())) {
             return;
         }
-        for (DatasetField refChild : refAttr.children().values()) {
-            DatasetField fileChild = fileAttr.children().get(refChild.name());
-            String childName = nameBelow(refAttr, name, refChild);
+        // By name, so the same files give the same message whatever order a map gives its fields in.
+        TreeSet<String> childNames = new TreeSet<>(refAttr.children().keySet());
+        childNames.addAll(fileAttr.children().keySet());
+        for (String childName : childNames) {
+            DatasetField refChild = refAttr.children().get(childName);
+            DatasetField fileChild = fileAttr.children().get(childName);
             if (fileChild == null) {
-                throw strictMissingField(filePath, refPath, childName, label);
+                throw strictMissingField(filePath, refPath, nameBelow(refAttr, name, refChild), label);
             }
-            validateStrictTypeMatch(refPath, refChild, filePath, fileChild, childName, label);
-        }
-        for (DatasetField fileChild : fileAttr.children().values()) {
-            if (refAttr.children().containsKey(fileChild.name()) == false) {
+            if (refChild == null) {
                 throw strictMissingField(refPath, filePath, nameBelow(fileAttr, name, fileChild), label);
             }
+            validateStrictTypeMatch(refPath, refChild, filePath, fileChild, nameBelow(refAttr, name, refChild), label);
         }
     }
 
@@ -549,7 +540,7 @@ public final class SchemaReconciliation {
      * The unified output schema is not interned: its {@code NameId}s belong to the plan.
      *
      * @param fileMetadata ordered map of file path → metadata (insertion order = file sort order)
-     * @param warningSink where the widening notices (keyword fallback, long/double precision loss) go
+     * @param warningSink where the merge notices (keyword fallback, long/double precision loss, unsupported) go
      * @param interner shares file schemas and mappings inside this resolve. Callers without a planning reservation pass
      *                 {@code new SchemaInterner(null, 0)}
      * @return reconciliation result with unified schema and per-file mappings
@@ -585,7 +576,7 @@ public final class SchemaReconciliation {
         // distinct types in first-seen order. Later files still update the type set and the count, so a
         // type change after the third file is not lost, but their paths are never stored: the printer
         // does not quote them, and a columns × files map is a heap spike discarded when this method
-        // returns. The scratch is O(columns) and dead before return, so it is not charged on
+        // returns. The scratch is O(fields) and dead before return, so it is not charged on
         // ExternalPlanningReservation. chargeQuery holds until query close; reserving this scratch would
         // sit on the breaker after the objects are gone. The 760 × files credit is for the retained
         // schema map, not this. The scratch has at most one entry per merged field, so the maxFields check below bounds
@@ -1006,7 +997,7 @@ public final class SchemaReconciliation {
         // Unsupported because the files disagree. A column unsupported in every file that has it is what the files say.
         List<ColumnContributions> warned = new ArrayList<>();
         for (MergedField e : merged) {
-            if (isUnsupportedValue(e.field()) && e.contributions().hasSupportedContributor()) {
+            if (isUnsupportedValue(e.field()) && e.contributions().hasContributorOtherThanUnsupportedValue()) {
                 warned.add(e.contributions());
             }
         }
@@ -1072,7 +1063,7 @@ public final class SchemaReconciliation {
         // LinkedHashSet, not EnumSet: warning text must follow first-seen order, and EnumSet would reorder it.
         private final LinkedHashSet<DataType> distinctTypes = new LinkedHashSet<>();
         private final LinkedHashSet<String> distinctTypeNames = new LinkedHashSet<>();
-        private boolean supportedContributor;
+        private boolean contributorOtherThanUnsupportedValue;
         /** Set by {@link #joined} when files gave the column, or a field below it, different types. */
         private boolean typeChanged;
         /** The same scratch for the fields below, by name; filled only when {@link #typeChanged}. */
@@ -1093,12 +1084,12 @@ public final class SchemaReconciliation {
             contributorCount++;
             distinctTypes.add(field.dataType());
             distinctTypeNames.add(typeName);
-            supportedContributor |= isUnsupportedValue(field) == false;
+            contributorOtherThanUnsupportedValue |= isUnsupportedValue(field) == false;
         }
 
         /** Whether any file has the column as something other than an unsupported value. */
-        boolean hasSupportedContributor() {
-            return supportedContributor;
+        boolean hasContributorOtherThanUnsupportedValue() {
+            return contributorOtherThanUnsupportedValue;
         }
 
         boolean hasNonStringContributor() {

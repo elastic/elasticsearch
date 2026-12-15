@@ -2192,6 +2192,19 @@ public class SchemaReconciliationTests extends ESTestCase {
             () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(map))))
         );
         assertEquals("[f2.parquet]: column [answers] is [map], in [f1.parquet] it is [list]" + fix, e.getMessage());
+        // Of several fields that differ, the first by name is the one reported.
+        DatasetField several = listOfStructs(
+            "answers",
+            below("type", DataType.LONG),
+            below("ttl", DataType.KEYWORD),
+            below("class", DataType.KEYWORD),
+            below("extra", DataType.KEYWORD)
+        );
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(several))))
+        );
+        assertEquals("[f1.parquet] has no column [answers.class], which [f2.parquet] has" + fix, e.getMessage());
         // Nullability is tolerated below a column as it is for one.
         DatasetField required = listOfStructs(
             "answers",

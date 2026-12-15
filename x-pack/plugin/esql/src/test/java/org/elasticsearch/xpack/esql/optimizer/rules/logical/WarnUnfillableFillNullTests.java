@@ -14,8 +14,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -53,6 +55,19 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
 
     private static Literal integer(int value) {
         return new Literal(Source.EMPTY, value, DataType.INTEGER);
+    }
+
+    /**
+     * An unsupported column that may hold values, so it is not {@link UnsupportedAttribute#isAlwaysNull() always null}. A field that the
+     * queried indices map to different types is one, as {@code FieldAttribute#flagTypeConflicts} makes it.
+     */
+    private static UnsupportedAttribute mayHoldValues(String name) {
+        return new UnsupportedAttribute(
+            Source.EMPTY,
+            name,
+            new UnsupportedEsField(name, List.of("keyword", "long")),
+            "Cannot use field [" + name + "] due to ambiguities being mapped as [2] incompatible types"
+        );
     }
 
     /** The same column, unfillable for the same reason, warns identically whether it was named or swept up by `*`. */
@@ -133,5 +148,21 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         Attribute i = getFieldAttribute("i", DataType.INTEGER);
         applyRule(fillNull(integer(0), List.of(i), List.of(i), false));
         ensureNoWarnings();
+    }
+
+    /** An unsupported column joins the one summary of the other columns left unchanged, whatever the value. */
+    public void testUnsupportedColumnIsInTheSameSummaryAsOtherUnfillableColumns() {
+        List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), mayHoldValues("u"));
+
+        applyRule(fillNull(integer(0), output, List.of(), true));
+        assertWarnings(
+            "Line -1:-1: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [d, u]"
+        );
+
+        applyRule(fillNull(null, output, List.of(), true));
+        assertWarnings(
+            "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [d, u]; "
+                + "provide an explicit value"
+        );
     }
 }

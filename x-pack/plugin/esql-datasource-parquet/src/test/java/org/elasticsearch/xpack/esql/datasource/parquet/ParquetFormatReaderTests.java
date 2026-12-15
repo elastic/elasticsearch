@@ -6712,6 +6712,53 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(0, roomy.getUsed());
     }
 
+    /**
+     * Each of several lists walks a wide element and then drops it on a name collision. What a dropped walk charged is
+     * given back as it is dropped, so the charge held at any moment is about one walk's, not the sum of them all.
+     */
+    public void testUndescribedElementsGiveBackTheirCharge() throws Exception {
+        int lists = 8;
+        int fieldCount = 1_500;
+        Type[] columns = new Type[lists];
+        for (int l = 0; l < lists; l++) {
+            Types.GroupBuilder<GroupType> element = Types.optionalGroup();
+            for (int i = 0; i < fieldCount; i++) {
+                element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("element_field_with_a_long_name_" + i));
+            }
+            element.addField(Types.optionalGroup().optional(PrimitiveType.PrimitiveTypeName.INT64).named("city").named("addr"));
+            element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("addr.city"));
+            columns[l] = Types.optionalGroup()
+                .as(LogicalTypeAnnotation.listType())
+                .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
+                .named("items_" + l);
+        }
+        byte[] data = createParquetFile(new MessageType("test_schema", columns), factory -> List.of(factory.newGroup()));
+
+        AtomicLong schemaBytes = new AtomicLong();
+        AtomicLong peak = new AtomicLong();
+        LimitedBreaker tracking = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                    schemaBytes.addAndGet(bytes);
+                    peak.accumulateAndGet(getUsed(), Math::max);
+                }
+            }
+        };
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(tracking, blockFactory.bigArrays()));
+        reader.clearFooterCachesForTests();
+        List<DatasetField> schema = reader.metadata(createStorageObject(data)).schema();
+        assertEquals(lists, schema.size());
+        for (DatasetField column : schema) {
+            assertTrue(column.name(), column.children().isEmpty());
+        }
+        long oneWalk = schemaBytes.get() / lists;
+        assertTrue("each walk must pass a charge batch for this to measure anything", oneWalk > 64 * 1024);
+        assertTrue("held [" + peak.get() + "] against one walk's [" + oneWalk + "]", peak.get() < 2 * oneWalk);
+        assertEquals(0, tracking.getUsed());
+    }
+
     /** A file with more columns than the cap is refused with a message naming the cap and the settings that raise it. */
     public void testWidthRefusalMessage() throws Exception {
         ExternalClientException e = expectThrows(

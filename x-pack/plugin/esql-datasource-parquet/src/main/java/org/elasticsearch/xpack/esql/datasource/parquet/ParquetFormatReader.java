@@ -4926,9 +4926,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /**
      * Charges the circuit breaker for the attributes a footer is flattened into, in batches, so a very wide schema trips
      * the breaker while it is built rather than after. Each field visited is charged {@link HeapEstimates#columnBytes} of
-     * its dotted path: the attribute for a leaf, the path string the children are built from for a group. Inside a list's
-     * element only the fields described are charged, not the groups they flatten through. Closing releases everything
-     * charged. An allowance, not a measured size.
+     * the name it is built under: the attribute for a leaf, the path string the children are built from for a group. A
+     * column is charged its dotted path, and a field inside a list's element the name relative to the element, which is
+     * what each keeps. An element that ends up undescribed gives back what its walk charged. Closing releases everything
+     * still charged. An allowance, not a measured size.
      */
     static final class SchemaBudget implements Releasable {
         static final String LABEL = "parquet_schema_columns";
@@ -4942,13 +4943,27 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             this.breaker = breaker;
         }
 
-        void add(String name) {
-            pending += HeapEstimates.columnBytes(name.length());
+        /** Charges one field built under {@code name} and returns the bytes charged for it. */
+        long add(String name) {
+            long charged = HeapEstimates.columnBytes(name.length());
+            pending += charged;
             if (pending >= BATCH_BYTES) {
                 long bytes = pending;
                 pending = 0;
                 breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
                 reserved += bytes;
+            }
+            return charged;
+        }
+
+        /** Gives back {@code bytes} that {@link #add} charged for fields that were then dropped. */
+        void giveBack(long bytes) {
+            long unreserved = Math.min(pending, bytes);
+            pending -= unreserved;
+            long fromBreaker = bytes - unreserved;
+            if (fromBreaker > 0) {
+                breaker.addWithoutBreaking(-fromBreaker);
+                reserved -= fromBreaker;
             }
         }
 
@@ -4999,7 +5014,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // The fields the cap leaves for this element once the list column itself is counted; past them the list
                 // describes no element rather than refusing a file whose columns fit.
                 int allowance = schemaMaxFields - out.width() - 1;
-                children = describeElement(element, dottedPath, depth, allowance, budget);
+                children = describeElement(element, depth, allowance, budget);
             }
             if (children.isEmpty()) {
                 if (element != null) {
@@ -5071,16 +5086,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * is nullable. Empty when two fields would share a name, or at the first field past {@code allowance}, so the list
      * column then describes no element and a wide element is not walked to its end.
      */
-    private Map<String, DatasetField> describeElement(
-        GroupType element,
-        String listPath,
-        int listDepth,
-        int allowance,
-        SchemaBudget budget
-    ) {
+    private Map<String, DatasetField> describeElement(GroupType element, int listDepth, int allowance, SchemaBudget budget) {
         ElementWalk walk = new ElementWalk(allowance);
         for (Type field : element.getFields()) {
-            if (collectElementFields(field, field.getName(), listDepth + 1, listPath, walk, budget) == false) {
+            if (collectElementFields(field, field.getName(), listDepth + 1, walk, budget) == false) {
+                // The fields built so far are dropped, so they stop counting against the rest of the footer.
+                budget.giveBack(walk.charged);
                 return Map.of();
             }
         }
@@ -5091,6 +5102,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private static final class ElementWalk {
         private final int allowance;
         private final Map<String, DatasetField> fields = new HashMap<>();
+        /** What this walk has charged, given back if the element ends up undescribed. */
+        private long charged;
 
         ElementWalk(int allowance) {
             this.allowance = allowance;
@@ -5107,19 +5120,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /** Adds {@code field} and anything it flattens into to {@code out}; {@code false} once the element is not described. */
-    private static boolean collectElementFields(Type field, String name, int depth, String listPath, ElementWalk out, SchemaBudget budget) {
+    private static boolean collectElementFields(Type field, String name, int depth, ElementWalk out, SchemaBudget budget) {
+        out.charged += budget.add(name);
         boolean withinDepth = depth <= MAX_STRUCT_FLATTENING_DEPTH;
         // An element field holds one value per element, so a repeated one is neither typed nor flattened through.
         boolean single = single(field);
         if (withinDepth && single && field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false) {
             for (Type child : field.asGroupType().getFields()) {
-                if (collectElementFields(child, name + "." + child.getName(), depth + 1, listPath, out, budget) == false) {
+                if (collectElementFields(child, name + "." + child.getName(), depth + 1, out, budget) == false) {
                     return false;
                 }
             }
             return true;
         }
-        budget.add(listPath + "." + name);
         DataType type = withinDepth && single && field.isPrimitive() ? convertParquetTypeToEsql(field) : DataType.UNSUPPORTED;
         return out.add(name, type);
     }

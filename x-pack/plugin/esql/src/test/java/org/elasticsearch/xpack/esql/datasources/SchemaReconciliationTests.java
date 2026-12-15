@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -1946,6 +1947,40 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(
             2,
             SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 6).unifiedSchema().size()
+        );
+    }
+
+    /**
+     * A file that appears when a dataset is listed again is read under the schema strict mode settled on. Files that
+     * differ below a column never get that far: with only their column types compared they passed strict mode, and the
+     * re-listing then failed for want of one schema.
+     */
+    public void testFileListedAgainUnderStrictGetsTheSharedSchema() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        StoragePath appeared = path("s3://b/f3.parquet");
+        DatasetField answers = listOfStructs("answers", below("type", DataType.KEYWORD));
+        FileList listedAgain = GlobExpander.fileListOf(
+            List.of(
+                new StorageEntry(f1, 1, Instant.EPOCH),
+                new StorageEntry(f2, 1, Instant.EPOCH),
+                new StorageEntry(appeared, 1, Instant.EPOCH)
+            ),
+            "s3://b/*.parquet"
+        );
+
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> agreed = SchemaReconciliation.reconcileStrict(
+            f1,
+            orderedMap(f1, meta(List.of(answers)), f2, meta(List.of(listOfStructs("answers", below("type", DataType.KEYWORD)))))
+        ).perFileInfo();
+        assertEquals(new ExternalSchema(List.of(answers)), SchemaReconciliation.pinnedOver(agreed, listedAgain).get(appeared).fileSchema());
+
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(
+                f1,
+                orderedMap(f1, meta(List.of(answers)), f2, meta(List.of(listOfStructs("answers", below("ttl", DataType.LONG)))))
+            )
         );
     }
 

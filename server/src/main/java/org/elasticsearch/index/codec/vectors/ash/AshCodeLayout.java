@@ -17,14 +17,16 @@ import org.elasticsearch.simdvec.AshPreparedQuery;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * The layout ASH document codes are written in, which follows from their bits per dimension: 1 and 2 bit codes are in the
  * {@link AshFastScan} layout, scored with lookup tables, and 4 bit codes in the {@link AshD4Q8} layout, scored against an
  * int8 query. The writer packs codes and the reader prepares queries and scorers through the same layout, so the two always
- * agree on it.
+ * agree on it. The layouts are also the single list of the bits per dimension ASH supports.
  */
-enum AshCodeLayout {
+public enum AshCodeLayout {
     FASTSCAN_1_BIT(1),
     FASTSCAN_2_BIT(2),
     D4Q8(AshD4Q8.BITS_PER_DIM);
@@ -35,14 +37,31 @@ enum AshCodeLayout {
         this.bitsPerDim = bitsPerDim;
     }
 
-    /** Returns the layout of codes with {@code bitsPerDim} bits per dimension. */
-    static AshCodeLayout forBits(int bitsPerDim) {
-        return switch (bitsPerDim) {
-            case 1 -> FASTSCAN_1_BIT;
-            case 2 -> FASTSCAN_2_BIT;
-            case 4 -> D4Q8;
-            default -> throw new IllegalArgumentException("ASH codes have 1, 2 or 4 bits per dimension, got " + bitsPerDim);
-        };
+    /**
+     * Returns the layout of codes with {@code bitsPerDim} bits per dimension.
+     * @throws IllegalArgumentException if ASH does not support {@code bitsPerDim}
+     */
+    public static AshCodeLayout forBits(int bitsPerDim) {
+        for (AshCodeLayout layout : values()) {
+            if (layout.bitsPerDim == bitsPerDim) {
+                return layout;
+            }
+        }
+        throw new IllegalArgumentException("ASH bits per dimension must be one of " + supportedBits() + ", got " + bitsPerDim);
+    }
+
+    /** Returns whether ASH supports {@code bitsPerDim} bits per dimension. */
+    public static boolean isSupported(int bitsPerDim) {
+        return Arrays.stream(values()).anyMatch(layout -> layout.bitsPerDim == bitsPerDim);
+    }
+
+    /** The supported bits per dimension, for error messages. */
+    public static List<Integer> supportedBits() {
+        return Arrays.stream(values()).map(AshCodeLayout::bitsPerDim).toList();
+    }
+
+    public int bitsPerDim() {
+        return bitsPerDim;
     }
 
     /** Bytes of codes per vector of {@code nDims} projected dimensions. */

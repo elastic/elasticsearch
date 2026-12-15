@@ -60,7 +60,7 @@ public class AshPostingsVisitorTests extends ESTestCase {
             VectorSimilarityFunction.EUCLIDEAN,
             input,
             null,
-            bitsPerDim,
+            AshCodeLayout.forBits(bitsPerDim),
             ord -> centroid,
             transforms
         );
@@ -133,7 +133,7 @@ public class AshPostingsVisitorTests extends ESTestCase {
             VectorSimilarityFunction.EUCLIDEAN,
             input,
             null,
-            bitsPerDim,
+            AshCodeLayout.forBits(bitsPerDim),
             ord -> centroid,
             values,
             startDoc,

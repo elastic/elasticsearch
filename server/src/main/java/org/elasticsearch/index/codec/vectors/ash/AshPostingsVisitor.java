@@ -75,7 +75,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
      * @param similarityFunction the vector similarity function for score conversion
      * @param indexInput input for reading posting list data (must be unwrapped for MemorySegment access)
      * @param acceptDocs live docs filter
-     * @param bitsPerDim bits per dimension for document codes
+     * @param layout the layout of the document codes
      * @param centroidReader function mapping centroid ordinal to float[] centroid vector
      * @param transformCache the query's cache of transformed queries, to reuse the prepared query of another
      *                         segment with the same projection matrix, or {@link QueryTransformCache#NONE} to prepare it
@@ -88,11 +88,10 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         VectorSimilarityFunction similarityFunction,
         IndexInput indexInput,
         Bits acceptDocs,
-        int bitsPerDim,
+        AshCodeLayout layout,
         CheckedIntFunction<float[], IOException> centroidReader,
         QueryTransformCache transformCache
     ) throws IOException {
-        AshCodeLayout layout = AshCodeLayout.forBits(bitsPerDim);
         AshPreparedQuery preparedQuery = transformCache.getSharedQuery(
             new ProjectedQueryKey(projection.id(), layout),
             () -> prepareQuery(projection, query, layout)
@@ -120,7 +119,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
      * @param similarityFunction the vector similarity function for score conversion
      * @param indexInput input for reading posting list data (must be unwrapped for MemorySegment access)
      * @param acceptDocs live docs filter
-     * @param bitsPerDim bits per dimension for document codes
+     * @param layout the layout of the document codes
      * @param centroidReader function mapping centroid ordinal to float[] centroid vector
      * @param vectorValues vector values for ordinal-to-doc translation in the sliced path
      * @param startDoc inclusive start of the slice doc range
@@ -136,7 +135,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         VectorSimilarityFunction similarityFunction,
         IndexInput indexInput,
         Bits acceptDocs,
-        int bitsPerDim,
+        AshCodeLayout layout,
         CheckedIntFunction<float[], IOException> centroidReader,
         KnnVectorValues vectorValues,
         int startDoc,
@@ -149,7 +148,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
             similarityFunction,
             indexInput,
             acceptDocs,
-            bitsPerDim,
+            layout,
             centroidReader,
             transformCache
         );

@@ -10,11 +10,11 @@
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 
 import java.util.Collections;
 import java.util.Map;
 import java.util.NavigableMap;
-import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -63,7 +63,6 @@ public record IvfSegmentConfig(
     public record AshConfig(float projectedDimsFraction, int maxProjectedDims, int bitsPerDim, int trainingIterations, int trainingFactor)
         implements
             QuantConfig {
-        private static final Set<Integer> SUPPORTED_BITS_PER_DIM = Set.of(1, 2, 4);
 
         public static final float DEFAULT_PROJECTED_DIMS_FRACTION = 0.5f;
         public static final int DEFAULT_MAX_PROJECTED_DIMS = 1024;
@@ -136,7 +135,7 @@ public record IvfSegmentConfig(
          * Returns {@code true} if the given bits-per-dimension value is supported for ASH document encoding.
          */
         public static boolean isValidBitsPerDim(int bits) {
-            return SUPPORTED_BITS_PER_DIM.contains(bits);
+            return AshCodeLayout.isSupported(bits);
         }
 
         /**
@@ -144,9 +143,7 @@ public record IvfSegmentConfig(
          * @throws IllegalArgumentException if {@code bits} is not a supported value
          */
         public static void validateBitsPerDim(int bits) {
-            if (isValidBitsPerDim(bits) == false) {
-                throw new IllegalArgumentException("ASH bitsPerDim must be one of " + SUPPORTED_BITS_PER_DIM + ", got: " + bits);
-            }
+            AshCodeLayout.forBits(bits);
         }
 
         /**

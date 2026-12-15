@@ -29,6 +29,7 @@ import org.apache.lucene.util.packed.DirectWriter;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsVisitor;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.AshQueryProjection;
@@ -38,7 +39,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIterator;
 import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
-import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
 import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
@@ -190,8 +190,11 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             maxSliceSize = input.readVInt();
         }
         int ashBitsPerDim = input.readVInt();
-        if (IvfSegmentConfig.AshConfig.isValidBitsPerDim(ashBitsPerDim) == false) {
-            throw new CorruptIndexException("Invalid ASH bits per dimension: " + ashBitsPerDim, input);
+        AshCodeLayout codeLayout;
+        try {
+            codeLayout = AshCodeLayout.forBits(ashBitsPerDim);
+        } catch (IllegalArgumentException e) {
+            throw new CorruptIndexException(e.getMessage(), input, e);
         }
         return new ASHFieldEntry(
             rawVectorFormat,
@@ -211,7 +214,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             preconditionerLength,
             numSlices,
             maxSliceSize,
-            ashBitsPerDim
+            codeLayout
         );
     }
 
@@ -293,7 +296,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
 
     /** Returns the bits per projected dimension the given field was written with in this segment, for tests. */
     int getBitsPerDimForTest(FieldInfo fieldInfo) {
-        return fields.get(fieldInfo.number).ashBitsPerDim();
+        return fields.get(fieldInfo.number).codeLayout().bitsPerDim();
     }
 
     /** Returns the number of slices recorded for the given field in this segment, for tests. */
@@ -369,7 +372,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
                 fieldInfo.getVectorSimilarityFunction(),
                 unwrappedInput,
                 needsScoring,
-                entry.ashBitsPerDim(),
+                entry.codeLayout(),
                 centroidReader,
                 values,
                 startDoc,
@@ -383,7 +386,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             fieldInfo.getVectorSimilarityFunction(),
             unwrappedInput,
             needsScoring,
-            entry.ashBitsPerDim(),
+            entry.codeLayout(),
             centroidReader,
             transformCache
         );
@@ -482,8 +485,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
     }
 
     /**
-     * ASH-specific field entry. Extends {@link FieldEntry} with the ASH bits-per-dimension
-     * configuration used for document vector encoding.
+     * ASH-specific field entry. Extends {@link FieldEntry} with the {@link AshCodeLayout} of the field's document codes.
      */
     public static class ASHFieldEntry extends FieldEntry {
         private final CentroidIndexFormat centroidIndexFormat;
@@ -491,7 +493,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
         final long preconditionerLength;
         final int numSlices;
         final int maxSliceSize;
-        private final int ashBitsPerDim;
+        private final AshCodeLayout codeLayout;
 
         ASHFieldEntry(
             String rawVectorFormat,
@@ -511,7 +513,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             long preconditionerLength,
             int numSlices,
             int maxSliceSize,
-            int ashBitsPerDim
+            AshCodeLayout codeLayout
         ) {
             super(
                 rawVectorFormat,
@@ -532,7 +534,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             this.preconditionerLength = preconditionerLength;
             this.numSlices = numSlices;
             this.maxSliceSize = maxSliceSize;
-            this.ashBitsPerDim = ashBitsPerDim;
+            this.codeLayout = codeLayout;
         }
 
         public CentroidIndexFormat centroidIndexFormat() {
@@ -547,8 +549,8 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             return preconditionerLength;
         }
 
-        public int ashBitsPerDim() {
-            return ashBitsPerDim;
+        public AshCodeLayout codeLayout() {
+            return codeLayout;
         }
 
         @Override

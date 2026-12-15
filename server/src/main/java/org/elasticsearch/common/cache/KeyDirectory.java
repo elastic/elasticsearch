@@ -28,7 +28,6 @@ final class KeyDirectory {
     private byte[] holders = new byte[64]; // FREE for a free id
     private int used;
     private int free = ABSENT;
-    private boolean created;
 
     /** The number of ids that can currently be addressed; per-id arrays of the structures must be at least this long. */
     int capacity() {
@@ -40,12 +39,10 @@ final class KeyDirectory {
         return index.get(hash);
     }
 
-    /** Whether the last {@link #getOrCreate} had to allocate an id. */
-    boolean lastCreated() {
-        return created;
-    }
-
-    /** The id of the key with this hash code, allocating one if it has none. A fresh id has no holders. */
+    /**
+     * The id of the key with this hash code, allocating one if it has none. A fresh id has no holders: if no structure goes on to hold
+     * it, the caller must give it back with {@link #releaseIfUnheld}.
+     */
     int getOrCreate(int hash) {
         final int candidate;
         if (free != ABSENT) {
@@ -60,10 +57,8 @@ final class KeyDirectory {
         }
         final int existing = index.getOrPut(hash, candidate);
         if (existing != ABSENT) {
-            created = false;
             return existing;
         }
-        created = true;
         if (free != ABSENT) {
             free = hashes[candidate];
         } else {
@@ -91,7 +86,11 @@ final class KeyDirectory {
         }
     }
 
-    /** Recycles an id that was allocated but is held by nobody. */
+    /**
+     * Recycles the id if it is allocated but held by nobody, as after a {@link #getOrCreate} that no structure followed with a hold.
+     * A no-op for a held id (every id that existed before that lookup is held) and for a free one, so callers need not track whether
+     * the lookup allocated.
+     */
     void releaseIfUnheld(int id) {
         if (holders[id] == 0) {
             release(id);

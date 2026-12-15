@@ -9,8 +9,6 @@
 
 package org.elasticsearch.common.cache;
 
-import java.util.Arrays;
-
 /**
  * An open-addressing map from a 32-bit key hash to a non-negative {@code int} slot number, with linear probing and backward-shift
  * deletion. Each table cell packs the hash and the slot into one {@code long}, so a probe touches one array and one cache line. It
@@ -144,11 +142,6 @@ final class FingerprintIndex {
         }
         c[hole] = 0;
         size--;
-    }
-
-    void clear() {
-        Arrays.fill(cells, 0);
-        size = 0;
     }
 
     private void grow() {

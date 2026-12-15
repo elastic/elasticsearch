@@ -19,6 +19,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.is;
 
 /**
  * Tests the shadow caches on their own. Accesses are replayed the way a cache replays them: one {@link KeyDirectory} id per hash code,
@@ -72,7 +73,7 @@ public class GhostTests extends ESTestCase {
         checkConsistency(directory, ghost);
         assertThat(directory.size(), equalTo(reference.size()));
         for (int hash : reference.keySet()) {
-            assertTrue(holds(directory, ghost, hash));
+            assertThat(holds(directory, ghost, hash), is(true));
         }
     }
 
@@ -91,12 +92,12 @@ public class GhostTests extends ESTestCase {
         int oneOff = popular;
         for (int i = 0; i < 20_000; i++) {
             final int key = randomBoolean() ? randomInt(popular - 1) : oneOff++;
-            final int[] statuses = access(directory, key, 1, null, lru, lfu);
+            final int[] statuses = access(directory, key, 1, Ghost.Membership.NOOP, lru, lfu);
             lruHits += statuses[0] == Ghost.HIT ? 1 : 0;
             lfuHits += statuses[1] == Ghost.HIT ? 1 : 0;
         }
         for (int key = 0; key < popular; key++) {
-            assertTrue("popular key " + key, holds(directory, lfu, key));
+            assertThat("popular key " + key, holds(directory, lfu, key), is(true));
         }
         assertThat(lfuHits, greaterThan(lruHits + lruHits / 2));
         checkConsistency(directory, lru, lfu);
@@ -118,7 +119,7 @@ public class GhostTests extends ESTestCase {
             for (int g = 0; g < ghosts.length; g++) {
                 heldBefore[g] = holds(directory, ghosts[g], hash);
             }
-            final int[] statuses = access(directory, hash, weight, null, ghosts);
+            final int[] statuses = access(directory, hash, weight, Ghost.Membership.NOOP, ghosts);
             for (int g = 0; g < ghosts.length; g++) {
                 final int expected = heldBefore[g] ? Ghost.HIT : weight > maxWeight ? Ghost.REJECTED : Ghost.ADMITTED;
                 assertThat(statuses[g], equalTo(expected));
@@ -138,15 +139,13 @@ public class GhostTests extends ESTestCase {
             ghosts[g].ensureCapacity(directory.capacity());
             statuses[g] = ghosts[g].access(hash & 0xFFFFFFFFL, id, weight, listener);
         }
-        if (directory.lastCreated()) {
-            directory.releaseIfUnheld(id);
-        }
+        directory.releaseIfUnheld(id);
         return statuses;
     }
 
     private static boolean holds(KeyDirectory directory, Ghost ghost, int hash) {
         final int id = directory.get(hash);
-        return id != KeyDirectory.ABSENT && ghost.contains(hash & 0xFFFFFFFFL, id);
+        return id != KeyDirectory.ABSENT && ghost.contains(id);
     }
 
     /** Every allocated id must be held by at least one ghost, and its hold count must match the ghosts that hold it. */
@@ -159,7 +158,7 @@ public class GhostTests extends ESTestCase {
             if (directory.isAllocated(id)) {
                 int holders = 0;
                 for (Ghost ghost : ghosts) {
-                    holders += ghost.contains(directory.fingerprint(id), id) ? 1 : 0;
+                    holders += ghost.contains(id) ? 1 : 0;
                 }
                 assertThat("holders of id " + id, directory.holders(id), equalTo(holders));
                 assertThat("id " + id + " is allocated but held by nobody", holders, greaterThan(0));

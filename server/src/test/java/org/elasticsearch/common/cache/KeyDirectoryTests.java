@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class KeyDirectoryTests extends ESTestCase {
@@ -46,22 +47,24 @@ public class KeyDirectoryTests extends ESTestCase {
                 final int id = directory.getOrCreate(hash);
                 final Integer known = ids.get(hash);
                 if (known == null) {
-                    assertTrue(directory.lastCreated());
                     assertThat(directory.holders(id), equalTo(0));
                     ids.put(hash, id);
                     holders.put(hash, 0);
                     allocated.add(hash);
                     mostAllocated = Math.max(mostAllocated, allocated.size());
                 } else {
-                    assertFalse(directory.lastCreated());
                     assertThat(id, equalTo(known.intValue()));
+                    assertThat("an id that existed before the lookup is held", directory.holders(id), greaterThan(0));
                 }
                 if (op < 5 && holders.get(hash) < MAX_HOLDERS) {
                     directory.hold(id);
                     holders.merge(hash, 1, Integer::sum);
-                } else if (holders.get(hash) == 0) {
-                    directory.releaseIfUnheld(id);   // looked up but held by nobody, as when no shadow cache admits a key
-                    forget(hash, ids, holders, allocated);
+                } else {
+                    // looked up but not held, as when no shadow cache admits a key: frees the id only if nobody else holds it
+                    directory.releaseIfUnheld(id);
+                    if (holders.get(hash) == 0) {
+                        forget(hash, ids, holders, allocated);
+                    }
                 }
             } else {
                 hash = allocated.get(randomInt(allocated.size() - 1));

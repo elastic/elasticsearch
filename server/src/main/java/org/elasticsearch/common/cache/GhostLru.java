@@ -41,7 +41,7 @@ final class GhostLru extends Ghost {
     }
 
     @Override
-    boolean contains(long fingerprint, int id) {
+    boolean contains(int id) {
         return next[id] != NOT_HELD;
     }
 
@@ -62,17 +62,13 @@ final class GhostLru extends Ghost {
         linkAtHead(id);
         directory.hold(id);
         total += clamped;
-        if (listener != null) {
-            listener.inserted(fp, id);
-        }
+        listener.inserted(fp, id);
         while (total > maxWeight && tail != NONE) {
             final int eldest = tail;
             unlink(eldest);
             next[eldest] = NOT_HELD;
             total -= weights[eldest];
-            if (listener != null) {
-                listener.evicted(directory.fingerprint(eldest), eldest);
-            }
+            listener.evicted(directory.fingerprint(eldest), eldest);
             directory.drop(eldest);
         }
         return ADMITTED;

@@ -35,6 +35,7 @@ final class GhostLfu extends Ghost {
     private long nonEmpty;                 // bit i is set when level i holds a key
     private int held;
     private long total;
+    private int[] rebuildOrder = new int[0];   // scratch space of rebuild, kept between halvings
 
     GhostLfu(long maxWeight, int sketchWidth, long sketchSample, KeyDirectory directory) {
         super(maxWeight);
@@ -61,15 +62,16 @@ final class GhostLfu extends Ghost {
     }
 
     @Override
-    boolean contains(long fingerprint, int id) {
+    boolean contains(int id) {
         return next[id] != NOT_HELD;
     }
 
     @Override
     int access(long fp, int id, long weight, Membership listener) {
-        final int estimate = sketch.incrementAndEstimate(fp);
-        if (sketch.wasHalved()) {
-            rebuild();
+        int estimate = sketch.incrementAndEstimate(fp);
+        if (sketch.isSampleFull()) {
+            halveSketch();
+            estimate >>>= 1;   // halving maps every counter c to c >>> 1, so it maps their minimum the same way
         }
         if (next[id] != NOT_HELD) {
             final int target = levelOf(estimate);
@@ -90,9 +92,7 @@ final class GhostLfu extends Ghost {
         directory.hold(id);
         total += clamped;
         linkAtMru(id, levelOf(estimate));
-        if (listener != null) {
-            listener.inserted(fp, id);
-        }
+        listener.inserted(fp, id);
         return ADMITTED;
     }
 
@@ -101,16 +101,23 @@ final class GhostLfu extends Ghost {
         unlink(id);
         next[id] = NOT_HELD;
         total -= weights[id];
-        if (listener != null) {
-            listener.evicted(directory.fingerprint(id), id);
-        }
+        listener.evicted(directory.fingerprint(id), id);
         directory.drop(id);
+    }
+
+    /** Halves the sketch, which leaves every level stale, and re-levels the held keys. The only place the sketch is halved. */
+    private void halveSketch() {
+        sketch.halve();
+        rebuild();
     }
 
     /** After the sketch was halved every level is stale: put every held key on the level of its new estimate, keeping the order. */
     private void rebuild() {
         int count = 0;
-        final int[] order = new int[held];   // transient: a rebuild only follows a halving of the sketch
+        if (rebuildOrder.length < held) {
+            rebuildOrder = new int[next.length];   // held keys have distinct ids, so this fits them until the id capacity grows
+        }
+        final int[] order = rebuildOrder;
         long bits = nonEmpty;
         while (bits != 0) {
             final int l = Long.numberOfTrailingZeros(bits);

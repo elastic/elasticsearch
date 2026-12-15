@@ -22,6 +22,15 @@ abstract class Ghost {
      * not know it.
      */
     interface Membership {
+        /** For a ghost whose membership nobody tracks. */
+        Membership NOOP = new Membership() {
+            @Override
+            public void inserted(long fingerprint, int id) {}
+
+            @Override
+            public void evicted(long fingerprint, int id) {}
+        };
+
         void inserted(long fingerprint, int id);
 
         void evicted(long fingerprint, int id);
@@ -45,11 +54,12 @@ abstract class Ghost {
 
     /**
      * Replays one access of the key with the given {@link KeyDirectory} id; returns {@link #REJECTED}, {@link #ADMITTED} or
-     * {@link #HIT}.
+     * {@link #HIT}. {@code listener} must not be null; pass {@link Membership#NOOP} when nobody tracks the membership.
      */
     abstract int access(long fingerprint, int id, long weight, Membership listener);
 
-    abstract boolean contains(long fingerprint, int id);
+    /** Whether the ghost holds the key with this {@link KeyDirectory} id. */
+    abstract boolean contains(int id);
 
     /** Verifies internal consistency; for tests. */
     void checkInvariants() {}

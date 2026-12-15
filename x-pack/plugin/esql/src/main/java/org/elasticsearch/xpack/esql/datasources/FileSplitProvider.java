@@ -875,15 +875,10 @@ public class FileSplitProvider implements SplitProvider {
         QueryListing listing = openQueryListing(context, extents);
         try {
             if (extents.boundsFileSet()) {
-                // Not the cache, though the key would hold it correctly now: the extent joins the listing cache
-                // identity (GlobExpander#listingCacheDiscriminator), so a prefix is addressed as a prefix and two
-                // queries asking one bound are asking one question. What stops it is the synchronous rail's
-                // follower handling, not the key. getOrComputeListing goes through Cache#computeIfAbsent, where a
-                // follower blocks on the leader's future and is handed the leader's exception, so a cancelled
-                // leader fails a query nobody cancelled - and a bounded scan is exactly the key many concurrent
-                // LIMIT queries would share. cachedListingAsync retries a follower past a leader's cancellation;
-                // this rail does not, and sharing here is worth nothing until it does. A read path left listing
-                // privately pays its own walk, which is slower and correct.
+                // Keep bounded scans private rather than sharing them in listingStore: although the extent
+                // joins the listing cache key and cachedListing now retries sync followers on leader failure,
+                // a bounded fallback scan stays query-local so concurrent LIMIT queries pay their own bounded
+                // walk instead of coalescing or retaining bounded prefixes in the shared listing cache.
                 return listingService.expand(
                     listing.pattern,
                     listing.provider,

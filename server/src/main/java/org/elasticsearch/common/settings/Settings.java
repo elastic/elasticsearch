@@ -1305,7 +1305,7 @@ public final class Settings implements ToXContentFragment, Writeable, Diffable<S
                 builder.map(map);
                 return loadFromSource(Strings.toString(builder), builder.contentType());
             } catch (IOException e) {
-                throw new ElasticsearchGenerationException("Failed to generate [" + map + "]", e);
+                throw new ElasticsearchGenerationException("Failed to generate the settings", e);
             }
         }
 

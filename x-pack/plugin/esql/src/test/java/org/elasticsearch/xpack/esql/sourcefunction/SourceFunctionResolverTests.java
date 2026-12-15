@@ -16,7 +16,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -777,6 +779,140 @@ public class SourceFunctionResolverTests extends ESTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
         assertThat(e.getMessage(), containsString("cannot say what my columns are"));
         assertThat(function.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A page may hold one charged block twice, with a reference for each, as {@link Page#projectBlocks} builds it.
+     * Both references are given back, so the breaker ends empty.
+     */
+    public void testAChargedBlockHeldTwiceByOnePageIsReleasedTwice() {
+        HoldingOneChargedBlockTwice function = new HoldingOneChargedBlockTwice();
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(function, named("held_twice")));
+        assertThat(e.getMessage(), containsString("[held_twice] returned a page whose blocks are charged to a circuit breaker"));
+        assertThat(function.breaker.getUsed(), equalTo(0L));
+    }
+
+    /** And when another call fails, the same two references are given back on the failure path. */
+    public void testAChargedBlockHeldTwiceByOnePageIsReleasedTwiceWhenAnotherCallFails() {
+        HoldingOneChargedBlockTwice function = new HoldingOneChargedBlockTwice();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function, new Throwing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("held_twice"), named("boom")), List.of());
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), containsString("cannot say what my columns are"));
+        assertThat(function.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * When another call fails and a page cannot even be read, because its function closed a block it returned, the
+     * query still fails with the failure that ended it, carrying the unreadable page as suppressed, and the pages
+     * that can be read are still released.
+     */
+    public void testAnUnreadablePageDoesNotHideTheFailureOrKeepOtherPagesHeld() {
+        Accounted accounted = new Accounted();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(new ReturningAClosedBlock(), accounted, new Throwing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("closed_block"), named("accounted"), named("boom")), List.of());
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), containsString("cannot say what my columns are"));
+        assertThat(e.getSuppressed().length, equalTo(1));
+        assertThat(e.getSuppressed()[0].getMessage(), containsString("can't read released block"));
+        assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * When the hand-off to the planning pool is rejected, planning never resumes, so the charged pages already bound
+     * are released on the rejection and the rejection is what the query fails with.
+     */
+    public void testAChargedPageIsReleasedWhenTheHandOffIsRejected() {
+        Accounted accounted = new Accounted();
+        Executor rejecting = command -> ((AbstractRunnable) command).onRejection(new EsRejectedExecutionException("rejected", true));
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(accounted)),
+            rejecting,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(named("accounted"), null, null, future);
+        expectThrows(EsRejectedExecutionException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /** One charged block put in its page twice, with a reference for each. */
+    private static class HoldingOneChargedBlockTwice implements SourceFunction {
+        private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+
+        @Override
+        public String name() {
+            return "held_twice";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            Page once = new Page(factory.newConstantLongBlockWith(1L, 1));
+            Page twice = once.projectBlocks(new int[] { 0, 0 });
+            once.releaseBlocks();
+            List<Attribute> columns = List.of(
+                new ReferenceAttribute(call.source(), "a", DataType.LONG),
+                new ReferenceAttribute(call.source(), "b", DataType.LONG)
+            );
+            listener.onResponse(new LocalRelation(call.source(), columns, LocalSupplier.of(twice)));
+        }
+    }
+
+    /** Returns a page whose charged block it has already closed, so the page cannot be read. */
+    private static class ReturningAClosedBlock implements SourceFunction {
+        private final CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+
+        @Override
+        public String name() {
+            return "closed_block";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            Block block = factory.newConstantLongBlockWith(1L, 1);
+            Page page = new Page(block);
+            block.close();
+            listener.onResponse(
+                new LocalRelation(call.source(), List.of(new ReferenceAttribute(call.source(), "n", DataType.LONG)), LocalSupplier.of(page))
+            );
+        }
     }
 
     /**

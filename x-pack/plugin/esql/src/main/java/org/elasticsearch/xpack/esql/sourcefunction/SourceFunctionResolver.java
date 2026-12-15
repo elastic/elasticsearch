@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.esql.sourcefunction;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
@@ -15,7 +16,6 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -36,7 +36,6 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -269,28 +268,49 @@ public class SourceFunctionResolver {
     }
 
     /**
-     * Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none. Each
-     * block is closed once, by identity: two pages a function returned for two places may wrap the same block, which
-     * is refused further on, and closing it twice would throw before the rest were released.
+     * Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none.
+     * <p>
+     * A block is closed once for every place a page holds it, as releasing the page would, so one that
+     * {@link Page#projectBlocks} put in a page twice gives back both of its references. A block two pages wrap
+     * without either taking a reference is released by its first close, and is skipped after that rather than closed
+     * again. A page that cannot be read, because the function closed one of its blocks, is skipped, the other pages
+     * are still released, and the failure is thrown once they are.
      */
     private static int releaseChargedPages(LeafPlan[] relations) {
         int first = -1;
+        IllegalStateException unreadable = null;
         // Gathered before any is closed, since reading a page whose block was already closed through another throws.
-        Set<Block> charged = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<Block> charged = new ArrayList<>();
         for (int i = 0; i < relations.length; i++) {
             if (relations[i] instanceof LocalRelation local) {
                 Page page = local.supplier().peek();
-                if (page != null && chargedToABreaker(page)) {
-                    for (int b = 0; b < page.getBlockCount(); b++) {
-                        charged.add(page.getBlock(b));
+                if (page == null) {
+                    continue;
+                }
+                try {
+                    if (chargedToABreaker(page) == false) {
+                        continue;
                     }
-                    if (first < 0) {
-                        first = i;
-                    }
+                } catch (IllegalStateException e) {
+                    unreadable = ExceptionsHelper.useOrSuppress(unreadable, e);
+                    continue;
+                }
+                for (int b = 0; b < page.getBlockCount(); b++) {
+                    charged.add(page.getBlock(b));
+                }
+                if (first < 0) {
+                    first = i;
                 }
             }
         }
-        Releasables.close(charged);
+        for (Block block : charged) {
+            if (block.isReleased() == false) {
+                block.close();
+            }
+        }
+        if (unreadable != null) {
+            throw unreadable;
+        }
         return first;
     }
 

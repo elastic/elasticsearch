@@ -17,16 +17,13 @@ import org.apache.lucene.util.StringHelper;
  */
 public final class Hash64 {
 
-    static final int SEED_HIGH = 0x9747b28c;
-    static final int SEED_LOW = 0x2c1a6f4d;
+    static final int SEED = 0x9747b28c;
 
     private Hash64() {}
 
-    /** Two seeded murmur3 hashes of the bytes, so one value gives 64 bits. */
+    /** The first 64 bits of the murmur3 x64 128 hash of the bytes, in one pass. */
     public static long ofBytes(BytesRef value) {
-        final long high = StringHelper.murmurhash3_x86_32(value.bytes, value.offset, value.length, SEED_HIGH);
-        final long low = StringHelper.murmurhash3_x86_32(value.bytes, value.offset, value.length, SEED_LOW);
-        return (high << 32) | (low & 0xFFFFFFFFL);
+        return StringHelper.murmurhash3_x64_128(value.bytes, value.offset, value.length, SEED)[0];
     }
 
     /** The splitmix64 finalizer. */

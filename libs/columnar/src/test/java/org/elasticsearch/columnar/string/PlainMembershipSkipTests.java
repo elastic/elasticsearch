@@ -138,6 +138,31 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
         });
     }
 
+    public void testAFilterIsSizedForTheDistinctValuesOfItsChunk() throws IOException {
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 1 << 20, 100);
+        final long[] filterBytes = new long[2];
+        final int[] entries = new int[2];
+        for (int arm = 0; arm < 2; arm++) {
+            final int index = arm;
+            // Every chunk of 100 values holds at most 10 distinct ones in the first column, and 100 in the second.
+            final BytesRef[] pool = randomPool(arm == 0 ? 10 : 5000, 10);
+            final BytesRef[][] docSlots = randomDocSlotsFrom(pool, 3000, false, false);
+            withColumn(docSlots, membership(sizes, BITS), (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+                assertNotNull(skipper);
+                filterBytes[index] = skipper.payloadLength();
+                entries[index] = skipper.entryCount();
+                assertEquals(
+                    "the region is the directory and the filters",
+                    (long) BloomSkip.ENTRY_BYTES * skipper.entryCount() + skipper.payloadLength(),
+                    skipper.regionLength()
+                );
+            });
+        }
+        assertEquals("10 values fit one bucket of 32 bytes", 32L * entries[0], filterBytes[0]);
+        assertThat("100 distinct values take more than one bucket", filterBytes[1], greaterThan(32L * entries[1]));
+    }
+
     public void testARepeatThatOpensAChunkIsStillFound() throws IOException {
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 4096, 64);
         final BytesRef[] pool = randomPool(6, 8);

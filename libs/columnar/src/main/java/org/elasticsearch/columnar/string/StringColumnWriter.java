@@ -21,7 +21,6 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
-import org.elasticsearch.columnar.membership.MembershipFilterBuilder;
 import org.elasticsearch.columnar.numeric.NumericBlockEncoder;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnWriter;
@@ -235,7 +234,7 @@ public final class StringColumnWriter {
         long nulls = 0;
         long valueAddress = 0;
         final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? plainSkipKind(options, filtersChunks, totals).newWriter(directory, context, outputs.data().getName(), numValues)
+            ? plainSkipKind(options, filtersChunks).newWriter(directory, context, outputs.data().getName(), numValues)
             : null;
         final StringColumnMetadata.Plain.Skipper skipper;
         boolean finished = false;
@@ -380,17 +379,10 @@ public final class StringColumnWriter {
 
     /**
      * The kind a plain column's skip region is written with: bounds of the chunks, which serve a column in term order,
-     * or filters of them, which serve a term query on any other. A filter holds the values a chunk can: as many as its
-     * bounds allow, and no more than the column has.
+     * or filters of them, which serve a term query on any other.
      */
-    private static PlainSkipKind plainSkipKind(StringColumnOptions options, boolean filtersChunks, StringColumnValues.Totals totals) {
-        if (filtersChunks == false) {
-            return PlainSkipKind.forWriting();
-        }
-        final ChunkBounds chunks = options.sizes().plainChunks();
-        final long byBytes = totals.minLength() > 0 ? chunks.targetBytes() / totals.minLength() : Long.MAX_VALUE;
-        final long capacity = Math.min(Math.min(chunks.maxValues(), byBytes) + 1, totals.numValues());
-        return BloomSkip.forWriting(MembershipFilterBuilder.filterBytes(capacity, options.membershipBitsPerValue()), capacity);
+    private static PlainSkipKind plainSkipKind(StringColumnOptions options, boolean filtersChunks) {
+        return filtersChunks ? BloomSkip.forWriting(options.membershipBitsPerValue()) : PlainSkipKind.forWriting();
     }
 
     /**

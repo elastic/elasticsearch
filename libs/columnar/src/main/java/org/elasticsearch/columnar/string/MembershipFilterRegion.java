@@ -8,21 +8,15 @@
  */
 package org.elasticsearch.columnar.string;
 
-import org.apache.lucene.store.IndexInput;
-
-import java.io.IOException;
-
 /** The bytes that membership filters take in a skip index, for a report of where a segment's space goes. */
 public final class MembershipFilterRegion {
 
     private MembershipFilterRegion() {}
 
     /** The bytes of the Bloom filters of the column, or zero for a column that has none. */
-    public static long bytes(StringColumnMetadata metadata, IndexInput skipIndex) throws IOException {
+    public static long bytes(StringColumnMetadata metadata) {
         if (metadata instanceof StringColumnMetadata.Plain plain && plain.skipper() != null && plain.skipper().kind() == BloomSkip.ID) {
-            final StringColumnMetadata.Plain.Skipper skipper = plain.skipper();
-            final int filterBytes = skipIndex.randomAccessSlice(skipper.dataOffset(), BloomSkip.HEADER_BYTES).readInt(0);
-            return BloomSkip.HEADER_BYTES + skipper.entryCount() * BloomSkip.entryBytes(filterBytes);
+            return plain.skipper().regionLength();
         }
         if (metadata instanceof StringColumnMetadata.Dictionary dictionary && dictionary.escapeFilters() != null) {
             return dictionary.escapeFilters().regionBytes();

@@ -264,9 +264,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     @Override
     public long bloomFilterBytes(FieldInfo field) throws IOException {
         final Column column = columns.get(field.number);
-        return column != null && column.metadata() instanceof StringColumnMetadata string
-            ? MembershipFilterRegion.bytes(string, skipIndex)
-            : 0L;
+        return column != null && column.metadata() instanceof StringColumnMetadata string ? MembershipFilterRegion.bytes(string) : 0L;
     }
 
     @Override

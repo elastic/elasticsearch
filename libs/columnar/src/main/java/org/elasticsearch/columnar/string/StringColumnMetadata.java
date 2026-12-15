@@ -205,7 +205,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
              */
             long regionLength() {
                 if (kind == BloomSkip.ID) {
-                    return BloomSkip.HEADER_BYTES + (long) BloomSkip.ENTRY_HEADER_BYTES * entryCount + payloadLength;
+                    return (long) BloomSkip.ENTRY_BYTES * entryCount + payloadLength;
                 }
                 return SortedSeparatorsSkip.HEADER_BYTES + (long) SortedSeparatorsSkip.ENTRY_BYTES * entryCount + payloadLength;
             }

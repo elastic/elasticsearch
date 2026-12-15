@@ -19,13 +19,14 @@ import org.elasticsearch.columnar.membership.Hash64;
 import org.elasticsearch.columnar.membership.MembershipFilterBuilder;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 /**
  * Writes the region of {@link BloomSkip}. An entry is written when the next one starts, so a column of one entry writes
  * nothing. A column whose values ascend writes nothing either, since {@link SortedSeparatorsSkip} serves it better, but
- * that is known only at the end: until a value arrives out of order the entries wait in a temporary file, which is
- * copied into the skip index then or dropped at the end. Created on the first entry that completes, a column that is
- * not sorted creates none.
+ * that is known only at the end, so the directory and the filters wait in temporary files until {@code finish} appends
+ * them to the skip index, or drops them. An entry holds the hashes of its values until it is written, so its filter is
+ * sized for the values it has, not for the most it could have.
  */
 final class BloomSkipWriter implements PlainSkipKind.Writer {
 
@@ -33,9 +34,13 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final IOContext context;
     private final String dataName;
     private final long numValues;
-    private final MembershipFilterBuilder filter;
+    private final int bitsPerValue;
     private final BytesRefBuilder previous = new BytesRefBuilder();
-    private IndexOutput staged;
+    private long[] hashes = new long[256];
+    private int hashCount;
+    private IndexOutput directoryOutput;
+    private IndexOutput filtersOutput;
+    private long filtersLength;
     private long nextAddress;
     private int ownerChunk = -1;
     private int started;
@@ -48,12 +53,12 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private boolean hasPrevious;
     private int direction;
 
-    BloomSkipWriter(Directory directory, IOContext context, String dataName, int filterBytes, long entryCapacity, long numValues) {
+    BloomSkipWriter(Directory directory, IOContext context, String dataName, int bitsPerValue, long numValues) {
         this.directory = directory;
         this.context = context;
         this.dataName = dataName;
         this.numValues = numValues;
-        this.filter = new MembershipFilterBuilder(filterBytes, entryCapacity);
+        this.bitsPerValue = bitsPerValue;
     }
 
     @Override
@@ -83,7 +88,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         }
         // A repeat that opens an entry still has to be in it, as the value before it was added to the entry before.
         if (lastAdded == false) {
-            filter.add(lastHash);
+            addHash(lastHash);
             lastAdded = true;
         }
     }
@@ -108,17 +113,15 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
                 return null;
             }
             flush();
-            final String name = staged.getName();
-            IOUtils.close(staged);
-            staged = null;
+            final String directoryName = directoryOutput.getName();
+            final String filtersName = filtersOutput.getName();
+            IOUtils.close(directoryOutput, filtersOutput);
+            directoryOutput = null;
+            filtersOutput = null;
             final long offset = skipIndex.getFilePointer();
-            skipIndex.writeInt(filter.filterBytes());
-            try (IndexInput in = directory.openInput(name, IOContext.READONCE)) {
-                skipIndex.copyBytes(in, in.length());
-            } finally {
-                IOUtils.deleteFilesIgnoringExceptions(directory, name);
-            }
-            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, offset, written, (long) written * filter.filterBytes());
+            append(directoryName, skipIndex);
+            append(filtersName, skipIndex);
+            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, offset, written, filtersLength);
         } finally {
             close();
         }
@@ -126,14 +129,29 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
 
     @Override
     public void close() throws IOException {
-        if (staged != null) {
-            final String name = staged.getName();
-            try {
-                IOUtils.close(staged);
-            } finally {
-                staged = null;
-                IOUtils.deleteFilesIgnoringExceptions(directory, name);
+        final IndexOutput directoryStaged = directoryOutput;
+        final IndexOutput filtersStaged = filtersOutput;
+        directoryOutput = null;
+        filtersOutput = null;
+        final String directoryName = directoryStaged == null ? null : directoryStaged.getName();
+        final String filtersName = filtersStaged == null ? null : filtersStaged.getName();
+        try {
+            IOUtils.close(directoryStaged, filtersStaged);
+        } finally {
+            if (directoryName != null) {
+                IOUtils.deleteFilesIgnoringExceptions(directory, directoryName);
             }
+            if (filtersName != null) {
+                IOUtils.deleteFilesIgnoringExceptions(directory, filtersName);
+            }
+        }
+    }
+
+    private void append(String staged, IndexOutput skipIndex) throws IOException {
+        try (IndexInput in = directory.openInput(staged, IOContext.READONCE)) {
+            skipIndex.copyBytes(in, in.length());
+        } finally {
+            IOUtils.deleteFilesIgnoringExceptions(directory, staged);
         }
     }
 
@@ -165,17 +183,40 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         started++;
         pendingSlot = slot;
         pendingDoc = doc;
-        filter.reset();
+        hashCount = 0;
         lastAdded = false;
     }
 
-    private void flush() throws IOException {
-        if (staged == null) {
-            staged = directory.createTempOutput(dataName, "columnar-plain-membership", context);
+    private void addHash(long hash) {
+        if (hashCount == hashes.length) {
+            hashes = Arrays.copyOf(hashes, hashCount * 2);
         }
-        staged.writeLong(pendingSlot);
-        staged.writeInt(pendingDoc);
-        filter.writeTo(staged);
+        hashes[hashCount++] = hash;
+    }
+
+    /** Writes the entry that ends, with a filter for its distinct values. */
+    private void flush() throws IOException {
+        if (directoryOutput == null) {
+            directoryOutput = directory.createTempOutput(dataName, "columnar-plain-membership-directory", context);
+            filtersOutput = directory.createTempOutput(dataName, "columnar-plain-membership-filters", context);
+        }
+        Arrays.sort(hashes, 0, hashCount);
+        int distinct = 0;
+        for (int i = 0; i < hashCount; i++) {
+            if (i == 0 || hashes[i] != hashes[i - 1]) {
+                hashes[distinct++] = hashes[i];
+            }
+        }
+        final int filterBytes = MembershipFilterBuilder.filterBytes(distinct, bitsPerValue);
+        final MembershipFilterBuilder filter = new MembershipFilterBuilder(filterBytes, distinct);
+        for (int i = 0; i < distinct; i++) {
+            filter.add(hashes[i]);
+        }
+        directoryOutput.writeLong(pendingSlot);
+        directoryOutput.writeInt(pendingDoc);
+        directoryOutput.writeLong(filtersLength);
+        filter.writeTo(filtersOutput);
+        filtersLength += filterBytes;
         written++;
     }
 }

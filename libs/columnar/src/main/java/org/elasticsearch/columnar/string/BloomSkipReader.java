@@ -27,8 +27,8 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     private final RandomAccessInput region;
     private final int entryCount;
     private final long numValues;
-    private final int filterBytes;
-    private final long entryBytes;
+    private final long filtersBase;
+    private final long filtersLength;
     private PlainSkipQuery probedQuery;
     private MembershipProbe probe;
 
@@ -36,18 +36,10 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
         this.entryCount = skipper.entryCount();
         this.numValues = numValues;
         final long room = skipIndex.length() - skipper.dataOffset();
-        if (skipper.dataOffset() < 0 || room < BloomSkip.HEADER_BYTES) {
-            throw new CorruptIndexException("plain skip filters at [" + skipper.dataOffset() + "] are outside the skip index", skipIndex);
-        }
-        this.filterBytes = skipIndex.randomAccessSlice(skipper.dataOffset(), BloomSkip.HEADER_BYTES).readInt(0);
-        if (filterBytes <= 0
-            || filterBytes > MembershipFilterBuilder.MAX_FILTER_BYTES
-            || filterBytes % MembershipFilterBuilder.BUCKET_BYTES != 0) {
-            throw new CorruptIndexException("plain skip filters of [" + filterBytes + "] bytes", skipIndex);
-        }
-        this.entryBytes = BloomSkip.entryBytes(filterBytes);
-        final long length = BloomSkip.HEADER_BYTES + entryCount * entryBytes;
-        if (length > room) {
+        this.filtersBase = (long) entryCount * BloomSkip.ENTRY_BYTES;
+        this.filtersLength = skipper.payloadLength();
+        final long length = filtersBase + filtersLength;
+        if (skipper.dataOffset() < 0 || filtersLength < (long) entryCount * MembershipFilterBuilder.BUCKET_BYTES || length > room) {
             throw new CorruptIndexException(
                 "plain skip filters at [" + skipper.dataOffset() + "] with [" + entryCount + "] entries are outside the skip index",
                 skipIndex
@@ -113,7 +105,21 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     public boolean excludes(int entry, PlainSkipQuery query) throws IOException {
         checkEntry(entry);
         final MembershipProbe probe = probeOf(query);
-        return probe != null && probe.mayContainAny(region, entryPosition(entry) + BloomSkip.ENTRY_HEADER_BYTES, filterBytes) == false;
+        if (probe == null) {
+            return false;
+        }
+        final long start = filterOffset(entry);
+        final long end = entry + 1 < entryCount ? filterOffset(entry + 1) : filtersLength;
+        final long bytes = end - start;
+        if (start < 0
+            || (entry == 0 && start != 0)
+            || end > filtersLength
+            || bytes <= 0
+            || bytes > MembershipFilterBuilder.MAX_FILTER_BYTES
+            || bytes % MembershipFilterBuilder.BUCKET_BYTES != 0) {
+            throw corrupt(entry, "the filter spans [" + start + ", " + end + ") of [" + filtersLength + "] bytes");
+        }
+        return probe.mayContainAny(region, filtersBase + start, (int) bytes) == false;
     }
 
     @Override
@@ -173,7 +179,11 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     }
 
     private long entryPosition(int entry) {
-        return BloomSkip.HEADER_BYTES + entry * entryBytes;
+        return (long) entry * BloomSkip.ENTRY_BYTES;
+    }
+
+    private long filterOffset(int entry) throws IOException {
+        return region.readLong(entryPosition(entry) + BloomSkip.OFFSET_FIELD);
     }
 
     private CorruptIndexException corrupt(int entry, String reason) {

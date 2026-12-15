@@ -129,8 +129,8 @@ public class MembershipFilterTests extends ESTestCase {
 
     private static final long KNOWN_LONG_ZERO = 0xE220A8397B1DCDAFL;
     private static final long KNOWN_LONG_ONE = 0x910A2DEC89025CC1L;
-    private static final long KNOWN_EMPTY = 0xEBB6C228C3A86FC7L;
-    private static final long KNOWN_BYTES = 0x3C3A2F19FF6026F2L;
+    private static final long KNOWN_EMPTY = 0x392B208A1DAABBB3L;
+    private static final long KNOWN_BYTES = 0x4F6B01765049A42BL;
 
     private record Filters(IndexInput file, RandomAccessInput input) implements AutoCloseable {
         @Override

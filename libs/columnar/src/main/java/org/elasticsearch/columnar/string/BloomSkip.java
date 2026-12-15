@@ -18,10 +18,11 @@ import java.io.IOException;
  * A region of Bloom filters, one per entry, and an entry is the slots that start in one compressed chunk. A query for a
  * term skips an entry whose filter says that the term is not there, so it does not decompress the chunk.
  *
- * <p>The region is a header holding the bytes of a filter, then the entries, each of the same size: the first slot, the
- * first document, and the filter. The writer stages the entries in a temporary file and appends the region to the skip
- * index in {@code finish}. The values are in no order, so the entries say nothing about a range or a prefix. A column
- * whose values ascend takes no region.
+ * <p>The region is a directory, then the filters. The directory has a fixed-size entry for each filter: the first slot,
+ * the first document, and the offset of the filter among the filters. A filter takes whole buckets, sized for the
+ * distinct values of its chunk, so it ends where the next one starts, and the last one at the end of the region. The
+ * writer stages both in temporary files and appends the region to the skip index in {@code finish}. The values are in no
+ * order, so the entries say nothing about a range or a prefix. A column whose values ascend takes no region.
  */
 final class BloomSkip implements PlainSkipKind {
 
@@ -30,34 +31,25 @@ final class BloomSkip implements PlainSkipKind {
     /** The most terms of a set query that are put to the filters of the chunks, whatever the column holds. */
     static final int ANY_OF_MAX_TERMS = 256;
 
-    /** Reads any region; it has no sizes, so it cannot write. */
-    static final BloomSkip INSTANCE = new BloomSkip(0, 0);
+    /** Reads any region; it has no bits per value, so it cannot write. */
+    static final BloomSkip INSTANCE = new BloomSkip(0);
 
-    static final int HEADER_BYTES = Integer.BYTES;
-
-    /** The first slot, then the first document, before the filter. */
-    static final int ENTRY_HEADER_BYTES = Long.BYTES + Integer.BYTES;
+    /** The first slot, the first document and the offset of the filter. */
+    static final int ENTRY_BYTES = Long.BYTES + Integer.BYTES + Long.BYTES;
 
     static final int DOC_FIELD = Long.BYTES;
 
-    private final int filterBytes;
-    private final long entryCapacity;
+    static final int OFFSET_FIELD = Long.BYTES + Integer.BYTES;
 
-    private BloomSkip(int filterBytes, long entryCapacity) {
-        this.filterBytes = filterBytes;
-        this.entryCapacity = entryCapacity;
+    private final int bitsPerValue;
+
+    private BloomSkip(int bitsPerValue) {
+        this.bitsPerValue = bitsPerValue;
     }
 
-    /**
-     * The kind that writes filters of {@code filterBytes} bytes, each for {@code entryCapacity} values; an entry that
-     * takes more is written as a filter that answers "maybe" to everything.
-     */
-    static BloomSkip forWriting(int filterBytes, long entryCapacity) {
-        return new BloomSkip(filterBytes, entryCapacity);
-    }
-
-    static long entryBytes(int filterBytes) {
-        return ENTRY_HEADER_BYTES + (long) filterBytes;
+    /** The kind that writes each filter with {@code bitsPerValue} bits for each distinct value of its entry. */
+    static BloomSkip forWriting(int bitsPerValue) {
+        return new BloomSkip(bitsPerValue);
     }
 
     @Override
@@ -67,10 +59,10 @@ final class BloomSkip implements PlainSkipKind {
 
     @Override
     public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) {
-        if (filterBytes == 0) {
-            throw new IllegalStateException("a kind made for reading has no filter size to write with");
+        if (bitsPerValue == 0) {
+            throw new IllegalStateException("a kind made for reading has no bits per value to write with");
         }
-        return new BloomSkipWriter(directory, context, dataName, filterBytes, entryCapacity, numValues);
+        return new BloomSkipWriter(directory, context, dataName, bitsPerValue, numValues);
     }
 
     @Override

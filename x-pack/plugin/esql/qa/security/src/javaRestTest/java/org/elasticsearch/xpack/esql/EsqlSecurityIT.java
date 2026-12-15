@@ -32,6 +32,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.datasources.EsqlDataSourcesCapabilities;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
@@ -1069,18 +1070,19 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
     /**
      * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
+     * Without the snapshot, it reads through the alias.
      */
     public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
-        assumeTrue("the query snapshot is behind a feature flag", Build.current().isSnapshot());
-        ResponseException e = expectThrows(
-            ResponseException.class,
-            () -> runESQLCommand(
-                "alias_user1",
-                "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)"
-            )
-        );
-        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
-        assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
+        String query = "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)";
+        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()) {
+            ResponseException e = expectThrows(ResponseException.class, () -> runESQLCommand("alias_user1", query));
+            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+            assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
+        } else {
+            Response resp = runESQLCommand("alias_user1", query);
+            assertOK(resp);
+            assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+        }
     }
 
     public void testDocumentLevelSecurityFromStar() throws Exception {

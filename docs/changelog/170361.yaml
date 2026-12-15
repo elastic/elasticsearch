@@ -1,0 +1,6 @@
+area: Network
+issues:
+ - 168242
+pr: 170361
+summary: Fix int overflow in stream `writeString` fast path
+type: bug

@@ -7,13 +7,13 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.Maps;
-import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.List;
@@ -22,45 +22,66 @@ import java.util.Map;
 /**
  * The wire encoding of a {@link DatasetField}: (name, type name, nullable), then, toward a peer that reads them, its
  * kind and its children, as a count followed by each child encoded the same way. Child order is not carried.
+ * <p>
+ * On a plan stream the name is a cached string and the type is written by {@link DataType#writeTo}, as {@code EsField}
+ * writes its own.
  */
 public final class DatasetFieldSerializer {
 
-    /** Bounds the recursion on a corrupt stream; the writer refuses what the reader would. */
-    static final int MAX_CHILD_DEPTH = DatasetField.MAX_DEPTH;
+    private static final byte VALUE = 0;
+    private static final byte STRUCT = 1;
+    private static final byte LIST = 2;
+    private static final byte MAP = 3;
 
     private DatasetFieldSerializer() {}
 
-    /** Writes {@code field}, and its children if {@code withChildren}. */
-    static void writeField(StreamOutput out, DatasetField field, boolean withChildren) throws IOException {
-        writeField(out, field, withChildren, 0);
+    /** Writes {@code field} with its children. */
+    public static void writeField(StreamOutput out, DatasetField field) throws IOException {
+        writeField(out, field, true);
     }
 
-    private static void writeField(StreamOutput out, DatasetField field, boolean withChildren, int depth) throws IOException {
-        DataType type = field.dataType();
-        if (type.supportedVersion().supportedOn(out.getTransportVersion(), Build.current().isSnapshot()) == false) {
-            // As DataType#writeTo refuses it: the type is written by name here, so the name is checked here.
-            throw new QlIllegalArgumentException(
-                "remote node at version [" + out.getTransportVersion() + "] doesn't understand data type [" + type + "]"
-            );
+    /** Reads a field written by {@link #writeField(StreamOutput, DatasetField)}. */
+    public static DatasetField readField(StreamInput in) throws IOException {
+        return readField(in, true);
+    }
+
+    /** Writes {@code field}, and its children if {@code withChildren}. */
+    static void writeField(StreamOutput out, DatasetField field, boolean withChildren) throws IOException {
+        if (out instanceof PlanStreamOutput plan) {
+            plan.writeCachedString(field.name());
+            // Refuses a type the peer's version does not know.
+            field.dataType().writeTo(plan);
+        } else {
+            out.writeString(field.name());
+            out.writeString(field.dataType().typeName());
         }
-        out.writeString(field.name());
-        out.writeString(type.typeName());
         out.writeBoolean(field.nullable());
         if (withChildren) {
             out.writeByte(kindByte(field.kind()));
-            writeChildren(out, field, depth + 1);
+            out.writeVInt(field.children().size());
+            for (DatasetField child : field.children().values()) {
+                writeField(out, child, true);
+            }
         }
     }
 
     /** Reads a field written by {@link #writeField} with the same {@code withChildren}. */
     static DatasetField readField(StreamInput in, boolean withChildren) throws IOException {
-        return readField(in, withChildren, 0);
+        return readField(in, withChildren, 1);
     }
 
+    /** {@code depth} is the level of the field being read: 1 for a column. */
     private static DatasetField readField(StreamInput in, boolean withChildren, int depth) throws IOException {
-        String name = in.readString();
-        // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
-        DataType type = DataType.readFrom(in.readString());
+        String name;
+        DataType type;
+        if (in instanceof PlanStreamInput plan) {
+            name = plan.readCachedString();
+            type = DataType.readFrom(plan);
+        } else {
+            name = in.readString();
+            // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
+            type = DataType.readFrom(in.readString());
+        }
         boolean nullable = in.readBoolean();
         if (withChildren == false) {
             // A peer that carries no structure sends each field as a value, as before.
@@ -91,57 +112,12 @@ public final class DatasetFieldSerializer {
         return field;
     }
 
-    private static final byte VALUE = 0;
-    private static final byte STRUCT = 1;
-    private static final byte LIST = 2;
-    private static final byte MAP = 3;
-
-    private static byte kindByte(DatasetField.Kind kind) {
-        return switch (kind) {
-            case VALUE -> VALUE;
-            case STRUCT -> STRUCT;
-            case LIST -> LIST;
-            case MAP -> MAP;
-        };
-    }
-
-    /** Writes {@code field} with its children. */
-    public static void writeField(StreamOutput out, DatasetField field) throws IOException {
-        writeField(out, field, true);
-    }
-
-    /** Reads a field written by {@link #writeField(StreamOutput, DatasetField)}. */
-    public static DatasetField readField(StreamInput in) throws IOException {
-        return readField(in, true);
-    }
-
-    /** Writes {@code field}'s children, recursively. A field without children writes a zero count. */
-    static void writeChildren(StreamOutput out, DatasetField field) throws IOException {
-        writeChildren(out, field, 1);
-    }
-
-    private static void writeChildren(StreamOutput out, DatasetField field, int depth) throws IOException {
-        if (depth > MAX_CHILD_DEPTH && field.children().isEmpty() == false) {
-            // What the reader would refuse is refused here, where the schema was built, not on every node it is sent to.
-            throw new IOException("dataset field children nest deeper than [" + MAX_CHILD_DEPTH + "] levels");
-        }
-        out.writeVInt(field.children().size());
-        for (DatasetField child : field.children().values()) {
-            writeField(out, child, true, depth);
-        }
-    }
-
-    /** Reads children written by {@link #writeChildren}, keyed by name. */
-    static Map<String, DatasetField> readChildren(StreamInput in) throws IOException {
-        return readChildren(in, 1);
-    }
-
-    /** {@code depth} is the level of the children being read: 1 for a column's own. */
+    /** {@code depth} is the level of the children being read. Inference describes nothing below {@link DatasetField#MAX_DEPTH}. */
     private static Map<String, DatasetField> readChildren(StreamInput in, int depth) throws IOException {
-        if (depth > MAX_CHILD_DEPTH) {
+        if (depth > DatasetField.MAX_DEPTH + 1) {
             // Past the limit only "no children" is read, and it is refused before anything is sized from the count.
             if (in.readVInt() != 0) {
-                throw new IOException("dataset field children nest deeper than [" + MAX_CHILD_DEPTH + "] levels");
+                throw new IOException("dataset field children nest deeper than [" + DatasetField.MAX_DEPTH + "] levels");
             }
             return Map.of();
         }
@@ -157,5 +133,14 @@ public final class DatasetFieldSerializer {
             }
         }
         return children;
+    }
+
+    private static byte kindByte(DatasetField.Kind kind) {
+        return switch (kind) {
+            case VALUE -> VALUE;
+            case STRUCT -> STRUCT;
+            case LIST -> LIST;
+            case MAP -> MAP;
+        };
     }
 }

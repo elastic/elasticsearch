@@ -285,11 +285,11 @@ public class FileSplitTests extends ESTestCase {
         String schemaBytes = "01" // a read schema follows
             + "03" // of three columns
             + "0161076b6579776f726401" // a, keyword, nullable
-            + "0000" // not repeated, no children
+            + "0000" // kind VALUE, no children
             + "0162046c6f6e6700" // b, long, not nullable
-            + "0000" // not repeated, no children
+            + "0000" // kind VALUE, no children
             + "016306646f75626c6501" // c, double, nullable
-            + "0000"; // not repeated, no children
+            + "0000"; // kind VALUE, no children
         assertReadSchemaWireBytes(TransportVersion.current(), schemaBytes);
     }
 

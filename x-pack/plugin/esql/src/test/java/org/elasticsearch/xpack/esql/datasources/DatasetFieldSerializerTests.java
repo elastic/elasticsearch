@@ -7,21 +7,23 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.Build;
-import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+
+import static org.hamcrest.Matchers.startsWith;
 
 public class DatasetFieldSerializerTests extends ESTestCase {
 
@@ -52,76 +54,81 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         assertRoundTrip(items);
     }
 
-    /** A field read back carries exactly the written children, and the stream is consumed to its end. */
+    /** A field read back is the field written, and the stream is consumed to its end. */
     private static void assertRoundTrip(DatasetField field) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
-        DatasetFieldSerializer.writeChildren(out, field);
+        DatasetFieldSerializer.writeField(out, field);
         StreamInput in = out.bytes().streamInput();
-        Map<String, DatasetField> children = DatasetFieldSerializer.readChildren(in);
-        assertEquals(field.children(), children);
+        assertEquals(field, DatasetFieldSerializer.readField(in));
         assertEquals(-1, in.read());
+    }
+
+    /** The bytes of a list of structs, on a stream that is not a plan stream: the layout a split is sent in. */
+    public void testWireBytesOfAListOfStructs() throws IOException {
+        DatasetField field = DatasetField.list(
+            "l",
+            true,
+            DatasetField.struct("e", true, Map.of("a", DatasetField.value("a", DataType.LONG, false)))
+        );
+        BytesStreamOutput out = new BytesStreamOutput();
+        DatasetFieldSerializer.writeField(out, field);
+        String elementName = hex(DatasetField.ELEMENT_NAME);
+        assertEquals(
+            "016c"
+                + hex("unsupported")
+                + "01" // l, unsupported, nullable
+                + "02"
+                + "01" // kind LIST, one child
+                + elementName
+                + hex("object")
+                + "01" // its element, object, nullable
+                + "01"
+                + "01" // kind STRUCT, one child
+                + "0161"
+                + hex("long")
+                + "00" // a, long, not nullable
+                + "00"
+                + "00", // kind VALUE, no children
+            HexFormat.of().formatHex(BytesReference.toBytes(out.bytes()))
+        );
+    }
+
+    /** A string as the stream writes it: its length, then its bytes. */
+    private static String hex(String string) {
+        byte[] bytes = string.getBytes(StandardCharsets.UTF_8);
+        return HexFormat.of().toHexDigits((byte) bytes.length) + HexFormat.of().formatHex(bytes);
     }
 
     /** A count larger than the bytes that follow is refused before anything is sized from it. */
     public void testChildCountPastTheStreamIsRefused() throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput();
+        BytesStreamOutput out = structWithoutItsChildren();
         out.writeVInt(1 << 20);
-        DatasetFieldSerializer.writeField(out, DatasetField.value("a", DataType.KEYWORD, true), true);
+        DatasetFieldSerializer.writeField(out, DatasetField.value("a", DataType.KEYWORD, true));
         StreamInput in = out.bytes().streamInput();
-        int left = in.available() - 3;
-        EOFException e = expectThrows(EOFException.class, () -> DatasetFieldSerializer.readChildren(in));
+        EOFException e = expectThrows(EOFException.class, () -> DatasetFieldSerializer.readField(in));
         // The refusal names the count, so it comes from the check on the count and not from running out of fields.
-        assertEquals("tried to read: " + (1 << 20) + " bytes but only " + left + " remaining", e.getMessage());
+        assertThat(e.getMessage(), startsWith("tried to read: " + (1 << 20) + " bytes but only "));
     }
 
-    /** Children nest as deep as the bound and no deeper. */
+    /** Children nest as deep as inference describes and no deeper. */
     public void testChildDepthIsBounded() throws IOException {
-        assertRoundTrip(nested(DatasetFieldSerializer.MAX_CHILD_DEPTH));
-
-        String refusal = "dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels";
-        DatasetField tooDeep = nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1);
-        // The writer refuses it, so a schema this deep fails where it was built and not on every node it is sent to.
-        IOException onWrite = expectThrows(IOException.class, () -> DatasetFieldSerializer.writeChildren(new BytesStreamOutput(), tooDeep));
-        assertEquals(refusal, onWrite.getMessage());
+        assertRoundTrip(nested(DatasetField.MAX_DEPTH));
 
         BytesStreamOutput out = new BytesStreamOutput();
-        writeUnchecked(out, tooDeep);
+        DatasetFieldSerializer.writeField(out, nested(DatasetField.MAX_DEPTH + 1));
         StreamInput in = out.bytes().streamInput();
-        IOException onRead = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
-        assertEquals(refusal, onRead.getMessage());
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readField(in));
+        assertEquals("dataset field children nest deeper than [" + DatasetField.MAX_DEPTH + "] levels", e.getMessage());
     }
 
-    /** Writes {@code field}'s children as the serializer does, without its depth check, for a stream no writer produces. */
-    private static void writeUnchecked(BytesStreamOutput out, DatasetField field) throws IOException {
-        out.writeVInt(field.children().size());
-        for (DatasetField child : field.children().values()) {
-            out.writeString(child.name());
-            out.writeString(child.dataType().typeName());
-            out.writeBoolean(child.nullable());
-            out.writeByte((byte) child.kind().ordinal());
-            writeUnchecked(out, child);
-        }
-    }
-
-    /** A type the peer's version does not know is refused by the writer, as {@link DataType#writeTo} refuses it. */
-    public void testTypeUnknownToThePeerIsRefusedOnWrite() throws IOException {
-        TransportVersion old = TransportVersion.minimumCompatible();
-        DataType unknownToOld = null;
-        for (DataType type : DataType.values()) {
-            if (type.supportedVersion().supportedOn(old, Build.current().isSnapshot()) == false) {
-                unknownToOld = type;
-                break;
-            }
-        }
-        assumeTrue("needs a data type the oldest compatible version does not know", unknownToOld != null);
-        DatasetField field = DatasetField.value("f", unknownToOld, true);
+    /** The start of a struct named {@code s}, up to where the count of its children goes. */
+    private static BytesStreamOutput structWithoutItsChildren() throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(old);
-        QlIllegalArgumentException e = expectThrows(
-            QlIllegalArgumentException.class,
-            () -> DatasetFieldSerializer.writeField(out, field, false)
-        );
-        assertEquals("remote node at version [" + old + "] doesn't understand data type [" + unknownToOld + "]", e.getMessage());
+        out.writeString("s");
+        out.writeString(DataType.OBJECT.typeName());
+        out.writeBoolean(true);
+        out.writeByte((byte) 1);
+        return out;
     }
 
     /**
@@ -130,12 +137,12 @@ public class DatasetFieldSerializerTests extends ESTestCase {
      */
     public void testChildCountPastTheDepthLimitIsRefusedBeforeAnythingIsSized() throws IOException {
         BytesStreamOutput leaf = new BytesStreamOutput();
-        DatasetFieldSerializer.writeField(leaf, DatasetField.value("leaf", DataType.KEYWORD, true), true);
+        DatasetFieldSerializer.writeField(leaf, DatasetField.value("leaf", DataType.KEYWORD, true));
         BytesStreamOutput out = new BytesStreamOutput();
-        writeUnchecked(out, nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1));
+        DatasetFieldSerializer.writeField(out, nested(DatasetField.MAX_DEPTH + 1));
         StreamInput in = out.bytes().slice(0, out.size() - leaf.size()).streamInput();
-        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
-        assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readField(in));
+        assertEquals("dataset field children nest deeper than [" + DatasetField.MAX_DEPTH + "] levels", e.getMessage());
     }
 
     /** A kind is one byte, in this order: an older or newer node reads the same bytes. */
@@ -188,6 +195,30 @@ public class DatasetFieldSerializerTests extends ESTestCase {
             "dataset field [f] of kind [3] and type [UNSUPPORTED] has children [" + DatasetField.KEY_NAME + "]",
             refusal((byte) 3, DataType.UNSUPPORTED, List.of(child.withName(DatasetField.KEY_NAME)))
         );
+        // A list with a child beside its element, and a map with one beside its key and value.
+        DatasetField element = child.withName(DatasetField.ELEMENT_NAME);
+        assertThat(
+            refusal((byte) 2, DataType.UNSUPPORTED, List.of(element, child)),
+            startsWith("dataset field [f] of kind [2] and type [UNSUPPORTED] has children [")
+        );
+        assertThat(
+            refusal(
+                (byte) 3,
+                DataType.UNSUPPORTED,
+                List.of(child.withName(DatasetField.KEY_NAME), child.withName(DatasetField.VALUE_NAME), child)
+            ),
+            startsWith("dataset field [f] of kind [3] and type [UNSUPPORTED] has children [")
+        );
+        // The same children without the extra one are a list and a map.
+        assertEquals(DatasetField.list("f", true, child), readBack((byte) 2, DataType.UNSUPPORTED, List.of(element)));
+        assertEquals(
+            DatasetField.map("f", true, child, child),
+            readBack(
+                (byte) 3,
+                DataType.UNSUPPORTED,
+                List.of(child.withName(DatasetField.KEY_NAME), child.withName(DatasetField.VALUE_NAME))
+            )
+        );
         assertEquals(
             "dataset field [f] of kind [2] and type [KEYWORD] has children [" + DatasetField.ELEMENT_NAME + "]",
             refusal((byte) 2, DataType.KEYWORD, List.of(child.withName(DatasetField.ELEMENT_NAME)))
@@ -195,6 +226,16 @@ public class DatasetFieldSerializerTests extends ESTestCase {
     }
 
     private static String refusal(byte kind, DataType type, List<DatasetField> children) throws IOException {
+        StreamInput in = written(kind, type, children);
+        return expectThrows(IOException.class, () -> DatasetFieldSerializer.readField(in, true)).getMessage();
+    }
+
+    private static DatasetField readBack(byte kind, DataType type, List<DatasetField> children) throws IOException {
+        return DatasetFieldSerializer.readField(written(kind, type, children), true);
+    }
+
+    /** A stream holding a field named {@code f} of this kind and type with these children, whether or not a writer would make it. */
+    private static StreamInput written(byte kind, DataType type, List<DatasetField> children) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
         out.writeString("f");
         out.writeString(type.typeName());
@@ -204,18 +245,17 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         for (DatasetField child : children) {
             DatasetFieldSerializer.writeField(out, child, true);
         }
-        StreamInput in = out.bytes().streamInput();
-        return expectThrows(IOException.class, () -> DatasetFieldSerializer.readField(in, true)).getMessage();
+        return out.bytes().streamInput();
     }
 
     /** Children are keyed by name, so a stream naming one twice is refused rather than read as the later of the two. */
     public void testRepeatedChildNameIsRefused() throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput();
+        BytesStreamOutput out = structWithoutItsChildren();
         out.writeVInt(2);
-        DatasetFieldSerializer.writeField(out, DatasetField.value("n", DataType.LONG, true), true);
-        DatasetFieldSerializer.writeField(out, DatasetField.value("n", DataType.KEYWORD, true), true);
+        DatasetFieldSerializer.writeField(out, DatasetField.value("n", DataType.LONG, true));
+        DatasetFieldSerializer.writeField(out, DatasetField.value("n", DataType.KEYWORD, true));
         StreamInput in = out.bytes().streamInput();
-        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readField(in));
         assertEquals("dataset field has two children named [n]", e.getMessage());
     }
 

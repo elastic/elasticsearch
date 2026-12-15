@@ -378,7 +378,8 @@ public class FileSplit implements ExternalSplit {
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (readSchema != null) {
                 out.writeBoolean(true);
-                // DatasetField is not a Writeable, so DatasetFieldSerializer writes each field's components directly.
+                // writeNamedWriteableCollection can't be used: FileSplit travels on RecyclerBytesStreamOutput, not
+                // PlanStreamOutput. DatasetFieldSerializer writes each field's components directly.
                 out.writeVInt(readSchema.size());
                 boolean withChildren = out.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN);
                 // A peer without children support has no code that reads them, so it sees each column as before.

@@ -25,7 +25,7 @@ import org.elasticsearch.core.Releasables;
  * when a child is, else {@code null} when a child's result is {@code null} or multivalued, else {@code false}, which a parent
  * without children is too. A parent stops being read once a page of its children has matched it.
  */
-public final class NestedPredicateEvaluator implements ExpressionEvaluator {
+final class NestedPredicateEvaluator implements ExpressionEvaluator {
     private final DriverContext context;
     private final NestedChildren children;
     private final ExpressionEvaluator predicate;
@@ -96,11 +96,8 @@ public final class NestedPredicateEvaluator implements ExpressionEvaluator {
         }
     }
 
-    /**
-     * Folds the body's result for one child into the answer of its parent, so that every reader of children reduces them alike.
-     * A null or multivalued result is unknown, as it is for the boolean operators.
-     */
-    public static void record(Block values, int child, int parent, boolean[] matched, boolean[] unknown) {
+    /** A null or multivalued result is unknown, as it is for the boolean operators. */
+    private static void record(Block values, int child, int parent, boolean[] matched, boolean[] unknown) {
         if (values.getValueCount(child) != 1) {
             unknown[parent] = true;
         } else if (Boolean.TRUE.equals(BlockUtils.toJavaObject(values, child))) {

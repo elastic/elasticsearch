@@ -38,10 +38,12 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         private static final Translation NO = new Translation(Pushability.NO, null);
     }
 
+    private static final ParquetFilterPushdownSupport PUSHDOWN = new ParquetFilterPushdownSupport();
+
     /**
-     * Takes the top-level conjuncts of the predicate that read only element fields of a supported type. Left out ones make the
-     * translation a {@link Pushability#RECHECK}, and a negation is translated only when none is left out: negating a superset
-     * would drop rows that match.
+     * Takes the top-level conjuncts of the predicate that read only element fields and that pushdown of ordinary columns converts.
+     * A conjunct that pushdown calls a recheck, or that is left out, makes the translation a {@link Pushability#RECHECK}, and a
+     * negation is translated only when the translation is exact: negating a superset would drop rows that match.
      */
     static Translation translate(NestedPredicate predicate, boolean negated) {
         List<Attribute> inputs = predicate.inputs();
@@ -50,23 +52,28 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         }
         Set<NameId> readable = new HashSet<>();
         for (Attribute input : inputs) {
-            if (ParquetFilterPushdownSupport.TYPE_SUPPORTED.test(input.dataType())) {
-                readable.add(input.id());
-            }
+            readable.add(input.id());
         }
         List<Expression> conjuncts = Predicates.splitAnd(predicate.body()).stream().filter(c -> Literal.TRUE.equals(c) == false).toList();
         List<Expression> taken = new ArrayList<>();
         Set<NameId> read = new HashSet<>();
+        boolean exact = true;
         for (Expression conjunct : conjuncts) {
-            if (conjunct.references().stream().allMatch(attribute -> readable.contains(attribute.id()))) {
-                taken.add(conjunct);
-                conjunct.references().forEach(attribute -> read.add(attribute.id()));
+            if (conjunct.references().stream().allMatch(attribute -> readable.contains(attribute.id())) == false) {
+                continue;
             }
+            Pushability pushability = PUSHDOWN.canPush(conjunct);
+            if (pushability == Pushability.NO) {
+                continue;
+            }
+            exact &= pushability == Pushability.YES;
+            taken.add(conjunct);
+            conjunct.references().forEach(attribute -> read.add(attribute.id()));
         }
         if (taken.isEmpty() && conjuncts.isEmpty() == false) {
             return Translation.NO;
         }
-        boolean complete = taken.size() == conjuncts.size();
+        boolean complete = exact && taken.size() == conjuncts.size();
         if (negated && complete == false) {
             return Translation.NO;
         }

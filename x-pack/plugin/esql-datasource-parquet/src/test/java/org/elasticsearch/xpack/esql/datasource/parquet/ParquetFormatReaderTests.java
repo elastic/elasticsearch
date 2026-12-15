@@ -6967,6 +6967,19 @@ public class ParquetFormatReaderTests extends ESTestCase {
                   }
                 }
               }
+              optional group s {
+                repeated group r {
+                  optional group t {
+                    optional group items (LIST) {
+                      repeated group list {
+                        optional group element {
+                          optional int64 n;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
               optional group st {
                 optional group items (LIST) {
                   repeated group list {
@@ -6981,6 +6994,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(
             List.of(
                 DatasetField.value("tp.items", DataType.UNSUPPORTED, true),
+                DatasetField.value("s.r.t.items", DataType.UNSUPPORTED, true),
                 new DatasetField("st.items", DataType.UNSUPPORTED, true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
             ),
             schema

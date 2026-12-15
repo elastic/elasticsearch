@@ -71,7 +71,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
     /** Rows written to the column builders so far, committed and aborted ones alike. */
     private int rowCount;
     /** Indices of the aborted rows, in ascending order; {@link #build()} drops them. */
-    private final IntArrayList tombstones = new IntArrayList();
+    private final IntArrayList abortedRows = new IntArrayList();
     private boolean built;
 
     /** Creates a builder using {@code recycler} to back column byte buffers. */
@@ -135,12 +135,12 @@ public final class EscfFillingBatchBuilder implements Releasable {
                 builder.endArray();
             }
         }
-        tombstones.add(rowCount++);
+        abortedRows.add(rowCount++);
     }
 
     /** Returns the number of rows committed so far. */
     public int docCount() {
-        return rowCount - tombstones.size();
+        return rowCount - abortedRows.size();
     }
 
     /**
@@ -159,16 +159,16 @@ public final class EscfFillingBatchBuilder implements Releasable {
         built = true;
         // Each column owns its recycler-backed buffers; the batch releases them all on close.
         EscfBatch batch = new EscfBatch(schema, rowCount, columns, Releasables.wrap(columns));
-        if (tombstones.isEmpty()) {
+        if (abortedRows.isEmpty()) {
             return batch;
         }
         try (batch) {
-            return dropTombstones(batch);
+            return dropAbortedRows(batch);
         }
     }
 
-    /** Copies the rows of {@code batch} that aren't tombstoned into a new batch. */
-    private EscfBatch dropTombstones(EscfBatch batch) {
+    /** Copies the rows of {@code batch} that weren't aborted into a new batch. */
+    private EscfBatch dropAbortedRows(EscfBatch batch) {
         if (docCount() == 0) {
             EscfColumnData[] columns = new EscfColumnData[schema.leafCount()];
             for (int c = 0; c < columns.length; c++) {
@@ -176,10 +176,10 @@ public final class EscfFillingBatchBuilder implements Releasable {
             }
             return new EscfBatch(schema, 0, columns, Releasables.wrap(columns));
         }
-        // Scatter live rows to partition 0 and tombstoned rows to partition 1, which is released right away.
+        // Scatter live rows to partition 0 and aborted rows to partition 1, which is released right away.
         int[] partitionIds = new int[rowCount];
-        for (IntCursor tombstone : tombstones) {
-            partitionIds[tombstone.value] = 1;
+        for (IntCursor abortedRow : abortedRows) {
+            partitionIds[abortedRow.value] = 1;
         }
         try (EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
             EscfBatch[] partitions = scatterer.scatter(batch, partitionIds, 2);

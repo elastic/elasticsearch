@@ -268,9 +268,9 @@ public class SourceFunctionResolver {
      * A block is closed once for every place a page holds it, as releasing the page would, so one that
      * {@link Page#projectBlocks} put in a page twice gives back both of its references. A block two pages wrap
      * without either taking a reference is released by its first close, and is skipped after that rather than closed
-     * again, as is a block over a vector another block already closed. A block the function already closed cannot be read, so it is skipped and the rest of its page is still
-     * released. Every close is attempted whatever an earlier one threw, and what went wrong is thrown once all of
-     * them have been.
+     * again, as is a block over a vector another block already closed. A block the function already closed cannot be
+     * read, so it is skipped and the rest of its page is still released. Every close is attempted whatever an earlier
+     * one threw, and what went wrong is thrown once all of them have been.
      */
     private static int releaseChargedPages(LeafPlan[] relations) {
         int first = -1;

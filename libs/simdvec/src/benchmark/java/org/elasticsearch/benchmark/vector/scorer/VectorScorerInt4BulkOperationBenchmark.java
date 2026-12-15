@@ -151,8 +151,8 @@ public class VectorScorerInt4BulkOperationBenchmark {
         ordinals = vectorData.ordinals;
         masks = BenchmarkUtils.generateBlockMasks(numVectorsToScore, selected, new Random(vectorData.maskSeed));
 
-        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES);
-        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES);
+        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES, Long.BYTES);
+        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES, Float.BYTES);
         scores = new float[bulkSize];
     }
 

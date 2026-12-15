@@ -252,16 +252,16 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
 
     /**
      * Dynamic-key NDJSON (per-row varying field names: tenant-keyed columns, embedded event
-     * ids, sparse extensions) must not grow the identity cache without bound. The cache caps at
-     * {@code max(IDENTITY_CACHE_MIN_CAP, children.size() * IDENTITY_CACHE_FANOUT_MULT)} entries
-     * per decoder; past the bound, new names fall through to the {@code HashMap} every
+     * ids, sparse extensions) must not grow the identity cache without bound. With one column
+     * projected the cache caps at the floor or at twice the widest object the node has read,
+     * whichever is larger; past the bound, new names fall through to the {@code HashMap} every
      * occurrence. Correctness must hold (the projected {@code id} column is decoded for every
      * row) and the root cache size must stay within the bound regardless of how many unique
      * unprojected names the input carries.
      */
     public void testDynamicKeyInputCapsIdentityCacheSize() throws IOException {
         int uniquePerRecordExtras = 512;
-        int rows = 4;
+        int rows = 6;
         List<DatasetField> schema = List.of(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
         List<String> projection = List.of("id");
         byte[] ndjson = dynamicKeyFixture(rows, uniquePerRecordExtras);
@@ -285,10 +285,10 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             } finally {
                 page.releaseBlocks();
             }
-            // Root schema fanout is 1 ({@code id}), so the cache bound is the floor (256). Without
-            // a bound the cache would hold 1 + uniquePerRecordExtras * rows entries (~2049). The
-            // cap must keep it well under that.
-            int bound = Math.max(256, /* children.size() = */ 1 * 4);
+            // Every record carries 1 + uniquePerRecordExtras names, so the bound is twice that. Without
+            // a bound the cache would hold 1 + uniquePerRecordExtras * rows entries. The cap must keep
+            // it under that.
+            int bound = 2 * (1 + uniquePerRecordExtras);
             assertThat(
                 "identity cache must be capped on dynamic-key inputs",
                 decoder.rootIdentityCacheSize(),
@@ -304,8 +304,67 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
     }
 
     /**
-     * A projected flat dotted key that first appears after the identity cache is already full
-     * must still decode: the cache is an optimisation over the {@code children} probe and the
+     * A narrow projection over records wider than the floor: the first record is read under the floor, and once
+     * the node has seen how wide its objects are every name of the next record gets a slot, so from the third
+     * record on no name needs a map lookup. The schema here names one of the record's fields, as a declared one can.
+     */
+    public void testWideRecordsNarrowProjectionGetASlotPerName() throws IOException {
+        int width = NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 3;
+        List<DatasetField> schema = List.of(NdJsonSchemaInferrer.attribute("f7", DataType.INTEGER, false));
+        var record = new StringBuilder();
+        for (int f = 0; f < width; f++) {
+            record.append(f == 0 ? "{" : ",").append("\"f").append(f).append("\":").append(f);
+        }
+        record.append('}');
+        var sw = new StringWriter();
+        try (PrintWriter w = new PrintWriter(sw)) {
+            for (int r = 0; r < 4; r++) {
+                w.println(record);
+            }
+        }
+        byte[] ndjson = sw.toString().getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson),
+                null,
+                schema,
+                List.of("f7"),
+                1,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            decodeOneRecord(decoder);
+            assertEquals(
+                "the first record is read under the floor",
+                NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP,
+                decoder.rootIdentityCacheSize()
+            );
+            decodeOneRecord(decoder);
+            assertEquals("the second record gives every name a slot", width, decoder.rootIdentityCacheSize());
+            long fallbacks = decoder.hashMapFallbacks();
+            decodeOneRecord(decoder);
+            decodeOneRecord(decoder);
+            assertEquals("later records resolve every name from the cache", fallbacks, decoder.hashMapFallbacks());
+            assertEquals(width, decoder.rootIdentityCacheSize());
+        }
+    }
+
+    private static void decodeOneRecord(NdJsonPageDecoder decoder) throws IOException {
+        Page page = decoder.decodePage();
+        assertNotNull(page);
+        try {
+            assertEquals(1, page.getPositionCount());
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * A projected flat dotted key that first appears after the identity cache is already full,
+     * at the end of the record that filled it, must still decode: the cache is an optimisation over the {@code children} probe and the
      * segment walk, so a name it has no room for resolves the same way, just more slowly.
      */
     public void testFlatDottedKeyDecodesAfterIdentityCacheIsFull() throws IOException {
@@ -320,7 +379,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             for (int e = 0; e < extras; e++) {
                 first.append(",\"dyn_").append(e).append("\":").append(e);
             }
-            first.append('}');
+            first.append(",\"a.b\":7}");
             w.println(first);
             for (int r = 1; r <= 3; r++) {
                 w.format(Locale.ROOT, "{\"id\":%d,\"a.b\":%d}%n", r, r * 10);
@@ -346,7 +405,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
                 assertEquals(4, page.getPositionCount());
                 IntBlock id = page.getBlock(0);
                 IntBlock ab = page.getBlock(1);
-                assertTrue(ab.isNull(0));
+                assertEquals(7, ab.getInt(ab.getFirstValueIndex(0)));
                 for (int r = 1; r <= 3; r++) {
                     assertEquals(r, id.getInt(id.getFirstValueIndex(r)));
                     assertEquals(r * 10, ab.getInt(ab.getFirstValueIndex(r)));
@@ -354,8 +413,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             } finally {
                 page.releaseBlocks();
             }
-            int bound = Math.max(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP, 2 * NdJsonPageDecoder.IDENTITY_CACHE_FANOUT_MULT);
-            assertThat(decoder.rootIdentityCacheSize(), Matchers.lessThanOrEqualTo(bound));
+            assertThat(decoder.rootIdentityCacheSize(), Matchers.lessThanOrEqualTo(2 * (extras + 2)));
         }
     }
 

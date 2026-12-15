@@ -1409,18 +1409,20 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Names past the per-node slot cap are checked through a fallback set, so a repeat among them is still caught, and
-     * it is scoped to one object: the same overflow names on the next record are fine.
+     * it is scoped to one object: the same overflow names on the next record are fine. The records are wider than the
+     * cap can grow to, so their last names have no slot on any record.
      */
     public void testRepeatedKeyPastSlotCapIsRejected() throws IOException {
         StringBuilder wide = new StringBuilder("{\"v\":1");
-        for (int i = 0; i < NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 2; i++) {
+        int names = NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP + 300;
+        for (int i = 0; i < names; i++) {
             wide.append(",\"k").append(i).append("\":").append(i);
         }
         String clean = wide + "}";
-        String repeat = wide + ",\"k" + (NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 7) + "\":0}";
-        String ndjson = clean + "\n" + repeat + "\n" + clean + "\n";
+        String repeat = wide + ",\"k" + (names - 7) + "\":0}";
+        String ndjson = clean + "\n" + repeat + "\n" + clean + "\n" + repeat + "\n" + clean + "\n";
         try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
-            assertEquals("only the record repeating an overflow name drops", 2, page.getPositionCount());
+            assertEquals("only the records repeating an overflow name drop", 3, page.getPositionCount());
         }
         assertDroppedOnlyForARepeatedName();
     }

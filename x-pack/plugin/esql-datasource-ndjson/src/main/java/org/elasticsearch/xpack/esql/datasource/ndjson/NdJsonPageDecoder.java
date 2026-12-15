@@ -85,14 +85,20 @@ public class NdJsonPageDecoder implements Closeable {
     /**
      * Floor for the per-{@code BlockDecoder} identity-cache bound (see
      * {@code BlockDecoder#identityCacheMaxEntries}). High enough that the common NDJSON STATS
-     * shape (a handful of projected columns plus tens of unprojected ones) fits entirely; low
-     * enough that the worst-case retention on a dynamic-key input stays in the kilobytes range
-     * per decoder level.
+     * shape (a handful of projected columns plus tens of unprojected ones) fits entirely, before
+     * the decoder has seen how wide the file's objects are.
      */
     static final int IDENTITY_CACHE_MIN_CAP = 256;
 
     /**
-     * Multiplier on the local projected {@code children.size()} when sizing the identity-cache
+     * Ceiling on the part of the bound that follows the width of the objects a node has decoded, so a file of
+     * very wide objects keyed by names that never recur cannot grow a node's maps without limit. A slot costs
+     * on the order of a hundred bytes across the two maps, so a node at the ceiling holds on the order of a megabyte.
+     */
+    static final int IDENTITY_CACHE_MAX_CAP = 8192;
+
+    /**
+     * Multiplier on the number of projected nodes below a node when sizing the identity-cache
      * bound. The fixed floor gives narrow projections room for common unprojected field names;
      * this multiplier gives wider projections extra space without scaling with dynamic JSON keys.
      */
@@ -1107,7 +1113,9 @@ public class NdJsonPageDecoder implements Closeable {
             // A repeated field name is also well-formed JSON, rejected for being ambiguous rather than for
             // being unparseable, so it is named apart from a syntax error for the same reason.
             case NdJsonDuplicateFieldException ignored -> "duplicate field name";
-            case JsonParseException parseFailure -> isJacksonDuplicateFieldFailure(parseFailure) ? "duplicate field name" : "malformed JSON";
+            case JsonParseException parseFailure -> isJacksonDuplicateFieldFailure(parseFailure)
+                ? "duplicate field name"
+                : "malformed JSON";
             default -> throw new AssertionError("unexpected NDJSON whole-line failure [" + e.getClass().getName() + "]");
         };
     }
@@ -1780,6 +1788,8 @@ public class NdJsonPageDecoder implements Closeable {
         @Nullable
         NameScope overflowNames;
         long overflowStamp;
+        /** The most names any one object decoded at this node has carried; see {@link #identityCacheMaxEntries()}. */
+        int widestObject;
         /**
          * A value of the JSON array filling this column's open entry failed under {@code null_field} and was dropped
          * from it (see {@link #coercionFailure}). Lets {@link #endPositionEntry} tell an entry that every value
@@ -1870,7 +1880,9 @@ public class NdJsonPageDecoder implements Closeable {
             String fieldName;
             boolean poisoned = false;
             long stamp = ++objectStamp;
+            int names = 0;
             while ((fieldName = parser.nextFieldName()) != null) {
+                names++;
                 FieldNameSlot slot = lookupSlot(fieldName);
                 rejectRepeat(parser, slot, fieldName, stamp);
                 var childDecoder = slot == null ? resolveChild(fieldName) : slot.target;
@@ -1892,6 +1904,9 @@ public class NdJsonPageDecoder implements Closeable {
             }
             if (overflowStamp == stamp) {
                 overflowNames.releaseIfLarge();
+            }
+            if (names > widestObject) {
+                widestObject = names;
             }
             // Parser is now at END_OBJECT. Re-throw so the enclosing array handler can cancel the position.
             if (poisoned) {
@@ -2027,9 +2042,18 @@ public class NdJsonPageDecoder implements Closeable {
          * distinct names at the root while the root has one child. Sizing by fanout there would cap the cache
          * below the set of names that recur on every record, which is the set worth caching. The hard floor
          * ({@value #IDENTITY_CACHE_MIN_CAP}) gives narrow projections a usable working set for unprojected names.
+         * <p>
+         * The bound also follows the objects themselves: twice the most names one object decoded here has carried,
+         * up to {@value #IDENTITY_CACHE_MAX_CAP}. A narrow projection over a wide file still reads every name of
+         * every record, and a name without a slot pays for a set lookup each time it is checked for a repeat. The
+         * projection and the schema do not say how wide the records are, and a declared schema can name a handful
+         * of a record's fields. Twice, so records that each leave some fields out still fit the names they share.
+         * The width is known when an object closes, so the first wide object read here is checked under the bound
+         * before it and the ones after it under the wider one.
          */
         private int identityCacheMaxEntries() {
-            return Math.max(IDENTITY_CACHE_MIN_CAP, descendantCount() * IDENTITY_CACHE_FANOUT_MULT);
+            int projected = Math.max(IDENTITY_CACHE_MIN_CAP, descendantCount() * IDENTITY_CACHE_FANOUT_MULT);
+            return Math.max(projected, 2 * Math.min(widestObject, IDENTITY_CACHE_MAX_CAP / 2));
         }
 
         /**

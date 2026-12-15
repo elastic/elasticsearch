@@ -56,30 +56,51 @@ public class ChildPageReaderTests extends ListReadTestCase {
         );
     }
 
-    /** Levels are decoded in chunks and words; a page larger than both, and small ones, mark the same entries. */
-    public void testMarksEntriesOfLongPages() throws IOException {
+    /** Every layout of the list, in pages larger than the chunks and words levels are decoded in, and in small ones. */
+    public void testEveryLayoutInLongPages() throws IOException {
+        for (String list : new String[] { "optional", "required" }) {
+            for (String field : new String[] { "optional", "required" }) {
+                String qty = field + " int64 qty;";
+                for (String element : new String[] { "optional", "required" }) {
+                    String layout = "repeated group list { " + element + " group element { " + qty + " } }";
+                    assertLongPages(list + " group items (LIST) { " + layout + " }", list.equals("optional"), element.equals("optional"));
+                }
+                String twoLevels = "repeated group entry { " + qty + " optional int64 other; }";
+                assertLongPages(list + " group items (LIST) { " + twoLevels + " }", list.equals("optional"), false);
+            }
+        }
+    }
+
+    private void assertLongPages(String items, boolean nullLists, boolean nullElements) throws IOException {
         Object[] rows = new Object[between(2000, 3000)];
-        List<String> expected = new ArrayList<>();
+        List<String> marks = new ArrayList<>();
+        List<Object> values = new ArrayList<>();
         for (int r = 0; r < rows.length; r++) {
             if (between(0, 9) == 0) {
-                rows[r] = randomBoolean() ? null : List.of();
-                expected.add("row none");
+                rows[r] = nullLists && randomBoolean() ? null : List.of();
+                marks.add("row none");
+                values.add(null);
                 continue;
             }
             List<Object> row = new ArrayList<>();
             for (int e = between(1, 6); e > 0; e--) {
-                boolean nullElement = between(0, 9) == 0;
-                expected.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none null" : ""));
-                row.add(nullElement ? null : Map.of("qty", 1L));
+                boolean nullElement = nullElements && between(0, 9) == 0;
+                marks.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none null" : ""));
+                Long value = nullElement ? null : (long) values.size();
+                values.add(value);
+                row.add(nullElement ? null : Map.of("qty", value));
             }
             rows[r] = row;
         }
-        assertTrue("longer than a chunk", expected.size() > 4096);
-        MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 qty;"));
+        assertTrue("longer than a chunk", marks.size() > 4096);
+        MessageType schema = MessageTypeParser.parseMessageType("message m { " + items + " }");
         for (WriterVersion version : WriterVersion.values()) {
             for (int pageSize : new int[] { 512, 1 << 20 }) {
-                File file = new File(schema, write(schema, version, randomBoolean(), pageSize, 1 << 20, groups(schema, rows)));
-                assertEquals(expected, entries(file, plan(file, value("qty", DataType.LONG))));
+                // A dictionary this small is given up on after the first pages.
+                File file = new File(schema, write(schema, version, randomBoolean(), pageSize, 1024, groups(schema, rows)));
+                DatasetField qty = value("qty", DataType.LONG);
+                assertEquals(items, marks, entries(file, plan(file, qty)));
+                assertEquals(items, values, readChild(file, qty));
             }
         }
     }
@@ -203,13 +224,12 @@ public class ChildPageReaderTests extends ListReadTestCase {
             Encoding.RLE,
             Encoding.PLAIN
         );
-        ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", null);
-        String message = expectThrows(IllegalArgumentException.class, x::readPage).getMessage();
-        x.close();
-        assertEquals(
-            "Cannot read [items.x] in file [" + FILE + "]: its repetition levels use the unsupported encoding [BIT_PACKED]",
-            message
-        );
+        try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", null)) {
+            assertEquals(
+                "Cannot read [items.x] in file [" + FILE + "]: its repetition levels use the unsupported encoding [BIT_PACKED]",
+                expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+            );
+        }
     }
 
     private Plan plan(File file, DatasetField... read) {
@@ -244,22 +264,25 @@ public class ChildPageReaderTests extends ListReadTestCase {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
             try (ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", plan)) {
+                assertEquals(plan.elementOptional(), pages.nullElement() != null);
+                List<String> out = new ArrayList<>();
                 while (pages.allPagesRead() == false) {
                     pages.readPage();
-                }
-                List<String> out = new ArrayList<>();
-                for (int i = 0; i < pages.rowStarts().size(); i++) {
-                    List<String> marks = new ArrayList<>();
-                    if (pages.rowStarts().get(i)) {
-                        marks.add("row");
+                    int taken = pages.allPagesRead() ? pages.rowStarts().size() : between(0, pages.rowStarts().size());
+                    for (int i = 0; i < taken; i++) {
+                        List<String> marks = new ArrayList<>();
+                        if (pages.rowStarts().get(i)) {
+                            marks.add("row");
+                        }
+                        if (pages.noElement().get(i)) {
+                            marks.add("none");
+                        }
+                        if (pages.nullElement() != null && pages.nullElement().get(i)) {
+                            marks.add("null");
+                        }
+                        out.add(String.join(" ", marks));
                     }
-                    if (pages.noElement().get(i)) {
-                        marks.add("none");
-                    }
-                    if (pages.nullElement().get(i)) {
-                        marks.add("null");
-                    }
-                    out.add(String.join(" ", marks));
+                    pages.drop(taken);
                 }
                 return out;
             }

@@ -237,9 +237,10 @@ public abstract class ListReadTestCase extends ESTestCase {
             if (row != null) {
                 Group items = group.addGroup("items");
                 for (Object element : (List<?>) row) {
-                    Group entry = items.addGroup("list");
+                    Group entry = items.addGroup(0);
                     if (element != null) {
-                        Group fields = entry.addGroup("element");
+                        // In the two-level layout the repeated group is the element.
+                        Group fields = entry.getType().containsField("element") ? entry.addGroup("element") : entry;
                         ((Map<?, ?>) element).forEach((name, value) -> append(fields, (String) name, value));
                     }
                 }

@@ -31,6 +31,9 @@ import java.nio.ByteOrder;
  * whether it starts a row.
  * <p>
  * For the leaf that drives the batches, its definition levels are also kept as the entries that hold no element.
+ * <p>
+ * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the outer list, but
+ * its pages have one position per value of the inner list.
  */
 final class ChildPageReader implements PageReader, Releasable {
 

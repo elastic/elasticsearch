@@ -875,15 +875,10 @@ public class FileSplitProvider implements SplitProvider {
         QueryListing listing = openQueryListing(context, extents);
         try {
             if (extents.boundsFileSet()) {
-                // Not the cache, though the key would hold it correctly now: the extent joins the listing cache
-                // identity (GlobExpander#listingCacheDiscriminator), so a prefix is addressed as a prefix and two
-                // queries asking one bound are asking one question. What stops it is the synchronous rail's
-                // follower handling, not the key. getOrComputeListing goes through Cache#computeIfAbsent, where a
-                // follower blocks on the leader's future and is handed the leader's exception, so a cancelled
-                // leader fails a query nobody cancelled - and a bounded scan is exactly the key many concurrent
-                // LIMIT queries would share. cachedListingAsync retries a follower past a leader's cancellation;
-                // this rail does not, and sharing here is worth nothing until it does. A read path left listing
-                // privately pays its own walk, which is slower and correct.
+                // Keep bounded scans private rather than sharing them in listingStore: although the extent
+                // joins the listing cache key and cachedListing now retries sync followers on leader failure,
+                // a bounded fallback scan stays query-local so concurrent LIMIT queries pay their own bounded
+                // walk instead of coalescing or retaining bounded prefixes in the shared listing cache.
                 return listingService.expand(
                     listing.pattern,
                     listing.provider,
@@ -1354,7 +1349,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Negative {@code residentUnclaimed}: count {@code keptSoFar} toward {@code max_discovered_files}
-     * (eager listing and paged LIMIT). Non-negative: streamed reducers, resident unclaimed files.
+     * (paged LIMIT). Non-negative: streamed reducers, resident unclaimed files. Applies only to
+     * the file-count cap; listing memory is page-scoped for every paged scan.
      */
     static final int CUMULATIVE_DISCOVERED_CAP = -1;
 
@@ -1365,8 +1361,9 @@ public class FileSplitProvider implements SplitProvider {
     /**
      * {@code residentUnclaimed} is files still sitting in the slice queue (page N remainder plus
      * an in-flight refill page once appended). Streamed reducers pass that count toward
-     * {@code max_discovered_files}. Eager and paged LIMIT pass {@link #CUMULATIVE_DISCOVERED_CAP}
-     * and keep the cumulative {@code keptSoFar} from the resume.
+     * {@code max_discovered_files}. Paged LIMIT passes {@link #CUMULATIVE_DISCOVERED_CAP} and
+     * keeps the cumulative {@code keptSoFar} from the resume for the file-count cap; listing
+     * memory is always page-scoped via {@link PageScopedListingMemory}.
      */
     ListedPage listListingPage(SplitDiscoveryContext handedContext, int residentUnclaimed) throws Exception {
         String pattern = handedContext.metadata().location();
@@ -1415,7 +1412,7 @@ public class FileSplitProvider implements SplitProvider {
             ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
             boolean streamedResidentCap = residentUnclaimed >= 0;
             int discoveredCapPrior = streamedResidentCap ? residentUnclaimed : Math.toIntExact(keptSoFar);
-            pageListing = streamedResidentCap ? new PageScopedListingMemory(scanMemory(handedContext)) : null;
+            pageListing = new PageScopedListingMemory(scanMemory(handedContext));
             GlobExpander.FilteredListing filtered = GlobExpander.filterListingPage(
                 page,
                 prefix,
@@ -1423,7 +1420,7 @@ public class FileSplitProvider implements SplitProvider {
                 hints.isEmpty() ? null : hints,
                 partitionConfig,
                 nameFilter,
-                pageListing != null ? pageListing : scanMemory(handedContext),
+                pageListing,
                 handedContext.isCancelled(),
                 ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
                 ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
@@ -1456,7 +1453,7 @@ public class FileSplitProvider implements SplitProvider {
                 filtered.listed(),
                 filtered.keptCount(),
                 warnings,
-                pageListing == null ? null : pageListing.take()
+                pageListing.take()
             );
             handedOff = true;
             return listed;
@@ -1469,9 +1466,9 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * Streamed reducers: listing-floor bytes are page-scoped because the queue does not keep the
-     * page {@link FileList}. {@link #reserve} would pin {@code LISTING_BYTES_PER_ENTRY} for every
-     * file a long STATS listed.
+     * Every paged scan (streamed reducers and paged LIMIT): listing-floor bytes are page-scoped
+     * because the queue does not keep the page {@link FileList}. {@link #reserve} would pin
+     * {@code LISTING_BYTES_PER_ENTRY} for every entry retained during filtering until {@code Run.close()}.
      */
     private static final class PageScopedListingMemory implements PlanningMemory {
         private final PlanningMemory inner;

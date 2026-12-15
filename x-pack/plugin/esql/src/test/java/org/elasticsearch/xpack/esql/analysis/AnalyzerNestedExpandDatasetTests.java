@@ -327,7 +327,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return new DatasetField(name, UNSUPPORTED, true, byName);
+        return DatasetField.listOfStructs(name, true, byName);
     }
 
     private static ExternalRelation resolvedRelation() {

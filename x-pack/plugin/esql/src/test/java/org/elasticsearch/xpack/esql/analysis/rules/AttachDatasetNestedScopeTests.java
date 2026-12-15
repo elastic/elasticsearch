@@ -214,7 +214,7 @@ public class AttachDatasetNestedScopeTests extends ESTestCase {
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return new DatasetField(name, UNSUPPORTED, true, byName);
+        return DatasetField.listOfStructs(name, true, byName);
     }
 
     private static ExternalRelation relation(List<DatasetField> schema, DeclaredReadSpec spec) {

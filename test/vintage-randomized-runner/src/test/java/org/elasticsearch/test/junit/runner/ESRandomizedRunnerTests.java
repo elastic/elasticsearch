@@ -914,6 +914,87 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertThat(List.copyOf(RECORDED_ORDER), equalTo(plainOrder));
     }
 
+    public void testTestsThatPassedBeforeARetryAreRemoved() throws Exception {
+        ESRandomizedRunner runner = runnerWithRetryExclusions(ParameterizedFixture.class, "testOne {p=b}", "testTwo {p=a}");
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=b}");
+    }
+
+    public void testTestsWithoutParametersThatPassedBeforeARetryAreRemoved() throws Exception {
+        ESRandomizedRunner runner = runnerWithRetryExclusions(PlainFixture.class, "testTwo");
+
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne", "testThree"));
+    }
+
+    /** All the tests of a suite that failed before a retry passed: the suite failed outside them, so all of them run again. */
+    public void testEveryTestRunsWhenAllPassedBeforeARetry() throws Exception {
+        ESRandomizedRunner runner = runnerWithRetryExclusions(PlainFixture.class, "testOne", "testTwo", "testThree");
+
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne", "testTwo", "testThree"));
+    }
+
+    public void testRetryExclusionsOfOtherSuitesRemoveNothing() throws Exception {
+        RetryExclusions exclusions = RetryExclusions.parse(List.of(ParameterizedFixture.class.getName() + "#testOne"));
+        ESRandomizedRunner runner = withIterations(
+            1,
+            () -> new ESRandomizedRunner(PlainFixture.class, VINTAGE_LIKE_FILTER_PREFIX, exclusions)
+        );
+
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne", "testTwo", "testThree"));
+    }
+
+    public void testVintageFiltersApplyToTheTestsLeftByRetryExclusions() throws Exception {
+        ESRandomizedRunner runner = runnerWithRetryExclusions(PlainFixture.class, "testOne");
+
+        runner.filter(new VintageLikeFilter("testTwo"));
+
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testThree"));
+    }
+
+    /** Vintage removing the last test the retry left still means that no tests remain. */
+    public void testVintageFilterCanRemoveTheLastTestLeftByRetryExclusions() throws Exception {
+        ESRandomizedRunner runner = runnerWithRetryExclusions(PlainFixture.class, "testOne", "testTwo");
+
+        try {
+            runner.filter(new VintageLikeFilter("testThree"));
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+    }
+
+    public void testTestsThatPassedBeforeARetryAreNotRun() throws Exception {
+        EXECUTED_TESTS.set(0);
+        ESRandomizedRunner runner = runnerWithRetryExclusions(CountingFixture.class, "testOne", "testThree");
+
+        RecordedEvents events = new RecordedEvents();
+        RunNotifier notifier = new RunNotifier();
+        notifier.addListener(events);
+        runWithIterations(1, runner, notifier);
+
+        assertThat(EXECUTED_TESTS.get(), equalTo(1));
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testTwo"));
+    }
+
+    /** With {@code tests.iters} the name Gradle reports, and the retry lists, has no seed, so every iteration of the test is removed. */
+    public void testRetryExclusionsRemoveEveryIteration() throws Exception {
+        RetryExclusions exclusions = RetryExclusions.parse(List.of(PlainFixture.class.getName() + "#testOne"));
+        ESRandomizedRunner runner = withIterations(
+            3,
+            () -> new ESRandomizedRunner(PlainFixture.class, VINTAGE_LIKE_FILTER_PREFIX, exclusions)
+        );
+
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testTwo", "testThree"));
+        assertThat(runner.getDescription().getChildren().size(), equalTo(6));
+    }
+
+    private static ESRandomizedRunner runnerWithRetryExclusions(Class<?> fixture, String... passedTests) throws Exception {
+        List<String> lines = new ArrayList<>();
+        for (String passedTest : passedTests) {
+            lines.add(fixture.getName() + "#" + passedTest);
+        }
+        RetryExclusions exclusions = RetryExclusions.parse(lines);
+        return withIterations(1, () -> new ESRandomizedRunner(fixture, VINTAGE_LIKE_FILTER_PREFIX, exclusions));
+    }
+
     private static List<Failure> runAndCollectFailures(Runner runner) throws Exception {
         RecordedEvents events = new RecordedEvents();
         List<Failure> failures = new ArrayList<>();

@@ -50,6 +50,9 @@ import java.util.Set;
  * copies and scans all their children: quadratic in the number of tests, which made suites with tens of thousands of tests time out.
  * <p>
  * Every suite gets a {@link ReproduceInfoPrinter}, which prints how to reproduce a failed test.
+ * <p>
+ * When CI retries a build, the tests that passed in the previous attempt are removed before the Vintage engine sees the suite; see
+ * {@link RetryExclusions}.
  */
 public final class ESRandomizedRunner extends Runner implements Filterable {
 
@@ -69,8 +72,8 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     // The runner the filters were applied to, {@code null} if no one applied.
     private RandomizedRunner filtered;
-    // The tests of filtered that the Vintage filters accepted, while filtered has not been filtered to them yet: {@code null} once it
-    // has been, or if no Vintage filter was applied. When no tests remain filtered already threw, and this stays empty.
+    // The tests of filtered that the Vintage filters and the retry exclusions accepted, while filtered has not been filtered to them yet:
+    // {@code null} once it has been, or if neither applied. When no tests remain filtered already threw, and this stays empty.
     private AcceptedTests accepted;
     // How many times filtered was filtered with what accepted holds
     private int acceptedApplications;
@@ -82,9 +85,35 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     // visible for testing
     ESRandomizedRunner(Class<?> suiteClass, String vintageFilterClassNamePrefix) throws InitializationError {
+        this(suiteClass, vintageFilterClassNamePrefix, RetryExclusions.fromSystemProperty());
+    }
+
+    // visible for testing
+    ESRandomizedRunner(Class<?> suiteClass, String vintageFilterClassNamePrefix, RetryExclusions retryExclusions)
+        throws InitializationError {
         this.suiteClass = suiteClass;
         this.vintageFilterClassNamePrefix = vintageFilterClassNamePrefix;
-        this.unfilteredDescription = flatten(new RandomizedRunner(suiteClass).getDescription());
+        RandomizedRunner runner = new RandomizedRunner(suiteClass);
+        this.unfilteredDescription = flatten(runner.getDescription());
+        excludeTestsThatPassedBeforeARetry(runner, retryExclusions.forClass(suiteClass.getName()));
+    }
+
+    /**
+     * Removes the tests that passed before a retry the same way as the Vintage filters do, so that they are applied together. When all
+     * of them passed the suite failed outside of them, in a {@code @BeforeClass} or {@code @AfterClass} say, and they all run again.
+     */
+    private void excludeTestsThatPassedBeforeARetry(RandomizedRunner runner, Set<String> passedTestNames) {
+        if (passedTestNames.isEmpty()) {
+            return;
+        }
+        AcceptedTests notPassed = new AcceptedTests(runner.getDescription());
+        int removed = notPassed.removeAllNamed(passedTestNames);
+        if (removed == 0 || notPassed.isEmpty()) {
+            return;
+        }
+        notPassed.recordFilterDescription(removed + " tests that passed before a retry");
+        filtered = runner;
+        accepted = notPassed;
     }
 
     @Override
@@ -245,7 +274,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         if (accepted == null) {
             accepted = new AcceptedTests(filtered.getDescription());
         }
-        accepted.recordFilterDescription(filter);
+        accepted.recordFilterDescription(filter.describe());
         if (filter.getClass().getSimpleName().equals(EXCLUDE_DESCRIPTION_FILTER_NAME)) {
             accepted.removeTheOneRejectedBy(filter);
         } else {
@@ -352,6 +381,18 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             }
         }
 
+        /** Removes the tests with one of the names, as Gradle reports them, and says how many it removed. */
+        int removeAllNamed(Set<String> names) {
+            int removed = 0;
+            for (int i = remaining.nextSetBit(0); i >= 0; i = remaining.nextSetBit(i + 1)) {
+                if (names.contains(exposed.get(i).getMethodName())) {
+                    remaining.clear(i);
+                    removed++;
+                }
+            }
+            return removed;
+        }
+
         void removeAllRejectedBy(Filter filter) {
             for (int i = remaining.nextSetBit(0); i >= 0; i = remaining.nextSetBit(i + 1)) {
                 if (filter.shouldRun(exposed.get(i)) == false) {
@@ -383,14 +424,14 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             return remaining.isEmpty();
         }
 
-        void recordFilterDescription(Filter filter) {
+        void recordFilterDescription(String description) {
             filters++;
-            lastFilter = filter.describe();
+            lastFilter = description;
         }
 
         /** What the filters applied describe, without listing the thousands Vintage applies to exclude a large suite. */
         String describeFilters() {
-            return filters == 1 ? lastFilter : lastFilter + " and " + (filters - 1) + " more Vintage filters";
+            return filters == 1 ? lastFilter : lastFilter + " and " + (filters - 1) + " more filters";
         }
 
         /** The same description {@link #flatten} gives for {@link RandomizedRunner} filtered to the remaining tests. */

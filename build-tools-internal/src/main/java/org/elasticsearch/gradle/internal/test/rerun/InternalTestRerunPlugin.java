@@ -13,17 +13,25 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.elasticsearch.gradle.internal.test.rerun.model.FailedTestsReport;
+import org.gradle.api.Action;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
+import org.gradle.api.Task;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
+import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.testing.Test;
+import org.gradle.process.CommandLineArgumentProvider;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -46,10 +54,21 @@ import java.util.Set;
  *   <li>Runs everything else normally</li>
  * </ul>
  * If no history file exists, all tests run normally.
+ * <p>
+ * Successful suites and tests are not excluded with Gradle test filter patterns: Gradle matches every test it finds against every
+ * pattern with a regular expression, and with the tens of thousands a large failed task has, a retry spent far longer filtering than
+ * running tests. Suites are left out of the class files Gradle scans instead, and tests are listed in a file that
+ * {@code ESRandomizedRunner} reads, see {@link #EXCLUDED_TESTS_PROPERTY}.
  */
 public abstract class InternalTestRerunPlugin implements Plugin<Project> {
 
     public static final String FAILED_TEST_HISTORY_FILENAME = ".failed-test-history.json";
+
+    /**
+     * The system property that names the file of the tests the test JVM does not run again, one {@code Class#test name} per line. Read
+     * by {@code RetryExclusions} of {@code :test:vintage-randomized-runner}, so tests run by another runner run again.
+     */
+    static final String EXCLUDED_TESTS_PROPERTY = "tests.smartRetry.excludedTests";
 
     // Guard against OOM: the entire file is read into memory and held for the whole build in the long-lived Gradle daemon.
     private static final long MAX_JSON_FILE_SIZE = 100 * 1024 * 1024;
@@ -128,46 +147,81 @@ public abstract class InternalTestRerunPlugin implements Plugin<Project> {
                 );
         }
 
-        Set<String> methodExcludePatterns = buildMethodExcludePatterns(testsToExclude, test.getLogger());
-        test.filter(filter -> {
-            for (String className : suitesToExclude) {
-                filter.excludeTestsMatching(className + ".*");
-            }
-            for (String pattern : methodExcludePatterns) {
-                filter.excludeTestsMatching(pattern);
-            }
-        });
+        for (String className : suitesToExclude) {
+            test.exclude(classFilePattern(className));
+        }
+        List<String> excludedTests = excludedTestLines(testsToExclude, test.getLogger());
+        if (excludedTests.isEmpty() == false) {
+            File file = new File(
+                test.getProject().getLayout().getBuildDirectory().get().getAsFile(),
+                "smart-retry/" + test.getName() + "-excluded-tests.txt"
+            );
+            // The path of the file is not an input, so that the build cache does not depend on where the checkout is; what it holds is
+            test.getInputs().property("smartRetryExcludedTests", excludedTests);
+            test.doFirst(new WriteExcludedTests(file, excludedTests));
+            test.getJvmArgumentProviders().add(new ExcludedTestsArgument(file));
+        }
+    }
+
+    /** The Ant pattern of the class file of a suite, for the class files Gradle scans for tests to leave it out. */
+    static String classFilePattern(String className) {
+        return className.replace('.', '/') + ".class";
     }
 
     /**
-     * Translates {@code Class#method} references into Gradle test filter patterns.
-     * <p>
-     * Tests run by the randomized runner with a {@code @ParametersFactory} are reported with their parameters appended, for
-     * example {@code test {yaml=analysis-common/30_tokenizers/letter}}. Such a test is only excluded when both its
-     * parameterized name and its bare method name match an exclude pattern, because
-     * {@code RandomizedRunner#applyFilters} keeps a candidate as soon as either description is allowed to run. So for a
-     * parameterized reference we emit the bare method name in addition to the parameterized one. That does not
-     * over-exclude the method's other parameters: those keep a parameterized name no pattern matches, which is enough to
-     * keep them running.
+     * The {@code Class#test name} references the test JVM is to read, one per line. References that are malformed or cannot be written on
+     * one line are left out, so those tests run again.
      */
-    static Set<String> buildMethodExcludePatterns(List<String> testRefs, Logger logger) {
-        Set<String> patterns = new LinkedHashSet<>();
+    static List<String> excludedTestLines(List<String> testRefs, Logger logger) {
+        Set<String> lines = new LinkedHashSet<>();
         for (String testRef : testRefs) {
             int hashIdx = testRef.indexOf('#');
-            if (hashIdx < 0) {
+            if (hashIdx <= 0 || hashIdx == testRef.length() - 1 || testRef.indexOf('\n') >= 0 || testRef.indexOf('\r') >= 0) {
                 logger.warn("Skipping malformed test reference in smart retry: {}", testRef);
                 continue;
             }
-            String className = testRef.substring(0, hashIdx);
-            String methodName = testRef.substring(hashIdx + 1);
-            patterns.add(className + "." + methodName);
+            lines.add(testRef);
+        }
+        return new ArrayList<>(lines);
+    }
 
-            int paramsIdx = methodName.indexOf(" {");
-            if (paramsIdx >= 0) {
-                patterns.add(className + "." + methodName.substring(0, paramsIdx));
+    /** Writes the tests to exclude when the task runs, as the build directory may be cleaned after it is configured. */
+    private static final class WriteExcludedTests implements Action<Task> {
+        private final File file;
+        private final List<String> lines;
+
+        WriteExcludedTests(File file, List<String> lines) {
+            this.file = file;
+            this.lines = lines;
+        }
+
+        @Override
+        public void execute(Task task) {
+            try {
+                Files.createDirectories(file.getParentFile().toPath());
+                Files.write(file.toPath(), lines, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to write the tests to exclude from a retry to " + file, e);
             }
         }
-        return patterns;
+    }
+
+    private static final class ExcludedTestsArgument implements CommandLineArgumentProvider {
+        private final File file;
+
+        ExcludedTestsArgument(File file) {
+            this.file = file;
+        }
+
+        @Internal
+        public File getFile() {
+            return file;
+        }
+
+        @Override
+        public Iterable<String> asArguments() {
+            return List.of("-D" + EXCLUDED_TESTS_PROPERTY + "=" + file.getAbsolutePath());
+        }
     }
 
     public abstract static class RetryTestsBuildService implements BuildService<RetryTestsBuildService.Params> {

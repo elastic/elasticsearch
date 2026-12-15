@@ -14,7 +14,6 @@ import org.gradle.api.logging.Logging;
 import org.junit.Test;
 
 import java.util.List;
-import java.util.Set;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -26,79 +25,51 @@ public class InternalTestRerunPluginTests {
     private final Logger logger = Logging.getLogger(InternalTestRerunPluginTests.class);
 
     @Test
-    public void testPlainMethodYieldsSinglePattern() {
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(List.of("org.es.FooTest#testBar"), logger);
-
-        assertThat(patterns, contains("org.es.FooTest.testBar"));
-    }
-
-    @Test
-    public void testParameterizedMethodAlsoYieldsBarePattern() {
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(
-            List.of("org.es.FooTest#testBar {upgradedNodes=0}"),
+    public void testReferencesAreWrittenAsTheyAre() {
+        List<String> lines = InternalTestRerunPlugin.excludedTestLines(
+            List.of("org.es.FooTest#testBar", "org.es.ClientYamlTestSuiteIT#test {yaml=analysis-common/30_tokenizers/letter}"),
             logger
         );
 
-        assertThat(patterns, contains("org.es.FooTest.testBar {upgradedNodes=0}", "org.es.FooTest.testBar"));
-    }
-
-    @Test
-    public void testYamlSuiteParametersYieldBothPatterns() {
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(
-            List.of("org.es.ClientYamlTestSuiteIT#test {yaml=analysis-common/30_tokenizers/letter}"),
-            logger
-        );
-
-        assertThat(
-            patterns,
-            contains("org.es.ClientYamlTestSuiteIT.test {yaml=analysis-common/30_tokenizers/letter}", "org.es.ClientYamlTestSuiteIT.test")
-        );
-    }
-
-    @Test
-    public void testBarePatternIsSharedAcrossParametersOfTheSameMethod() {
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(
-            List.of("org.es.FooTest#testBar {upgradedNodes=0}", "org.es.FooTest#testBar {upgradedNodes=1}"),
-            logger
-        );
-
-        assertThat(
-            patterns,
-            contains("org.es.FooTest.testBar {upgradedNodes=0}", "org.es.FooTest.testBar", "org.es.FooTest.testBar {upgradedNodes=1}")
-        );
+        assertThat(lines, contains("org.es.FooTest#testBar", "org.es.ClientYamlTestSuiteIT#test {yaml=analysis-common/30_tokenizers/letter}"));
     }
 
     @Test
     public void testDuplicateReferencesCollapse() {
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(
-            List.of("org.es.FooTest#testBar", "org.es.FooTest#testBar"),
-            logger
-        );
+        List<String> lines = InternalTestRerunPlugin.excludedTestLines(List.of("org.es.FooTest#testBar", "org.es.FooTest#testBar"), logger);
 
-        assertThat(patterns, contains("org.es.FooTest.testBar"));
+        assertThat(lines, contains("org.es.FooTest#testBar"));
     }
 
     @Test
     public void testMalformedReferencesAreSkipped() {
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(
-            List.of("org.es.FooTest", "org.es.FooTest#testBar"),
+        List<String> lines = InternalTestRerunPlugin.excludedTestLines(
+            List.of("org.es.FooTest", "#testBar", "org.es.FooTest#", "org.es.FooTest#testBar"),
             logger
         );
 
-        assertThat(patterns, contains("org.es.FooTest.testBar"));
+        assertThat(lines, contains("org.es.FooTest#testBar"));
+    }
+
+    /** The test JVM reads one reference per line, so one that spans lines would exclude the wrong tests. */
+    @Test
+    public void testReferencesSpanningLinesAreSkipped() {
+        List<String> lines = InternalTestRerunPlugin.excludedTestLines(
+            List.of("org.es.FooTest#test {p=a\nb}", "org.es.FooTest#test {p=a\rb}", "org.es.FooTest#testBar"),
+            logger
+        );
+
+        assertThat(lines, contains("org.es.FooTest#testBar"));
     }
 
     @Test
-    public void testEmptyInputYieldsNoPatterns() {
-        assertThat(InternalTestRerunPlugin.buildMethodExcludePatterns(List.of(), logger), empty());
+    public void testEmptyInputYieldsNoLines() {
+        assertThat(InternalTestRerunPlugin.excludedTestLines(List.of(), logger), empty());
     }
 
     @Test
-    public void testBraceWithoutLeadingSpaceIsTreatedAsPlainMethodName() {
-        // Only the randomized runner's " {" separator marks parameters. A brace anywhere else is part of the method name.
-        Set<String> patterns = InternalTestRerunPlugin.buildMethodExcludePatterns(List.of("org.es.FooTest#testBar{x}"), logger);
-
-        assertThat(patterns.size(), equalTo(1));
-        assertThat(patterns, contains("org.es.FooTest.testBar{x}"));
+    public void testClassFilePatternOfASuite() {
+        assertThat(InternalTestRerunPlugin.classFilePattern("org.es.FooTests"), equalTo("org/es/FooTests.class"));
+        assertThat(InternalTestRerunPlugin.classFilePattern("org.es.Outer$InnerTests"), equalTo("org/es/Outer$InnerTests.class"));
     }
 }

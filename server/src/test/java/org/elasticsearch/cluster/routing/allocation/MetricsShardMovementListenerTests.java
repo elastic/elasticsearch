@@ -60,6 +60,7 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 
 public class MetricsShardMovementListenerTests extends ESAllocationTestCase {
 
@@ -144,6 +145,27 @@ public class MetricsShardMovementListenerTests extends ESAllocationTestCase {
         assertThat(startedMetricValue.getLong(), equalTo(Math.max(0, startedTimeMillis - unassignedAtMillis)));
         assertThat(startedMetricValue.attributes().get("es_shard_primary"), equalTo(primary));
         assertThat(startedMetricValue.attributes().get("es_shard_reason"), equalTo(reason.name()));
+    }
+
+    public void testNoUnassignedMetricsForShardsWithoutUnassignedInfo() {
+        final var meterRegistry = new RecordingMeterRegistry();
+        final var listener = new MetricsShardMovementListener(meterRegistry);
+        final var recorder = meterRegistry.getRecorder();
+
+        // a relocation target has no unassignedInfo
+        final var shardId = new ShardId("test-index", "_na_", 0);
+        final var primary = randomBoolean();
+        final var initializingShard = shardRoutingBuilder(shardId, "node-2", primary, ShardRoutingState.INITIALIZING).withRelocatingNodeId(
+            "node-1"
+        ).build();
+        assertThat(initializingShard.unassignedInfo(), nullValue());
+        final var startedShard = shardRoutingBuilder(shardId, "node-2", primary, ShardRoutingState.STARTED).build();
+        listener.shardStarted(initializingShard, startedShard);
+
+        assertThat(
+            recorder.getMeasurements(InstrumentType.LONG_HISTOGRAM, MetricsShardMovementListener.UNASSIGNED_TO_STARTED_METRIC),
+            hasSize(0)
+        );
     }
 
     public void testRelocationStartedMetric() {

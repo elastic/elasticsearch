@@ -14,11 +14,14 @@ import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.KnnVectorValues;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.MergeState;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.IORunnable;
+import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationUtils;
 import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.ErrorModel;
@@ -246,7 +249,10 @@ public class IvfAutoCalibration {
 
         try {
             FloatVectorValues sampledVectors = CalibrationUtils.buildSampled(fieldInfo, mergeState, numVectors);
-            return calibrate(sampledVectors, similarityFunction, numVectors, CalibrationMode.FAST);
+            return calibrate(sampledVectors, similarityFunction, numVectors, CalibrationMode.FAST, mergeState::checkAborted);
+        } catch (MergePolicy.MergeAbortedException e) {
+            // an aborted merge must not carry on with the default encoding, the abort has to reach the IndexWriter
+            throw e;
         } catch (IOException e) {
             logger.warn("calibration failed on merge, falling back to codec default encoding", e);
             return codecDefault;
@@ -434,10 +440,25 @@ public class IvfAutoCalibration {
         int totalNumVectors,
         CalibrationMode mode
     ) throws IOException {
+        return calibrate(floatVectorValues, similarityFunction, totalNumVectors, mode, ClusteringVectorValues.NO_ABORT_CHECK);
+    }
+
+    /**
+     * Like {@link #calibrate(FloatVectorValues, VectorSimilarityFunction, int, CalibrationMode)} but provides
+     * {@code abortCheck} to poll before each error model fit of the candidate sweep so that a merge can be abandoned
+     * part-way through calibration.
+     */
+    protected IvfSegmentConfig calibrate(
+        FloatVectorValues floatVectorValues,
+        VectorSimilarityFunction similarityFunction,
+        int totalNumVectors,
+        CalibrationMode mode,
+        IORunnable abortCheck
+    ) throws IOException {
         CalibrationSource calibrationSource = prepareCalibration(floatVectorValues, similarityFunction, totalNumVectors);
         logger.debug("Calibrating quantization parameters");
 
-        SweepOutcome outcome = runCalibrationPipeline(calibrationSource, similarityFunction, mode);
+        SweepOutcome outcome = runCalibrationPipeline(calibrationSource, similarityFunction, mode, abortCheck);
 
         switch (outcome) {
             case SweepOutcome.Success s -> logger.debug(
@@ -506,9 +527,9 @@ public class IvfAutoCalibration {
     private SweepOutcome runCalibrationPipeline(
         CalibrationSource calibrationSource,
         VectorSimilarityFunction similarityFunction,
-        CalibrationMode mode
+        CalibrationMode mode,
+        IORunnable abortCheck
     ) throws IOException {
-
         ManifoldModel.ManifoldParams manifold = ManifoldModel.estimateManifoldParameters(calibrationSource);
 
         return switch (mode) {
@@ -516,7 +537,8 @@ public class IvfAutoCalibration {
                 similarityFunction,
                 calibrationSource.numVectors(),
                 manifold,
-                calibrationSource
+                calibrationSource,
+                abortCheck
             );
             case FULL -> {
                 ErrorScalingFit scalingFit = ErrorModel.estimateErrorScalingFit(calibrationSource, vectorsPerCluster);
@@ -525,7 +547,8 @@ public class IvfAutoCalibration {
                     calibrationSource.numVectors(),
                     manifold,
                     scalingFit,
-                    calibrationSource
+                    calibrationSource,
+                    abortCheck
                 );
             }
         };
@@ -543,12 +566,13 @@ public class IvfAutoCalibration {
         VectorSimilarityFunction similarityFunction,
         int numVectors,
         ManifoldModel.ManifoldParams manifold,
-        CalibrationSource calibrationSource
+        CalibrationSource calibrationSource,
+        IORunnable abortCheck
     ) throws IOException {
         double invDim = manifold.invDim();
         ErrorModel.RealResidualState state = new ErrorModel.RealResidualState(calibrationSource);
         Map<EncKey, QuantizationErrorStdModel> errorModelCache = new HashMap<>();
-        return sweepCandidates(similarityFunction, numVectors, manifold, (candidate, precondition) -> {
+        return sweepCandidates(similarityFunction, numVectors, manifold, abortCheck, (candidate, precondition) -> {
             EncKey key = new EncKey(candidate.qbits(), candidate.dbits(), precondition);
             QuantizationErrorStdModel errorModel = errorModelCache.get(key);
             if (errorModel == null) {
@@ -592,11 +616,12 @@ public class IvfAutoCalibration {
         int numVectors,
         ManifoldModel.ManifoldParams manifold,
         ErrorScalingFit scalingFit,
-        CalibrationSource calibrationSource
+        CalibrationSource calibrationSource,
+        IORunnable abortCheck
     ) throws IOException {
         // Error models depend only on (qbits, dbits, precondition), not on rerank depth, so cache across the sweep.
         Map<EncKey, QuantizationErrorStdModel> errorModelCache = new HashMap<>();
-        return sweepCandidates(similarityFunction, numVectors, manifold, (candidate, precondition) -> {
+        return sweepCandidates(similarityFunction, numVectors, manifold, abortCheck, (candidate, precondition) -> {
             EncKey key = new EncKey(candidate.qbits(), candidate.dbits(), precondition);
             QuantizationErrorStdModel errorModel = errorModelCache.computeIfAbsent(
                 key,
@@ -623,11 +648,14 @@ public class IvfAutoCalibration {
      * that all entries for a given doc-bit level are exhausted before any entry at a higher doc-bit level is
      * reached. Preconditioning is the inner loop so both values are tried for each {@code (encoding, rerank)}
      * pair before advancing to a more expensive combination.
+     * <p>
+     * {@code abortCheck} is polled before every error model fit to interrupt the calibration if the merge has been aborted.
      */
     private SweepOutcome sweepCandidates(
         VectorSimilarityFunction similarityFunction,
         int numVectors,
         ManifoldModel.ManifoldParams manifold,
+        IORunnable abortCheck,
         ErrorStdProvider errorStdProvider
     ) throws IOException {
         double alpha = manifold.alpha();
@@ -645,6 +673,7 @@ public class IvfAutoCalibration {
             float oversample = (float) sweep.rerankDepth();
 
             for (boolean precondition : preconditionValues) {
+                abortCheck.run();
                 double errorStd = errorStdProvider.errorStd(candidate, precondition);
                 double expected = ExpectedRecall.expectedRecallAtK(similarityFunction, numVectors, alpha, invDim, errorStd, k, rerankVal);
 

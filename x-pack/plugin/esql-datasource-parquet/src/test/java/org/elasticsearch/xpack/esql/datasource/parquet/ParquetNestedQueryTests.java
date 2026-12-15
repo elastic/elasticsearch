@@ -11,10 +11,13 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -30,6 +33,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.empty;
@@ -196,6 +200,20 @@ public class ParquetNestedQueryTests extends ESTestCase {
             equalTo(List.of("type", "meta.code"))
         );
         assertThat(translation.filter().conjuncts(), equalTo(List.of(codeStartsWithC, startsWithC())));
+    }
+
+    public void testConjunctOverAFieldReadThroughACastIsLeftToARecheck() {
+        EsField casted = new MultiTypeEsField("answers.ttl", DataType.LONG, true, Map.of(), EsField.TimeSeriesFieldType.NONE, null);
+        Attribute castedTtl = new FieldAttribute(Source.EMPTY, "answers.ttl", casted);
+        Expression isShortCasted = new LessThan(Source.EMPTY, castedTtl, new Literal(Source.EMPTY, 60L, DataType.LONG), null);
+        ParquetNestedQuery.Translation some = ParquetNestedQuery.translate(
+            predicate(and(startsWithC(), isShortCasted), type, castedTtl),
+            false
+        );
+        assertThat(some.pushability(), equalTo(Pushability.RECHECK));
+        assertThat(some.filter().conjuncts(), equalTo(List.of(startsWithC())));
+        assertThat(some.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(ParquetNestedQuery.translate(predicate(isShortCasted, castedTtl), false).pushability(), equalTo(Pushability.NO));
     }
 
     public void testInputsWithoutPathsAreNotTranslated() {

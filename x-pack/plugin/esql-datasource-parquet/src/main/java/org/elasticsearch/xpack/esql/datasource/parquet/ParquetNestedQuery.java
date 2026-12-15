@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -52,7 +53,9 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         }
         Set<NameId> readable = new HashSet<>();
         for (Attribute input : inputs) {
-            readable.add(input.id());
+            if (EsPhysicalOperationProviders.findUnionTypes(input) == null) {
+                readable.add(input.id());
+            }
         }
         List<Expression> conjuncts = Predicates.splitAnd(predicate.body()).stream().filter(c -> Literal.TRUE.equals(c) == false).toList();
         List<Expression> taken = new ArrayList<>();

@@ -734,6 +734,39 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         assertEquals(new KeyRotationCoordinator.UpdatePasswordIdTask("v2", PASSWORD_ID), task.getValue());
     }
 
+    /**
+     * A master that couldn't unwrap the key, such as a stateless master whose cluster secrets no longer have the password the key was
+     * persisted with, has no keys to carry into a password id update, so it doesn't submit one.
+     */
+    public void testPasswordRotationNotSubmittedWhenKeyIsDegraded() {
+        FeatureService featureService = mock(FeatureService.class);
+        when(featureService.clusterHasFeature(any(), any())).thenReturn(true);
+        MockSecureSettings secure = new MockSecureSettings();
+        secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, "v2");
+        secure.setString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v2", "new-password-fips");
+
+        ProjectEncryptionKeyMetadata degraded = ProjectEncryptionKeyMetadata.degraded(
+            "k1",
+            PASSWORD_ID,
+            NO_OP_ENCRYPTION,
+            "cannot unwrap",
+            null
+        );
+        setup(
+            clusterStateWith(degraded, true),
+            0L,
+            TimeValue.timeValueDays(30),
+            TimeValue.timeValueMinutes(1),
+            featureService,
+            List.of(),
+            Settings.builder().setSecureSettings(secure).build()
+        );
+
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", clusterStateWith(degraded, true), clusterStateWith(null, true)));
+
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+    }
+
     public void testReloadImmediatelyTriggersInstallWhenActivePasswordActivated() {
         FeatureService featureService = mock(FeatureService.class);
         when(featureService.clusterHasFeature(any(), any())).thenReturn(true);

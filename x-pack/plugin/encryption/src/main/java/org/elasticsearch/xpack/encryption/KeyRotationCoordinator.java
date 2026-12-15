@@ -324,7 +324,8 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             return;
         }
         clearWaitingWarnings();
-        if (activePasswordId != null && activePasswordId.equals(metadata.getPasswordId()) == false) {
+        // a degraded key has no keys to carry over, and the update would fail on every cluster state change
+        if (metadata.isUnwrapFailed() == false && activePasswordId != null && activePasswordId.equals(metadata.getPasswordId()) == false) {
             schedulePasswordIdChange(metadata, activePasswordId);
         }
     }

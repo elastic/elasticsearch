@@ -176,7 +176,7 @@ To fix this, follow [Recover a node that's missing the password](#cluster-state-
 self: ga
 ```
 
-You can rotate each node's password independently without restarting {{es}}. The following procedure rotates the password on one node. Repeat it for any other nodes whose passwords you want to rotate. Keep a node's old password available until that node has loaded the new password and rewrapped its on-disk copy of the cluster state encryption key.
+You can rotate each node's password independently. The following procedure rotates the password on one node. Repeat it for any other nodes whose passwords you want to rotate. A node doesn't rewrap its on-disk copy of the cluster state encryption key with the new password as soon as it loads it, so keep the old password until you've restarted the node.
 
 1. Add the new password to the node's local {{es}} keystore. For example, to use the password ID `v2`:
 
@@ -202,9 +202,11 @@ You can rotate each node's password independently without restarting {{es}}. The
    GET /_health_report/cluster_state_encryption
    ```
 
-   Before proceeding, verify that the node reports a green status and that both `active_password_id` and `metadata_password_id` are `v2`.
+   Before proceeding, verify that the node reports a green status and that `active_password_id` is `v2`.
 
-5. Remove the old password from the node's keystore, then reload the secure settings on that node again.
+5. Restart the node. On startup, it rewraps its on-disk copy of the key with the new password.
+
+6. Remove the old password from the node's keystore, then reload the secure settings on that node again.
 
 ## Automatic key rotation [cluster-state-encryption-key-rotation]
 

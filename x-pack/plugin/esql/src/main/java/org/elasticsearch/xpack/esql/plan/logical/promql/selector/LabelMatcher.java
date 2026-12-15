@@ -105,6 +105,9 @@ public class LabelMatcher {
             automaton = MinimizationOperations.minimize(automaton, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
         } catch (IllegalArgumentException ex) {
             throw new QlIllegalArgumentException(ex, "Cannot parse regex {}", value);
+        } catch (StackOverflowError e) {
+            // Lucene's parser recurses on nested groups, and the optimizer builds matchers the PromQL parser skipped.
+            throw new IllegalArgumentException("The regex used in a label matcher is too deeply nested");
         }
         // negate if needed
         if (matcher == NEQ || matcher == NREG) {

@@ -13,6 +13,9 @@ import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongBitSet;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.fielddata.AbstractSortedSetDocValues;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
@@ -30,6 +33,10 @@ import java.io.IOException;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class IncludeExcludeTests extends ESTestCase {
 
@@ -384,4 +391,100 @@ public class IncludeExcludeTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new IncludeExclude(null, regex, null, values));
     }
 
+    /**
+     * Lucene parses nested groups recursively, so a deep pattern overflows the stack while parsing. The pattern must
+     * not be parsed when the {@link IncludeExclude} is built, parsed from the request or read from the wire (those run
+     * on HTTP and transport threads, where the Error is fatal), and the overflow must surface as a client error.
+     */
+    public void testDeeplyNestedRegexIsAClientError() throws IOException {
+        String regex = "(".repeat(20_000) + "a" + ")".repeat(20_000);
+        AtomicReference<IncludeExclude> built = new AtomicReference<>();
+        assertNull(onSmallStack(() -> built.set(new IncludeExclude(regex, null, null, null))));
+        IncludeExclude inexcl = built.get();
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        inexcl.writeTo(out);
+        assertNull(onSmallStack(() -> {
+            try {
+                assertEquals(inexcl, new IncludeExclude(out.bytes().streamInput()));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }));
+
+        XContentBuilder json = XContentFactory.jsonBuilder().startObject().field("include", regex).endObject();
+        assertNull(onSmallStack(() -> {
+            try (XContentParser parser = createParser(json)) {
+                assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
+                assertEquals(XContentParser.Token.FIELD_NAME, parser.nextToken());
+                assertEquals(XContentParser.Token.VALUE_STRING, parser.nextToken());
+                assertEquals(inexcl, IncludeExclude.parseInclude(parser));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }));
+
+        assertDeepNestingRejected(inexcl::validateRegex, "[include]");
+        assertDeepNestingRejected(() -> inexcl.convertToStringFilter(DocValueFormat.RAW), "[include]");
+        assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW), "[include]");
+        IncludeExclude excl = new IncludeExclude("a", regex, null, null);
+        assertDeepNestingRejected(excl::validateRegex, "[exclude]");
+        assertDeepNestingRejected(() -> excl.convertToStringFilter(DocValueFormat.RAW), "[exclude]");
+    }
+
+    public void testValidateRegexRejectsMalformedPatterns() {
+        IncludeExclude.validateRegex(null);
+        new IncludeExclude("a.*", "b.*", null, null).validateRegex();
+        new IncludeExclude(null, null, new TreeSet<>(Set.of(new BytesRef("["))), null).validateRegex();
+        for (IncludeExclude malformed : new IncludeExclude[] {
+            new IncludeExclude("[", null, null, null),
+            new IncludeExclude(null, "[", null, null) }) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, malformed::validateRegex);
+            assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+            expectThrows(IllegalArgumentException.class, () -> malformed.convertToStringFilter(DocValueFormat.RAW));
+        }
+    }
+
+    public void testTooComplexRegexIsAClientError() {
+        // Exponential state blow-up under determinization from a short pattern.
+        IncludeExclude inexcl = new IncludeExclude("(a|b)*a(a|b){30}", null, null, null);
+        for (ThrowingRunnable compile : new ThrowingRunnable[] {
+            () -> inexcl.convertToStringFilter(DocValueFormat.RAW),
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW) }) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, compile);
+            assertThat(e.getMessage(), containsString("too complex to determinize"));
+            assertThat(e.getCause(), instanceOf(TooComplexToDeterminizeException.class));
+        }
+    }
+
+    private static void assertDeepNestingRejected(Runnable compile, String field) {
+        Throwable thrown = onSmallStack(compile);
+        assertThat(thrown, instanceOf(IllegalArgumentException.class));
+        assertThat(thrown.getMessage(), containsString("The regex used in the " + field + " of an aggregation is too deeply nested"));
+    }
+
+    /**
+     * Runs on a thread with a fixed, small stack so the outcome does not depend on the JVM's default stack size, which
+     * differs between platforms. Returns what it threw, or null.
+     */
+    private static Throwable onSmallStack(Runnable compile) {
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread thread = new Thread(null, () -> {
+            try {
+                compile.run();
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        }, "small-stack-regex", 256 * 1024);
+        thread.setDaemon(true);
+        thread.start();
+        try {
+            thread.join(TimeValue.timeValueSeconds(30).millis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+        assertFalse("regex compilation did not finish", thread.isAlive());
+        return thrown.get();
+    }
 }

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -30,11 +31,14 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -77,6 +81,28 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
             """);
         assertTrue(anyFilterContains(plan, StartsWith.class));
         assertTrue(anyFilterContains(plan, NotEquals.class));
+    }
+
+    /**
+     * The PromQL parser only builds the matchers it needs to find a non-empty one, so with a metric name the regex is
+     * first compiled by the optimizer, outside the parser's guard against a stack overflow.
+     */
+    public void testDeeplyNestedLabelRegexIsAClientError() throws InterruptedException {
+        String regex = "(".repeat(20_000) + "a" + ")".repeat(20_000);
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        // the stack size of the threads that plan queries in production
+        Thread thread = new Thread(null, () -> {
+            try {
+                planPromql("PROMQL index=k8s step=1m avg(avg_over_time(network.bytes_in{pod=~\"" + regex + "\"}[1h]))");
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        }, "production-stack", 1024 * 1024);
+        thread.start();
+        thread.join(TimeValue.timeValueSeconds(60).millis());
+        assertFalse("planning did not finish", thread.isAlive());
+        assertThat(thrown.get(), instanceOf(IllegalArgumentException.class));
+        assertThat(thrown.get().getMessage(), containsString("The regex used in a label matcher is too deeply nested"));
     }
 
     public void testLabelSelectorRegex() {

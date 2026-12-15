@@ -31,8 +31,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
-import static org.hamcrest.Matchers.containsString;
-
 /**
  * Lifecycle gate over {@link ParquetFormatReader}'s mutable state. Counters are now passed via
  * {@code FormatReadContext} rather than carried as reader fields, so all ordinary withers are stateless copies.
@@ -71,6 +69,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         "dynamicThreshold",
         "declaredDateFormats",
         "declaredTypeColumns",
+        "elementReads",
         "codecFactory",
         "heapBufferPool"
     );
@@ -86,9 +85,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
          */
         CREATES_COPY,
         /** SPI default that returns {@code this}: no copy, so no state decision needed. */
-        IDENTITY_NO_COPY,
-        /** This reader cannot do what is asked and throws. */
-        REFUSES
+        IDENTITY_NO_COPY
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -105,7 +102,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withReadConfig", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withBlockFactory", WitherLifecycle.CREATES_COPY),
         Map.entry("withSchemaSampleShare", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withExpansion", WitherLifecycle.REFUSES)
+        Map.entry("withElementReads", WitherLifecycle.CREATES_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -172,9 +169,6 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
-            if (lifecycle == WitherLifecycle.REFUSES) {
-                continue;
-            }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -235,11 +229,27 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         }
     }
 
-    public void testExpansionIsRefused() {
+    /**
+     * {@code withElementReads} is declared CREATES_COPY above, and that check passes one request. This pins the rest of
+     * the override: an empty request returns the reader itself, a request is carried by the copy while the node-wide
+     * caches stay the receiver's instances, and two reads of one column are refused.
+     */
+    public void testElementReadsCopyCarriesTheRequest() throws Exception {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
+        assertSame(receiver, receiver.withElementReads(List.of()));
+
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertThat(e.getMessage(), containsString("[items]"));
+        ParquetFormatReader copy = receiver.withElementReads(List.of(items));
+        assertNotSame(receiver, copy);
+        assertTrue(copy.readsElementsOf("items"));
+        assertFalse(receiver.readsElementsOf("items"));
+        for (String field : List.of("footerBytes", "parsedFooters", "splitRanges", "ioWatermark", "heapBufferPool")) {
+            assertSame("[" + field + "] stays the node instance", fieldOf(receiver, field), fieldOf(copy, field));
+        }
+
+        List<DatasetField> twice = List.of(items, items);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> receiver.withElementReads(twice));
+        assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }
 
     private static List<Method> witherMethods() {
@@ -296,6 +306,8 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
             case "withBlockFactory" -> new Object[] {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
+            // An empty request takes the identity shortcut; one read forces the copy.
+            case "withElementReads" -> new Object[] { List.of(new ElementRead("items", List.of())) };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

@@ -414,6 +414,17 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
         private boolean hasDataOnlyDemotedNode;
 
         private void rebootNode(ClusterNode clusterNode, UnaryOperator<ClusterNode> restart) {
+            stopNode(clusterNode);
+            clusterNodes.replaceAll(cn -> cn == clusterNode ? restart.apply(cn) : cn);
+        }
+
+        void removeNode(ClusterNode clusterNode) {
+            stopNode(clusterNode);
+            clusterNode.disconnect();
+            assertTrue(clusterNodes.remove(clusterNode));
+        }
+
+        private void stopNode(ClusterNode clusterNode) {
             clusterNode.close();
             clusterNodes.forEach(cn -> deterministicTaskQueue.scheduleNow(cn.onNode(new Runnable() {
                 @Override
@@ -426,7 +437,6 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                     return "disconnect from " + clusterNode.getLocalNode() + " after shutdown";
                 }
             })));
-            clusterNodes.replaceAll(cn -> cn == clusterNode ? restart.apply(cn) : cn);
         }
 
         /**
@@ -2543,7 +2553,7 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
 
         @Override
         public void markLastAcceptedStateAsCommitted() {
-            if (localNode.isMasterNode() || localNode.canContainData()) {
+            if (localNode.isMasterNode()) {
                 CoordinationState.PersistedState.super.markLastAcceptedStateAsCommitted();
             } else {
                 delegate.markLastAcceptedStateAsCommitted();

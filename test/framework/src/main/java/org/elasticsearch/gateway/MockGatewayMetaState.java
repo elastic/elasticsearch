@@ -53,14 +53,26 @@ public class MockGatewayMetaState extends GatewayMetaState {
     }
 
     /**
-     * Creates the kind of persisted state that a master-ineligible data node uses, which writes to the given persisted state (standing in
-     * for the disk) asynchronously using the given executor, so that it is possible for the latest state to be lost if the node stops.
+     * Simulates a data-only node writing its first commit synchronously and subsequent commits asynchronously.
      */
     public static CoordinationState.PersistedState newAsyncPersistedState(
         CoordinationState.PersistedState diskState,
         ExecutorService executor
     ) {
-        return new AsyncPersistedState(diskState, executor);
+        // The override below routes disk writes to the simulated disk, so no Lucene writer is needed.
+        return new AsyncPersistedState(
+            null, // only used in writeFirstCommit() which we override
+            diskState.getCurrentTerm(),
+            diskState.getLastAcceptedState(),
+            executor
+        ) {
+            @Override
+            CoordinationState.PersistedState writeFirstCommit(ClusterState committedState) {
+                diskState.setCurrentTerm(committedState.term());
+                diskState.setLastAcceptedState(committedState);
+                return diskState;
+            }
+        };
     }
 
     /**

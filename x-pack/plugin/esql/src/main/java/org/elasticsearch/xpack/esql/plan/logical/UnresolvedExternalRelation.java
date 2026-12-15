@@ -27,8 +27,9 @@ import static java.util.Collections.singletonList;
 
 /**
  * Unresolved external data source reference (Iceberg table or Parquet file). Produced by the dataset
- * rewriter for {@code FROM <dataset>} and for a dataset read without a registered name, so the
- * downstream resolver and analyzer treat them uniformly.
+ * rewriter for {@code FROM <dataset>} and for a dataset read without a registered name, and by the
+ * parser for a path written in the query, so the downstream resolver and analyzer treat them uniformly.
+ * Only the dataset rewriter's carry a dataset context in their config.
  *
  * <p>The {@code config} map holds plain configuration values (no {@link
  * org.elasticsearch.xpack.esql.core.expression.Literal} wrappers); secret values arrive as
@@ -104,8 +105,8 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
 
     /**
      * Full constructor carrying the dataset's user-declared mapping ({@link DatasetMapping}), if any. Only a
-     * dataset read built by {@code DatasetRewriter}, named or not, supplies a non-null mapping; tests pass
-     * {@code null} (inference only). The mapping is consumed in pre-analysis by the external-source resolver to
+     * dataset read built by {@code DatasetRewriter}, named or not, supplies a non-null mapping; the parser's
+     * relation for a path written in the query and tests carry none (inference only). The mapping is consumed in pre-analysis by the external-source resolver to
      * drive the strict-skip / non-strict-overlay decision.
      */
     public UnresolvedExternalRelation(

@@ -705,7 +705,8 @@ public final class DatasetRewriter {
      * The query-time config a dataset is read under: its own settings, its data source's settings under
      * {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context, and the
      * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, and carried in the plan;
-     * the executing node reads it as carried.
+     * the executing node reads it as carried. For a registered dataset only: it names the read by
+     * {@code dataset.name()}, which for a definition read inline is a placeholder.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset) {
         return datasetConfig(parent, dataset, dataset.name());

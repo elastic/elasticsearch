@@ -1,0 +1,6 @@
+pr: 170438
+summary: Validate byte query vectors in ES|QL vector similarity functions
+area: ES|QL
+type: bug
+issues:
+ - 167985

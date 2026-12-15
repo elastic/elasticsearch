@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -47,6 +48,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -481,7 +483,11 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             }));
 
             service.publishListingIfAbsent(unbounded, second, service.captureListingGeneration(unbounded));
-            assertSame("a resident entry is not replaced", first, service.getListingIfPresent(unbounded));
+            assertSame(
+                "a resident entry is not replaced",
+                first,
+                ((ExternalSourceCacheService.CompleteListingEntry) service.listingCache().get(unbounded)).fileList()
+            );
         }
     }
 
@@ -541,7 +547,10 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertNotSame(alias, fromLeader);
             leaderCompletion.get().onResponse(fromLeader);
             assertSame("waiters receive the leader's listing", fromLeader, waiter.actionGet());
-            assertSame(fromLeader, service.getListingIfPresent(unbounded));
+            assertSame(
+                fromLeader,
+                ((ExternalSourceCacheService.CompleteListingEntry) service.listingCache().getIfCompleted(unbounded)).fileList()
+            );
 
             // Pre-invalidation generation alias is rejected.
             long staleGen = service.captureListingGeneration(unbounded);
@@ -690,30 +699,6 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
-    public void testUsageStatsExposesPrefixListingCacheMetrics() {
-        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
-            Map<String, Object> empty = service.usageStats();
-            assertEquals(0, empty.get("prefix_listing_cache.count"));
-            assertEquals(0L, empty.get("prefix_listing_cache.weight_bytes"));
-            assertEquals(0L, empty.get("prefix_listing_cache.evictions"));
-            assertFalse(empty.containsKey("prefix_listing_cache.hits"));
-            assertFalse(empty.containsKey("prefix_listing_cache.misses"));
-            assertFalse(empty.keySet().stream().anyMatch(k -> k.startsWith("listing_prefix_cache.")));
-
-            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/stats/*.csv", "ep1", "", Map.of(), "unbounded");
-            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/stats/a.csv"), 10, Instant.EPOCH));
-            long gen = service.captureListingGeneration(key);
-            assertTrue(service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen) > 0);
-
-            Map<String, Object> populated = service.usageStats();
-            assertEquals(1, populated.get("prefix_listing_cache.count"));
-            assertThat((Long) populated.get("prefix_listing_cache.weight_bytes"), greaterThan(0L));
-            assertEquals(0L, populated.get("prefix_listing_cache.evictions"));
-            assertFalse(populated.containsKey("prefix_listing_cache.hits"));
-            assertFalse(populated.containsKey("prefix_listing_cache.misses"));
-        }
-    }
-
     public void testPrefixStaleGenerationAcrossDifferentStripeKeys() {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             ListingCacheKey keyA = ListingCacheKey.build("s3", "bucket", "/data/*.csv", "ep1", "", Map.of(), "hint=a");
@@ -812,6 +797,84 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertNotNull(refreshed);
             assertEquals(chain2, refreshed.chainId());
             assertEquals(1, refreshed.entries().size());
+        }
+    }
+
+    /** Complete listings keep the full 63% budget and per-entry ceiling when no prefixes occupy the listing store. */
+    public void testCompleteListingKeepsFull63PercentBudgetAndPerEntryCeiling() throws Exception {
+        long totalBytes = ExternalSourceCacheSettings.CACHE_SIZE.get(defaultSettings()).getBytes();
+        long fullListingBudget = totalBytes - (totalBytes / 5) - (totalBytes * 3 / 20) - (totalBytes / 50);
+        long fullCeiling = WeightedStore.perEntryCeiling(fullListingBudget);
+        long shrunkCeiling = WeightedStore.perEntryCeiling(fullListingBudget - fullListingBudget / 4);
+
+        List<StorageEntry> entries = new ArrayList<>(2000);
+        for (int i = 0; i < 2000; i++) {
+            entries.add(new StorageEntry(StoragePath.of("s3://bucket/full/part-" + i + ".parquet"), 1024L, Instant.EPOCH));
+        }
+        FileList bigComplete = GlobExpander.fileListOf(entries, "s3://bucket/full/*.parquet");
+        assertThat(bigComplete.estimatedBytes(), greaterThan(shrunkCeiling));
+        assertThat(bigComplete.estimatedBytes(), lessThan(fullCeiling));
+
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey k0 = ListingCacheKey.build("s3", "bucket", "/full-0/*.parquet", "", "", Map.of(), "");
+            assertSame(bigComplete, service.getOrComputeListing(k0, k -> bigComplete));
+            assertSame(
+                "complete listing above 3/4 ceiling must be admitted under full 63% ceiling",
+                bigComplete,
+                service.getListingIfPresent(k0)
+            );
+
+            // Fill > 48% of total cache (> old 47.25% shrunk slice) across distinct keys; all must remain cached.
+            List<ListingCacheKey> keys = new ArrayList<>();
+            keys.add(k0);
+            for (int i = 1; i < 4; i++) {
+                ListingCacheKey ki = ListingCacheKey.build("s3", "bucket", "/full-" + i + "/*.parquet", "", "", Map.of(), "");
+                keys.add(ki);
+                assertSame(bigComplete, service.getOrComputeListing(ki, k -> bigComplete));
+            }
+            for (ListingCacheKey k : keys) {
+                assertSame("complete listing must not be evicted below full 63% budget", bigComplete, service.getListingIfPresent(k));
+            }
+        }
+    }
+
+    /** Prefix entries enforce the quarter per-entry ceiling and obey mutual exclusion in both directions with complete listings. */
+    public void testPrefixListingEnforcesQuarterPerEntryCeilingAndCompleteBeatsPrefix() throws Exception {
+        long totalBytes = ExternalSourceCacheSettings.CACHE_SIZE.get(defaultSettings()).getBytes();
+        long fullListingBudget = totalBytes - (totalBytes / 5) - (totalBytes * 3 / 20) - (totalBytes / 50);
+        long prefixCeiling = WeightedStore.perEntryCeiling(fullListingBudget / 4);
+
+        List<StorageEntry> oversizedPrefix = new ArrayList<>(600);
+        for (int i = 0; i < 600; i++) {
+            oversizedPrefix.add(new StorageEntry(StoragePath.of("s3://bucket/pref/part-" + i + ".csv"), 100L, Instant.EPOCH));
+        }
+        assertThat(ExternalSourceCacheService.PrefixListingEntry.estimateBytes(oversizedPrefix.size()), greaterThan(prefixCeiling));
+
+        List<StorageEntry> smallPrefix = oversizedPrefix.subList(0, 4);
+        FileList complete = testCompactFileList();
+
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey oversizedKey = ListingCacheKey.build("s3", "bucket", "/pref-big/*.csv", "ep1", "", Map.of(), "unbounded");
+            long genOversized = service.captureListingGeneration(oversizedKey);
+            assertEquals(-1L, service.publishPrefixListingIfLonger(oversizedKey, oversizedPrefix, "t1", 600, genOversized));
+            assertNull(service.getPrefixListingIfPresent(oversizedKey));
+
+            // Prefix -> complete: publishing a complete listing replaces the prefix at the same key.
+            ListingCacheKey key1 = ListingCacheKey.build("s3", "bucket", "/pref-excl-1/*.csv", "ep1", "", Map.of(), "unbounded");
+            long gen1 = service.captureListingGeneration(key1);
+            assertTrue(service.publishPrefixListingIfLonger(key1, smallPrefix, "t1", 4, gen1) > 0);
+            assertNotNull(service.getPrefixListingIfPresent(key1));
+            assertSame(complete, service.getOrComputeListing(key1, k -> complete));
+            assertSame(complete, service.getListingIfPresent(key1));
+            assertNull("complete listing must replace resident prefix", service.getPrefixListingIfPresent(key1));
+
+            // Complete -> prefix ("complete beats prefix"): publishing a prefix where a complete listing is resident is refused.
+            ListingCacheKey key2 = ListingCacheKey.build("s3", "bucket", "/pref-excl-2/*.csv", "ep1", "", Map.of(), "unbounded");
+            assertSame(complete, service.getOrComputeListing(key2, k -> complete));
+            long gen2 = service.captureListingGeneration(key2);
+            assertEquals(-1L, service.publishPrefixListingIfLonger(key2, smallPrefix, "t1", 4, gen2));
+            assertNull("prefix must not overwrite resident complete listing", service.getPrefixListingIfPresent(key2));
+            assertSame(complete, service.getListingIfPresent(key2));
         }
     }
 
@@ -1582,6 +1645,91 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             PlainActionFuture<FileList> second = new PlainActionFuture<>();
             service.getOrComputeListingAsync(key, l -> l.onResponse(fresh), second);
             assertSame(fresh, second.actionGet());
+        }
+    }
+
+    /** Async follower retrying after leader cancellation when cache was disabled must bypass caching and flight registration. */
+    public void testAsyncFollowerRetryAfterSetEnabledFalseDoesNotPublishOrRegisterFlight() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+            AtomicReference<ActionListener<FileList>> leaderCompletion = new AtomicReference<>();
+            AtomicInteger followerComputeCalls = new AtomicInteger();
+            PlainActionFuture<FileList> leader = new PlainActionFuture<>();
+            PlainActionFuture<FileList> follower = new PlainActionFuture<>();
+            FileList followerResult = testCompactFileList();
+
+            service.getOrComputeListingAsync(key, leaderCompletion::set, leader);
+            service.getOrComputeListingAsync(key, l -> {
+                followerComputeCalls.incrementAndGet();
+                l.onResponse(followerResult);
+            }, follower);
+            assertFalse(follower.isDone());
+
+            service.setEnabled(false);
+            leaderCompletion.get().onFailure(new TaskCancelledException("leader cancelled"));
+
+            expectThrows(TaskCancelledException.class, leader::actionGet);
+            assertSame(followerResult, follower.actionGet());
+            assertEquals(1, followerComputeCalls.get());
+            assertNull("disabled cache must not publish retry result", service.listingCache().getIfCompleted(key));
+            assertEquals(0, service.usageStats().get("listing_cache.count"));
+        }
+    }
+
+    /** Sync follower retrying after leader failure when cache was disabled must bypass caching and flight registration. */
+    public void testSyncFollowerRetryAfterSetEnabledFalseDoesNotPublishOrRegisterFlight() throws Exception {
+        for (boolean cancelFailure : new boolean[] { true, false }) {
+            ExecutorService exec = Executors.newFixedThreadPool(2);
+            try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+                ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+                CountDownLatch leaderParked = new CountDownLatch(1);
+                CountDownLatch releaseLeader = new CountDownLatch(1);
+                CountDownLatch firstCancelledPoll = new CountDownLatch(1);
+                AtomicReference<Thread> followerThread = new AtomicReference<>();
+                AtomicInteger followerCalls = new AtomicInteger();
+                FileList followerResult = testCompactFileList();
+
+                Future<FileList> leader = exec.submit(() -> service.getOrComputeListing(key, k -> {
+                    leaderParked.countDown();
+                    assertTrue(releaseLeader.await(10, TimeUnit.SECONDS));
+                    if (cancelFailure) {
+                        throw new TaskCancelledException("leader cancelled");
+                    }
+                    throw new IOException("transient leader io failure");
+                }));
+                assertTrue(leaderParked.await(10, TimeUnit.SECONDS));
+
+                Future<FileList> follower = exec.submit(() -> {
+                    followerThread.set(Thread.currentThread());
+                    return service.getOrComputeListing(key, k -> {
+                        followerCalls.incrementAndGet();
+                        return followerResult;
+                    }, () -> {
+                        firstCancelledPoll.countDown();
+                        return false;
+                    });
+                });
+                assertTrue(firstCancelledPoll.await(10, TimeUnit.SECONDS));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (followerThread.get() == null || followerThread.get().getState() != Thread.State.TIMED_WAITING) {
+                    assertTrue("follower did not enter get(50ms)", System.nanoTime() < deadline);
+                    Thread.onSpinWait();
+                }
+
+                service.setEnabled(false);
+                releaseLeader.countDown();
+
+                ExecutionException leaderEx = expectThrows(ExecutionException.class, () -> leader.get(10, TimeUnit.SECONDS));
+                assertTrue(
+                    cancelFailure ? leaderEx.getCause() instanceof TaskCancelledException : leaderEx.getCause() instanceof IOException
+                );
+                assertSame(followerResult, follower.get(10, TimeUnit.SECONDS));
+                assertEquals(1, followerCalls.get());
+                assertNull("disabled cache must not publish retry result", service.listingCache().getIfCompleted(key));
+                assertEquals(0, service.usageStats().get("listing_cache.count"));
+            } finally {
+                exec.shutdownNow();
+            }
         }
     }
 

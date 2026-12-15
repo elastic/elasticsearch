@@ -1,6 +1,6 @@
 import copy
 import unittest
-from comparative_evaluation import compare, evaluate_and_promote
+from comparative_evaluation import compare, evaluate_and_promote, fingerprint, rollback
 
 
 def payload(query="old"):
@@ -60,6 +60,29 @@ class ComparativeEvaluationTests(unittest.TestCase):
                 self.assertIn("if_primary_term=2", calls[-1][1])
                 self.assertEqual(payload(), calls[-1][2]["previous"])
 
+
+    def test_latency_gate(self):
+        times = iter([0, .1, .1, .4])
+        replies = iter([response(.6), response(.8)])
+        result = compare(lambda *a: next(replies), "products", payload(), payload("new"),
+                         max_latency_increase_ms=50, clock=lambda: next(times))
+        self.assertFalse(result["accepted"])
+        self.assertEqual(1, result["evaluated_queries"])
+
+    def test_rollback_requires_matching_fingerprint_and_cas(self):
+        active, previous = payload("new"), payload()
+        calls = []
+        def call(method, path, body):
+            calls.append((method, path, body))
+            return {"_source": {"active": active, "previous": previous},
+                    "_seq_no": 9, "_primary_term": 3}
+        with self.assertRaises(ValueError):
+            rollback(call, "policies", "active", expected_active_fingerprint="wrong", approve=True)
+        result = rollback(call, "policies", "active", expected_active_fingerprint=fingerprint(active),
+                          approve=True)
+        self.assertTrue(result["rolled_back"])
+        self.assertIn("if_seq_no=9", calls[-1][1])
+        self.assertEqual(previous, calls[-1][2]["active"])
 
 if __name__ == "__main__":
     unittest.main()

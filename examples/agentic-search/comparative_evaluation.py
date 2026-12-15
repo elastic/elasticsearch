@@ -6,6 +6,8 @@ No new server endpoint; does not guarantee a shared index snapshot.
 import copy
 import json
 import math
+import hashlib
+import time
 import urllib.parse
 import urllib.request
 
@@ -49,7 +51,8 @@ def _number(value):
 
 
 def compare(call, index, baseline, candidate, *, min_improvement=0.0,
-            max_query_regression=0.0, min_queries=1, max_queries=200):
+            max_query_regression=0.0, min_queries=1, max_queries=200,
+            max_latency_increase_ms=None, clock=time.monotonic):
     """Compare paired rank_eval requests with the same IDs, ratings and metric.
 
     call(method, path, body) is an authenticated Elasticsearch REST adapter.
@@ -65,8 +68,14 @@ def compare(call, index, baseline, candidate, *, min_improvement=0.0,
         raise ValueError("negative regression tolerance")
     _number(min_improvement)
     path = "/" + _segment(index) + "/_rank_eval"
+    if max_latency_increase_ms is not None and _number(max_latency_increase_ms) < 0:
+        raise ValueError("negative latency tolerance")
+    started = clock()
     a = call("POST", path, baseline)
+    baseline_ms = (clock() - started) * 1000
+    started = clock()
     b = call("POST", path, candidate)
+    candidate_ms = (clock() - started) * 1000
     failures = set(a.get("failures", {})) | set(b.get("failures", {}))
     details_a, details_b = a.get("details", {}), b.get("details", {})
     missing = set(ids) - (set(details_a) & set(details_b))
@@ -84,12 +93,24 @@ def compare(call, index, baseline, candidate, *, min_improvement=0.0,
         not failures and len(delta) >= min_queries
         and improvement >= min_improvement
         and all(value >= -max_query_regression for value in delta.values())
+        and (max_latency_increase_ms is None or candidate_ms - baseline_ms <= max_latency_increase_ms)
     )
     return {
         "baseline_score": score_a, "candidate_score": score_b,
         "score_delta": improvement, "per_query_delta": delta,
         "failed_queries": sorted(failures), "accepted": accepted,
+        "evaluated_queries": len(delta), "total_queries": len(ids),
+        "baseline_latency_ms": baseline_ms, "candidate_latency_ms": candidate_ms,
+        "relative_score_delta": improvement / abs(score_a) if score_a else None,
+        "baseline_fingerprint": fingerprint(baseline), "candidate_fingerprint": fingerprint(candidate),
+        "dataset_fingerprint": fingerprint(ids),
     }
+
+
+def fingerprint(value):
+    """Stable identity for JSON evaluation configuration and judgments."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
 
 
 def evaluate_and_promote(call, evaluation_index, policy_index, policy_id,
@@ -102,6 +123,10 @@ def evaluate_and_promote(call, evaluation_index, policy_index, policy_id,
     """
     path = "/" + _segment(policy_index) + "/_doc/" + _segment(policy_id)
     current = call("GET", path, None)
+    if current.get("_index", policy_index) != policy_index:
+        raise ValueError("policy index must be concrete")
+    if type(approve) is not bool:
+        raise ValueError("approve must be a boolean")
     source = current["_source"]
     baseline = copy.deepcopy(source["active"])
     candidate = copy.deepcopy(candidate)
@@ -117,4 +142,33 @@ def evaluate_and_promote(call, evaluation_index, policy_index, policy_id,
         replacement["last_evaluation"]["promoted"] = True
         call("PUT", path + "?" + query, replacement)
         result["promoted"] = True
+    return result
+
+def rollback(call, policy_index, policy_id, *, expected_active_fingerprint, approve=False):
+    """Explicitly restore the retained policy, guarded by the observed document version.
+
+    Rollback does not imply the older policy is still suitable. The caller must
+    authorize and validate it independently. Conflicting writes propagate.
+    """
+    if type(approve) is not bool:
+        raise ValueError("approve must be a boolean")
+    path = "/" + _segment(policy_index) + "/_doc/" + _segment(policy_id)
+    current = call("GET", path, None)
+    if current.get("_index", policy_index) != policy_index:
+        raise ValueError("policy index must be concrete")
+    source = current["_source"]
+    if fingerprint(source["active"]) != expected_active_fingerprint:
+        raise ValueError("active policy changed")
+    if "previous" not in source:
+        raise ValueError("no previous policy")
+    result = {"rolled_back": False, "candidate_fingerprint": fingerprint(source["previous"])}
+    if approve:
+        query = urllib.parse.urlencode({"if_seq_no": current["_seq_no"],
+                                       "if_primary_term": current["_primary_term"]})
+        replacement = dict(source, active=copy.deepcopy(source["previous"]),
+                           previous=copy.deepcopy(source["active"]),
+                           last_rollback={"from": expected_active_fingerprint,
+                                          "to": result["candidate_fingerprint"]})
+        call("PUT", path + "?" + query, replacement)
+        result["rolled_back"] = True
     return result

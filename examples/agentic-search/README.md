@@ -18,7 +18,7 @@ call = partial(request, os.environ["ES_URL"], headers={
 # compare(call, 'products', baseline, candidate, min_improvement=0.02)
 ```
 
-Supply two valid _rank_eval request dictionaries with identical query IDs, ratings and metric. For guarded promotion, create a policy document with an active field holding the baseline request payload; pass approve=True only after authorization. The policy index is application-owned. Previous policy is retained but rollback is application-managed. Independent evaluations do not share a PIT.
+Supply two valid _rank_eval request dictionaries with identical query IDs, ratings and metric. For guarded promotion, create a policy document with an active field holding the baseline request payload; pass approve=True only after authorization. The policy index is application-owned. Previous policy is retained and an explicit rollback utility requires the expected active fingerprint, approval and the observed sequence number/primary term. Evaluation reports stable policy/dataset fingerprints, per-query results, relative score changes and client-observed timings. An optional latency gate rejects slow candidates; all missing or failed queries still fail closed. Independent evaluations do not share a PIT. Timings include HTTP overhead and are not a statistically reliable benchmark.
 
 ## Tests
 

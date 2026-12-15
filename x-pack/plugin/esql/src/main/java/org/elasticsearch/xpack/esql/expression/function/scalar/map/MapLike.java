@@ -50,15 +50,17 @@ public interface MapLike {
      */
     interface BytesChildReader {
         /**
-         * Appends the values of the child that {@code map} holds to {@code children}, in their order, and nothing when it does
-         * not hold the child. {@link ChildRead} has opened a position in {@code children} and calls this once for every map of
-         * the row, so this only appends values: it neither appends a {@code null} nor begins or ends a position. The bytes of
-         * {@code map} are only valid during the call.
+         * Appends the values of the child that {@code map} holds, in their order, and nothing when it does not hold the child.
+         * <p>
+         * {@link ChildRead} calls this once for every map of a row, with the same open position of the result. So
+         * {@code previousChildren} can already hold the children of the maps before this one in the row, and this only appends
+         * values after them: it neither appends a {@code null} nor begins or ends a position. The bytes of {@code map} are
+         * only valid during the call.
          *
          * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row. What was appended for the
          *                                  row is taken back.
          */
-        void read(BytesRef map, BytesRefBlock.Builder children);
+        void read(BytesRef map, BytesRefBlock.Builder previousChildren);
     }
 
     /**

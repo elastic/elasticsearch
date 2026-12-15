@@ -53,21 +53,16 @@ public class MetricsShardMovementListenerIT extends ESIntegTestCase {
             telemetryPlugin.getLongHistogramMeasurement(MetricsShardMovementListener.UNASSIGNED_TO_INITIALIZING_METRIC),
             not(empty())
         );
-        assertBusy(
-            () -> assertThat(
-                telemetryPlugin.getLongHistogramMeasurement(MetricsShardMovementListener.UNASSIGNED_TO_STARTED_METRIC),
-                not(empty())
-            )
-        );
+        assertThat(telemetryPlugin.getLongHistogramMeasurement(MetricsShardMovementListener.UNASSIGNED_TO_STARTED_METRIC), not(empty()));
 
         // exclude the node holding the shard to force a relocation
         final var state = internalCluster().clusterService().state();
         final var nodeName = state.nodes().get(state.routingTable().index("test").shard(0).primaryShard().currentNodeId()).getName();
         updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", nodeName), "test");
-        assertBusy(() -> {
-            final var relocations = telemetryPlugin.getLongCounterMeasurement(MetricsShardMovementListener.RELOCATION_STARTED_METRIC);
-            assertThat(relocations, hasSize(1));
-            assertThat(relocations.getFirst().attributes().get("es_relocation_reason"), equalTo(MoveType.CANNOT_REMAIN.reason()));
-        });
+        // waits for the relocation to complete, so the relocation-started metric has been recorded
+        ensureGreen();
+        final var relocations = telemetryPlugin.getLongCounterMeasurement(MetricsShardMovementListener.RELOCATION_STARTED_METRIC);
+        assertThat(relocations, hasSize(1));
+        assertThat(relocations.getFirst().attributes().get("es_relocation_reason"), equalTo(MoveType.CANNOT_REMAIN.reason()));
     }
 }

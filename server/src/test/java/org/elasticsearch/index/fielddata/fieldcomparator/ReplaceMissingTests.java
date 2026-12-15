@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.fielddata.fieldcomparator;
 
+import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
@@ -24,7 +25,7 @@ public class ReplaceMissingTests extends ESTestCase {
 
     public void test() throws Exception {
         Directory dir = newDirectory();
-        IndexWriterConfig iwc = newIndexWriterConfig(null);
+        IndexWriterConfig iwc = newIndexWriterConfig((Analyzer) null);
         iwc.setMergePolicy(newLogMergePolicy());
         IndexWriter iw = new IndexWriter(dir, iwc);
 

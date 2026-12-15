@@ -309,16 +309,7 @@ tests:
     - testCloseWhileOngoingRequestUsesQueryCache
   issue: https://github.com/elastic/elasticsearch/issues/163523
 - class: org.elasticsearch.indices.stats.IndexStatsIT
-  methods:
-    - testClearAllCaches
-    - testFilterCacheStats
-  issue: https://github.com/elastic/elasticsearch/issues/163523
-- class: org.elasticsearch.action.admin.indices.cache.clear.ClearIndicesCacheParamsIT
-  methods:
-    - testNoParamsClearsAll
-    - testClearOnlyQueryCache
-    - testClearQueryAndRequestCache
-    - testClearQueryAndFielddataCache
+  method: testFilterCacheStats
   issue: https://github.com/elastic/elasticsearch/issues/163523
 # Maps match main (7/8/9) plus Lucene 11 .dvp. Mute until the blob-delete
 # await is confirmed without the extra wait+flush from 266fe044.

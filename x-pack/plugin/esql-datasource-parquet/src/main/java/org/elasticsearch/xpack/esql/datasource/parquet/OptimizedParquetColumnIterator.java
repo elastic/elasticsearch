@@ -62,6 +62,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredEx
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
+import org.elasticsearch.xpack.esql.datasources.spi.RowRepeater;
 import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
@@ -147,9 +148,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final String fileLocation;
     /** See {@link #coercionWarnings()}. */
     private SkipWarnings coercionWarnings;
+    /** See {@link #childCoercionWarnings()}. */
+    private SkipWarnings childCoercionWarnings;
     private final ParquetColumnDecoding.ListCorruptionHandler listCorruptionHandler;
-    /** Strict whatever the error policy: a leaf that recovered on its own would fall out of step with the others. */
-    private final ParquetColumnDecoding.ListCorruptionHandler elementCorruptionHandler;
     /** See {@link #nullListElementWarnings()}. */
     private SkipWarnings nullListElementWarnings;
     /**
@@ -170,15 +171,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
     private final ColumnInfo[] columnInfos;
-    /**
-     * Per projected slot, the plan for reading the children of the list column in that slot into it, or
-     * {@code null} for a slot read as {@link #columnInfos} says. The whole array is {@code null} when no slot has a plan.
-     */
+    /** The list this read expands, as the file holds it; {@code null} when it expands none or the file does not have it. */
     @Nullable
-    private final ElementLeaves.Plan[] elementPlans;
-    /** File-wide index of each row group's first row; non-null iff {@link #elementPlans} is. */
-    @Nullable
-    private final long[] elementRowGroupFirstRow;
+    private final ElementLeaves.Plan expansionPlan;
     private final PreloadedRowGroupMetadata preloadedMetadata;
     private final StorageObject storageObject;
     private final ParquetStorageObjectAdapter adapter;
@@ -343,17 +338,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private PrefetchedPageReadStore rowGroup;
     private ColumnReader[] columnReaders;
     private ParquetColumnDecoding.ListColumnReader[] listColumnReaders;
-    /** Per slot with an element plan, one bound leaf per field the plan decodes ({@code null} for the others). */
-    private ParquetColumnDecoding.ListColumnReader[][] elementFieldReaders;
-    /** Per slot with an element plan, its bound count leaf, or {@code null} when the plan decodes a field. */
-    private ParquetColumnDecoding.ListColumnReader[] elementCountReaders;
+    private PageColumnReader[] pageColumnReaders;
+    /** Reads the expanded list in the current row group; {@code null} without {@link #expansionPlan}. */
+    @Nullable
+    private ListExpander expander;
     /**
-     * The row ranges the current row group's readers were bound with. When every row is read it is {@code null} or ranges
-     * covering every row; either way {@link #rowInGroup} maps a read row to itself.
+     * One position per column outside the expanded list: the last row of the last batch, while its list may go on in the
+     * next one. {@code null} when it does not, or the row was dropped.
      */
     @Nullable
-    private RowRanges currentRowRanges;
-    private PageColumnReader[] pageColumnReaders;
+    private Block[] heldRow;
+    /** Rows of the last batch that a bad value or the pushed filter removed, so that they gave no output row. */
+    private int removedRows;
     private boolean validateListExhaustion;
     /** Mirrors the sink installed on {@link #pageColumnReaders} by {@link #applyDropHelperSinks}; passed to list-column reads. */
     @Nullable
@@ -549,7 +545,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         String createdBy,
         String fileLocation,
         ColumnInfo[] columnInfos,
-        @Nullable ElementLeaves.Plan[] elementPlans,
+        @Nullable ElementLeaves.Plan expansionPlan,
         PreloadedRowGroupMetadata preloadedMetadata,
         StorageObject storageObject,
         ParquetStorageObjectAdapter adapter,
@@ -572,7 +568,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     ) {
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
-        this.elementCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(ErrorPolicy.STRICT, fileLocation, warningSink);
         this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
             errorPolicy,
             fileLocation,
@@ -589,12 +584,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.createdBy = createdBy != null ? createdBy : "";
         this.fileLocation = fileLocation;
         this.columnInfos = columnInfos;
-        this.elementPlans = elementPlans;
-        this.elementRowGroupFirstRow = elementPlans == null
-            ? null
-            : (rowGroupFirstRowGlobalOverride != null
-                ? rowGroupFirstRowGlobalOverride
-                : buildRowGroupFirstRowGlobal(reader.getRowGroups()));
+        this.expansionPlan = expansionPlan;
         this.preloadedMetadata = preloadedMetadata;
         this.storageObject = storageObject;
         this.adapter = adapter;
@@ -606,7 +596,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // For full-file reads the prefix sum can be derived from the reader's blocks directly.
         // For range-restricted reads the caller must supply file-global offsets — those are the
         // identities the deferred-extraction path expects to look up against the full footer.
-        this.rowGroupFirstRowGlobal = rowPositionColumnIndex >= 0
+        this.rowGroupFirstRowGlobal = rowPositionColumnIndex >= 0 || expansionPlan != null
             ? (rowGroupFirstRowGlobalOverride != null ? rowGroupFirstRowGlobalOverride : buildRowGroupFirstRowGlobal(reader.getRowGroups()))
             : null;
         this.formatReader = formatReader;
@@ -669,14 +659,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             ? triviallyPassesNonNegativeLongColumns
             : Set.of();
 
-        // Element leaves are list leaves too: they are fetched with the projection and keep row ranges only when every one
-        // has an OffsetIndex, as a top-level list column does.
-        this.projectedColumnPaths = withElementLeaves(buildProjectedColumnPaths(columnInfos), elementPlans);
-        this.listColumnPaths = withElementLeaves(buildListColumnPaths(columnInfos), elementPlans);
+        this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
+        this.listColumnPaths = buildListColumnPaths(columnInfos);
+        if (expansionPlan != null) {
+            projectedColumnPaths.addAll(expansionPlan.leafPaths());
+            listColumnPaths.addAll(expansionPlan.leafPaths());
+        }
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
-        // Two-phase I/O splits the column reader store between predicate and projection columns, which list leaves need whole.
-        this.useTwoPhase = elementPlans == null
+        this.useTwoPhase = expansionPlan == null
             && shouldUseTwoPhase(
                 lateMaterialization,
                 storageObject,
@@ -802,6 +793,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // is for groups that still have rows (unsupported-only KEEP).
                     nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
                     continue;
+                }
+                if (expandsWholeRowGroups()) {
+                    nextRowRanges = null;
                 }
                 long prefetchBytes;
                 if (nextRowRanges != null) {
@@ -1448,6 +1442,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return RowRanges.of(0, end, rgRows);
     }
 
+    /**
+     * Whether an expansion needs every page of a row group. The positions of a child are list entries, which row ranges do
+     * not select, so a group is skipped whole or not at all. The exception is the prefix of an unfiltered limit: each row
+     * gives at least one output row, so the limit is met before the pages that were fetched run out.
+     */
+    private boolean expandsWholeRowGroups() {
+        return expansionPlan != null && unfilteredLimit == false;
+    }
+
     private boolean hasAllOffsetIndexes(int ordinal, Set<String> columnPaths) {
         if (preloadedMetadata == null || columnPaths == null || columnPaths.isEmpty()) {
             return false;
@@ -1806,17 +1809,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // with real on-disk columns. {@link #buildRowPositionBlock} fills its slot directly.
             if (info != null && info.isRowPosition() == false) {
                 paths.add(String.join(".", info.descriptor().getPath()));
-            }
-        }
-        return paths;
-    }
-
-    private static Set<String> withElementLeaves(Set<String> paths, @Nullable ElementLeaves.Plan[] elementPlans) {
-        if (elementPlans != null) {
-            for (ElementLeaves.Plan plan : elementPlans) {
-                if (plan != null) {
-                    paths.addAll(plan.leafPaths());
-                }
             }
         }
         return paths;
@@ -2268,7 +2260,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 rowsRemainingInGroup = 0;
             }
         }
-        return rowsRemainingInGroup > 0;
+        return rowsRemainingInGroup > 0 || (expander != null && expander.hasMore());
     }
 
     /**
@@ -2491,7 +2483,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // drops rows incorrectly. The trivially-passes case is handled the same way:
                 // we already know all rows match, so leaving page filtering off is consistent and
                 // safe (RowRanges would be all() anyway).
-                RowRanges buildRowRanges = lateMaterialization ? null : currentRowRanges;
+                RowRanges buildRowRanges = lateMaterialization || expandsWholeRowGroups() ? null : currentRowRanges;
                 if (buildRowRanges != null && canSynchronizeListRows(rowGroupOrdinal) == false) {
                     buildRowRanges = null;
                 }
@@ -3917,10 +3909,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
         listColumnReaders = null;
-        elementFieldReaders = null;
-        elementCountReaders = null;
-        this.currentRowRanges = currentRowRanges;
         validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
+        if (expansionPlan != null) {
+            expander = new ListExpander(
+                expansionPlan,
+                rowGroup::getPageReader,
+                validateListExhaustion,
+                rowGroup.getRowCount(),
+                rowGroupFirstRowGlobal[rowGroupOrdinal],
+                fileLocation,
+                breaker,
+                childCoercionWarnings(),
+                nullListElementWarnings(),
+                warningSink
+            );
+        }
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
@@ -3943,7 +3946,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 break;
             }
         }
-        if (hasListColumns || elementPlans != null) {
+        if (hasListColumns) {
             ColumnReadStoreImpl store = new ColumnReadStoreImpl(
                 rowGroup,
                 new ParquetColumnDecoding.NoOpGroupConverter(projectedSchema),
@@ -3966,47 +3969,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     );
                 }
             }
-            if (elementPlans != null) {
-                bindElementReaders(store);
-            }
         }
-    }
-
-    /** Binds every leaf the element plans walk, from the same store as the list columns so row ranges keep them aligned. */
-    private void bindElementReaders(ColumnReadStoreImpl store) {
-        elementFieldReaders = new ParquetColumnDecoding.ListColumnReader[elementPlans.length][];
-        elementCountReaders = new ParquetColumnDecoding.ListColumnReader[elementPlans.length];
-        for (int slot = 0; slot < elementPlans.length; slot++) {
-            ElementLeaves.Plan plan = elementPlans[slot];
-            if (plan == null) {
-                continue;
-            }
-            ParquetColumnDecoding.ListColumnReader[] readers = new ParquetColumnDecoding.ListColumnReader[plan.fields().size()];
-            for (int i = 0; i < readers.length; i++) {
-                ElementLeaves.Field field = plan.fields().get(i);
-                if (field.info() != null) {
-                    readers[i] = bindElementLeaf(store, field.info(), plan.column() + "." + field.name());
-                }
-            }
-            elementFieldReaders[slot] = readers;
-            if (plan.countLeaf() != null) {
-                elementCountReaders[slot] = bindElementLeaf(store, plan.countLeaf(), plan.column());
-            }
-        }
-    }
-
-    /** Named as the user addresses the field, so a corruption message never names the list's wrapper groups. */
-    private ParquetColumnDecoding.ListColumnReader bindElementLeaf(ColumnReadStoreImpl store, ColumnInfo info, String name) {
-        ColumnReader reader = store.getColumnReader(projectedSchema.getColumnDescription(info.descriptor().getPath()));
-        return ParquetColumnDecoding.ListColumnReader.bind(
-            reader,
-            info,
-            elementCorruptionHandler,
-            name,
-            fileLocation,
-            rowGroupOrdinal,
-            rowsBeforeCurrentGroup
-        );
     }
 
     /**
@@ -4615,18 +4578,28 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (rowBudget != FormatReader.NO_LIMIT) {
             effectiveBatch = Math.min(effectiveBatch, rowBudget);
         }
-        int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
+        int rowsToRead = expander == null ? (int) Math.min(effectiveBatch, rowsRemainingInGroup) : nextExpandedRows(effectiveBatch);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
-        int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
+        // An expansion never reads from the middle of a row group, but a limit can cut its end off.
+        long rowsInGroup = expander == null ? reader.getRowGroups().get(rowGroupOrdinal).getRowCount() : currentGroupRowsForBudget;
+        int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
 
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        Page result = useLateMaterialization
-            ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
-            : nextStandard(rowsToRead, firstRowOfBatchInRG);
-        int droppedRows = useLateMaterialization == false && rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+        Page result;
+        int droppedRows = 0;
+        if (rowsToRead == 0) {
+            result = nextOfHeldRow();
+        } else if (useLateMaterialization) {
+            result = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG);
+        } else {
+            result = nextStandard(rowsToRead, firstRowOfBatchInRG);
+            droppedRows = rowDropHelper == null ? 0 : rowDropHelper.failedCount();
+        }
+        // The adapter above sees only output rows and shares this budget, so an expansion counts in output rows too.
+        int countedRows = expander == null ? rowsToRead : result.getPositionCount() + removedRows;
         try {
-            listCorruptionHandler.completeBatch(rowsToRead, droppedRows);
+            listCorruptionHandler.completeBatch(countedRows, droppedRows);
         } catch (RuntimeException e) {
             result.releaseBlocks();
             throw e;
@@ -4650,6 +4623,104 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return result;
     }
 
+    /** Moves the expansion to its next batch, and returns how many rows to read of the other columns: 0 for more of the held one. */
+    private int nextExpandedRows(int maxEntries) {
+        try {
+            boolean more = expander.nextBatch(maxEntries);
+            assert more : "hasBufferedRows saw entries left";
+            return expander.rows();
+        } catch (RuntimeException e) {
+            throw ParquetReadFailures.wrap(
+                e,
+                "Failed to expand ["
+                    + expansionPlan.column()
+                    + "] at row group ["
+                    + (rowGroupOrdinal + 1)
+                    + "] in file ["
+                    + fileLocation
+                    + "]"
+            );
+        }
+    }
+
+    /** The next elements of the row the last batch ended in. A dropped row has none to give, so its columns are not needed. */
+    private Page nextOfHeldRow() {
+        Block[] blocks = heldRow == null ? new Block[attributes.size()] : heldRow;
+        heldRow = null;
+        try {
+            for (int col = 0; col < blocks.length; col++) {
+                if (blocks[col] == null) {
+                    blocks[col] = blockFactory.newConstantNullBlock(1);
+                }
+            }
+            return new Page(emittedRows(blocks, null, 1), blocks);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, blocks);
+            throw ParquetReadFailures.wrap(
+                e,
+                "Failed to expand ["
+                    + expansionPlan.column()
+                    + "] at row group ["
+                    + (rowGroupOrdinal + 1)
+                    + "] in file ["
+                    + fileLocation
+                    + "]"
+            );
+        }
+    }
+
+    /**
+     * Turns the rows a batch kept into the rows it emits, in place, and returns how many those are. They are the same
+     * without an expansion. With one, {@code blocks} gets the children, and every other column is repeated per element.
+     *
+     * @param keptRows positions of the kept rows in the batch, ascending; not read when all or none were kept
+     */
+    private int emittedRows(Block[] blocks, @Nullable int[] keptRows, int keptCount) {
+        int emitted = keptCount;
+        if (expander != null) {
+            try (ListExpander.Expanded expanded = expander.read(keptRows, keptCount, blockFactory)) {
+                removedRows = expander.continuesRow() ? 0 : expander.rows() - keptCount;
+                holdLastRow(blocks, keptCount);
+                emitted = expanded.rows().length;
+                try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), emitted, keptCount)) {
+                    for (int col = 0; col < blocks.length; col++) {
+                        Block row = blocks[col];
+                        int child = expansionPlan.indexOf(attributes.get(col).name());
+                        if (child < 0) {
+                            blocks[col] = repeater.repeat(row);
+                        } else {
+                            blocks[col] = expanded.children()[child];
+                            blocks[col].incRef();
+                        }
+                        row.close();
+                    }
+                }
+            }
+        }
+        if (counters != null) {
+            counters.addRowsEmitted(emitted);
+        }
+        return emitted;
+    }
+
+    private void holdLastRow(Block[] blocks, int keptCount) {
+        releaseHeldRow();
+        if (expander.needsLastRowAgain()) {
+            heldRow = new Block[blocks.length];
+            for (int col = 0; col < blocks.length; col++) {
+                heldRow[col] = blocks[col].filter(false, keptCount - 1);
+            }
+        }
+    }
+
+    private void releaseHeldRow() {
+        Block[] held = heldRow;
+        heldRow = null;
+        if (held != null) {
+            Releasables.close(held);
+        }
+    }
+
     /**
      * Emits the next batch under two-phase decoding. The predicate columns for the batch were
      * already decoded and compacted in {@link #prepareTwoPhaseRowGroup}; this method only has
@@ -4663,10 +4734,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * survivors is dropped (its predicate blocks are released so we don't leak).
      */
     private Page nextTwoPhaseBatch(int firstRowOfBatchInRG) {
-        if (elementPlans != null) {
-            // The element slot has no ColumnInfo, so this path would fill it with nulls: "no elements".
-            throw new IllegalStateException("two-phase I/O cannot read children");
-        }
         TwoPhaseRowGroup state = twoPhase;
         // hasBufferedRows() drains any leading fully-filtered batches before next() emits, so the
         // current cursor must point at a batch with at least one survivor by the time we get
@@ -4896,13 +4963,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         try {
             for (int col = 0; col < columnInfos.length; col++) {
                 ColumnInfo info = columnInfos[col];
-                if (isElementSlot(col)) {
-                    blocks[col] = readElements(col, rowsToRead);
-                    if (producedRows < 0) {
-                        producedRows = rowsToRead;
-                    }
-                    continue;
-                }
                 if (info == null) {
                     continue;
                 }
@@ -4947,6 +5007,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
+            int[] keptRows = expander != null && rowDropHelper != null ? rowDropHelper.survivorPositions() : null;
+            return new Page(emittedRows(blocks, keptRows, producedRows), blocks);
         } catch (CircuitBreakingException e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -4963,10 +5025,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     + "]"
             );
         }
-        if (counters != null) {
-            counters.addRowsEmitted(producedRows);
-        }
-        return new Page(blocks);
     }
 
     private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
@@ -5044,19 +5102,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = buildRowPositionBlock(firstRowOfBatchInRG, survivorCount, positions);
                     continue;
                 }
-                if (isElementSlot(col)) {
-                    // Decoded for every row of the batch, then filtered with the page.
-                    if (survivorCount == 0) {
-                        ElementDecoder.skip(elementPlans[col], elementFieldReaders[col], elementCountReaders[col], rowsToRead);
-                        blocks[col] = blockFactory.newConstantNullBlock(0);
-                    } else if (positions == null) {
-                        blocks[col] = readElements(col, rowsToRead);
-                    } else {
-                        Block all = readElements(col, rowsToRead);
-                        blocks[col] = filterBlockClosingOnFailure(all, positions, survivorCount);
-                    }
-                    continue;
-                }
                 if (info == null) {
                     blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
                 } else if (survivorCount == 0) {
@@ -5089,10 +5134,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            if (counters != null) {
-                counters.addRowsEmitted(survivorCount);
-            }
-            return new Page(blocks);
+            return new Page(emittedRows(blocks, positions, survivorCount), blocks);
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -5250,75 +5292,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private void validateListColumnsExhausted() {
-        if (listColumnReaders != null) {
-            for (ParquetColumnDecoding.ListColumnReader listReader : listColumnReaders) {
-                if (listReader != null) {
-                    listReader.validateExhausted();
-                }
+        if (listColumnReaders == null) {
+            return;
+        }
+        for (ParquetColumnDecoding.ListColumnReader listReader : listColumnReaders) {
+            if (listReader != null) {
+                listReader.validateExhausted();
             }
         }
-        if (elementFieldReaders != null) {
-            for (int slot = 0; slot < elementFieldReaders.length; slot++) {
-                if (elementFieldReaders[slot] == null) {
-                    continue;
-                }
-                for (ParquetColumnDecoding.ListColumnReader reader : elementFieldReaders[slot]) {
-                    if (reader != null) {
-                        reader.validateExhausted();
-                    }
-                }
-                if (elementCountReaders[slot] != null) {
-                    elementCountReaders[slot].validateExhausted();
-                }
-            }
-        }
-    }
-
-    private boolean isElementSlot(int col) {
-        return elementPlans != null && elementPlans[col] != null;
-    }
-
-    /**
-     * Decodes the next {@code rows} rows of the element slot {@code col}. A failure leaves its leaves part way through a
-     * row, so it is never caught and continued from: it fails the read whatever the error policy.
-     */
-    private Block readElements(int col, int rows) {
-        // Rows of this group already read; with row ranges they count only the selected rows.
-        long readRows = currentGroupRowsForBudget - rowsRemainingInGroup;
-        long groupStart = elementRowGroupFirstRow[rowGroupOrdinal];
-        try {
-            return ElementDecoder.read(
-                elementPlans[col],
-                elementFieldReaders[col],
-                elementCountReaders[col],
-                rows,
-                row -> groupStart + rowInGroup(readRows + row),
-                blockFactory,
-                fileLocation,
-                warningSink
-            );
-        } catch (CircuitBreakingException e) {
-            throw e;
-        } catch (Exception e) {
-            throw wrapColumnReadException(col, e);
-        }
-    }
-
-    /** The row group's row at {@code readRow}, counting only the rows {@link #currentRowRanges} selects. */
-    private long rowInGroup(long readRow) {
-        RowRanges ranges = currentRowRanges;
-        if (ranges == null) {
-            return readRow;
-        }
-        long remaining = readRow;
-        for (int i = 0; i < ranges.rangeCount(); i++) {
-            long width = ranges.rangeEnd(i) - ranges.rangeStart(i);
-            if (remaining < width) {
-                return ranges.rangeStart(i) + remaining;
-            }
-            remaining -= width;
-        }
-        throw new IllegalStateException("row [" + readRow + "] is past the [" + ranges.selectedRowCount() + "] selected rows");
     }
 
     /**
@@ -5339,6 +5320,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             coercionWarnings = new SkipWarnings(prefix + outcome, prefix + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME, warningSink);
         }
         return coercionWarnings;
+    }
+
+    /**
+     * {@link #coercionWarnings} for the children of an expanded list. Such a value is null in every lenient mode: its row
+     * may already have been emitted for an earlier element, and the row's other elements are good.
+     */
+    @Nullable
+    private SkipWarnings childCoercionWarnings() {
+        if (childCoercionWarnings == null && errorPolicy.isStrict() == false) {
+            String summary = "Some values in [" + fileLocation + "] cannot be read as their declared type; returning null";
+            childCoercionWarnings = new SkipWarnings(summary, warningSink);
+        }
+        return childCoercionWarnings;
     }
 
     /**
@@ -5485,7 +5479,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         pageColumnReaders = null;
         clearDictionaryIds();
-        Releasables.close(readers);
+        ListExpander children = expander;
+        expander = null;
+        Releasables.close(Releasables.wrap(readers), children, this::releaseHeldRow);
     }
 
     /** The memo's integer dictionary ids hold buffers charged to the readers, so they go when those readers close. */

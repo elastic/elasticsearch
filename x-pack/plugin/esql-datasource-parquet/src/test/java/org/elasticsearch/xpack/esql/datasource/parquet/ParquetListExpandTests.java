@@ -1,0 +1,991 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.parquet;
+
+import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.ParquetProperties.WriterVersion;
+import org.apache.parquet.conf.PlainParquetConfiguration;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.filter2.compat.FilterCompat;
+import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.ParquetFileWriter;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.io.SeekableInputStream;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.junit.After;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.function.IntUnaryOperator;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.matchesPattern;
+import static org.hamcrest.Matchers.not;
+
+/**
+ * Expanding a list through {@link ParquetFormatReader#read}: files written here, and every output row compared with expanding
+ * the same rows in memory, on every path that drops, skips or repeats rows. Each value says which row and element it is from,
+ * so a child out of step with the other columns shows.
+ */
+public class ParquetListExpandTests extends ESTestCase {
+
+    private static final String[] ENCODINGS = { "standard", "required-element", "wrapper", "array", "tuple", "two-level" };
+    private static final DatasetField X = DatasetField.value("x", DataType.LONG, true);
+    private static final DatasetField S = DatasetField.value("s", DataType.KEYWORD, true);
+
+    private final CircuitBreaker breaker = new LimitedBreaker("element-read", ByteSizeValue.ofMb(256));
+    private final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+    private final List<String> warnings = new ArrayList<>();
+    /** Whether files are written dictionary-encoded; off where a dictionary would prune the row group a test needs read. */
+    private boolean dictionary = randomBoolean();
+    private CompressionCodecName codec = randomFrom(
+        CompressionCodecName.UNCOMPRESSED,
+        CompressionCodecName.SNAPPY,
+        CompressionCodecName.ZSTD
+    );
+    private final WriterVersion version = randomFrom(WriterVersion.values());
+
+    @After
+    public void assertNothingLeaked() {
+        assertEquals("every block and buffer must be released", 0, breaker.getUsed());
+    }
+
+    /** One element: {@code null} fields are null; a {@code null} element in a row's list is a null entry. */
+    private record Elem(Long x, String s) {}
+
+    /** Random rows, shapes, pages, batches, projections, filters and limits. */
+    public void testMatchesExpandingInMemory() throws IOException {
+        for (String encoding : ENCODINGS) {
+            List<List<Elem>> rows = randomRows(between(1, 300), encoding.equals("standard") || encoding.equals("wrapper"));
+            byte[] file = write(encoding, rows, randomFrom(2, 6, 20_000), between(30, 200), i -> "c" + i);
+            // The children read are the ones inference describes.
+            assertEquals(encoding, Map.of("x", X, "s", S), inferredItems(storage(file)).element().children());
+            List<String> columns = new ArrayList<>(randomSubsetOf(List.of("id", "code", "items.x", "items.s")));
+            Collections.shuffle(columns, random());
+            int from = between(0, rows.size());
+            int to = between(from, rows.size());
+            FormatReader reader = reader(X, S);
+            IntPredicate keep = i -> true;
+            if (randomBoolean()) {
+                reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(idIn(from, to))));
+                keep = i -> i >= from && i < to;
+                if (columns.contains("id") == false) {
+                    columns.add("id");
+                }
+            }
+            List<String> expected = expected(rows, columns, keep);
+            int limit = randomBoolean() ? FormatReader.NO_LIMIT : between(1, expected.size() + 5);
+            if (limit != FormatReader.NO_LIMIT) {
+                expected = expected.subList(0, Math.min(limit, expected.size()));
+            }
+            FormatReadContext ctx = contextBuilder(columns, randomFrom(1, 7, 40, 1000)).rowLimit(limit).build();
+            StorageObject storage = randomBoolean() ? storage(file) : asyncStorage(file, new AtomicLong());
+            assertEquals(encoding + " " + columns + " limit " + limit, expected, read(reader, storage, ctx));
+        }
+    }
+
+    public void testFileWithoutTheColumnGivesOneRowPerFileRow() throws IOException {
+        byte[] file = writeSchema("message m { optional int32 id; }", 20, 20, (g, i) -> g.add("id", i));
+        List<String> expected = IntStream.range(0, 20).mapToObj(i -> i + ",null").toList();
+        assertEquals(expected, read(reader(X), storage(file), context(List.of("id", "items.x"), 7)));
+        assertEquals(List.of("column [items.x] is not present in some source files and reads null there"), warnings);
+        assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
+    }
+
+    /** A child the file's element lacks is null and warned about as a missing column is; a field nobody asked for is unread. */
+    public void testChildMissingFromTheFile() throws IOException {
+        String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; optional int32 extra; } } } }";
+        byte[] file = writeSchema(schema, 30, 10, (g, i) -> {
+            g.add("id", i);
+            Group element = g.addGroup("items").addGroup("list").addGroup("element");
+            element.add("x", (long) i);
+            element.add("extra", i);
+        });
+        List<String> actual = read(reader(X, S), storage(file), context(List.of("id", "items.s", "items.x"), 8));
+        assertEquals(IntStream.range(0, 30).mapToObj(i -> i + ",null," + i).toList(), actual);
+        assertEquals(List.of("column [items.s] is not present in some source files and reads null there"), warnings);
+    }
+
+    /** A child without a type reads as null without being called missing; one of another type gets that warning and no other. */
+    public void testUntypedAndMistypedChildren() throws IOException {
+        byte[] file = write("standard", List.of(List.of(new Elem(1L, "a"))), 5, 5, i -> "c");
+        DatasetField nothing = DatasetField.value("nothing", DataType.NULL, true);
+        DatasetField unsupported = DatasetField.value("odd", DataType.UNSUPPORTED, true);
+        List<String> columns = List.of("items.nothing", "items.odd", "items.x");
+        assertEquals(List.of("null,null,1"), read(reader(nothing, unsupported, X), storage(file), context(columns, 5)));
+        assertEquals(List.of(), warnings);
+
+        DatasetField mistyped = DatasetField.value("s", DataType.LONG, true);
+        assertEquals(List.of("null,1"), read(reader(mistyped, X), storage(file), context(List.of("items.s", "items.x"), 5)));
+        assertThat(String.join(";", warnings), containsString("[items.s]"));
+        assertThat(String.join(";", warnings), not(containsString("is not present")));
+    }
+
+    /**
+     * A value that fails conversion is null with a warning, also under {@code skip_row}: the row's other elements stay.
+     */
+    public void testChildThatFailsConversionIsNull() throws IOException {
+        List<List<Elem>> rows = List.of(List.of(new Elem(1L, "a"), new Elem(-5L, "b"), new Elem(3L, "c")));
+        byte[] file = write("standard", rows, 5, 5, i -> "c");
+        FormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
+        for (ErrorPolicy policy : List.of(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            warnings.clear();
+            FormatReadContext ctx = contextBuilder(List.of("items.s", "items.x"), 5).errorPolicy(policy).build();
+            List<String> actual = read(reader, storage(file), ctx);
+            assertEquals(3, actual.size());
+            assertEquals(policy.toString(), "b,null", actual.get(1));
+            assertNotEquals("a,null", actual.get(0));
+            assertThat(String.join(";", warnings), containsString("returning null"));
+            assertThat(String.join(";", warnings), containsString("[items.x]"));
+        }
+        FormatReadContext strict = contextBuilder(List.of("items.s", "items.x"), 5).errorPolicy(ErrorPolicy.STRICT).build();
+        Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
+        assertThat(causes(e), containsString("[items.x]"));
+    }
+
+    /**
+     * A pushed filter runs on file rows: batches without a survivor skip their elements, others filter them, a row group the
+     * statistics exclude is never read, and one they prove matches keeps every row.
+     */
+    public void testLateMaterializedFilterKeepsElementsWithTheirRows() throws IOException {
+        List<List<Elem>> rows = randomRows(400, true);
+        byte[] file = write("standard", rows, 3, 100, i -> "c" + i);
+        Expression filter = new Or(Source.EMPTY, idIn(13, 37), new Or(Source.EMPTY, idIn(150, 151), idIn(300, 400)));
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        ParquetReaderCounters counters = new ParquetReaderCounters();
+        List<String> columns = List.of("id", "items.x", "items.s", "code");
+        List<String> expected = expected(rows, columns, i -> (i >= 13 && i < 37) || i == 150 || i >= 300);
+        assertEquals(expected, read(reader, storage(file), contextBuilder(columns, 8).readCounters(counters).build()));
+        assertThat("a row group is pruned", counters.snapshot().rowGroupsKept(), lessThan(counters.snapshot().rowGroupsTotal()));
+        assertEquals("rows are counted after expanding", expected.size(), counters.snapshot().rowsEmitted());
+    }
+
+    /** Filters that decide in stages leave no positions when no row is kept, which is not the same as keeping all. */
+    public void testStagedFilterThatDropsEveryRowOfABatch() throws IOException {
+        List<List<Elem>> rows = randomRows(60, true);
+        byte[] file = write("standard", rows, 20_000, 60, i -> Integer.toString(i % 2 == 0 ? 1000 : i));
+        Expression code = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "code", DataType.LONG),
+            new Literal(Source.EMPTY, 20L, DataType.LONG),
+            null
+        );
+        FormatReader reader = reader(X, S).withDeclaredTypeColumns(Set.of("code"))
+            .withPushedFilter(new ParquetPushedExpressions(List.of(idIn(1, 59), code)));
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("code", DataType.LONG, true)
+        );
+        List<String> columns = List.of("id", "items.x", "code");
+        RangeReadContext ctx = new RangeReadContext(columns, 7, 0, file.length, schema, ErrorPolicy.STRICT, warnings::add);
+        List<String> actual = drain(((ParquetFormatReader) reader).readRange(storage(file), ctx));
+        List<String> expected = expected(rows, List.of("id", "items.x"), i -> i % 2 == 1 && i < 20);
+        assertEquals(expected, actual.stream().map(r -> r.substring(0, r.lastIndexOf(','))).toList());
+    }
+
+    /** A dropped row's elements are dropped from the next batch and the next page too. */
+    public void testFilterDropsARowSpreadOverManyBatches() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            List<Elem> row = new ArrayList<>();
+            for (int e = 0; e < 50; e++) {
+                row.add(new Elem(i * 100L + e, "s" + i + "_" + e));
+            }
+            rows.add(row);
+        }
+        byte[] file = write("standard", rows, 20_000, 20, i -> "c" + i);
+        Expression filter = new Or(Source.EMPTY, equalsId(2), new Or(Source.EMPTY, equalsId(4), equalsId(8)));
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        List<String> columns = List.of("id", "code", "items.x", "items.s");
+        List<String> expected = expected(rows, columns, i -> i == 2 || i == 4 || i == 8);
+        assertEquals(expected, read(reader, storage(file), context(columns, between(3, 120))));
+    }
+
+    /** A column outside the list that is itself multivalued, and one inside the struct that holds the list. */
+    public void testOtherColumnsKeepTheirShape() throws IOException {
+        String schema = "message m { optional group tags (LIST) { repeated group list { optional binary element (STRING); } } "
+            + "optional group outer { optional int32 n; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; } } } } }";
+        byte[] file = writeSchema(schema, 90, 4, 40, (g, i) -> {
+            Group tags = g.addGroup("tags");
+            tags.addGroup("list").add("element", "a" + i);
+            tags.addGroup("list").add("element", "b" + i);
+            Group outer = g.addGroup("outer");
+            outer.add("n", i);
+            Group items = outer.addGroup("items");
+            for (int e = 0; e < i % 4; e++) {
+                items.addGroup("list").addGroup("element").add("x", i * 10L + e);
+            }
+        });
+        FormatReader reader = new ParquetFormatReader(blockFactory).withExpansion(elements("outer.items", List.of(X)));
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 90; i++) {
+            for (int e = 0; e < Math.max(1, i % 4); e++) {
+                expected.add((i % 4 == 0 ? "null" : i * 10L + e) + ",[a" + i + " b" + i + "]," + i);
+            }
+        }
+        assertEquals(expected, read(reader, storage(file), context(List.of("outer.items.x", "tags", "outer.n"), between(2, 30))));
+    }
+
+    /**
+     * Pages are skipped by file row and a child's positions are elements, so an expanding read skips whole row groups only,
+     * whether the pages come from a Parquet filter or from a sort's threshold.
+     */
+    public void testSkipsRowGroupsButNotPages() throws IOException {
+        List<List<Elem>> rows = randomRows(600, true);
+        byte[] file = write("standard", rows, 20_000, 200, i -> "c" + i);
+        List<String> columns = List.of("id", "items.x", "items.s");
+        FilterCompat.Filter filter = FilterCompat.get(FilterApi.eq(FilterApi.intColumn("id"), 330));
+        List<String> secondGroup = expected(rows, columns, i -> i >= 200 && i < 400);
+        assertEquals(secondGroup, read(reader(X, S).withPushedFilter(filter), storage(file), context(columns, 7)));
+        StorageObject async = asyncStorage(file, new AtomicLong());
+        assertEquals(secondGroup, read(reader(X, S).withPushedFilter(filter), async, context(columns, 7)));
+
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
+        channel.offer(250L);
+        try (DynamicThreshold threshold = new DynamicThreshold("id", ElementType.INT, true, false, channel)) {
+            List<String> firstTwo = expected(rows, columns, i -> i < 400);
+            FormatReader reader = reader(X, S).withDynamicThreshold(threshold);
+            assertEquals(firstTwo, read(reader, storage(file), context(columns, 7)));
+            assertEquals(firstTwo, read(reader, async, context(columns, 7)));
+        }
+    }
+
+    /** {@code skip_row} drops a row whose other column fails its declared type, with its elements, even a whole batch. */
+    public void testSkippedRowsDropTheirElements() throws IOException {
+        List<List<Elem>> rows = randomRows(120, true);
+        byte[] file = write("standard", rows, 3, 50, i -> i % 5 == 2 || (i >= 60 && i < 70) ? "bad" : Integer.toString(i));
+        List<String> actual = readWithDeclaredCode(file, between(1, 60), ErrorPolicy.LENIENT);
+        assertEquals(expected(rows, List.of("id", "items.x"), i -> i % 5 != 2 && (i < 60 || i >= 70)), actual);
+    }
+
+    /** One bad row of ten is one in 91 rows after expanding, which is what the error ratio is taken of. */
+    public void testErrorRatioCountsOutputRows() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem((long) e, "s")).toList());
+        }
+        byte[] file = write("standard", rows, 20_000, 50, i -> i == 5 ? "bad" : "1");
+        assertEquals(90, readWithDeclaredCode(file, 1000, new ErrorPolicy(Long.MAX_VALUE, 0.02, false)).size());
+        Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, 1000, new ErrorPolicy(Long.MAX_VALUE, 0.01, false)));
+        // How many of the 91 were read by then depends on the pages: whole rows of ten elements, and the bad one.
+        assertThat(causes(e), matchesPattern("(?s).*\\[1] dropped rows in \\[\\d*1] rows.*"));
+    }
+
+    /** Reads {@code id} and {@code items.x} beside a string {@code code} declared as a long. */
+    private List<String> readWithDeclaredCode(byte[] file, int batchSize, ErrorPolicy policy) throws IOException {
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("code", DataType.LONG, true)
+        );
+        ParquetFormatReader reader = (ParquetFormatReader) reader(X, S).withDeclaredTypeColumns(Set.of("code"));
+        List<String> columns = List.of("id", "items.x", "code");
+        RangeReadContext ctx = new RangeReadContext(columns, batchSize, 0, file.length, schema, policy, warnings::add);
+        return drain(reader.readRange(storage(file), ctx)).stream().map(r -> r.substring(0, r.lastIndexOf(','))).toList();
+    }
+
+    /** A limit counts output rows, stops inside a row, and reads only the pages it needs, whichever child has more of them. */
+    public void testLimitReadsOnlyTheFirstPages() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 3000; i++) {
+            List<Elem> row = new ArrayList<>();
+            for (int e = 0; e < 10; e++) {
+                row.add(new Elem(i * 10L + e, "s" + i + "_" + e));
+            }
+            rows.add(row);
+        }
+        dictionary = false;
+        codec = CompressionCodecName.UNCOMPRESSED;
+        byte[] file = write("standard", rows, 20_000, 3000, i -> "c" + i);
+        for (List<String> columns : List.of(List.of("id", "items.x"), List.of("id", "items.x", "items.s"), List.of("items.s"))) {
+            AtomicLong all = new AtomicLong();
+            List<String> expected = read(reader(X, S), asyncStorage(file, all), context(columns, 100));
+            assertEquals(30_000, expected.size());
+            for (int limit : new int[] { 1, 95, 1234 }) {
+                AtomicLong some = new AtomicLong();
+                FormatReadContext ctx = contextBuilder(columns, 100).rowLimit(limit).build();
+                assertEquals(expected.subList(0, limit), read(reader(X, S), asyncStorage(file, some), ctx));
+                if (limit < 100) {
+                    assertThat(columns + " limit " + limit, some.get(), lessThan(all.get() / 4));
+                }
+                assertEquals(expected.subList(0, limit), read(reader(X, S), storage(file), ctx));
+            }
+        }
+    }
+
+    /** The last rows a limit fetches hold only null elements, which give their row only once the list has ended. */
+    public void testLimitEndsOnARowOfNullElements() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 500; i++) {
+            rows.add(Arrays.asList(null, null));
+        }
+        byte[] file = write("standard", rows, 5, 500, i -> "c" + i);
+        for (int limit = 1; limit < 30; limit++) {
+            FormatReadContext ctx = contextBuilder(List.of("id", "items.x"), between(1, 12)).rowLimit(limit).build();
+            assertEquals(expected(rows, List.of("id", "items.x"), i -> true).subList(0, limit), read(reader(X, S), storage(file), ctx));
+        }
+    }
+
+    /** {@code COUNT(*)} over the expansion projects nothing, and must not be answered with the footer's row count. */
+    public void testExpandWithNoColumnsCountsElements() throws IOException {
+        List<List<Elem>> rows = randomRows(200, true);
+        byte[] file = write("standard", rows, 3, 70, i -> "c" + i);
+        int expected = expected(rows, List.of(), i -> true).size();
+        assertEquals(expected, read(reader(), storage(file), context(List.of(), 9)).size());
+        assertEquals(expected, read(reader(X, S), storage(file), context(List.of(), 9)).size());
+    }
+
+    /** Each output row carries its file row's position, also in a split that starts later in the file, and with a limit. */
+    public void testRowPositionRepeats() throws IOException {
+        List<List<Elem>> rows = randomRows(300, true);
+        byte[] file = write("standard", rows, 4, 100, i -> "c" + i);
+        long secondGroup;
+        try (ParquetFileReader fileReader = openFile(file)) {
+            secondGroup = fileReader.getRowGroups().get(1).getStartingPos();
+        }
+        List<String> columns = List.of(ColumnExtractor.ROW_POSITION_COLUMN, "items.x", "id");
+        List<DatasetField> schema = List.of(DatasetField.value("id", DataType.INTEGER, true));
+        // The position of a row is its id.
+        List<String> all = expected(rows, List.of("id", "items.x", "id"), i -> i >= 100);
+        for (int limit : new int[] { FormatReader.NO_LIMIT, 1, 120 }) {
+            RangeReadContext ctx = new RangeReadContext(
+                columns,
+                between(3, 40),
+                secondGroup,
+                file.length,
+                schema,
+                ErrorPolicy.STRICT,
+                warnings::add,
+                limit
+            );
+            CloseableIterator<Page> it = reader(X, S).readRange(storage(file), ctx);
+            ((ColumnExtractorProducer) it).setExtractorId(0);
+            assertEquals(limit == FormatReader.NO_LIMIT ? all : all.subList(0, limit), drain(it));
+        }
+    }
+
+    /** Children that disagree on a row's length fail the read in every error mode, naming the row in the file, also in a split. */
+    public void testMalformedListNamesTheFileRow() throws IOException {
+        List<List<Elem>> rows = randomRows(120, false);
+        List<List<Elem>> other = new ArrayList<>(rows);
+        rows.set(77, List.of(new Elem(1L, "a"), new Elem(2L, "b")));
+        rows.set(78, List.of(new Elem(1L, "a"), new Elem(2L, "b"), new Elem(3L, "c")));
+        other.set(77, rows.get(78));
+        other.set(78, rows.get(77));
+        byte[] file = spliceLeaf(write("standard", rows, 4, 40, i -> "c"), write("standard", other, 4, 40, i -> "c"), "s");
+        long secondGroup;
+        try (ParquetFileReader fileReader = openFile(file)) {
+            secondGroup = fileReader.getRowGroups().get(1).getStartingPos();
+        }
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            for (long start : new long[] { 0, secondGroup }) {
+                RangeReadContext ctx = new RangeReadContext(
+                    List.of("id", "items.x", "items.s"),
+                    16,
+                    start,
+                    file.length,
+                    List.of(DatasetField.value("id", DataType.INTEGER, true)),
+                    policy,
+                    warnings::add
+                );
+                Exception e = expectThrows(Exception.class, () -> drain(reader(X, S).readRange(storage(file), ctx)));
+                assertThat(causes(e), containsString("have different numbers of elements in row [78]"));
+            }
+        }
+    }
+
+    /** A breaker trip at each charge an expanding read makes surfaces as itself and leaves nothing charged. */
+    public void testBreakerTripReleasesEverything() throws IOException {
+        byte[] file = write("standard", randomRows(60, true), 20_000, 30, i -> Integer.toString(i));
+        FormatReadContext ctx = context(List.of("id", "code", "items.x", "items.s"), 11);
+        FormatReader filter = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(3, 55))));
+        for (FormatReader reader : List.of(reader(X, S), filter)) {
+            int tripped = 0;
+            for (int charge = 0;; charge++) {
+                TrippingBreaker tripping = new TrippingBreaker(charge);
+                BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
+                boolean completed = false;
+                try (CloseableIterator<Page> it = ((ParquetFormatReader) reader).withBlockFactory(factory).read(storage(file), ctx)) {
+                    while (it.hasNext()) {
+                        it.next().releaseBlocks();
+                    }
+                    completed = true;
+                } catch (CircuitBreakingException e) {
+                    tripped++;
+                }
+                assertEquals("charge " + charge, 0, tripping.getUsed());
+                if (completed && tripping.remaining >= 0) {
+                    break;
+                }
+            }
+            assertThat(tripped, greaterThan(50));
+        }
+    }
+
+    /** Trips once, at the {@code n}th charge. */
+    private static final class TrippingBreaker extends LimitedBreaker {
+        private int remaining;
+
+        TrippingBreaker(int n) {
+            super("tripping", ByteSizeValue.ofMb(256));
+            this.remaining = n;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (bytes > 0 && remaining-- == 0) {
+                throw new CircuitBreakingException("tripped", bytes, 0, Durability.TRANSIENT);
+            }
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
+    }
+
+    /** Every copy of the reader carries the request; the baseline copy carries it and refuses it. */
+    public void testRequestSurvivesEveryCopy() throws IOException {
+        List<List<Elem>> rows = randomRows(40, true);
+        byte[] file = write("standard", rows, 3, 15, i -> "c" + i);
+        List<String> columns = List.of("id", "items.x", "items.s");
+        List<String> expected = expected(rows, columns, i -> true);
+        ParquetFormatReader base = reader(X, S);
+        Expression all = new GreaterThanOrEqual(Source.EMPTY, id(), new Literal(Source.EMPTY, 0, DataType.INTEGER), null);
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(false, false).get();
+        try (DynamicThreshold threshold = new DynamicThreshold("id", ElementType.INT, false, false, channel)) {
+            Map<String, FormatReader> copies = Map.ofEntries(
+                Map.entry("schemaMaxFields", base.withSchemaMaxFields(500)),
+                Map.entry("config", base.withConfigTrackingConsumedKeys(Map.of("schema_max_fields", 400)).value()),
+                Map.entry("declaredProvenance", base.withDeclaredProvenanceBinding(true)),
+                Map.entry("copySharingCaches", base.copySharingCachesForTests()),
+                Map.entry("skipFilterLevelUsefulness", base.withSkipFilterLevelUsefulness()),
+                Map.entry("parquetFilter", base.withPushedFilter(FilterCompat.get(FilterApi.gtEq(FilterApi.intColumn("id"), 0)))),
+                Map.entry("pushedExpressions", base.withPushedFilter(new ParquetPushedExpressions(List.of(all)))),
+                Map.entry("pruningConditions", base.withPruningConditions(List.of(all))),
+                Map.entry("filterCleared", base.withPushedFilter(new ParquetPushedExpressions(List.of(all))).withPushedFilter(null)),
+                Map.entry("dynamicThreshold", base.withDynamicThreshold(threshold)),
+                Map.entry("dateFormats", base.withDeclaredDateFormats(Map.of("code", "yyyy"))),
+                Map.entry("declaredTypes", base.withDeclaredTypeColumns(Set.of("code"))),
+                Map.entry(
+                    "blockFactory",
+                    base.withBlockFactory(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+                ),
+                Map.entry("ioWatermark", base.withIoWatermark(ParquetIoWatermark.forHeap())),
+                Map.entry("heapBufferPool", base.withHeapBufferPool(PoolingHeapByteBufferAllocator.forHeap()))
+            );
+            for (Map.Entry<String, FormatReader> copy : copies.entrySet()) {
+                assertEquals(copy.getKey(), expected, read(copy.getValue(), storage(file), context(columns, 6)));
+            }
+        }
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> base.withBaselinePath().read(storage(file), context(columns, 6))
+        );
+        assertEquals("the baseline Parquet iterator cannot expand [items]", e.getMessage());
+    }
+
+    /** Two-phase I/O reads the other columns only for the rows a filter keeps, which an expansion cannot follow. */
+    public void testTwoPhaseIsOffWhenExpanding() throws IOException {
+        List<List<Elem>> rows = randomRows(2000, true);
+        dictionary = false;
+        codec = CompressionCodecName.UNCOMPRESSED;
+        // No row holds 1500, but its row group's statistics cannot tell, so two-phase reads and drops the whole group.
+        byte[] file = write("standard", rows, 20_000, 1000, i -> "x".repeat(256) + i, i -> i == 1500 ? 1501 : i);
+        Expression filter = new Or(Source.EMPTY, equalsId(3), equalsId(1500));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+        FormatReader flat = new ParquetFormatReader(blockFactory).withPushedFilter(pushed);
+        try (CloseableIterator<Page> it = flat.read(asyncStorage(file, new AtomicLong()), context(List.of("id", "code"), 1000))) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+            assertThat(((OptimizedParquetColumnIterator) it).twoPhaseRowGroupsAllFiltered(), greaterThan(0L));
+        }
+        List<String> columns = List.of("id", "items.x", "items.s", "code");
+        CloseableIterator<Page> it = reader(X, S).withPushedFilter(pushed)
+            .read(asyncStorage(file, new AtomicLong()), context(columns, 1000));
+        List<String> expected = expected(rows, List.of("id", "items.x", "items.s"), i -> i == 3);
+        assertEquals(expected.stream().map(r -> r + "," + "x".repeat(256) + 3).toList(), drain(it));
+        assertEquals(0L, ((OptimizedParquetColumnIterator) it).twoPhaseRowGroupsAllFiltered());
+    }
+
+    public void testRefusals() throws IOException {
+        byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
+        IllegalStateException asColumn = expectThrows(
+            IllegalStateException.class,
+            () -> reader(X).read(storage(file), context(List.of("id", "items"), 4))
+        );
+        assertEquals("[items] is expanded, so it cannot be read as a column", asColumn.getMessage());
+
+        for (String name : List.of("items", "items.s")) {
+            Expression onList = new Equals(
+                Source.EMPTY,
+                new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD),
+                new Literal(Source.EMPTY, new BytesRef("a"), DataType.KEYWORD),
+                null
+            );
+            FormatReader filtered = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(onList)));
+            IllegalStateException predicate = expectThrows(
+                IllegalStateException.class,
+                () -> filtered.read(storage(file), context(List.of("id", "items.x"), 4))
+            );
+            assertEquals("a filter on [" + name + "] cannot be pushed to a read that expands it", predicate.getMessage());
+        }
+
+        byte[] scalars = writeSchema(
+            "message m { optional int32 id; optional group items (LIST) { repeated group list { optional int64 element; } } }",
+            5,
+            5,
+            (g, i) -> g.add("id", i)
+        );
+        Exception shape = expectThrows(Exception.class, () -> read(reader(X), storage(scalars), context(List.of("items.x"), 4)));
+        assertThat(causes(shape), containsString("the file holds it as [long], not a list of structs"));
+
+        ParquetMetadata footer;
+        try (ParquetFileReader fileReader = openFile(file)) {
+            footer = fileReader.getFooter();
+        }
+        ParquetColumnExtractor extractor = new ParquetColumnExtractor(storage(file), reader(X), footer, ErrorPolicy.STRICT);
+        for (String name : List.of("items", "items.x")) {
+            IllegalStateException extract = expectThrows(
+                IllegalStateException.class,
+                () -> extractor.extract(new String[] { name }, null, new long[0], blockFactory)
+            );
+            assertEquals("cannot extract [" + name + "]: it is read when its list is expanded", extract.getMessage());
+        }
+    }
+
+    /** A condition on a child must not be decided by the statistics of a top-level column that has the child's name. */
+    public void testPruningConditionOnAChildIsDeclined() throws IOException {
+        String schema = "message m { optional int64 items.x; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; } } } }";
+        byte[] file = writeSchema(schema, 10, 10, (g, i) -> {
+            g.add("items.x", 1000L);
+            g.addGroup("items").addGroup("list").addGroup("element").add("x", (long) i);
+        });
+        Expression condition = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "items.x", DataType.LONG),
+            new Literal(Source.EMPTY, 100L, DataType.LONG),
+            null
+        );
+        List<String> all = IntStream.range(0, 10).mapToObj(Integer::toString).toList();
+        FormatReader reader = reader(X).withPruningConditions(List.of(condition));
+        assertEquals(all, read(reader, storage(file), context(List.of("items.x"), 4)));
+    }
+
+    private DatasetField inferredItems(StorageObject storage) throws IOException {
+        return new ParquetFormatReader(blockFactory).metadata(storage)
+            .schema()
+            .stream()
+            .filter(f -> f.name().equals("items"))
+            .findFirst()
+            .orElseThrow();
+    }
+
+    private ParquetFormatReader reader(DatasetField... children) {
+        return new ParquetFormatReader(blockFactory).withExpansion(elements("items", List.of(children)));
+    }
+
+    private FormatReadContext context(List<String> columns, int batchSize) {
+        return contextBuilder(columns, batchSize).build();
+    }
+
+    private FormatReadContext.Builder contextBuilder(List<String> columns, int batchSize) {
+        return FormatReadContext.builder().projectedColumns(columns).batchSize(batchSize).informationalWarningSink(warnings::add);
+    }
+
+    private List<String> read(FormatReader reader, StorageObject storage, FormatReadContext ctx) throws IOException {
+        return drain(reader.read(storage, ctx));
+    }
+
+    /** Every row read, its values in projection order. */
+    private List<String> drain(CloseableIterator<Page> pages) throws IOException {
+        List<String> out = new ArrayList<>();
+        try (pages) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                try {
+                    for (int b = 0; b < page.getBlockCount(); b++) {
+                        assertEquals(page.getPositionCount(), page.getBlock(b).getPositionCount());
+                    }
+                    for (int r = 0; r < page.getPositionCount(); r++) {
+                        List<String> values = new ArrayList<>();
+                        for (int b = 0; b < page.getBlockCount(); b++) {
+                            values.add(value(page.getBlock(b), r));
+                        }
+                        out.add(String.join(",", values));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String value(Block block, int position) {
+        Object value = BlockUtils.toJavaObject(block, position);
+        if (value instanceof List<?> values) {
+            return values.stream().map(v -> ((BytesRef) v).utf8ToString()).collect(Collectors.joining(" ", "[", "]"));
+        }
+        return value instanceof BytesRef bytes ? bytes.utf8ToString() : String.valueOf(value);
+    }
+
+    /** {@link #drain} of {@code rows} as {@link #write} stores them, expanded here. */
+    private static List<String> expected(List<List<Elem>> rows, List<String> columns, IntPredicate keep) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < rows.size(); i++) {
+            if (keep.test(i) == false) {
+                continue;
+            }
+            List<Elem> elements = new ArrayList<>(rows.get(i) == null ? List.of() : rows.get(i));
+            elements.removeIf(Objects::isNull);
+            if (elements.isEmpty()) {
+                elements.add(new Elem(null, null));
+            }
+            for (Elem element : elements) {
+                List<String> values = new ArrayList<>();
+                for (String column : columns) {
+                    values.add(switch (column) {
+                        case "id" -> Integer.toString(i);
+                        case "code" -> "c" + i;
+                        case "items.x" -> String.valueOf(element.x());
+                        case "items.s" -> String.valueOf(element.s());
+                        default -> throw new AssertionError(column);
+                    });
+                }
+                out.add(String.join(",", values));
+            }
+        }
+        return out;
+    }
+
+    /** Rows of null lists, empty lists, null entries (when {@code nullEntries}), empty elements and null fields. */
+    private static List<List<Elem>> randomRows(int count, boolean nullEntries) {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            int kind = between(0, 9);
+            if (kind == 0) {
+                rows.add(null);
+                continue;
+            }
+            List<Elem> row = new ArrayList<>();
+            int length = kind == 1 ? 0 : between(1, 5);
+            for (int e = 0; e < length; e++) {
+                row.add(nullEntries && rarely() ? null : new Elem(rarely() ? null : i * 10L + e, rarely() ? null : "s" + i + "_" + e));
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private byte[] write(String encoding, List<List<Elem>> rows, int pageRows, int groupRows, IntFunction<String> code) throws IOException {
+        return write(encoding, rows, pageRows, groupRows, code, i -> i);
+    }
+
+    /** Writes {@code rows} as column {@code items} in {@code encoding}, beside {@code id} and a string {@code code}. */
+    private byte[] write(String encoding, List<List<Elem>> rows, int pageRows, int groupRows, IntFunction<String> code, IntUnaryOperator id)
+        throws IOException {
+        String fields = "optional int64 x; optional binary s (STRING);";
+        String[] shape = switch (encoding) {
+            case "standard" -> new String[] { "list", "element", "repeated group list { optional group element { " + fields + " } }" };
+            case "required-element" -> new String[] {
+                "list",
+                "element",
+                "repeated group list { required group element { " + fields + " } }" };
+            case "wrapper" -> new String[] {
+                "bag",
+                "array_element",
+                "repeated group bag { optional group array_element { " + fields + " } }" };
+            case "array" -> new String[] { "array", null, "repeated group array { " + fields + " }" };
+            case "tuple" -> new String[] { "items_tuple", null, "repeated group items_tuple { " + fields + " }" };
+            case "two-level" -> new String[] { "entry", null, "repeated group entry { " + fields + " }" };
+            default -> throw new AssertionError(encoding);
+        };
+        String schema = "message m { optional int32 id; optional binary code (STRING); optional group items (LIST) { " + shape[2] + " } }";
+        return writeSchema(schema, rows.size(), pageRows, groupRows, (g, i) -> {
+            g.add("id", id.applyAsInt(i));
+            g.add("code", code.apply(i));
+            if (rows.get(i) == null) {
+                return;
+            }
+            Group items = g.addGroup("items");
+            for (Elem elem : rows.get(i)) {
+                Group entry = items.addGroup(shape[0]);
+                if (elem == null) {
+                    continue;
+                }
+                Group element = shape[1] == null ? entry : entry.addGroup(shape[1]);
+                if (elem.x() != null) {
+                    element.add("x", elem.x());
+                }
+                if (elem.s() != null) {
+                    element.add("s", elem.s());
+                }
+            }
+        });
+    }
+
+    private interface RowWriter {
+        void write(Group group, int row);
+    }
+
+    private byte[] writeSchema(String schemaText, int rows, int groupRows, RowWriter rowWriter) throws IOException {
+        return writeSchema(schemaText, rows, 20_000, groupRows, rowWriter);
+    }
+
+    private byte[] writeSchema(String schemaText, int rows, int pageRows, int groupRows, RowWriter rowWriter) throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(schemaText);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(ElementLeavesTests.outputFile(bytes))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(codec)
+                .withWriterVersion(version)
+                .withDictionaryEncoding(dictionary)
+                // Pages close at a few hundred bytes as well as at pageRows, so each leaf has its own page boundaries.
+                .withPageSize(256)
+                .withMinRowCountForPageSizeCheck(1)
+                .withMaxRowCountForPageSizeCheck(1)
+                .withPageRowCountLimit(pageRows)
+                .withRowGroupRowCountLimit(groupRows)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .build()
+        ) {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            for (int i = 0; i < rows; i++) {
+                Group group = factory.newGroup();
+                rowWriter.write(group, i);
+                writer.write(group);
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    /** {@code base} with the chunks of the element leaf {@code leaf} taken from {@code donor}, which has the same row groups. */
+    private static byte[] spliceLeaf(byte[] base, byte[] donor, String leaf) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ParquetFileReader baseReader = openFile(base); ParquetFileReader donorReader = openFile(donor)) {
+            MessageType schema = baseReader.getFooter().getFileMetaData().getSchema();
+            ParquetFileWriter writer = new ParquetFileWriter(
+                ElementLeavesTests.outputFile(bytes),
+                schema,
+                ParquetFileWriter.Mode.CREATE,
+                1 << 26,
+                0
+            );
+            writer.start();
+            List<BlockMetaData> donorBlocks = donorReader.getRowGroups();
+            try (SeekableInputStream baseIn = streamOf(base); SeekableInputStream donorIn = streamOf(donor)) {
+                for (int g = 0; g < baseReader.getRowGroups().size(); g++) {
+                    BlockMetaData block = baseReader.getRowGroups().get(g);
+                    writer.startBlock(block.getRowCount());
+                    for (int c = 0; c < block.getColumns().size(); c++) {
+                        ColumnChunkMetaData chunk = block.getColumns().get(c);
+                        ColumnDescriptor desc = schema.getColumnDescription(chunk.getPath().toArray());
+                        boolean donated = chunk.getPath().toDotString().endsWith("." + leaf);
+                        ColumnChunkMetaData from = donated ? donorBlocks.get(g).getColumns().get(c) : chunk;
+                        ParquetFileReader source = donated ? donorReader : baseReader;
+                        writer.appendColumnChunk(
+                            desc,
+                            donated ? donorIn : baseIn,
+                            from,
+                            null,
+                            source.readColumnIndex(from),
+                            source.readOffsetIndex(from)
+                        );
+                    }
+                    writer.endBlock();
+                }
+            }
+            writer.end(Map.of());
+        }
+        return bytes.toByteArray();
+    }
+
+    private static SeekableInputStream streamOf(byte[] data) throws IOException {
+        return new ParquetStorageObjectAdapter(storage(data), FooterByteCache.fromSettings(Settings.EMPTY), NoopCircuitBreaker.INSTANCE)
+            .newStream();
+    }
+
+    private static ParquetFileReader openFile(byte[] data) throws IOException {
+        return ParquetFileReader.open(
+            new ParquetStorageObjectAdapter(storage(data), FooterByteCache.fromSettings(Settings.EMPTY), NoopCircuitBreaker.INSTANCE),
+            PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+        );
+    }
+
+    private static StorageObject storage(byte[] data) {
+        return ElementLeavesTests.storageObject(data);
+    }
+
+    /** Storage that reports native async reads, the condition for prefetching and two-phase I/O, and serves them inline. */
+    private static StorageObject asyncStorage(byte[] data, AtomicLong bytesRead) {
+        StorageObject delegate = storage(data);
+        return new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                return new ByteArrayInputStream(data);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                return delegate.newStream(position, length);
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public boolean supportsNativeAsync() {
+                return true;
+            }
+
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> l
+            ) {
+                bytesRead.addAndGet(length);
+                try (InputStream stream = newStream(position, length)) {
+                    l.onResponse(new DirectReadBuffer(ByteBuffer.wrap(stream.readAllBytes()), () -> {}));
+                } catch (Exception e) {
+                    l.onFailure(e);
+                }
+            }
+        };
+    }
+
+    private static ReferenceAttribute id() {
+        return new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+    }
+
+    private static Expression idIn(int from, int to) {
+        return new And(
+            Source.EMPTY,
+            new GreaterThanOrEqual(Source.EMPTY, id(), new Literal(Source.EMPTY, from, DataType.INTEGER), null),
+            new LessThan(Source.EMPTY, id(), new Literal(Source.EMPTY, to, DataType.INTEGER), null)
+        );
+    }
+
+    private static Expression equalsId(int value) {
+        return new Equals(Source.EMPTY, id(), new Literal(Source.EMPTY, value, DataType.INTEGER), null);
+    }
+
+    /** Every message in the cause chain, so a check does not depend on which layer wrapped the failure. */
+    private static String causes(Throwable t) {
+        StringBuilder out = new StringBuilder();
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            out.append(c.getMessage()).append('\n');
+        }
+        return out.toString();
+    }
+
+    /** The list column pruned to the given children, each named by its path below the element. */
+    private static DatasetField elements(String column, List<DatasetField> children) {
+        Map<String, DatasetField> byName = new HashMap<>();
+        for (DatasetField child : children) {
+            byName.put(child.name(), child);
+        }
+        return DatasetField.list(column, true, DatasetField.struct("element", true, byName));
+    }
+}

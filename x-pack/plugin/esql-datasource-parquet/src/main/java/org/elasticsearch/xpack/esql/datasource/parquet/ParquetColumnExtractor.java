@@ -221,9 +221,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
             if (columnName.equals(ROW_POSITION_COLUMN)) {
                 throw new IllegalArgumentException("cannot extract reserved column [" + ROW_POSITION_COLUMN + "]");
             }
-            if (reader.readsElementsOf(columnName)) {
-                // Extraction decodes values only; a null fill here would read as "no elements".
-                throw new IllegalStateException("cannot extract the elements of [" + columnName + "]");
+            if (reader.isExpanded(columnName)) {
+                throw new IllegalStateException("cannot extract [" + columnName + "]: it is read when its list is expanded");
             }
         }
         if (targetTypes != null && targetTypes.length != columnNames.length) {

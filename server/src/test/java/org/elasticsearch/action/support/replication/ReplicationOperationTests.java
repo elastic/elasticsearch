@@ -673,8 +673,8 @@ public class ReplicationOperationTests extends ESTestCase {
     }
 
     /**
-     * Assert the operation fails retryably and reports no replica as failed when the primary closes and cancels its replica requests.
-     * The operation is never acknowledged, even when some replicas succeeded.
+     * Assert the operation fails retryably and reports no replica as failed when the primary closes and cancels its replica requests,
+     * even when other replicas succeeded.
      */
     public void testPrimaryCloseCancellingReplicaRequestsFailsRetryablyWithoutFailingReplicas() throws Exception {
         final int replicas = between(1, 4);
@@ -689,7 +689,7 @@ public class ReplicationOperationTests extends ESTestCase {
             scenario.op.execute();
         } else {
             scenario.op.execute();
-            assertThat(scenario.replicasProxy.heldListeners.keySet(), equalTo(scenario.heldReplicas));
+            assertThat(scenario.heldListeners.keySet(), equalTo(scenario.heldReplicas));
             scenario.primary.pendingReplicationActions.close();
         }
 
@@ -738,7 +738,8 @@ public class ReplicationOperationTests extends ESTestCase {
         final Set<ShardRouting> allReplicas;
         final Set<ShardRouting> heldReplicas = new HashSet<>();
         final Map<ShardRouting, Exception> failingReplicas = new HashMap<>();
-        final HoldingReplicaProxy replicasProxy;
+        final Map<ShardRouting, ActionListener<ReplicationOperation.ReplicaResponse>> heldListeners = new ConcurrentHashMap<>();
+        final TestReplicaProxy replicasProxy;
         final TestPrimary primary;
         final SubscribableListener<TestPrimary.Result> listener = new SubscribableListener<>();
         final TestReplicationOperation op;
@@ -759,7 +760,37 @@ public class ReplicationOperationTests extends ESTestCase {
             allReplicas = getExpectedReplicas(shardId, state, routingTable.getPromotableAllocationIds());
             assertThat(allReplicas.size(), equalTo(replicas));
             heldReplicas.addAll(randomSubsetOf(held, allReplicas));
-            replicasProxy = new HoldingReplicaProxy(heldReplicas, failingReplicas);
+            // Held replicas never answer, so the test decides how their requests end. Failing a replica is recorded, where the base would
+            // assert.
+            replicasProxy = new TestReplicaProxy(failingReplicas) {
+                @Override
+                public void performOn(
+                    ShardRouting replica,
+                    Request request,
+                    long primaryTerm,
+                    long globalCheckpoint,
+                    long maxSeqNoOfUpdatesOrDeletes,
+                    ActionListener<ReplicationOperation.ReplicaResponse> listener
+                ) {
+                    if (heldReplicas.contains(replica)) {
+                        heldListeners.put(replica, listener);
+                    } else {
+                        super.performOn(replica, request, primaryTerm, globalCheckpoint, maxSeqNoOfUpdatesOrDeletes, listener);
+                    }
+                }
+
+                @Override
+                public void failShardIfNeeded(
+                    ShardRouting replica,
+                    long primaryTerm,
+                    String message,
+                    Exception e,
+                    ActionListener<Void> listener
+                ) {
+                    failedReplicas.add(replica);
+                    listener.onResponse(null);
+                }
+            };
             primary = new TestPrimary(primaryRouting, () -> group, threadPool);
             op = new TestReplicationOperation(new Request(shardId), primary, listener, replicasProxy, indexMetadata.primaryTerm(0));
         }
@@ -774,42 +805,6 @@ public class ReplicationOperationTests extends ESTestCase {
             assertThat(failure, instanceOf(ReplicationOperation.RetryOnPrimaryException.class));
             assertTrue(((ReplicationOperation.RetryOnPrimaryException) failure).possiblyExecutedOnPrimary());
             assertThat(failure.getCause(), expectedCause);
-        }
-    }
-
-    /**
-     * A replica proxy that leaves requests to the held replicas unanswered and keeps their listeners for the test to complete.
-     * It also records which replicas are failed, where the base proxy would assert.
-     */
-    private static class HoldingReplicaProxy extends TestReplicaProxy {
-        final Set<ShardRouting> held;
-        final Map<ShardRouting, ActionListener<ReplicationOperation.ReplicaResponse>> heldListeners = new ConcurrentHashMap<>();
-
-        HoldingReplicaProxy(Set<ShardRouting> held, Map<ShardRouting, Exception> failures) {
-            super(failures);
-            this.held = held;
-        }
-
-        @Override
-        public void performOn(
-            ShardRouting replica,
-            Request request,
-            long primaryTerm,
-            long globalCheckpoint,
-            long maxSeqNoOfUpdatesOrDeletes,
-            ActionListener<ReplicationOperation.ReplicaResponse> listener
-        ) {
-            if (held.contains(replica)) {
-                heldListeners.put(replica, listener);
-            } else {
-                super.performOn(replica, request, primaryTerm, globalCheckpoint, maxSeqNoOfUpdatesOrDeletes, listener);
-            }
-        }
-
-        @Override
-        public void failShardIfNeeded(ShardRouting replica, long primaryTerm, String message, Exception e, ActionListener<Void> listener) {
-            failedReplicas.add(replica);
-            listener.onResponse(null);
         }
     }
 

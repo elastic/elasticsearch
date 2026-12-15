@@ -1423,6 +1423,71 @@ setup:
   - match: { values.1: ["b", "say Hello there"] }
 
 ---
+"Full-text matching on an expanded child is rejected after LIMIT or STATS and in a STATS filter, and allowed before them":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_child_search]
+      reason: "Expanded children are searched with their mapping only on nodes with this behavior"
+  - do:
+      indices.create:
+        index: ne_limits
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_limits", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "hello world" }, { "note": "goodbye" } ] }
+          - { "index": { "_index": "ne_limits", "_id": "b" } }
+          - { "id": "b", "items": [ { "note": "say Hello there" } ] }
+  - do:
+      catch: '/\[MATCH\] function cannot be used after LIMIT/'
+      esql.query:
+        body:
+          query: 'FROM ne_limits | NESTED_EXPAND items | LIMIT 10 | WHERE MATCH(items.note, "hello") | KEEP id'
+  - do:
+      catch: '/\[MATCH\] function cannot be used after STATS/'
+      esql.query:
+        body:
+          query: 'FROM ne_limits | NESTED_EXPAND items | STATS c = COUNT(*) BY items.note | WHERE MATCH(items.note, "hello")'
+  - do:
+      catch: '/outside a WHERE/'
+      esql.query:
+        body:
+          query: 'FROM ne_limits | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.note, "hello")'
+  - do:
+      catch: '/outside a WHERE/'
+      esql.query:
+        body:
+          query: 'FROM ne_limits METADATA _score | NESTED_EXPAND items | EVAL s = SCORE(MATCH(items.note, "hello")) | KEEP id, s'
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_limits | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | STATS matches = COUNT(*), parents = COUNT_DISTINCT(id) | LIMIT 10'
+  - match: { values.0: [2, 2] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_limits | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | SORT id | LIMIT 1 | KEEP id, items.note'
+  - length: { values: 1 }
+  - match: { values.0: ["a", "hello world"] }
+
+---
 "KNN over an expanded vector child is rejected":
   - requires:
       test_runner_features: [capabilities, allowed_warnings]

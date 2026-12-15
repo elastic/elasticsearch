@@ -761,3 +761,33 @@ id:keyword | items.note:text
 a          | hello world
 b          | say Hello there
 ;
+
+statsAfterMatchOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| STATS matches = COUNT(*), parents = COUNT_DISTINCT(id)
+;
+
+matches:long | parents:long
+2            | 2
+;
+
+limitAfterMatchOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| SORT id
+| LIMIT 1
+| KEEP id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;

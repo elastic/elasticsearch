@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
 import org.elasticsearch.xpack.esql.CsvTestUtils.Type;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
@@ -322,7 +324,7 @@ public class CsvFillNullIT extends CsvIT {
                 String rawType = rawTypes.get(i);
                 assert rawType.equals("unsupported") == false : "a spec with an unsupported column is not run with DEFAULT";
                 if (defaultedType(rawType) == null && leftAloneByAllFields(name) == false) {
-                    (acceptsExplicitValue(rawType) ? acceptsValue : neverFillable).add(name);
+                    (acceptsExplicitValue(loaded.columnTypes().get(i)) ? acceptsValue : neverFillable).add(name);
                 }
             }
             if (acceptsValue.isEmpty() && neverFillable.isEmpty()) {
@@ -359,13 +361,15 @@ public class CsvFillNullIT extends CsvIT {
             }
         }
 
-        /** Whether an explicit value could still fill this type even without a default, mirroring the production rule. */
-        private static boolean acceptsExplicitValue(String rawType) {
-            return rawType.equals("date")
-                || rawType.equals("datetime")
-                || rawType.equals("date_nanos")
-                || rawType.equals("ip")
-                || rawType.equals("version");
+        /**
+         * Whether an explicit value could still fill this type even without a default. The spec {@link Type} has already resolved every
+         * header alias (such as {@code dt} and {@code v}), so mapping it back to its {@link DataType} and asking
+         * {@link EsqlDataTypeConverter#isStringImplicitlyCastableTo} mirrors the production rule exactly. Types with a default never reach
+         * here, so {@code boolean} (the one default-bearing type that method also accepts) is already excluded.
+         */
+        private static boolean acceptsExplicitValue(Type type) {
+            DataType dataType = DataType.fromTypeName(type.name());
+            return dataType != null && EsqlDataTypeConverter.isStringImplicitlyCastableTo(dataType);
         }
 
         private static String cappedNames(List<String> names) {

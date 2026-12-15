@@ -19,7 +19,6 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -122,7 +121,7 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
         TypeResolution resolution = isType(
             map,
             // isType accepts the null type by itself
-            t -> hasChild(MapLike.of(t)),
+            t -> MapLike.isMapLike(t) && MapLike.of(t).childType(path) != null,
             sourceText(),
             DEFAULT,
             "a map with a child [" + path + "]"
@@ -131,24 +130,23 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
             return resolution;
         }
         // The type of this expression is the one it was made with. A map whose type knows the type of the child has to agree
-        MapLike type = MapLike.of(map.dataType());
-        if (type != null && type.childType(path) != dataType) {
-            return new TypeResolution(
-                format(
-                    null,
-                    "[{}] of [{}] is of type [{}], not [{}]",
-                    path,
-                    Expressions.name(map),
-                    type.childType(path).typeName(),
-                    dataType.typeName()
-                )
-            );
+        // A map of the null type passes the check above and is of no map-like type
+        if (MapLike.isMapLike(map.dataType())) {
+            DataType childType = MapLike.of(map.dataType()).childType(path);
+            if (childType != dataType) {
+                return new TypeResolution(
+                    format(
+                        null,
+                        "[{}] of [{}] is of type [{}], not [{}]",
+                        path,
+                        Expressions.name(map),
+                        childType.typeName(),
+                        dataType.typeName()
+                    )
+                );
+            }
         }
         return TypeResolution.TYPE_RESOLVED;
-    }
-
-    private boolean hasChild(@Nullable MapLike type) {
-        return type != null && type.childType(path) != null;
     }
 
     @Override
@@ -171,9 +169,6 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
             return ConstantEvaluators.CONSTANT_NULL_FACTORY;
         }
         MapLike mapLike = MapLike.of(type);
-        if (mapLike == null) {
-            throw new EsqlIllegalArgumentException("cannot read [" + path + "] from a value of type [" + type.typeName() + "]");
-        }
         ElementType childValues = PlannerUtils.toElementType(dataType);
         return switch (childValues) {
             case BYTES_REF -> new ChildReadEvaluator.Factory(
@@ -235,8 +230,7 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
     @Override
     public Optional<RootAndKey> flattenedRootAndKey() {
         if (map instanceof FieldAttribute field) {
-            MapLike mapLike = MapLike.of(field.dataType());
-            String key = mapLike == null ? null : mapLike.keyInIndex(path);
+            String key = MapLike.isMapLike(field.dataType()) ? MapLike.of(field.dataType()).keyInIndex(path) : null;
             if (key != null) {
                 return Optional.of(new RootAndKey(field, key));
             }

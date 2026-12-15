@@ -259,7 +259,7 @@ public class ChildReadTests extends ESTestCase {
     public void testNoEvaluatorForAValueWithoutChildren() {
         ChildRead read = read(Literal.keyword(Source.EMPTY, "x"), "host");
         EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> read.toEvaluator(null));
-        assertThat(e.getMessage(), equalTo("cannot read [host] from a value of type [keyword]"));
+        assertThat(e.getMessage(), equalTo("type [keyword] is not map-like"));
     }
 
     public void testReadsOfDifferentChildrenAreDifferent() {

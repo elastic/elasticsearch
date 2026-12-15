@@ -35,6 +35,7 @@ public final class LoadAllFromLoad {
         "flattened-keys.keyUnderLoadNotNamedBySubquery",
         "unmapped-load.fillNullAllColumnsInSubqueryBranchWithDifferentColumnsUnderLoad",
         "unmapped-load.loadForkEvalSameNameAsInSubqueryUnmappedField",
+        "unmapped-load.loadSubqueryJoinInOneForkBranch",
         "unmapped-load.loadSubquerySortRefInOneBranchTrailingWildcardKeepSurfacesUnmapped",
         "unmapped-load.loadUnmappedFieldInOneSubqueryBranchNoOuterKeep"
     );

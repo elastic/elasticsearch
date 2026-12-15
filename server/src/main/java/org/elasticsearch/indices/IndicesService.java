@@ -368,7 +368,7 @@ public class IndicesService extends AbstractLifecycleComponent
             }
         });
         this.cleanInterval = INDICES_CACHE_CLEAN_INTERVAL_SETTING.get(settings);
-        this.cacheCleaner = new CacheCleaner(indicesFieldDataCache, indicesRequestCache, threadPool, this.cleanInterval);
+        this.cacheCleaner = new CacheCleaner(indicesFieldDataCache, indicesRequestCache, indicesQueryCache, threadPool, this.cleanInterval);
         this.metaStateService = builder.metaStateService;
         this.engineFactoryProviders = builder.engineFactoryProviders;
 
@@ -1775,10 +1775,18 @@ public class IndicesService extends AbstractLifecycleComponent
         private final TimeValue interval;
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final IndicesRequestCache requestCache;
+        private final IndicesQueryCache queryCache;
 
-        CacheCleaner(IndicesFieldDataCache cache, IndicesRequestCache requestCache, ThreadPool threadPool, TimeValue interval) {
+        CacheCleaner(
+            IndicesFieldDataCache cache,
+            IndicesRequestCache requestCache,
+            IndicesQueryCache queryCache,
+            ThreadPool threadPool,
+            TimeValue interval
+        ) {
             this.cache = cache;
             this.requestCache = requestCache;
+            this.queryCache = queryCache;
             this.threadPool = threadPool;
             this.interval = interval;
         }
@@ -1805,6 +1813,12 @@ public class IndicesService extends AbstractLifecycleComponent
                 this.requestCache.cleanCache();
             } catch (Exception e) {
                 logger.warn("Exception during periodic request cache cleanup:", e);
+            }
+
+            try {
+                this.queryCache.cleanUp();
+            } catch (Exception e) {
+                logger.warn("Exception during periodic query cache cleanup:", e);
             }
             // Reschedule itself to run again if not closed
             if (closed.get() == false) {

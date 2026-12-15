@@ -1170,12 +1170,15 @@ public class IndexStatsIT extends ESIntegTestCase {
         refresh();
 
         logger.info("--> verifying that cache size is 0");
-        response = indicesAdmin().prepareStats("index").setQueryCache(true).get();
-        assertCumulativeQueryCacheStats(response);
-        assertThat(response.getTotal().queryCache.getHitCount(), greaterThan(0L));
-        assertThat(response.getTotal().queryCache.getEvictions(), greaterThan(0L));
-        assertThat(response.getTotal().queryCache.getCacheSize(), equalTo(0L));
-        assertThat(response.getTotal().queryCache.getCacheCount(), greaterThan(0L));
+        // the entries of the merged away segments are removed by the periodic cache cleanup
+        assertBusy(() -> {
+            IndicesStatsResponse stats = indicesAdmin().prepareStats("index").setQueryCache(true).get();
+            assertCumulativeQueryCacheStats(stats);
+            assertThat(stats.getTotal().queryCache.getHitCount(), greaterThan(0L));
+            assertThat(stats.getTotal().queryCache.getEvictions(), greaterThan(0L));
+            assertThat(stats.getTotal().queryCache.getCacheSize(), equalTo(0L));
+            assertThat(stats.getTotal().queryCache.getCacheCount(), greaterThan(0L));
+        });
 
         indexRandom(
             true,

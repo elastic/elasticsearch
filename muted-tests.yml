@@ -294,22 +294,13 @@ tests:
   - :x-pack:qa:runtime-fields:core-with-search:yamlRestTest
   method: test {yaml=aggregations/terms_include_exclude_regex/include with an intersection and complement excludes the complemented language}
   issue: https://github.com/elastic/elasticsearch/issues/162974
-# Lucene 11 LRUQueryCache fires onQueryCache/onDocIdSetCache per (segment, query).
-# Shard QueryCacheStats / close asserts still expect the old hooks.
+# testBasics and testTwoShards need one cache partition. testGetStatsMemory
+# hard-codes Lucene 10's memory overhead per cached entry.
 - class: org.elasticsearch.indices.IndicesQueryCacheTests
   methods:
     - testBasics
     - testTwoShards
-    - testStatsOnEviction
     - testGetStatsMemory
-  issue: https://github.com/elastic/elasticsearch/issues/163523
-- class: org.elasticsearch.indices.IndicesServiceCloseTests
-  methods:
-    - testCloseAfterRequestHasUsedQueryCache
-    - testCloseWhileOngoingRequestUsesQueryCache
-  issue: https://github.com/elastic/elasticsearch/issues/163523
-- class: org.elasticsearch.indices.stats.IndexStatsIT
-  method: testFilterCacheStats
   issue: https://github.com/elastic/elasticsearch/issues/163523
 # Maps match main (7/8/9) plus Lucene 11 .dvp. Mute until the blob-delete
 # await is confirmed without the extra wait+flush from 266fe044.

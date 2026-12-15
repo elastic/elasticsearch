@@ -47,7 +47,7 @@ of the `function_score` query, the following table shows how each of its options
 | --- | --- |
 | `gauss`, `exp`, and `linear` functions | The `type` option |
 | `origin` defaults to `now` for dates, and accepts date math | `origin` is required. Use `NOW()` or an expression such as `NOW() - 1 day` |
-| `scale` and `offset` as strings with units, such as `"10d"` or `"2km"` | Time durations such as `240 hours` for dates, and distance strings such as `"2km"` for geo points. {applies_to}`stack: ga 9.7+` Dates also accept periods of days and weeks, such as `10 days` |
+| `scale` and `offset` as strings with units, such as `"10d"` or `"2km"` | Time durations such as `240 hours` for dates, and distance strings such as `"2km"` for geo points. {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` Dates also accept periods of days and weeks, such as `10 days` |
 | `multi_value_mode` of `min` or `max` | `MV_EXPAND`, then `STATS` with `MAX` of `DECAY` for `min`, or `MIN` of `DECAY` for `max`. There is no direct equivalent of `avg` and `sum`, which combine the distances before applying the curve |
 | Documents without the field score 1 | `DECAY` returns `null`. Use `COALESCE` to choose the score |
 | `boost_mode` | Arithmetic on `_score` and the result of `DECAY`. `_score * DECAY(...)` matches the default `multiply` |

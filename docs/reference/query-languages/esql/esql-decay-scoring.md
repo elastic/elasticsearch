@@ -104,8 +104,8 @@ stay the same over time:
 :::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decayRecent.md
 :::
 
-The three messages match equally well, so their age sets the order. The `_score` values depend on the number of
-shards in the index, but `boosted` is always `_score` times `recency`. On live data, use
+The three messages match equally well, so their age sets the order, and `boosted` is `_score` times `recency`. On
+live data, use
 [`NOW`](/reference/query-languages/esql/functions-operators/date-time-functions/now.md) as the origin, for example
 `DECAY(@timestamp, NOW(), 7 days, {"offset": 1 day})`.
 

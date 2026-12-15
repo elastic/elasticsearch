@@ -7,33 +7,37 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
-import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.expression.function.AbstractScalarFunctionTestCase;
+import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.hamcrest.Matcher;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.compute.data.BlockUtils.toJavaObject;
 import static org.elasticsearch.compute.expression.ConstantEvaluators.CONSTANT_NULL_FACTORY;
-import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.driverContext;
-import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.evaluator;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -42,113 +46,256 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
-public class ChildReadTests extends ESTestCase {
-
-    public void testReadsAKeyOfAFlattenedValue() {
-        assertThat(read(flattened("{\"host\":\"a\",\"host.name\":\"b\"}"), "host").fold(FoldContext.small()), equalTo(new BytesRef("a")));
-        assertThat(
-            read(flattened("{\"host\":\"a\",\"host.name\":\"b\"}"), "host.name").fold(FoldContext.small()),
-            equalTo(new BytesRef("b"))
-        );
-        assertThat(read(flattened("{\"host\":\"a\"}"), "host").dataType(), equalTo(DataType.KEYWORD));
-    }
-
-    /**
-     * A key that the value does not hold is {@code null} and no failure, so the test, which fails on a warning that it does not
-     * expect, sees none.
-     */
-    public void testAMissingKeyIsNullWithoutAWarning() {
-        assertThat(read(flattened("{\"host\":\"a\"}"), "port").fold(FoldContext.small()), nullValue());
-        assertThat(read(flattened("{}"), "port").fold(FoldContext.small()), nullValue());
-    }
+/**
+ * Tests {@link ChildRead} like a scalar function, although no query can call it by a name: each case below also runs on pages
+ * with and without {@code null}s, with a circuit breaker that fails at random, in many threads and as a constant.
+ * <p>
+ *     The cases come in two kinds. Some state what a read gives. The others take what {@code FIELD_EXTRACT} gives for the same
+ *     map and key as what the read has to give, see {@link #likeFieldExtract}, so that the two cannot drift apart unnoticed.
+ * </p>
+ */
+public class ChildReadTests extends AbstractScalarFunctionTestCase {
+    private static final String FAILED =
+        "Line 1:1: evaluation of [source] failed, treating result as null. Only first 20 failures recorded.";
+    private static final String INVALID_JSON = "Line 1:1: java.lang.IllegalArgumentException: invalid JSON input";
 
     /**
-     * The value of a key is what the {@code flattened} field stores for it: a number or a boolean as a string, several values
-     * as a multivalue, and nothing for a key that only holds other keys.
+     * What a key can hold, as JSON.
      */
-    public void testValuesOfAKey() {
-        String json = "{\"n\":1,\"b\":true,\"many\":[\"x\",\"y\"],\"nested\":{\"k\":\"v\"},\"none\":null}";
-        assertThat(read(flattened(json), "n").fold(FoldContext.small()), equalTo(new BytesRef("1")));
-        assertThat(read(flattened(json), "b").fold(FoldContext.small()), equalTo(new BytesRef("true")));
-        assertThat(read(flattened(json), "many").fold(FoldContext.small()), equalTo(List.of(new BytesRef("x"), new BytesRef("y"))));
-        assertThat(read(flattened(json), "nested").fold(FoldContext.small()), nullValue());
-        assertThat(read(flattened(json), "none").fold(FoldContext.small()), nullValue());
-    }
+    private static final List<String> VALUES = List.of(
+        "\"a\"",
+        "1.50",
+        "1E2",
+        "true",
+        "false",
+        "null",
+        "{\"x\":\"y\"}",
+        "[]",
+        "[\"b\",\"a\",\"a\"]",
+        "[\"only\"]",
+        "[1,[2,[3]],null,{\"x\":4},true]"
+    );
 
     /**
-     * A value that does not start as an object holds no key, without a warning: it is not read further, so it does not matter
-     * whether it is another JSON value, nothing or the start of one.
+     * What a row can hold in place of a map with keys: other JSON values, nothing, and JSON that ends too early or goes on with
+     * something else.
      */
-    public void testAValueThatIsNoObjectHasNoChildren() {
-        for (String json : List.of("\"abc\"", "42", "[1]", "", "  ", "[1,")) {
-            assertThat(json, read(flattened(json), "host").fold(FoldContext.small()), nullValue());
-        }
+    private static final List<String> NOT_A_MAP_WITH_KEYS = List.of(
+        "\"abc\"",
+        "42",
+        "[1]",
+        "",
+        "  ",
+        "[1,",
+        "{}",
+        "{\"host\":",
+        "{\"host\":\"a\", !!garbage",
+        "{\"port\":1, !!garbage"
+    );
+
+    public ChildReadTests(@Name("TestCase") Supplier<TestCaseSupplier.TestCase> testCaseSupplier) {
+        this.testCase = testCaseSupplier.get();
     }
 
-    public void testInvalidJsonIsNullWithAWarning() {
-        assertThat(read(flattened("{\"host\":"), "host").fold(FoldContext.small()), nullValue());
-        assertWarnings(
-            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
-            "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
-        );
-    }
+    @ParametersFactory
+    public static Iterable<Object[]> parameters() {
+        List<TestCaseSupplier> suppliers = new ArrayList<>();
 
-    /**
-     * A value is only read up to the key. What follows the key is not parsed, so it cannot fail the row, while the same value
-     * fails the row for a key that it does not hold before its end.
-     */
-    public void testInvalidJsonAfterTheKeyGoesUnnoticed() {
-        String json = "{\"host\":\"a\", !!garbage";
-        assertThat(read(flattened(json), "host").fold(FoldContext.small()), equalTo(new BytesRef("a")));
-        assertThat(read(flattened(json), "port").fold(FoldContext.small()), nullValue());
-        assertWarnings(
-            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
-            "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
-        );
-    }
+        String hosts = "{\"host\":\"a\",\"host.name\":\"b\"}";
+        reads(suppliers, "a key", List.of(hosts), "host", equalTo(new BytesRef("a")));
+        // A dot is part of the key, as it is in what a flattened field stores
+        reads(suppliers, "a key with a dot", List.of(hosts), "host.name", equalTo(new BytesRef("b")));
 
-    /**
-     * A value that one map holds twice is in the result twice: the value is parsed and not read from the index, which would
-     * hold it once.
-     */
-    public void testAValueThatAMapHoldsTwiceIsKeptTwice() {
-        assertThat(
-            read(flattened("{\"host\":[\"b\",\"a\",\"a\"]}"), "host").fold(FoldContext.small()),
+        // A key that the map does not hold is null and no failure
+        reads(suppliers, "a missing key", List.of("{\"host\":\"a\"}"), "port", nullValue());
+        reads(suppliers, "a key of a map without keys", List.of("{}"), "port", nullValue());
+
+        // The value of a key is what the flattened field stores for it: a number or a boolean as a string, several values as a
+        // multivalue, and nothing for a key that only holds other keys
+        String values = "{\"n\":1,\"b\":true,\"many\":[\"x\",\"y\"],\"nested\":{\"k\":\"v\"},\"none\":null}";
+        reads(suppliers, "a number", List.of(values), "n", equalTo(new BytesRef("1")));
+        reads(suppliers, "a boolean", List.of(values), "b", equalTo(new BytesRef("true")));
+        reads(suppliers, "several values", List.of(values), "many", equalTo(List.of(new BytesRef("x"), new BytesRef("y"))));
+        reads(suppliers, "an object", List.of(values), "nested", nullValue());
+        reads(suppliers, "a JSON null", List.of(values), "none", nullValue());
+
+        // A value that one map holds twice is in the result twice: the value is parsed and not read from the index, which would
+        // hold it once
+        reads(
+            suppliers,
+            "a value that a map holds twice",
+            List.of("{\"host\":[\"b\",\"a\",\"a\"]}"),
+            "host",
             equalTo(List.of(new BytesRef("b"), new BytesRef("a"), new BytesRef("a")))
         );
-    }
 
-    /**
-     * A map that holds the key without a value of its own adds nothing to what the other maps of the row hold.
-     */
-    public void testAMapWithoutAValueForTheKeyNextToOneWithAValue() {
-        assertThat(
-            read(flattened("{\"host\":null}", "{\"host\":\"a\"}", "{\"host\":{\"name\":\"b\"}}"), "host").fold(FoldContext.small()),
+        // A value that does not start as an object holds no key, without a warning: it is not read further, so it does not
+        // matter whether it is another JSON value, nothing or the start of one
+        for (String noObject : List.of("\"abc\"", "42", "[1]", "", "  ", "[1,")) {
+            reads(suppliers, "no object [" + noObject + "]", List.of(noObject), "host", nullValue());
+        }
+
+        fails(suppliers, "invalid JSON", List.of("{\"host\":"), "host");
+        // A value is only read up to the key. What follows the key is not parsed, so it cannot fail the row, while the same
+        // value fails the row for a key that it does not hold before its end
+        String garbage = "{\"host\":\"a\", !!garbage";
+        reads(suppliers, "invalid JSON after the key", List.of(garbage), "host", equalTo(new BytesRef("a")));
+        fails(suppliers, "invalid JSON before the end, for a missing key", List.of(garbage), "port");
+
+        // A row with several maps has the children of all of them, in the order of the maps. A map without the child adds
+        // nothing, and a value that two maps hold is there twice
+        List<String> maps = List.of("{\"host\":\"a\"}", "{\"port\":\"1\"}", "{\"host\":[\"b\",\"a\"]}");
+        reads(
+            suppliers,
+            "several maps with the key",
+            maps,
+            "host",
+            equalTo(List.of(new BytesRef("a"), new BytesRef("b"), new BytesRef("a")))
+        );
+        reads(suppliers, "one of several maps with the key", maps, "port", equalTo(new BytesRef("1")));
+        reads(suppliers, "several maps without the key", maps, "zone", nullValue());
+        // A map that holds the key without a value of its own adds nothing to what the other maps of the row hold
+        reads(
+            suppliers,
+            "maps without a value for the key next to one with a value",
+            List.of("{\"host\":null}", "{\"host\":\"a\"}", "{\"host\":{\"name\":\"b\"}}"),
+            "host",
             equalTo(new BytesRef("a"))
         );
-        assertThat(read(flattened("{\"host\":null}", "{\"host\":{}}", "{\"host\":[]}"), "host").fold(FoldContext.small()), nullValue());
-    }
-
-    /**
-     * A row with several maps has the children of all of them, in the order of the maps. A map without the child adds nothing,
-     * and a value that two maps hold is there twice.
-     */
-    public void testSeveralMapsGiveTheChildrenOfAllOfThem() {
-        Literal maps = flattened("{\"host\":\"a\"}", "{\"port\":\"1\"}", "{\"host\":[\"b\",\"a\"]}");
-        assertThat(read(maps, "host").fold(FoldContext.small()), equalTo(List.of(new BytesRef("a"), new BytesRef("b"), new BytesRef("a"))));
-        assertThat(read(maps, "port").fold(FoldContext.small()), equalTo(new BytesRef("1")));
-        assertThat(read(maps, "zone").fold(FoldContext.small()), nullValue());
-    }
-
-    /**
-     * A map that cannot be parsed fails the row, also when the other maps of the row hold the child.
-     */
-    public void testOneInvalidMapOfSeveralIsNullWithAWarning() {
-        assertThat(read(flattened("{\"host\":\"a\"}", "{\"host\":"), "host").fold(FoldContext.small()), nullValue());
-        assertWarnings(
-            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
-            "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
+        reads(
+            suppliers,
+            "several maps without a value for the key",
+            List.of("{\"host\":null}", "{\"host\":{}}", "{\"host\":[]}"),
+            "host",
+            nullValue()
         );
+        // A map that cannot be parsed fails the row, also when the other maps of the row hold the child
+        fails(suppliers, "one invalid map of several", List.of("{\"host\":\"a\"}", "{\"host\":"), "host");
+
+        for (String value : VALUES) {
+            String map = "{\"other\":\"o\",\"host\":" + value + ",\"last\":1}";
+            suppliers.add(supplier("like FIELD_EXTRACT for [" + value + "]", () -> likeFieldExtract(List.of(map), "host")));
+        }
+        for (String map : NOT_A_MAP_WITH_KEYS) {
+            for (String key : List.of("host", "port")) {
+                suppliers.add(supplier("like FIELD_EXTRACT for [" + key + "] of [" + map + "]", () -> likeFieldExtract(List.of(map), key)));
+            }
+        }
+        for (TestCaseSupplier.TypedDataSupplier shape : TestCaseSupplier.flattenedCases()) {
+            suppliers.add(supplier("like FIELD_EXTRACT for a key of " + shape.name(), () -> {
+                String map = ((BytesRef) shape.get().getValue()).utf8ToString();
+                List<String> keys = List.copyOf(XContentHelper.convertToMap(JsonXContent.jsonXContent, map, false).keySet());
+                // The keys of these maps have at most 20 characters, so a longer one is missing
+                return likeFieldExtract(List.of(map), keys.isEmpty() ? randomAlphaOfLengthBetween(25, 35) : randomFrom(keys));
+            }));
+            suppliers.add(supplier("like FIELD_EXTRACT for a missing key of " + shape.name(), () -> {
+                String map = ((BytesRef) shape.get().getValue()).utf8ToString();
+                return likeFieldExtract(List.of(map), randomAlphaOfLengthBetween(25, 35));
+            }));
+        }
+        for (int i = 0; i < 10; i++) {
+            suppliers.add(supplier("like FIELD_EXTRACT for each of several random maps " + i, () -> {
+                List<String> row = randomList(2, 5, () -> switch (between(0, 9)) {
+                    case 0 -> "{\"port\":1}";
+                    case 1 -> randomFrom(NOT_A_MAP_WITH_KEYS);
+                    default -> "{\"other\":\"o\",\"host\":" + randomFrom(VALUES) + "}";
+                });
+                return likeFieldExtract(row, "host");
+            }));
+        }
+
+        return parameterSuppliersFromTypedDataWithDefaultChecks(true, suppliers);
+    }
+
+    @Override
+    protected Expression build(Source source, List<Expression> args) {
+        // The path is part of the expression and no argument of it: it is always a constant and never null
+        assumeTrue("the path is no argument", args.get(1).foldable());
+        Object path = args.get(1).fold(FoldContext.small());
+        assumeTrue("there is no read without a path", path != null);
+        return new ChildRead(source, args.get(0), BytesRefs.toString(path), DataType.KEYWORD);
+    }
+
+    private static void reads(List<TestCaseSupplier> suppliers, String name, List<String> maps, String key, Matcher<?> expected) {
+        suppliers.add(supplier(name, () -> testCase(maps, key, expected)));
+    }
+
+    private static void fails(List<TestCaseSupplier> suppliers, String name, List<String> maps, String key) {
+        suppliers.add(supplier(name, () -> testCase(maps, key, nullValue()).withWarning(FAILED).withWarning(INVALID_JSON)));
+    }
+
+    private static TestCaseSupplier supplier(String name, Supplier<TestCaseSupplier.TestCase> testCase) {
+        return new TestCaseSupplier(name, List.of(DataType.FLATTENED, DataType.KEYWORD), testCase);
+    }
+
+    /**
+     * A read of {@code key} from a row that holds {@code maps}: one map as a value and several as a multivalue.
+     */
+    private static TestCaseSupplier.TestCase testCase(List<String> maps, String key, Matcher<?> expected) {
+        Object row = maps.size() == 1 ? new BytesRef(maps.get(0)) : maps.stream().map(map -> new BytesRef(map)).toList();
+        return new TestCaseSupplier.TestCase(
+            List.of(
+                new TestCaseSupplier.TypedData(row, DataType.FLATTENED, "map"),
+                new TestCaseSupplier.TypedData(new BytesRef(key), DataType.KEYWORD, "path").forceLiteral()
+            ),
+            "ChildReadEvaluator[maps=Attribute[channel=0], reader=KeyReader[key=" + key + "]]",
+            DataType.KEYWORD,
+            expected
+        );
+    }
+
+    /**
+     * A read that has to give what {@code FIELD_EXTRACT} gives for the same key, except where the two differ on purpose:
+     * <ul>
+     *     <li>A key that a map lacks fails {@code FIELD_EXTRACT} with a warning. For a read it is {@code null} and no failure.</li>
+     *     <li>{@code FIELD_EXTRACT} takes one map per row. A read of a row with several maps gives what {@code FIELD_EXTRACT}
+     *     gives for each of them, in the order of the maps, and fails if {@code FIELD_EXTRACT} fails for one of them for another
+     *     reason than a key that the map lacks.</li>
+     * </ul>
+     */
+    private static TestCaseSupplier.TestCase likeFieldExtract(List<String> maps, String key) {
+        List<Object> values = new ArrayList<>();
+        boolean failed = false;
+        for (String map : maps) {
+            Extracted extracted = fieldExtract(map, key);
+            failed |= extracted.failed();
+            if (extracted.value() instanceof List<?> list) {
+                values.addAll(list);
+            } else if (extracted.value() != null) {
+                values.add(extracted.value());
+            }
+        }
+        if (failed) {
+            return testCase(maps, key, nullValue()).withWarning(FAILED).withWarning(INVALID_JSON);
+        }
+        if (values.isEmpty()) {
+            return testCase(maps, key, nullValue());
+        }
+        return testCase(maps, key, values.size() == 1 ? equalTo(values.get(0)) : equalTo(values));
+    }
+
+    /**
+     * What {@code FIELD_EXTRACT} gives for a key of a map.
+     *
+     * @param failed whether it failed for another reason than a key that the map lacks
+     */
+    private record Extracted(Object value, boolean failed) {}
+
+    private static Extracted fieldExtract(String map, String key) {
+        DriverContext context = driverContext(new ArrayList<>());
+        Expression extract = new FieldExtract(Source.EMPTY, field("map", DataType.FLATTENED), Literal.keyword(Source.EMPTY, key));
+        Object value;
+        Page row = row(List.of(new BytesRef(map)));
+        try (ExpressionEvaluator evaluator = evaluator(extract).get(context); Block block = evaluator.eval(row)) {
+            value = toJavaObject(block, 0);
+        } finally {
+            row.releaseBlocks();
+        }
+        // An evaluator that runs in a driver gives its warnings to the driver, which has them once it is finished
+        context.finish();
+        List<String> warnings = context.warnings();
+        boolean keyIsMissing = warnings.stream().anyMatch(warning -> warning.contains("path [" + key + "] does not exist"));
+        return new Extracted(value, warnings.isEmpty() == false && keyIsMissing == false);
     }
 
     /**
@@ -158,7 +305,7 @@ public class ChildReadTests extends ESTestCase {
     public void testRowsWithAndWithoutAMap() {
         List<CircuitBreaker> breakers = new ArrayList<>();
         DriverContext context = driverContext(breakers);
-        ExpressionEvaluator.Factory factory = evaluator(read(field("attrs"), "host"));
+        ExpressionEvaluator.Factory factory = evaluator(read(field("attrs", DataType.FLATTENED), "host"));
         try (BytesRefBlock.Builder maps = context.blockFactory().newBytesRefBlockBuilder(5)) {
             maps.appendBytesRef(new BytesRef("{\"host\":\"a\"}"));
             maps.appendNull();
@@ -194,7 +341,7 @@ public class ChildReadTests extends ESTestCase {
     public void testAnInvalidMapFailsItsRowOnly() {
         List<CircuitBreaker> breakers = new ArrayList<>();
         DriverContext context = driverContext(breakers);
-        ExpressionEvaluator.Factory factory = evaluator(read(field("attrs"), "host"));
+        ExpressionEvaluator.Factory factory = evaluator(read(field("attrs", DataType.FLATTENED), "host"));
         try (BytesRefBlock.Builder maps = context.blockFactory().newBytesRefBlockBuilder(4)) {
             maps.appendBytesRef(new BytesRef("{\"host\":\"a\"}"));
             maps.beginPositionEntry();
@@ -263,7 +410,7 @@ public class ChildReadTests extends ESTestCase {
     }
 
     public void testReadsOfDifferentChildrenAreDifferent() {
-        Expression map = field("attrs");
+        Expression map = field("attrs", DataType.FLATTENED);
         assertThat(read(map, "host"), equalTo(read(map, "host")));
         assertThat(read(map, "host"), not(equalTo(read(map, "port"))));
         assertThat(read(map, "host").hashCode(), not(equalTo(read(map, "port").hashCode())));
@@ -271,7 +418,7 @@ public class ChildReadTests extends ESTestCase {
     }
 
     public void testNamesTheMapAndTheChild() {
-        String string = read(field("attrs"), "host.name").nodeString();
+        String string = read(field("attrs", DataType.FLATTENED), "host.name").nodeString();
         assertThat(string, containsString("attrs"));
         assertThat(string, containsString("host.name"));
     }
@@ -281,7 +428,7 @@ public class ChildReadTests extends ESTestCase {
      * child. Otherwise what the expression says it is and what it reads differ.
      */
     public void testTheTypeMustBeTheTypeOfTheChild() {
-        ChildRead read = new ChildRead(Source.EMPTY, field("attrs"), "host", DataType.LONG);
+        ChildRead read = new ChildRead(Source.EMPTY, field("attrs", DataType.FLATTENED), "host", DataType.LONG);
         assertThat(read.typeResolved().resolved(), equalTo(false));
         assertThat(read.typeResolved().message(), equalTo("[host] of [attrs] is of type [keyword], not [long]"));
     }
@@ -296,53 +443,11 @@ public class ChildReadTests extends ESTestCase {
         assertThat(read.fold(FoldContext.small()), nullValue());
     }
 
-    /**
-     * For a key that a value holds, the read gives what {@code FIELD_EXTRACT} gives: they share how the value of a key is read,
-     * and only differ for a key that the value lacks.
-     */
-    public void testReadsWhatFieldExtractReadsForAKeyThatIsThere() {
-        List<String> values = List.of(
-            "\"a\"",
-            "1.50",
-            "1E2",
-            "true",
-            "false",
-            "null",
-            "{\"x\":\"y\"}",
-            "[]",
-            "[\"b\",\"a\",\"a\"]",
-            "[\"only\"]",
-            "[1,[2,[3]],null,{\"x\":4},true]"
-        );
-        for (String value : values) {
-            Literal map = flattened("{\"other\":\"o\",\"host\":" + value + ",\"last\":1}");
-            FieldExtract extract = new FieldExtract(Source.EMPTY, map, Literal.keyword(Source.EMPTY, "host"));
-            assertThat(value, read(map, "host").fold(FoldContext.small()), equalTo(extract.fold(FoldContext.small())));
-        }
-    }
-
     private static ChildRead read(Expression map, String path) {
         return new ChildRead(Source.EMPTY, map, path, DataType.KEYWORD);
     }
 
     private static Literal flattened(String json) {
         return new Literal(Source.EMPTY, new BytesRef(json), DataType.FLATTENED);
-    }
-
-    private static Literal flattened(String first, String... more) {
-        List<BytesRef> maps = new ArrayList<>();
-        maps.add(new BytesRef(first));
-        for (String json : more) {
-            maps.add(new BytesRef(json));
-        }
-        return new Literal(Source.EMPTY, maps, DataType.FLATTENED);
-    }
-
-    private static FieldAttribute field(String name) {
-        return new FieldAttribute(
-            Source.EMPTY,
-            name,
-            new EsField(name, DataType.FLATTENED, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
-        );
     }
 }

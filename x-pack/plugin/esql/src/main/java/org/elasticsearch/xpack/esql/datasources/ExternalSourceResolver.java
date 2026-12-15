@@ -5974,10 +5974,12 @@ public class ExternalSourceResolver {
             Map<String, DataType> unifiedTypes = attributesToTypeMap(inferred.schema());
             // Unsupported in the unified schema but not in every file: the files disagree, so each is left to the per-file
             // check or its reader, as any other disagreement is.
-            for (SchemaReconciliation.FileSchemaInfo info : resolved.schemaMap().values()) {
-                for (DatasetField column : info.fileSchema().attributes()) {
-                    if (column.dataType() != DataType.UNSUPPORTED) {
-                        unifiedTypes.remove(column.name(), DataType.UNSUPPORTED);
+            if (unifiedTypes.containsValue(DataType.UNSUPPORTED)) {
+                for (SchemaReconciliation.FileSchemaInfo info : resolved.schemaMap().values()) {
+                    for (DatasetField column : info.fileSchema().attributes()) {
+                        if (column.dataType() != DataType.UNSUPPORTED) {
+                            unifiedTypes.remove(column.name(), DataType.UNSUPPORTED);
+                        }
                     }
                 }
             }

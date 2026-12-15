@@ -2161,6 +2161,18 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(new ExternalSchema(List.of(merged)), unionOf(List.of(second), List.of(first)));
     }
 
+    /** A file without the column makes the column nullable, and nothing below it: where the column is, its fields are too. */
+    public void testUnionKeepsNullabilityBelowAColumnAFileLacks() {
+        DatasetField element = DatasetField.struct(
+            DatasetField.ELEMENT_NAME,
+            false,
+            Map.of("a", DatasetField.value("a", DataType.LONG, false))
+        );
+        DatasetField id = DatasetField.value("id", DataType.LONG, false);
+        ExternalSchema merged = new ExternalSchema(List.of(id, DatasetField.list("x", true, element)));
+        assertEquals(merged, unionOf(List.of(id, DatasetField.list("x", false, element)), List.of(id)));
+    }
+
     /** A list or a map only one file has is kept as that file describes it. */
     public void testUnionKeepsAColumnOnlyOneFileHas() {
         DatasetField list = listOfStructs("items", below("a", DataType.LONG));
@@ -2211,9 +2223,8 @@ public class SchemaReconciliationTests extends ESTestCase {
     }
 
     /**
-     * A file that appears when a dataset is listed again is read under the schema strict mode settled on. Files that
-     * differ below a column never get that far: with only their column types compared they passed strict mode, and the
-     * re-listing then failed for want of one schema.
+     * A file that appears when a dataset is listed again is read under the one schema the files share. Files that differ
+     * in type or kind below a column have no such schema, and strict mode refuses them before any listing is repeated.
      */
     public void testFileListedAgainUnderStrictGetsTheSharedSchema() {
         StoragePath f1 = path("s3://b/f1.parquet");

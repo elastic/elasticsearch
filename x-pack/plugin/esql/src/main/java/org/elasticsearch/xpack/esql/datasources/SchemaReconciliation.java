@@ -880,7 +880,8 @@ public final class SchemaReconciliation {
      * elements, maps their keys and values. Different kinds are unsupported, and unsupported stays unsupported whatever it
      * meets, so the result does not depend on the order of the files.
      * <p>
-     * Adding a file costs that file's own fields, however many the files before it had.
+     * Adding a file costs that file's own fields, however many the files before it had. The merge holds at most one of
+     * these per field of the files' schemas, which are all in memory already.
      */
     private static final class MergedField {
         private final String name;
@@ -888,7 +889,8 @@ public final class SchemaReconciliation {
         private DataType type;
         private boolean nullable;
         private int count;
-        private final Map<String, MergedField> children = new HashMap<>();
+        /** Null for a value, which is most fields. */
+        private Map<String, MergedField> children;
 
         MergedField(String name) {
             this.name = name;
@@ -902,13 +904,16 @@ public final class SchemaReconciliation {
             } else if (kind != field.kind()) {
                 kind = DatasetField.Kind.VALUE;
                 type = DataType.UNSUPPORTED;
-                children.clear();
+                children = null;
             } else if (type != field.dataType()) {
                 type = type == DataType.UNSUPPORTED || field.dataType() == DataType.UNSUPPORTED
                     ? DataType.UNSUPPORTED
                     : widenToCommonOrKeyword(type, field.dataType());
             }
-            if (kind == field.kind()) {
+            if (kind == field.kind() && kind != DatasetField.Kind.VALUE) {
+                if (children == null) {
+                    children = new HashMap<>();
+                }
                 for (DatasetField child : field.children().values()) {
                     children.computeIfAbsent(child.name(), MergedField::new).add(child);
                 }
@@ -918,8 +923,10 @@ public final class SchemaReconciliation {
         /** This field and every field below it. */
         long fields() {
             long fields = 1;
-            for (MergedField child : children.values()) {
-                fields += child.fields();
+            if (children != null) {
+                for (MergedField child : children.values()) {
+                    fields += child.fields();
+                }
             }
             return fields;
         }

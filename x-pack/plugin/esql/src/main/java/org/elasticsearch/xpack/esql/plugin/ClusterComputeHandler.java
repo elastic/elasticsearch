@@ -31,11 +31,9 @@ import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequestHandler;
-import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceAuthorizer;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceDatasets;
+import org.elasticsearch.xpack.esql.datasources.ReceivedExternalPlans;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -108,6 +106,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
             cluster.connection,
             childSessionId,
             queryPragmas.exchangeBufferSize(),
+            ExchangeService.OpenKind.CROSS_CLUSTER,
             searchExecutor,
             listener.delegateFailure((l, unused) -> {
                 final CancellableTask groupTask;
@@ -118,7 +117,12 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                     onGroupFailure = cancelQueryOnFailure;
                 } else {
                     try {
-                        groupTask = computeService.createGroupTask(rootTask, () -> "compute group: cluster [" + clusterAlias + "]");
+                        groupTask = computeService.createGroupTask(
+                            rootTask,
+                            () -> "compute group: cluster [" + clusterAlias + "]",
+                            cluster.connection,
+                            childSessionId
+                        );
                     } catch (TaskCancelledException e) {
                         l.onFailure(e);
                         return;
@@ -137,21 +141,26 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                         return r.getCompletionInfo();
                     });
                     ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
+                    var sinkPart = computeService.remoteSinkPart(computeService.queryId(rootTask), groupTask);
+                    var remoteSink = computeService.newRemoteSink(groupTask, childSessionId, cluster.connection, sinkPart);
                     transportService.sendChildRequest(
                         cluster.connection,
                         ComputeService.CLUSTER_ACTION_NAME,
                         clusterRequest,
                         groupTask,
-                        TransportRequestOptions.EMPTY,
-                        new ActionListenerResponseHandler<>(clusterListener, in -> new ComputeResponse(in, threadContext), searchExecutor)
+                        computeService.planRequestOptions(),
+                        new ActionListenerResponseHandler<>(
+                            ComputeService.finishRemoteSinkIfNotSent(remoteSink, clusterListener),
+                            in -> new ComputeResponse(in, threadContext),
+                            searchExecutor
+                        )
                     );
-                    var remoteSink = exchangeService.newRemoteSink(groupTask, childSessionId, transportService, cluster.connection);
                     exchangeSource.addRemoteSink(
                         remoteSink,
                         failFast,
                         () -> pagesFetched.set(true),
                         queryPragmas.concurrentExchangeClients(),
-                        computeListener.acquireAvoid()
+                        ActionListener.releaseAfter(computeListener.acquireAvoid(), sinkPart)
                     );
                 }
             })
@@ -171,7 +180,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
             // Merge branches (FORK / UNION ALL / FROM subquery) share one execInfo and must add, not replace,
             // so failIfAllShardsFailed at the root merge sees every branch's targets.
             if (executionInfo.isMainPlan() || executionInfo.isSubqueryJoinSubPlan()) {
-                ComputeService.applyShardCounts(
+                EsqlExecutionInfo.applyShardCounts(
                     builder,
                     v,
                     resp.getTotalShards(),
@@ -266,8 +275,8 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
         // Datasets are local to the cluster that registered them: a querying cluster plans a remote cluster's work from
         // indices only, so a plan reaching here with an external node was not built by any coordinator for this cluster.
         // Refused before planning, whatever the credential; the querying cluster opened the sink before sending.
-        if (ExternalSourceDatasets.hasExternalNode(plan)) {
-            Exception refusal = ExternalSourceAuthorizer.notLocal();
+        if (ReceivedExternalPlans.readsExternalData(plan)) {
+            Exception refusal = ReceivedExternalPlans.remoteClusterRefusal();
             exchangeService.finishSinkHandler(request.sessionId(), refusal);
             listener.onFailure(refusal);
             return;
@@ -306,7 +315,8 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
         final ExchangeSinkHandler exchangeSink;
         try {
             exchangeSink = exchangeService.getSinkHandlerIfOpen(globalSessionId);
-        } catch (ResourceNotFoundException e) {
+        } catch (ResourceNotFoundException | TaskCancelledException e) {
+            // not found, or removed by a cancelled fetch: the querying cluster may still count on the results of this request
             listener.onFailure(e);
             return;
         }
@@ -380,7 +390,11 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                     concreteIndices,
                     originalIndices,
                     exchangeSource,
+                    // the fetch phase reads the local cluster only, so the data nodes of a remote cluster keep no fetch contexts
+                    null,
                     cancelQueryOnFailure,
+                    // the usage of a failed compute on a remote cluster is not reported yet
+                    usage -> {},
                     computeListener.acquireCompute().map(r -> {
                         finalResponse.set(r);
                         return r.getCompletionInfo();

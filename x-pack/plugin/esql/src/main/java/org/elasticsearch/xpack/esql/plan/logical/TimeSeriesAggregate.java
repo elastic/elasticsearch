@@ -13,7 +13,9 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -21,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.TypedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -28,8 +31,9 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sparkline;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -183,6 +187,17 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
         return timeBucket;
     }
 
+    /**
+     * The {@code _tsid} grouping: a time-series aggregate groups by the time series first, and optionally by the time bucket.
+     */
+    public Attribute tsid() {
+        return groupings().stream()
+            .map(Expressions::attribute)
+            .filter(attribute -> attribute != null && attribute.dataType() == DataType.TSID_DATA_TYPE)
+            .findFirst()
+            .orElseThrow(() -> new IllegalStateException("time-series aggregate without _tsid grouping: " + groupings()));
+    }
+
     @Override
     public Expression timestamp() {
         return timestamp;
@@ -214,6 +229,7 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
     }
 
     public void verify(Failures failures) {
+        checkCommandsBeforeAggregation(child(), failures);
         if (origin != Origin.PROMQL_COMMAND) {
             // We forbid grouping by a metric field itself. Metric fields are allowed only inside aggregate functions.
             groupings().forEach(g -> {
@@ -314,7 +330,6 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
     @Override
     public void postAnalysisVerification(Failures failures) {
         super.postAnalysisVerification(failures);
-        checkCommandsBeforeAggregation(child(), failures);
         if ((timestamp instanceof TypedAttribute) == false || timestamp.dataType().isDate() == false) {
             if (timestamp instanceof UnresolvedAttribute unresolvedAttr) {
                 failures.add(fail(unresolvedAttr, unresolvedAttr.unresolvedMessage()));
@@ -332,10 +347,27 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
 
     /**
      * Pre-order walk applying the restrictions on commands between the time-series source and the first aggregation, skipping the
-     * right branch of any {@link AbstractSubqueryJoin}: a SORT/LIMIT/etc. inside an IN subquery only shapes the independently executed
+     * right branch of any {@link IndependentSubqueryJoin}: a SORT/LIMIT/etc. inside an IN subquery only shapes the independently executed
      * subquery result, not the time-series source feeding this aggregation.
+     * <p>
+     * This runs from {@link #verify} before the aggregation is translated, not from {@link #postAnalysisVerification}. The translation
+     * adds {@code _tsid} below a {@code FORK} but not to its output, which leaves the {@code FORK} unresolved, and the verifier does not
+     * check a plan over unresolved children.
      */
     private void checkCommandsBeforeAggregation(LogicalPlan p, Failures failures) {
+        // reject `TS metrics | FORK ... | STATS ...`: the aggregation groups by the _tsid of its source, which a FORK does not carry
+        if (p instanceof Fork fork) {
+            failures.add(
+                fail(
+                    fork,
+                    "fork [{}] in the time-series before the first aggregation [{}] is not supported",
+                    fork.sourceText(),
+                    this.sourceText()
+                )
+            );
+            // the branches are not the source of this aggregation, so do not report what they contain
+            return;
+        }
         // reject `TS metrics | SORT BY ... | STATS ...`
         if (p instanceof OrderBy orderBy) {
             failures.add(
@@ -366,6 +398,18 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
                     lookupJoin,
                     "lookup join [{}] in the time-series before the first aggregation [{}] is not allowed",
                     lookupJoin.sourceText(),
+                    this.sourceText()
+                )
+            );
+        }
+        // reject a JOIN on a subquery, e.g., `TS metrics | INNER JOIN (...) ON ... | STATS ...`: the join runs on the coordinator,
+        // away from the time series
+        if (p instanceof SubqueryJoin subqueryJoin) {
+            failures.add(
+                fail(
+                    subqueryJoin,
+                    "JOIN on a subquery [{}] in the time-series before the first aggregation [{}] is not allowed",
+                    subqueryJoin.sourceText(),
                     this.sourceText()
                 )
             );
@@ -403,8 +447,18 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
                 )
             );
         }
-        List<LogicalPlan> children = p instanceof AbstractSubqueryJoin subqueryJoin ? List.of(subqueryJoin.left()) : p.children();
-        for (LogicalPlan child : children) {
+        // reject `TS metrics | NESTED_EXPAND ... | STATS ...`
+        if (p instanceof NestedExpand nestedExpand) {
+            failures.add(
+                fail(
+                    nestedExpand,
+                    "nested_expand [{}] in the time-series before the first aggregation [{}] is not allowed",
+                    nestedExpand.sourceText(),
+                    this.sourceText()
+                )
+            );
+        }
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(p)) {
             checkCommandsBeforeAggregation(child, failures);
         }
     }

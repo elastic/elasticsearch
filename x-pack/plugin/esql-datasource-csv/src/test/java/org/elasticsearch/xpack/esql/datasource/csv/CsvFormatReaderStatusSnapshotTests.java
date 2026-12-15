@@ -93,6 +93,21 @@ public class CsvFormatReaderStatusSnapshotTests extends ESTestCase {
         );
     }
 
+    public void testPerReadBlockFactoryCopyUsesTheSameCounters() throws IOException {
+        CsvFormatReader node = new CsvFormatReader(blockFactory);
+        BlockFactory other = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+        CsvFormatReader perRead = node.withBlockFactory(other);
+        assertNotSame(node, perRead);
+        CsvReaderCounters counters = (CsvReaderCounters) node.newReadCounters();
+
+        drain(perRead, counters);
+
+        assertTrue(
+            "withBlockFactory runs per read; passing the same counters object threads work through to the caller",
+            counters.snapshot().rowsEmitted() > 0
+        );
+    }
+
     private void drain(CsvFormatReader reader, CsvReaderCounters counters) throws IOException {
         String csv = """
             id:long,name:keyword
@@ -127,7 +142,14 @@ public class CsvFormatReaderStatusSnapshotTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
             }
 
             @Override

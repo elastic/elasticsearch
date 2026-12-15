@@ -14,10 +14,8 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.junit.Before;
 
@@ -25,6 +23,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Verifies that counters passed via {@link FormatReadContext#readCounters()} are populated after a real
@@ -111,9 +111,24 @@ public class NdJsonFormatReaderStatusSnapshotTests extends ESTestCase {
         );
     }
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG),
-        new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
+    public void testPerReadBlockFactoryCopyUsesTheSameCounters() throws IOException {
+        NdJsonFormatReader node = new NdJsonFormatReader(null, blockFactory);
+        BlockFactory other = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+        NdJsonFormatReader perRead = node.withBlockFactory(other);
+        assertNotSame(node, perRead);
+        NdJsonReaderCounters counters = (NdJsonReaderCounters) node.newReadCounters();
+
+        drain(perRead, counters);
+
+        assertTrue(
+            "withBlockFactory runs per read; passing the same counters object threads work through to the caller",
+            counters.snapshot().rowsEmitted() > 0
+        );
+    }
+
+    private static final List<DatasetField> SCHEMA = List.of(
+        datasetColumn("a", DataType.LONG, false),
+        datasetColumn("b", DataType.KEYWORD, false)
     );
 
     private void drain(NdJsonFormatReader reader, NdJsonReaderCounters counters) throws IOException {

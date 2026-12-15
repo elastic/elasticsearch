@@ -56,6 +56,7 @@ import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.ImmenseTerms;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
@@ -63,6 +64,7 @@ import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.SearchAfterTermsEnum;
 import org.elasticsearch.index.mapper.SortedSetDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TermBasedFieldType;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.ValueFetcher;
@@ -80,6 +82,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_REWRITE;
 import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
@@ -419,7 +422,7 @@ public class VersionStringFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // version fields have no store/null_value/ignore_malformed/dimension parameters and are always
         // both indexed and doc-valued. script, copy_to, mode gate, and legacy-version gate are handled
         // by the base class. TIME_SERIES is allowed by the mode gate: the emitted doc-values field is
@@ -481,7 +484,9 @@ public class VersionStringFieldMapper extends FieldMapper {
                 // Repeated setString for the same doc promotes the row to an ARRAY cell (CollisionPolicy.MERGE),
                 // which becomes a SPARSE column emitting one tuple per element — matching the row path, which
                 // adds one Field + one SortedSetDocValuesField per array element.
-                encoded.setString(doc, encodeVersionValue(utf8Value));
+                final BytesRef encodedValue = encodeVersionValue(utf8Value);
+                ImmenseTerms.checkTerm(fullPath(), encodedValue);
+                encoded.setString(doc, encodedValue);
             }
 
             if (encoded.isEmpty() == false) {
@@ -512,6 +517,8 @@ public class VersionStringFieldMapper extends FieldMapper {
 
         EncodedVersion encoding = encodeVersion(versionString);
         BytesRef encodedVersion = encoding.bytesRef;
+        // An invalid version is indexed as is, so it can be as long as the input.
+        ImmenseTerms.checkTerm(fieldType().name(), encodedVersion);
         context.doc().add(new Field(fieldType().name(), encodedVersion, fieldType));
         context.doc().add(new SortedSetDocValuesField(fieldType().name(), encodedVersion));
     }

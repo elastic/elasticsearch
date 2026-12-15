@@ -18,6 +18,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardNotRecoveringException;
+import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -33,7 +34,7 @@ import java.util.Set;
 
 import static org.elasticsearch.common.Strings.format;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationAction.ID_LOOKUP_PREWARM_MAX_SEGMENTS_SETTING;
-import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING;
+import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING;
 
 /// Target-side stateless primary relocation: prewarm and primary-context handoff.
 public class StatelessPrimaryRelocationTargetService {
@@ -47,7 +48,7 @@ public class StatelessPrimaryRelocationTargetService {
     private final StatelessPrimaryRelocationMetricsCollectorProvider relocationMetricsCollectorProvider;
     private final ThreadPool threadPool;
 
-    private volatile TimeValue slowRelocationWarningThreshold;
+    private volatile TimeValue slowHandoffWarningThreshold;
     private volatile int idLookupPrewarmMaxSegments;
 
     public StatelessPrimaryRelocationTargetService(
@@ -66,7 +67,7 @@ public class StatelessPrimaryRelocationTargetService {
         this.relocationMetricsCollectorProvider = relocationMetricsCollectorProvider;
 
         clusterService.getClusterSettings()
-            .initializeAndWatch(SLOW_RELOCATION_THRESHOLD_SETTING, value -> this.slowRelocationWarningThreshold = value);
+            .initializeAndWatch(SLOW_HANDOFF_THRESHOLD_SETTING, value -> this.slowHandoffWarningThreshold = value);
         clusterService.getClusterSettings()
             .initializeAndWatch(ID_LOOKUP_PREWARM_MAX_SEGMENTS_SETTING, value -> this.idLookupPrewarmMaxSegments = value);
     }
@@ -78,10 +79,26 @@ public class StatelessPrimaryRelocationTargetService {
 
             final var indexService = indicesService.indexServiceSafe(request.shardId().getIndex());
             final var indexShard = indexService.getShard(request.shardId().id());
+            final var requestAllocationId = request.targetAllocationId();
+            final var shardAllocationId = indexShard.routingEntry().allocationId().getId();
+            if (requestAllocationId != null && requestAllocationId.equals(shardAllocationId) == false) {
+                logger.debug(
+                    "{} rejecting prewarming request, shard allocation id [{}] does not match requested target allocation id [{}]",
+                    request.shardId(),
+                    shardAllocationId,
+                    requestAllocationId
+                );
+                throw new ShardNotFoundException(
+                    request.shardId(),
+                    "expected allocation id [{}] but found [{}]",
+                    requestAllocationId,
+                    shardAllocationId
+                );
+            }
             final var latestBccBlob = request.latestBccBlob();
             // We don't need otherBlobs for prewarming
             final var sourceBlobsInfo = new StatelessCommitService.SourceBlobsInfo(
-                latestBccBlob.blobFile(),
+                latestBccBlob.bccBlob(),
                 latestBccBlob.length(),
                 Set.of()
             );
@@ -106,7 +123,7 @@ public class StatelessPrimaryRelocationTargetService {
         final var threadDumpListener = SlowRelocationLogger.slowShardOperationListener(
             indexShard,
             targetAllocationId,
-            slowRelocationWarningThreshold,
+            slowHandoffWarningThreshold,
             "starting",
             null
         );
@@ -186,7 +203,7 @@ public class StatelessPrimaryRelocationTargetService {
                 threadDumpListener.onResponse(null);
 
                 final long targetHandoffDuration = preRecoveryDuration + openEngineDuration;
-                boolean aboveThreshold = targetHandoffDuration >= slowRelocationWarningThreshold.getMillis();
+                boolean aboveThreshold = targetHandoffDuration >= slowHandoffWarningThreshold.getMillis();
                 if (aboveThreshold || logger.isDebugEnabled()) {
                     final var fields = new HashMap<String, Object>();
                     fields.put("elasticsearch.primary.relocation.shard", request.shardId().toString());
@@ -214,7 +231,7 @@ public class StatelessPrimaryRelocationTargetService {
                         TimeValue.timeValueMillis(preRecoveryDuration),
                         TimeValue.timeValueMillis(openEngineDuration),
                         aboveThreshold ? "above" : "below",
-                        slowRelocationWarningThreshold
+                        slowHandoffWarningThreshold
                     ).withFields(fields);
                     logger.log(Level.INFO, message);
                 }

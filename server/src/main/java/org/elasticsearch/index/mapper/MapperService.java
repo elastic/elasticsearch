@@ -19,8 +19,6 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.compress.CompressorFactory;
-import org.elasticsearch.common.logging.DeprecationCategory;
-import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
@@ -52,7 +50,6 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -164,8 +161,6 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
         Property.ServerlessPublic
     );
 
-    private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(MapperService.class);
-
     public static final Setting<Boolean> INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING = Setting.boolSetting(
         "index.mapping.total_fields.ignore_dynamic_beyond_limit",
         settings -> {
@@ -180,33 +175,6 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
                 IndexVersions.UPGRADE_TO_LUCENE_10_0_0
             ) || indexVersionCreated.onOrAfter(IndexVersions.LOGSDB_DEFAULT_IGNORE_DYNAMIC_BEYOND_LIMIT);
             return String.valueOf(isLogsDBLikeIndexMode && isNewIndexVersion);
-        },
-        new Setting.Validator<>() {
-            @Override
-            public void validate(Boolean value) {}
-
-            @Override
-            public void validate(Boolean value, Map<Setting<?>, Object> settings, boolean isPresent) {
-                if (isPresent
-                    && value
-                    && isIgnoreDynamicBeyondLimitIgnored(
-                        (IndexMode) settings.get(IndexSettings.MODE),
-                        (IndexVersion) settings.get(IndexMetadata.SETTING_INDEX_VERSION_CREATED)
-                    )) {
-                    // Fixed key so the logger deduplicates repeated validations of the same setting.
-                    deprecationLogger.warn(
-                        DeprecationCategory.SETTINGS,
-                        "ignore_dynamic_beyond_limit_ignored_in_columnar",
-                        "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because "
-                            + "fields beyond the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
-                    );
-                }
-            }
-
-            @Override
-            public Iterator<Setting<?>> settings() {
-                return List.<Setting<?>>of(IndexSettings.MODE, IndexMetadata.SETTING_INDEX_VERSION_CREATED).iterator();
-            }
         },
         Property.Dynamic,
         Property.IndexScope,

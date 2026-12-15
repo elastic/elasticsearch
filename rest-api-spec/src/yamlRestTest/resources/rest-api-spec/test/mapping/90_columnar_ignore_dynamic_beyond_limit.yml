@@ -33,6 +33,14 @@ setup:
               other:
                 type: keyword
 
+  # The ignored setting is trimmed from the index settings.
+  - do:
+      indices.get_settings:
+        index: test_columnar_beyond_limit
+        include_defaults: true
+  - is_false: test_columnar_beyond_limit.settings.index.mapping.total_fields.ignore_dynamic_beyond_limit
+  - match: { test_columnar_beyond_limit.defaults.index.mapping.total_fields.ignore_dynamic_beyond_limit: "false" }
+
   - do:
       catch: /Limit of total fields \[2\] has been exceeded/
       index:

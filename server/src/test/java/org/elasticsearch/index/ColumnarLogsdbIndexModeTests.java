@@ -11,7 +11,6 @@ package org.elasticsearch.index;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
-import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
@@ -27,10 +26,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 public class ColumnarLogsdbIndexModeTests extends ESTestCase {
-
-    private static final String IGNORE_DYNAMIC_BEYOND_LIMIT_WARNING = "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is "
-        + "ignored in columnar index modes, because fields beyond the limit can't be kept in _source. Documents that exceed the limit are "
-        + "rejected instead.";
 
     public void testColumnarLogsdbFromString() {
         assertThat(IndexMode.fromString("logsdb_columnar"), equalTo(IndexMode.LOGSDB_COLUMNAR));
@@ -247,25 +242,6 @@ public class ColumnarLogsdbIndexModeTests extends ESTestCase {
             .build();
         IndexSettings indexSettings = new IndexSettings(IndexSettingsTests.newIndexMeta("test", settings), Settings.EMPTY);
         assertFalse(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
-        assertWarnings(IGNORE_DYNAMIC_BEYOND_LIMIT_WARNING);
-    }
-
-    public void testExplicitIgnoreDynamicBeyondLimitWarns() {
-        Settings settings = Settings.builder()
-            .put(buildSettings())
-            .put(IndexMetadata.SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
-            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
-            .build();
-        new IndexScopedSettings(Settings.EMPTY, IndexScopedSettings.BUILT_IN_INDEX_SETTINGS).validate(settings, true);
-        assertWarnings(IGNORE_DYNAMIC_BEYOND_LIMIT_WARNING);
-    }
-
-    public void testExplicitFalseIgnoreDynamicBeyondLimitDoesNotWarn() {
-        Settings settings = Settings.builder()
-            .put(buildSettings())
-            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), false)
-            .build();
-        new IndexScopedSettings(Settings.EMPTY, IndexScopedSettings.BUILT_IN_INDEX_SETTINGS).validate(settings, true);
     }
 
     public void testExplicitIgnoreDynamicBeyondLimitHonoredOnOldVersion() {
@@ -285,7 +261,6 @@ public class ColumnarLogsdbIndexModeTests extends ESTestCase {
             IndexSettingsTests.newIndexMeta("test", Settings.builder().put(buildSettings()).put(update).build())
         );
         assertFalse(indexSettings.isIgnoreDynamicFieldsBeyondLimit());
-        assertWarnings(IGNORE_DYNAMIC_BEYOND_LIMIT_WARNING);
     }
 
     public void testIndexDisabledByDefault() {

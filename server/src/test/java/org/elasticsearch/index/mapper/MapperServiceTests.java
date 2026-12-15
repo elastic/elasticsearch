@@ -1954,10 +1954,6 @@ public class MapperServiceTests extends MapperServiceTestCase {
             () -> mapperService.merge("_doc", mapping, MergeReason.MAPPING_AUTO_UPDATE)
         );
         assertThat(e.getMessage(), containsString("Limit of total fields [2] has been exceeded"));
-        assertWarnings(
-            "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because fields beyond "
-                + "the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
-        );
     }
 
     public void testUpdateMappingWhenAtLimit() throws IOException {

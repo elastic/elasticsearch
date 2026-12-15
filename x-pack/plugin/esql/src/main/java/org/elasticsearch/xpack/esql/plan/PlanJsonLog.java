@@ -52,6 +52,13 @@ public final class PlanJsonLog {
     }
 
     /**
+     * Whether the plans are logged. A caller that skips planning stages checks this to run them all when they are.
+     */
+    public static boolean isEnabled() {
+        return logger.isDebugEnabled();
+    }
+
+    /**
      * Logs one pretty-printed JSON plan when this logger is {@code DEBUG} or finer.
      * Failures to render are logged and swallowed so planning itself is unaffected.
      */

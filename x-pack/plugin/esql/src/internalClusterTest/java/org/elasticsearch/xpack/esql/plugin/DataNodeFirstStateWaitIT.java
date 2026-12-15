@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.ExceptionsHelper;
-import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterState;
@@ -52,6 +51,7 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -136,25 +136,35 @@ public class DataNodeFirstStateWaitIT extends AbstractExternalDataSourceIT {
 
     /**
      * Once the first state is applied the request goes on. No exchange sink is open for its session, so the first step past
-     * the wait, looking that sink up, fails with {@link ResourceNotFoundException}: an answer only a resumed request can
-     * give, without reading anything. A request that never resumed would not answer at all.
+     * the wait creates it: a sink only a resumed request can leave. Nothing fetches from that sink, so the request is then
+     * cancelled, which removes the sink again.
      */
     @TestLogging(value = DISPATCH_LOGGER + ":DEBUG", reason = "waits for the request to park on the state before releasing it")
     public void testRequestResumesOnceTheStateIsApplied() throws Exception {
         startMaster();
         try {
             String parked = startParkedDataNode(TimeValue.timeValueMinutes(1));
+            ExchangeService exchangeService = internalCluster().getInstance(TransportEsqlQueryAction.class, parked).exchangeService();
+            String sessionId = "first-state-resume-" + randomAlphaOfLength(8);
             Sent sent;
             try (var mockLog = MockLog.capture(DISPATCH_LOGGER)) {
                 mockLog.addExpectation(waiting(parked));
-                sent = send(parked);
+                sent = send(parked, sessionId);
                 mockLog.awaitAllExpectationsMatched();
             }
             assertFalse("parked, the request cannot have answered", sent.response().isDone());
+            assertTrue("parked, the request cannot have created its sink " + exchangeService.sinkKeys(), exchangeService.isEmpty());
             ParkFirstApplyPlugin.releaseApplier();
-            Exception failure = expectThrows(Exception.class, () -> sent.response().actionGet(TIMEOUT));
-            assertThat(failure.toString(), ExceptionsHelper.unwrap(failure, ResourceNotFoundException.class), notNullValue());
+            assertBusy(() -> assertThat(exchangeService.sinkKeys().toString(), exchangeService.sinkKeys(), hasItem(sessionId)));
             assertTrue(parkedState(parked).clusterRecovered());
+            // The cancellation removes the sink. The drivers may have finished by then, and the request then answers without a failure.
+            TaskCancelHelper.cancel(sent.task(), "test");
+            try {
+                sent.response().actionGet(TIMEOUT);
+            } catch (Exception failure) {
+                assertThat(failure.toString(), ExceptionsHelper.unwrap(failure, TaskCancelledException.class), notNullValue());
+            }
+            assertBusy(() -> assertTrue("leftover sinks " + exchangeService.sinkKeys(), exchangeService.isEmpty()));
         } finally {
             ParkFirstApplyPlugin.releaseApplier();
         }

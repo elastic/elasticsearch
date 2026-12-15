@@ -15,24 +15,36 @@ ProjectExec[[s{r}#0, a{r}#1, group{r}#2, TBUCKET(1 hour){r}#3, _approximation_co
                           \_PackDimsExec[[group{f}#2],_$packed_dims{r}#140]
                             \_ReadDimsExec[group{f}#2]<tsid=_tsid{m}#842>
                               \_TimeSeriesAggregateExec[[_tsid{m}#842, BUCKET{r}#3],[RATE(requests{f}#843,@timestamp{f}#844,<temporality>{t}#845,true[BOOLEAN],PT0S[TIME_DURATION]) AS RATE_$1#141, LASTOVERTIME(value{f}#846,@timestamp{f}#844,true[BOOLEAN],PT0S[TIME_DURATION]) AS LASTOVERTIME_$1#142, _tsid{m}#842, BUCKET{r}#3, FIRSTDOCID(_doc{f}#847,true[BOOLEAN],PT0S[TIME_DURATION]) AS _doc#848],SINGLE,[_tsid{m}#842, BUCKET{r}#3],114,BUCKET(@timestamp{f}#844,PT1H[TIME_DURATION])]
-                                \_FieldExtractExec[[requests{f}#843, <temporality>{t}#845, value{f}#846]<[],[],[]>,_doc{f}#847]
+                                \_FieldExtractExec[[_tsid{m}#842, requests{f}#843, <temporality>{t}#845, value{f}#846]<[],[],[]>,_doc{f}#847]
                                   \_EvalExec[[BUCKET(@timestamp{f}#844,PT1H[TIME_DURATION]) AS BUCKET#3]]
                                     \_FieldExtractExec[[@timestamp{f}#844]<[],[],[]>,_doc{f}#847]
-                                      \_FilterExec[TSIDHASH(_tsid{m}#842,42[LONG]) < 0.0123456789[DOUBLE]]
-                                        \_FieldExtractExec[[_tsid{m}#842]<[],[],[]>,_doc{f}#847]
-                                          \_EsQueryExec[many_series], indexMode[time_series], [_doc{f}#847, _ts_slice_index{f}#849, _ts_future_max_timestamp{f}#850], limit[], sort[] estimatedRowSize[102] queryBuilderAndTags [[QueryBuilderAndTags[query={
+                                      \_EsQueryExec[many_series], indexMode[time_series], [_doc{f}#847, _ts_slice_index{f}#849, _ts_future_max_timestamp{f}#850], limit[], sort[] estimatedRowSize[102] queryBuilderAndTags [[QueryBuilderAndTags[query={
   "bool" : {
-    "should" : [
+    "filter" : [
       {
-        "exists" : {
-          "field" : "requests",
-          "boost" : 0.0
+        "bool" : {
+          "should" : [
+            {
+              "exists" : {
+                "field" : "requests",
+                "boost" : 0.0
+              }
+            },
+            {
+              "exists" : {
+                "field" : "value",
+                "boost" : 0.0
+              }
+            }
+          ],
+          "boost" : 1.0
         }
       },
       {
-        "exists" : {
-          "field" : "value",
-          "boost" : 0.0
+        "esql_tsid_sample" : {
+          "probability" : 0.0123456789,
+          "seed" : 42,
+          "boost" : 1.0
         }
       }
     ],

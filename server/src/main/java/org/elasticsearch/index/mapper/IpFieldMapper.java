@@ -138,7 +138,6 @@ public class IpFieldMapper extends FieldMapper {
 
         private final Parameter<Map<String, String>> meta = Parameter.metaParam();
         private final Parameter<Boolean> dimension;
-        private final Parameter<Boolean> bloomFilter;
 
         private final ScriptCompiler scriptCompiler;
         private final IndexSettings indexSettings;
@@ -163,7 +162,6 @@ public class IpFieldMapper extends FieldMapper {
 
             this.dimension = TimeSeriesParams.dimensionParam(() -> docValuesParameters.get().enabled());
             this.indexed = Parameter.indexParam(indexSettings, dimension);
-            this.bloomFilter = Parameter.columnarBloomFilterParam(indexSettings);
             addScriptValidation(script, indexed, () -> docValuesParameters.getValue().enabled());
         }
 
@@ -228,8 +226,7 @@ public class IpFieldMapper extends FieldMapper {
                 script,
                 onScriptErrorParam,
                 meta,
-                dimension,
-                bloomFilter };
+                dimension };
         }
 
         private IndexType indexType() {
@@ -298,7 +295,6 @@ public class IpFieldMapper extends FieldMapper {
 
         @Override
         public IpFieldMapper build(MapperBuilderContext context) {
-            Parameter.checkBloomFilterNotOnPrimarySort(bloomFilter, indexSettings, context.buildFullName(leafName()));
             if (inheritDimensionParameterFromParentObject(context)) {
                 dimension.setValue(true);
             }
@@ -840,8 +836,6 @@ public class IpFieldMapper extends FieldMapper {
     private final FieldValues<InetAddress> scriptValues;
 
     private final String offsetsFieldName;
-    @Nullable
-    private final Boolean bloomFilter;
 
     private IpFieldMapper(
         String simpleName,
@@ -869,7 +863,6 @@ public class IpFieldMapper extends FieldMapper {
             && efs.extractDimensionsWhileMapping();
         this.storeIgnored = storeIgnored;
         this.offsetsFieldName = offsetsFieldName;
-        this.bloomFilter = builder.bloomFilter.getValue();
         this.indexSettings = builder.indexSettings;
     }
 
@@ -906,11 +899,6 @@ public class IpFieldMapper extends FieldMapper {
     @Override
     public IpFieldType fieldType() {
         return (IpFieldType) super.fieldType();
-    }
-
-    @Override
-    public Boolean columnarBloomFilter() {
-        return bloomFilter;
     }
 
     @Override

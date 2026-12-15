@@ -234,7 +234,6 @@ public final class KeywordFieldMapper extends FieldMapper {
         private final Parameter<Script> script = Parameter.scriptParam();
         private final Parameter<OnScriptError> onScriptError = Parameter.onScriptErrorParam(script);
         private final Parameter<Boolean> dimension;
-        private final Parameter<Boolean> bloomFilter;
         // A dimension inherited from a parent object has always been applied after the layout of the field was decided, so it
         // takes no part in choosing between postings and a doc values skipper.
         private boolean dimensionInherited;
@@ -294,7 +293,6 @@ public final class KeywordFieldMapper extends FieldMapper {
 
             this.dimension = TimeSeriesParams.dimensionParam(() -> docValuesParameters.getValue().enabled())
                 .precludesParameters(normalizer);
-            this.bloomFilter = Parameter.columnarBloomFilterParam(indexSettings);
             this.indexed = Parameter.indexParam(indexSettings, dimension);
             addScriptValidation(script, indexed, () -> docValuesParameters.getValue().enabled());
 
@@ -493,8 +491,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                 script,
                 onScriptError,
                 meta,
-                dimension,
-                bloomFilter };
+                dimension };
         }
 
         private IndexType buildIndexType(FieldType fieldType) {
@@ -553,7 +550,6 @@ public final class KeywordFieldMapper extends FieldMapper {
 
         @Override
         public KeywordFieldMapper build(MapperBuilderContext context) {
-            Parameter.checkBloomFilterNotOnPrimarySort(bloomFilter, indexSettings, context.buildFullName(leafName()));
             FieldType fieldtype = resolveFieldType(forceDocValuesSkipper, context.buildFullName(leafName()));
             super.hasScript = script.get() != null;
             super.onScriptError = onScriptError.getValue();
@@ -1614,8 +1610,6 @@ public final class KeywordFieldMapper extends FieldMapper {
     private final boolean writeDimensionRouting;
     private final boolean storeIgnoredFieldsInBinaryDocValues;
     private final String offsetsFieldName;
-    @Nullable
-    private final Boolean bloomFilter;
     // The type the doc-values payload reports for a document that holds no value, or null when the field is not indexed;
     // see ColumnarBinaryDocValuesField#fieldType.
     private final FieldType payloadTypeWhenValueless;
@@ -1633,7 +1627,6 @@ public final class KeywordFieldMapper extends FieldMapper {
         super(simpleName, mappedFieldType, builderParams);
         assert fieldType.indexOptions().compareTo(IndexOptions.DOCS_AND_FREQS) <= 0;
         this.docValuesParameters = builder.docValuesParameters.getValue();
-        this.bloomFilter = builder.bloomFilter.getValue();
         this.dvFactory = new DocValuesFieldFactory(
             docValuesParameters.multiValue(),
             fieldType().indexType.hasDocValuesSkipper(),
@@ -1711,11 +1704,6 @@ public final class KeywordFieldMapper extends FieldMapper {
     @Override
     public boolean isNullable() {
         return docValuesParameters.nullability() || fieldType().nullValue != null;
-    }
-
-    @Override
-    public Boolean columnarBloomFilter() {
-        return bloomFilter;
     }
 
     @Override

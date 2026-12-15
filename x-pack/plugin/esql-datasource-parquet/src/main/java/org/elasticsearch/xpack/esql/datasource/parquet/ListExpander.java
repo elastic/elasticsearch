@@ -327,8 +327,16 @@ final class ListExpander implements Releasable {
 
     private Block[] nullBlocks(int length, BlockFactory blockFactory) {
         Block[] blocks = new Block[plan.fields().size()];
-        Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(length));
-        return blocks;
+        boolean success = false;
+        try {
+            Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(length));
+            success = true;
+            return blocks;
+        } finally {
+            if (success == false) {
+                Releasables.close(blocks);
+            }
+        }
     }
 
     private int allEntries(int[] rowOf) {

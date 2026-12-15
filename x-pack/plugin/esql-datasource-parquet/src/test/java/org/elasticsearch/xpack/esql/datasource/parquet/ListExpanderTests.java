@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
+import org.apache.parquet.column.page.DataPage;
+import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
@@ -33,6 +36,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
@@ -437,6 +441,42 @@ public class ListExpanderTests extends ListReadTestCase {
             }
         }
         assertTrue("several limits must trip, tripped " + tripped, tripped >= 5);
+    }
+
+    /** A row of only null elements at a page end is given by a batch without entries; every charge of the read trips once. */
+    public void testBreakerTripInABatchWithoutEntries() {
+        int trips = 0;
+        for (boolean tripped = true; tripped; trips += tripped ? 1 : 0) {
+            AtomicInteger untilTrip = new AtomicInteger(trips);
+            CircuitBreaker breaker = new LimitedBreaker("nth", ByteSizeValue.ofMb(64)) {
+                @Override
+                public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                    boolean trip = untilTrip.getAndDecrement() == 0;
+                    super.addEstimateBytesAndMaybeBreak(trip ? ByteSizeValue.ofGb(1).getBytes() : bytes, label);
+                }
+            };
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            PageReader x = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1), v1(reps(1), defs(2), 2), v1(reps(0), defs(4), 2));
+            PageReader y = pages(v1(reps(0, 0, 1, 1, 0), defs(4, 2, 2, 2, 4), 1));
+            try {
+                List<String> rows = expand(plan(), Map.of("x", x, "y", y)::get, 3, 0, 64, row -> true, factory);
+                assertEquals(List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), rows);
+                tripped = false;
+            } catch (CircuitBreakingException e) {
+                tripped = true;
+            }
+            assertEquals("trip " + trips, 0, breaker.getUsed());
+        }
+        assertTrue("several charges must trip, tripped " + trips, trips >= 5);
+    }
+
+    public void testReadFailureNamesTheChildAndTheFile() {
+        DataPageV1 page = v1(reps(0), defs(4), 1);
+        int size = page.getUncompressedSize();
+        DataPage unreadable = new DataPageV1(page.getBytes(), 1, size, statistics(), Encoding.BIT_PACKED, Encoding.RLE, Encoding.PLAIN);
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps(0), defs(4), 1)), "y", pages(unreadable));
+        Exception e = expectThrows(Exception.class, () -> expandFake(pages, 1, 64));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.y] in file [" + FILE + "]"));
     }
 
     // ---- Reading, as the iterator does ----

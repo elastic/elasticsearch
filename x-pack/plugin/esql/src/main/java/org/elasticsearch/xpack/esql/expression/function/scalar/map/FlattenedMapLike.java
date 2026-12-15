@@ -25,9 +25,6 @@ final class FlattenedMapLike implements MapLike {
 
     static final FlattenedMapLike INSTANCE = new FlattenedMapLike();
 
-    private static final BytesRef TRUE = new BytesRef("true");
-    private static final BytesRef FALSE = new BytesRef("false");
-
     private FlattenedMapLike() {}
 
     @Override
@@ -74,7 +71,7 @@ final class FlattenedMapLike implements MapLike {
             XContentParser.Token token = parser.currentToken();
             switch (token) {
                 case VALUE_STRING, VALUE_NUMBER -> values.add(new BytesRef(parser.text()));
-                case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? TRUE : FALSE);
+                case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? FieldExtract.TRUE_BYTES : FieldExtract.FALSE_BYTES);
                 case VALUE_NULL -> {
                     // no value
                 }

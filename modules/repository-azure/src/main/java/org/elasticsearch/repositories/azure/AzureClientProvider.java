@@ -38,6 +38,7 @@ import com.azure.storage.common.policy.RequestRetryOptions;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.elasticsearch.Build;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -81,6 +82,15 @@ class AzureClientProvider extends AbstractLifecycleComponent {
     private static final TimeValue DEFAULT_MAX_CONNECTION_IDLE_TIME = TimeValue.timeValueSeconds(60);
     private static final int DEFAULT_MAX_CONNECTIONS = 50;
     private static final int PENDING_CONNECTION_QUEUE_SIZE = -1; // see ConnectionProvider.ConnectionPoolSpec.pendingAcquireMaxCount
+
+    /**
+     * Microsoft Azure partner attribution tokens ("APN/1.0 &lt;ISV&gt;/&lt;version&gt; &lt;product&gt;/&lt;version&gt;") that are prepended to the User-Agent header
+     * of every request sent to Azure Blob Storage. This lets Microsoft attribute the Azure Blob Storage usage that Elasticsearch drives in a
+     * customer's Azure tenant to Elastic, as part of the Microsoft + Elastic partnership. The tokens must not contain spaces, and the APN
+     * token must come first. Note that the Azure SDK's {@code ClientOptions#setApplicationId} cannot be used for this since it truncates
+     * the application id to 24 characters.
+     */
+    static final String APN_USER_AGENT_PREFIX = "APN/1.0 Elastic/1.0 Elasticsearch/" + Build.current().version();
 
     /**
      * Test-only system property to disable instance discovery for workload identity authentication in the Azure SDK.
@@ -357,6 +367,9 @@ class AzureClientProvider extends AbstractLifecycleComponent {
                 builder.credential(credentialBuilder.build());
             }
 
+            // Microsoft partner attribution: tag every request with the APN tokens, see APN_USER_AGENT_PREFIX
+            builder.addPolicy(PartnerAttributionPolicy.INSTANCE);
+
             if (requestMetricsHandler != null) {
                 builder.addPolicy(new RequestMetricsTracker(purpose, requestMetricsHandler));
                 builder.addPolicy(RetryMetricsTracker.INSTANCE);
@@ -502,6 +515,39 @@ class AzureClientProvider extends AbstractLifecycleComponent {
                 + ", statusCode="
                 + statusCode
                 + '}';
+        }
+    }
+
+    /**
+     * Returns {@code userAgent} with the {@link #APN_USER_AGENT_PREFIX} partner attribution tokens prepended, leaving it unchanged if they
+     * are already present.
+     */
+    // package-private for testing
+    static String withPartnerAttribution(@Nullable String userAgent) {
+        if (userAgent == null || userAgent.isEmpty()) {
+            return APN_USER_AGENT_PREFIX;
+        }
+        return userAgent.startsWith(APN_USER_AGENT_PREFIX) ? userAgent : APN_USER_AGENT_PREFIX + " " + userAgent;
+    }
+
+    /**
+     * Prepends the {@link #APN_USER_AGENT_PREFIX} to the User-Agent header that the Azure SDK's own {@code UserAgentPolicy} has already
+     * set. It runs {@link HttpPipelinePosition#PER_RETRY} so that it is applied after that per-call policy, and it is idempotent so that
+     * retried requests are not tagged more than once.
+     */
+    private enum PartnerAttributionPolicy implements HttpPipelinePolicy {
+        INSTANCE;
+
+        @Override
+        public Mono<HttpResponse> process(HttpPipelineCallContext context, HttpPipelineNextPolicy next) {
+            final var headers = context.getHttpRequest().getHeaders();
+            headers.set(HttpHeaderName.USER_AGENT, withPartnerAttribution(headers.getValue(HttpHeaderName.USER_AGENT)));
+            return next.process();
+        }
+
+        @Override
+        public HttpPipelinePosition getPipelinePosition() {
+            return HttpPipelinePosition.PER_RETRY;
         }
     }
 

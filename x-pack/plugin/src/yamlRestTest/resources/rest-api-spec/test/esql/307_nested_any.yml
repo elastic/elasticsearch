@@ -248,3 +248,166 @@ setup:
         body:
           query: 'FROM nested_any_conflict_* | WHERE NESTED_ANY(items.v == 1) | KEEP id'
   - match: { error.reason: "/(?s).*Cannot\\suse\\sfield\\s\\[items\\.v\\]\\sdue\\sto\\sambiguities.*/" }
+
+---
+"NESTED_ANY searches text and keyword children with full-text functions":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_full_text]
+      reason: "full-text functions in NESTED_ANY"
+  - do:
+      indices.create:
+        index: nested_any_notes
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                  tag:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_notes", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "hello world", "tag": "x1" }, { "note": "goodbye", "tag": "y" } ] }
+          - { "index": { "_index": "nested_any_notes", "_id": "b" } }
+          - { "id": "b", "items": [ { "note": "say Hello there", "tag": "x2" } ] }
+          - { "index": { "_index": "nested_any_notes", "_id": "c" } }
+          - { "id": "c" }
+          - { "index": { "_index": "nested_any_notes", "_id": "d" } }
+          - { "id": "d", "items": [ { "tag": "x1" } ] }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_notes | WHERE NESTED_ANY(MATCH(items.note, "hello")) | KEEP id | SORT id'
+  - match: { values: [["a"], ["b"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_notes | WHERE NESTED_ANY(MATCH_PHRASE(items.note, "hello world")) | KEEP id | SORT id'
+  - match: { values: [["a"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_notes | WHERE NESTED_ANY(items.note : "hello" AND items.tag == "x2") | KEEP id | SORT id'
+  - match: { values: [["b"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_notes | WHERE NESTED_ANY(MATCH(items.tag, "x1")) | KEEP id | SORT id'
+  - match: { values: [["a"], ["d"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_notes | WHERE NESTED_ANY(NOT MATCH(items.note, "hello")) | KEEP id | SORT id'
+  - match: { values: [["a"], ["d"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_notes | EVAL hit = NESTED_ANY(MATCH(items.note, "hello")) | KEEP id, hit | SORT id'
+  - match: { values: [["a", true], ["b", true], ["c", false], ["d", false]] }
+
+---
+"NESTED_ANY rejects full-text functions other than MATCH, MATCH_PHRASE and the match operator":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_full_text]
+      reason: "full-text functions in NESTED_ANY"
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any | WHERE NESTED_ANY(QSTR("items.sku:a")) | KEEP id'
+  - match: { error.reason: "/(?s).*NESTED_ANY\\sallows\\sMATCH,\\sMATCH_PHRASE.*/" }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any | WHERE NESTED_ANY(KQL("items.sku:a")) | KEEP id'
+  - match: { error.reason: "/(?s).*NESTED_ANY\\sallows\\sMATCH,\\sMATCH_PHRASE.*/" }
+
+---
+"NESTED_ANY searches a numeric child and a text child with an index-local analyzer as their mappings do":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_full_text]
+      reason: "full-text functions in NESTED_ANY"
+  - do:
+      indices.create:
+        index: nested_any_local_analyzer
+        body:
+          settings:
+            number_of_shards: 1
+            analysis:
+              analyzer:
+                local:
+                  type: custom
+                  tokenizer: standard
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                    analyzer: local
+                  qty:
+                    type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_local_analyzer", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "Hello", "qty": 1 } ] }
+          - { "index": { "_index": "nested_any_local_analyzer", "_id": "b" } }
+          - { "id": "b", "items": [ { "note": "hello", "qty": 2 } ] }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_local_analyzer | WHERE NESTED_ANY(MATCH(items.note, "Hello")) | KEEP id | SORT id'
+  - match: { values: [["a"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_local_analyzer | WHERE NESTED_ANY(MATCH(items.qty, 2)) | KEEP id | SORT id'
+  - match: { values: [["b"]] }

@@ -139,7 +139,7 @@ public record IvfSegmentConfig(
             return AshCodeLayout.isSupported(bits);
         }
 
-        /** The bits per dimension supported for ASH document encoding. */
+        /** The bits per dimension supported for ASH document encoding, for code outside the codec; see {@link AshCodeLayout}. */
         public static List<Integer> supportedBitsPerDim() {
             return AshCodeLayout.supportedBits();
         }

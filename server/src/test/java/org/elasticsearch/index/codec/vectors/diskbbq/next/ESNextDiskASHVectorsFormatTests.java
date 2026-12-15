@@ -61,6 +61,7 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.codec.vectors.ESBaseKnnVectorsFormatTestCase;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
@@ -173,7 +174,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     /** The default configuration with any of the supported bit widths, so the suite covers both code layouts. */
     private static IvfSegmentConfig.AshConfig randomBitsConfig() {
         return IvfSegmentConfig.AshConfig.of(
-            randomFrom(IvfSegmentConfig.AshConfig.supportedBitsPerDim()),
+            randomFrom(AshCodeLayout.supportedBits()),
             IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION,
             IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS
         );
@@ -312,7 +313,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
 
     /** A segment whose bits per dimension are not supported, such as one written with 3 bits, is corrupt when opened. */
     public void testUnsupportedBitsPerDimIsCorruptOnOpen() throws IOException {
-        int bits = randomFrom(IvfSegmentConfig.AshConfig.supportedBitsPerDim());
+        int bits = randomFrom(AshCodeLayout.supportedBits());
         // not a MockDirectoryWrapper, which checks the index on close and corrupts files it was not asked to sync
         try (Directory dir = new ByteBuffersDirectory()) {
             IndexWriterConfig iwc = newIndexWriterConfig();

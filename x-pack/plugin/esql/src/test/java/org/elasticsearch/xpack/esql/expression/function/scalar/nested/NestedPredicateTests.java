@@ -9,33 +9,53 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.store.Directory;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
+import org.elasticsearch.compute.test.NoOpReleasable;
+import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -50,6 +70,7 @@ import static org.hamcrest.Matchers.sameInstance;
 public class NestedPredicateTests extends ESTestCase {
     private static final String QUERY = "FROM ne | WHERE NESTED_ANY(CLAMP(items.qty, 1, 5) > 2) | LIMIT 10";
     private static final String EVALUABLE_QUERY = "FROM ne | WHERE NESTED_ANY(items.qty > 2) | LIMIT 10";
+    private final MapperServiceTestCase mappers = new MapperServiceTestCase() {};
 
     public void testBodyIsTheOnlyChild() {
         NestedPredicate predicate = analyzedPredicate(QUERY);
@@ -226,6 +247,30 @@ public class NestedPredicateTests extends ESTestCase {
         );
     }
 
+    public void testConjunctsOverChildFieldsKeepTheChildMapping() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(items.title == \"ring\") | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+        FieldAttribute title = as(childConjuncts.conjuncts().getFirst().references().iterator().next(), FieldAttribute.class);
+        assertThat(title.fieldName().string(), equalTo("items.title"));
+        TextEsField field = as(title.field(), TextEsField.class);
+        assertThat(field.analyzerName(), equalTo("english"));
+        assertThat(field.positionIncrementGap(), is(50));
+    }
+
+    public void testAConjunctOverAReferenceInputIsKeptOverTheChildField() {
+        NestedPredicate predicate = boundOverReferences(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10"));
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+        FieldAttribute sku = as(childConjuncts.conjuncts().getFirst().references().iterator().next(), FieldAttribute.class);
+        assertThat(sku.fieldName().string(), equalTo("items.sku"));
+    }
+
     public void testOnlyTopLevelConjunctsAreSplit() {
         NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\" OR items.qty > 1) | LIMIT 10");
 
@@ -264,6 +309,117 @@ public class NestedPredicateTests extends ESTestCase {
 
         assertThat(childConjuncts.complete(), is(false));
         assertThat(childConjuncts.conjuncts(), is(empty()));
+    }
+
+    public void testAFullTextConjunctIsHandedToLuceneOverTheChildField() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        Match match = (Match) childConjuncts.conjuncts().getFirst();
+        assertThat(match.field(), instanceOf(FieldAttribute.class));
+        assertThat(((FieldAttribute) match.field()).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    public void testAFullTextConjunctBesideAnotherConjunctIsKept() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(MATCH(items.sku, \"a\") AND items.qty > 1) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.conjuncts(), hasSize(2));
+        assertThat(childConjuncts.conjuncts().getFirst(), instanceOf(Match.class));
+    }
+
+    public void testNestedAnyAddsNoScoreForTheSearchesInItsBody() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+
+        assertThat(FullTextFunction.containsScoringSearch(predicate.body()), is(true));
+        assertThat(FullTextFunction.containsScoringSearch(new Not(Source.EMPTY, predicate)), is(false));
+    }
+
+    public void testSearchingAChildThatIsARuntimeFieldOnTheShardIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+        // The shard defines the planned text child as a runtime field, as it does when one is added after the query is planned.
+        MapperService mapperService = mappers.createMapperService("""
+            {
+              "_doc": {
+                "runtime": { "items.note": { "type": "keyword" } },
+                "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } }
+              }
+            }
+            """);
+        try (Directory directory = newDirectory()) {
+            new IndexWriter(directory, new IndexWriterConfig()).close();
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                SearchExecutionContext context = mappers.createSearchExecutionContext(mapperService, newSearcher(reader));
+                EsPhysicalOperationProviders.DefaultShardContext shard = new EsPhysicalOperationProviders.DefaultShardContext(
+                    0,
+                    new NoOpReleasable(),
+                    context,
+                    AliasFilter.EMPTY
+                );
+
+                IllegalArgumentException e = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard)))
+                );
+
+                assertThat(
+                    e.getMessage(),
+                    equalTo(
+                        "NESTED_ANY cannot search [items.note] with [MATCH]: it is a runtime field in [" + shard.shardIdentifier() + "]"
+                    )
+                );
+            }
+        } finally {
+            mapperService.close();
+        }
+    }
+
+    private static EvaluatorMapper.ToEvaluator toEvaluator(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
+        return new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+
+            @Override
+            public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
+                return shards;
+            }
+
+            @Override
+            public PlannerSettings plannerSettings() {
+                return PlannerSettings.DEFAULTS;
+            }
+        };
+    }
+
+    /** {@code predicate} with its inputs bound as {@link ReferenceAttribute}s, as a coordinator without fields in the body binds them. */
+    public static NestedPredicate boundOverReferences(NestedPredicate predicate) {
+        Map<NameId, Attribute> references = new HashMap<>();
+        for (Attribute input : predicate.inputs()) {
+            references.put(
+                input.id(),
+                new ReferenceAttribute(input.source(), null, input.name(), input.dataType(), input.nullable(), input.id(), false)
+            );
+        }
+        return new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            predicate.body().transformUp(Attribute.class, attribute -> references.getOrDefault(attribute.id(), attribute)),
+            predicate.inputs().stream().map(input -> references.get(input.id())).toList(),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
     }
 
     public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {

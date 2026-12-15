@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateTests;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -70,6 +71,19 @@ public class NestedPredicateLuceneTests extends ESTestCase {
 
     public void testAQueryableChildTranslatesToAnExactNestedQuery() {
         NestedPredicate predicate = predicate(EQUALS_A);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(translation.exact(), is(true));
+        assertIsTheNestedQueryForSkuA(translation.query());
+    }
+
+    public void testAPredicateOverReferenceInputsTranslatesToTheSameNestedQuery() {
+        NestedPredicate predicate = NestedPredicateTests.boundOverReferences(predicate(EQUALS_A));
 
         PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
             predicate,
@@ -499,6 +513,166 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
 
+    public void testAMatchOnAKeywordChildTranslatesToAnExactNestedMatchQuery() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\")");
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            statsSearchable(Map.of("items.sku", DataType.KEYWORD))
+        );
+
+        assertThat(translation.exact(), is(true));
+        assertThat(childQuery(translation.query()), equalTo(QueryBuilders.matchQuery("items.sku", "a").lenient(true)));
+    }
+
+    public void testAMatchOnATextChildTranslatesWithoutDocValuesWhenTheShardsSearchIt() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a b\")) | LIMIT 10");
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            statsSearchable(Map.of("items.note", DataType.TEXT))
+        );
+
+        assertThat(translation.exact(), is(true));
+        assertThat(childQuery(translation.query()), equalTo(QueryBuilders.matchQuery("items.note", "a b").lenient(true)));
+    }
+
+    public void testAMatchPhraseAndAMatchOperatorOnATextChildTranslate() {
+        for (String body : List.of("MATCH_PHRASE(items.note, \"a b\")", "items.note : \"a\"")) {
+            NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(" + body + ") | LIMIT 10");
+
+            PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+                predicate,
+                CHILDREN,
+                statsSearchable(Map.of("items.note", DataType.TEXT))
+            );
+
+            assertThat(body, translation.exact(), is(true));
+        }
+    }
+
+    public void testAMatchOnAChildTheShardsCannotSearchDoesNotTranslate() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+
+        assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, statsSearchable(Map.of())), is(nullValue()));
+    }
+
+    public void testAMatchChildIsNotCheckedForDocValues() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+        SearchStats noDocValues = new SearchStats.UnsupportedSearchStats() {
+            @Override
+            public boolean nestedQueriesAllowed() {
+                return true;
+            }
+
+            @Override
+            public boolean nestedFieldIsQueryable(FieldAttribute.FieldName field, DataType type) {
+                throw new AssertionError("a full-text search of [" + field.string() + "] does not compare values as read");
+            }
+
+            @Override
+            public boolean nestedFieldIsSearchableAs(FieldAttribute.FieldName field, DataType type) {
+                return true;
+            }
+        };
+
+        assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, noDocValues), is(notNullValue()));
+    }
+
+    public void testAMatchBesideAnUntranslatableConjunctIsPushedAsASupersetAndRechecked() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\") AND " + UNTRANSLATABLE);
+        Map<String, DataType> searchable = Map.of("items.sku", DataType.KEYWORD);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            statsSearchable(searchable)
+        );
+
+        assertThat(translation.exact(), is(false));
+        assertThat(childQuery(translation.query()), equalTo(QueryBuilders.matchQuery("items.sku", "a").lenient(true)));
+    }
+
+    public void testAMatchBesideAConjunctOverTheSameChildChecksTheChildForDocValuesToo() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\") AND items.sku == \"a\"");
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            statsSearchable(Map.of("items.sku", DataType.KEYWORD), Map.of())
+        );
+
+        assertThat(childQuery(translation.query()), equalTo(QueryBuilders.matchQuery("items.sku", "a").lenient(true)));
+        assertThat(translation.exact(), is(false));
+    }
+
+    public void testANegatedMatchIsPushedAsAMustNotInsideTheNestedQuery() {
+        NestedPredicate predicate = predicate("NOT MATCH(items.sku, \"a\")");
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            statsSearchable(Map.of("items.sku", DataType.KEYWORD))
+        );
+
+        assertThat(translation.exact(), is(true));
+        BoolQueryBuilder negated = (BoolQueryBuilder) ((NestedQueryBuilder) translation.query()).query();
+        assertThat(negated.mustNot(), hasSize(1));
+    }
+
+    public void testTheRuleLeavesNoFilterForAnExactMatchAndNestsItInTheScan() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\")");
+        FilterExec filter = new FilterExec(Source.EMPTY, scan(), predicate);
+
+        PhysicalPlan planned = new PushNestedPredicateToSource().apply(
+            filter,
+            context(statsSearchable(Map.of("items.sku", DataType.KEYWORD)))
+        );
+
+        assertThat(planned, instanceOf(EsQueryExec.class));
+        assertThat(((EsQueryExec) planned).query(), instanceOf(NestedQueryBuilder.class));
+    }
+
+    public void testTheRuleKeepsTheFilterOfAMatchTheShardsCannotSearch() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\")");
+        FilterExec filter = new FilterExec(Source.EMPTY, scan(), predicate);
+
+        assertThat(new PushNestedPredicateToSource().apply(filter, context(statsSearchable(Map.of()))), equalTo(filter));
+    }
+
+    public void testEvalOfAMatchIsEvaluatedByLucene() {
+        for (String body : List.of("MATCH(items.sku, \"a\")", "NOT MATCH(items.sku, \"a\")")) {
+            NestedPredicate predicate = predicate(body);
+            PhysicalPlan planned = new EvaluateNestedPredicateInLucene().apply(
+                eval(predicate),
+                context(statsSearchable(Map.of("items.sku", DataType.KEYWORD)))
+            );
+
+            assertThat(body, only(planned).queryBuilder(), is(notNullValue()));
+        }
+    }
+
+    public void testEvalOfAMatchBesideAConjunctThatCanBeNullIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\") AND items.qty > 1");
+        EvalExec eval = eval(predicate);
+        Map<String, DataType> searchable = Map.of("items.sku", DataType.KEYWORD, "items.qty", DataType.LONG);
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(eval, context(statsSearchable(searchable))), equalTo(eval));
+    }
+
+    public void testANegatedMatchIsPushedAsMustNotExactly() {
+        PushNestedPredicateToSource.Pushed pushed = PushNestedPredicateToSource.push(
+            predicate("MATCH(items.sku, \"a\")"),
+            true,
+            CHILDREN,
+            statsSearchable(Map.of("items.sku", DataType.KEYWORD))
+        );
+
+        assertThat(pushed.exact(), is(true));
+    }
+
     private static List<String> childClauseFields(QueryBuilder query) {
         assertThat(query, instanceOf(NestedQueryBuilder.class));
         NestedQueryBuilder nested = (NestedQueryBuilder) query;
@@ -609,10 +783,43 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         };
     }
 
+    /** {@link SearchStats} where the shards can search the given child fields, and compare the given ones as read. */
+    private static SearchStats statsSearchable(Map<String, DataType> searchable) {
+        return statsSearchable(searchable, Map.of());
+    }
+
+    private static SearchStats statsSearchable(Map<String, DataType> searchable, Map<String, DataType> queryable) {
+        return new SearchStats.UnsupportedSearchStats() {
+            @Override
+            public boolean nestedQueriesAllowed() {
+                return true;
+            }
+
+            @Override
+            public boolean nestedFieldIsQueryable(FieldAttribute.FieldName field, DataType type) {
+                return queryable.get(field.string()) == type;
+            }
+
+            @Override
+            public boolean nestedFieldIsSearchableAs(FieldAttribute.FieldName field, DataType type) {
+                return searchable.get(field.string()) == type;
+            }
+        };
+    }
+
+    private static QueryBuilder childQuery(QueryBuilder query) {
+        assertThat(query, instanceOf(NestedQueryBuilder.class));
+        NestedQueryBuilder nested = (NestedQueryBuilder) query;
+        assertThat(nested.path(), equalTo("items"));
+        assertThat(nested.scoreMode(), equalTo(ScoreMode.None));
+        assertThat(nested.ignoreUnmapped(), is(true));
+        return nested.query();
+    }
+
     private static Map<String, DataType> queryableAsRead(NestedPredicate predicate) {
         Map<String, DataType> queryable = new HashMap<>();
         for (int i = 0; i < predicate.inputs().size(); i++) {
-            queryable.put(predicate.fieldNames().get(i), predicate.inputs().get(i).dataType());
+            queryable.put(predicate.path() + "." + predicate.relativePaths().get(i), predicate.inputs().get(i).dataType());
         }
         return queryable;
     }

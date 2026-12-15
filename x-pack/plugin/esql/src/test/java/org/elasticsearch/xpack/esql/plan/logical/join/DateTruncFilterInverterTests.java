@@ -48,6 +48,7 @@ import java.time.Instant;
 import java.time.Period;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -91,8 +92,8 @@ public class DateTruncFilterInverterTests extends ESTestCase {
         return DateUtils.toLong(Instant.parse(iso));
     }
 
-    private static Constraint vs(DataType type, long v) {
-        return FilterExpressionInverter.valueSet(type, List.of(lit(v, type))).orElseThrow();
+    private static Constraint vs(DataType type, long... vals) {
+        return FilterExpressionInverter.valueSet(type, Arrays.stream(vals).mapToObj(v -> lit(v, type)).toList()).orElseThrow();
     }
 
     private static Bound b(long v, DataType type, boolean inc) {
@@ -161,6 +162,9 @@ public class DateTruncFilterInverterTests extends ESTestCase {
         FieldAttribute dtCol = dateField("dt", DATETIME);
         FieldAttribute nsCol = dateField("ns", DATE_NANOS);
         DateTrunc dt24h = trunc(Duration.ofHours(24), TIME_DURATION, dtCol, UTC);
+        DateTrunc dtOneDayUtc = trunc(Period.ofDays(1), DATE_PERIOD, dtCol, UTC);
+        DateTrunc dtOneDayPlus530 = trunc(Period.ofDays(1), DATE_PERIOD, dtCol, config(ZoneOffset.ofHoursMinutes(5, 30)));
+        DateTrunc dtOneDayMinus530 = trunc(Period.ofDays(1), DATE_PERIOD, dtCol, config(ZoneOffset.ofHoursMinutes(-5, -30)));
         DateTrunc dtHourPlus530 = trunc(Duration.ofHours(1), TIME_DURATION, dtCol, config(ZoneOffset.ofHoursMinutes(5, 30)));
         DateTrunc dtSec = trunc(Duration.ofSeconds(1), TIME_DURATION, dtCol, UTC);
         DateTrunc nsDay = trunc(Period.ofDays(1), DATE_PERIOD, nsCol, UTC);
@@ -170,7 +174,13 @@ public class DateTruncFilterInverterTests extends ESTestCase {
         DateTrunc nsYear = trunc(Period.ofYears(1), DATE_PERIOD, nsCol, UTC);
 
         long d1 = dt("2024-01-01T00:00:00Z"), d2 = dt("2024-01-02T00:00:00Z"), d3 = dt("2024-01-03T00:00:00Z");
+        long d4 = dt("2024-01-04T00:00:00Z");
+        long dayMs = 86_400_000L;
         long d1Mid = dt("2024-01-01T12:00:00Z"), d2Mid = dt("2024-01-02T12:00:00Z");
+        long dt530Start = dt("2024-01-01T00:00:00+05:30"), dt530Mid2 = dt("2024-01-02T12:00:00+05:30"), dt530End = dt(
+            "2024-01-03T00:00:00+05:30"
+        );
+        long dtMinus530Start = dt("2024-01-01T00:00:00-05:30");
         long hrStart = dt("2024-01-01T00:00:00+05:30"), hrMid = dt("2024-01-01T01:30:00+05:30"), hrEnd = dt("2024-01-01T02:00:00+05:30");
         long n1 = ns("2024-01-01T00:00:00Z"), n2 = ns("2024-01-02T00:00:00Z");
         long p530Start = ns("2024-01-01T00:00:00+05:30"), p530Next = ns("2024-01-02T00:00:00+05:30");
@@ -200,6 +210,39 @@ public class DateTruncFilterInverterTests extends ESTestCase {
                 dtHourPlus530,
                 rb(DATETIME, b(hrStart, DATETIME, true), b(hrMid, DATETIME, false)),
                 halfOpen(dtCol, hrStart, hrEnd)
+            ),
+            // Guarded calendar Period.ofDays(1) on DATETIME: UTC & +05:30 two-sided ranges, multi-target IN ValueSet, and 1ms-inside M pins
+            new Case("1-day UTC range", dtOneDayUtc, rb(DATETIME, b(d1, DATETIME, true), b(d2, DATETIME, true)), halfOpen(dtCol, d1, d3)),
+            new Case(
+                "1-day +05:30 range",
+                dtOneDayPlus530,
+                rb(DATETIME, b(dt530Start, DATETIME, true), b(dt530Mid2, DATETIME, false)),
+                halfOpen(dtCol, dt530Start, dt530End)
+            ),
+            new Case("1-day UTC ValueSet", dtOneDayUtc, vs(DATETIME, d1, d3), halfOpen(dtCol, d1, d4)),
+            new Case(
+                "1-day UTC 1ms inside high M",
+                dtOneDayUtc,
+                rb(DATETIME, b(d1, DATETIME, true), b(Long.MAX_VALUE - dayMs - 1L, DATETIME, false)),
+                halfOpen(dtCol, d1, 9_223_372_036_828_800_000L)
+            ),
+            new Case(
+                "1-day +05:30 1ms inside low M",
+                dtOneDayPlus530,
+                rb(DATETIME, b(-9_223_372_036_748_575_807L, DATETIME, true), b(dt530Start, DATETIME, false)),
+                halfOpen(dtCol, -9_223_372_036_675_800_000L, dt530Start)
+            ),
+            new Case(
+                "1-day -05:30 1ms inside high M",
+                dtOneDayMinus530,
+                rb(DATETIME, b(dtMinus530Start, DATETIME, true), b(9_223_372_036_748_575_806L, DATETIME, false)),
+                halfOpen(dtCol, dtMinus530Start, 9_223_372_036_762_200_000L)
+            ),
+            new Case(
+                "1-day UTC mixed ValueSet 1ms inside M",
+                dtOneDayUtc,
+                vs(DATETIME, d1, Long.MAX_VALUE - dayMs - 1L),
+                halfOpen(dtCol, d1, d2)
             ),
             // Aligned & unaligned endpoints with both inclusivities
             new Case("aligned [d1, d2]", dt24h, rb(DATETIME, b(d1, DATETIME, true), b(d2, DATETIME, true)), halfOpen(dtCol, d1, d3)),
@@ -313,15 +356,47 @@ public class DateTruncFilterInverterTests extends ESTestCase {
         // R2 P1 counterexample: UTC 1-day calendar rounding wraps Long.MIN_VALUE to 9223372036794351616L via DateUtils.roundFloor.
         long wrappedDay = (long) trunc(Period.ofDays(1), DATE_PERIOD, lit(Long.MIN_VALUE, DATETIME), UTC).fold(FoldContext.small());
         assertEquals(9_223_372_036_794_351_616L, wrappedDay);
-        DateTrunc dayTrunc = trunc(Period.ofDays(1), DATE_PERIOD, ts, UTC);
+        DateTrunc dayUtc = trunc(Period.ofDays(1), DATE_PERIOD, ts, UTC);
+        DateTrunc dayPlus530 = trunc(Period.ofDays(1), DATE_PERIOD, ts, config(ZoneOffset.ofHoursMinutes(5, 30)));
+        DateTrunc dayMinus530 = trunc(Period.ofDays(1), DATE_PERIOD, ts, config(ZoneOffset.ofHoursMinutes(-5, -30)));
+        DateTrunc weekUtc = trunc(Period.ofWeeks(1), DATE_PERIOD, ts, UTC);
+        DateTrunc monthUtc = trunc(Period.ofMonths(1), DATE_PERIOD, ts, UTC);
         long jan1 = dt("2024-01-01T00:00:00Z");
-        // Bounded range covering the wrapped result and lower-only range starting in 2024 must both be declined.
-        assertThat(
-            FilterExpressionInverter.production()
-                .invert(dayTrunc, rb(DATETIME, b(jan1, DATETIME, true), b(9_223_372_036_828_800_000L, DATETIME, false))),
-            is(UNSUPPORTED)
+        long dayMs = 86_400_000L;
+        long plus530Margin = dayMs + 19_800_000L;
+
+        record NegCase(String name, DateTrunc expr, Constraint in) {}
+        List<NegCase> cases = List.of(
+            new NegCase(
+                "1-day bounded covering wrap",
+                dayUtc,
+                rb(DATETIME, b(jan1, DATETIME, true), b(9_223_372_036_828_800_000L, DATETIME, false))
+            ),
+            new NegCase("1-day lower-only", dayUtc, rb(DATETIME, b(jan1, DATETIME, true), null)),
+            new NegCase("1-day upper-only", dayUtc, rb(DATETIME, null, b(jan1, DATETIME, true))),
+            new NegCase(
+                "1-day UTC endpoint at M margin",
+                dayUtc,
+                rb(DATETIME, b(jan1, DATETIME, true), b(Long.MAX_VALUE - dayMs, DATETIME, false))
+            ),
+            new NegCase(
+                "1-day +05:30 endpoint at M margin",
+                dayPlus530,
+                rb(DATETIME, b(Long.MIN_VALUE + plus530Margin, DATETIME, true), b(jan1, DATETIME, false))
+            ),
+            new NegCase(
+                "1-day -05:30 endpoint at M margin",
+                dayMinus530,
+                rb(DATETIME, b(jan1, DATETIME, true), b(Long.MAX_VALUE - plus530Margin, DATETIME, false))
+            ),
+            new NegCase("1-day mixed ValueSet at M margin", dayUtc, vs(DATETIME, jan1, Long.MAX_VALUE - dayMs)),
+            new NegCase("1-day ValueSet near Long.MAX_VALUE", dayUtc, vs(DATETIME, jan1, Long.MAX_VALUE - 1000L)),
+            new NegCase("week on DATETIME", weekUtc, rb(DATETIME, b(jan1, DATETIME, true), b(jan1 + 7L * dayMs, DATETIME, false))),
+            new NegCase("month on DATETIME", monthUtc, vs(DATETIME, jan1))
         );
-        assertThat(FilterExpressionInverter.production().invert(dayTrunc, rb(DATETIME, b(jan1, DATETIME, true), null)), is(UNSUPPORTED));
+        for (NegCase c : cases) {
+            assertEquals(c.name(), UNSUPPORTED, FilterExpressionInverter.production().invert(c.expr(), c.in()));
+        }
     }
 
     public void testHugeCalendarIntervalBoundaryExceptionDeclined() {

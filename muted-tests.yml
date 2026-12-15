@@ -648,6 +648,7 @@ tests:
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testDatasetSchemaAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170377

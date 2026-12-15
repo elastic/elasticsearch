@@ -481,6 +481,26 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(roundTripped, equalTo(childless));
     }
 
+    /**
+     * The same relation through both wire forms. Sent as attributes, before children, it has the columns it has sent as
+     * fields: the same names, types and nullability in the same order, each without what is below it, and the same output.
+     */
+    public void testWireFormsBeforeAndWithChildrenCarryTheSameColumns() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_dataset_field_children"));
+        ExternalRelation original = relationWithChildren();
+
+        ExternalRelation withChildren = copyInstance(original, TransportVersion.current());
+        ExternalRelation beforeChildren = copyInstance(original, before);
+        assertThat(withChildren.metadata().schema(), equalTo(original.metadata().schema()));
+        assertThat(
+            beforeChildren.metadata().schema(),
+            equalTo(DatasetFieldSerializerTests.withoutChildren(withChildren.metadata().schema()))
+        );
+        assertThat(beforeChildren.output(), equalTo(withChildren.output()));
+        // What an older node sent is read the same by a node that knows children.
+        assertThat(copyInstance(beforeChildren, TransportVersion.current()), equalTo(beforeChildren));
+    }
+
     private static ExternalRelation relationWithChildren() {
         DatasetField dims = listOfStructs(
             "dims",
@@ -490,7 +510,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         DatasetField items = listOfStructs("items", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true), "dims", dims));
         DatasetField tags = listOfStructs("tags", true, Map.of("v", datasetColumn("v", DataType.KEYWORD, true)));
         List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), items, tags);
-        List<Attribute> output = List.of(referenceAttribute("id", DataType.LONG), referenceAttribute("items", DataType.KEYWORD));
+        List<Attribute> output = List.of(referenceAttribute("id", DataType.LONG), referenceAttribute("items", DataType.UNSUPPORTED));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
             schema,
             "parquet",

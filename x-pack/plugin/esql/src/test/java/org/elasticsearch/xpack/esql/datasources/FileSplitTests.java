@@ -434,6 +434,41 @@ public class FileSplitTests extends ESTestCase {
         assertEquals(-1, in.read());
     }
 
+    /**
+     * The same split through both wire forms. The form before children carries the columns of the form with them: the
+     * same names, types and nullability in the same order, each without what is below it. A schema of plain values
+     * reads back the same through either.
+     */
+    public void testWireFormsBeforeAndWithChildrenCarryTheSameColumns() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(FileSplit.ESQL_DATASET_FIELD_CHILDREN);
+        List<DatasetField> schema = readSchemaWithChildren();
+        StoragePath path = StoragePath.of("s3://b/f.parquet");
+        FileSplit split = FileSplit.withReadSchema("file", path, 0, 10, ".parquet", Map.of(), Map.of(), null, schema);
+
+        FileSplit withChildren = throughTheWire(split, TransportVersion.current());
+        FileSplit beforeChildren = throughTheWire(split, before);
+        assertEquals(split, withChildren);
+        assertEquals(DatasetFieldSerializerTests.withoutChildren(withChildren.readSchema()), beforeChildren.readSchema());
+
+        List<DatasetField> plainSchema = DatasetFieldSerializerTests.withoutChildren(schema);
+        FileSplit plain = FileSplit.withReadSchema("file", path, 0, 10, ".parquet", Map.of(), Map.of(), null, plainSchema);
+        assertEquals(plain, throughTheWire(plain, TransportVersion.current()));
+        assertEquals(plain, throughTheWire(plain, before));
+        // A split written before children is read the same by a node that knows them: the forms differ only in what follows.
+        assertEquals(beforeChildren, throughTheWire(beforeChildren, TransportVersion.current()));
+    }
+
+    private static FileSplit throughTheWire(FileSplit split, TransportVersion version) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(version);
+        split.writeTo(out);
+        StreamInput in = out.bytes().streamInput();
+        in.setTransportVersion(version);
+        FileSplit read = new FileSplit(in);
+        assertEquals(-1, in.read());
+        return read;
+    }
+
     private static List<DatasetField> readSchemaWithChildren() {
         DatasetField dims = listOfStructs(
             "dims",

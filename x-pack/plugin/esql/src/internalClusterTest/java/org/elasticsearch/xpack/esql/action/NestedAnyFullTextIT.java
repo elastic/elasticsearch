@@ -219,6 +219,47 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testMatchOnAFlattenedKeyConvertedToAnotherTypeIsRefused() {
+        createScores();
+        String message =
+            "NESTED_ANY cannot search [items.attrs.score] with [MATCH]: it is a key of a flattened field in [scores_flattened:";
+        assertRejected("scores_*", "NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\"))", message);
+        String eval = "FROM scores_* | EVAL h = NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id, h";
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            Exception e = expectThrows(Exception.class, () -> run(eval).close());
+            assertThat(eval, e.getMessage(), containsString(message));
+        }
+    }
+
+    public void testMatchOnAFlattenedKeyOfAKeywordColumnSearchesIt() {
+        createScores();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows(
+                "FROM scores_flattened | WHERE NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id",
+                List.of(List.of("f"))
+            );
+        }
+    }
+
+    /** {@code items.attrs.score} is a {@code long} in one index and a key of a {@code flattened} field in the other. */
+    private void createScores() {
+        assertAcked(prepareCreate("scores_long").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {
+              "attrs": {"properties": {"score": {"type": "long"}}}}}}}
+            """));
+        assertAcked(prepareCreate("scores_flattened").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {
+              "attrs": {"type": "flattened"}}}}}
+            """));
+        prepareIndex("scores_long").setId("l").setSource("""
+            {"id": "l", "items": [{"attrs": {"score": 42}}]}""", XContentType.JSON).get();
+        prepareIndex("scores_flattened").setId("f").setSource("""
+            {"id": "f", "items": [{"attrs": {"score": "not-a-number"}}]}""", XContentType.JSON).get();
+        refresh("scores_long", "scores_flattened");
+    }
+
     /** {@code flag} is a runtime field whose script emits the same value for every document it runs on. */
     private void createRuntimeNotes() {
         assertAcked(prepareCreate("runtime_notes").setMapping("""

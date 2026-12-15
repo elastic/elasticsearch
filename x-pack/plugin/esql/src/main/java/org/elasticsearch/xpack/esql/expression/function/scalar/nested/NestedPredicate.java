@@ -19,6 +19,7 @@ import org.elasticsearch.compute.lucene.query.LuceneQueryExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
+import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -314,11 +315,18 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing. Analysis refuses
      * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned. {@code QSTR} searches
      * the fields its query string names.
+     * <p>
+     * A shard that holds a child as a key of a {@code flattened} field indexes its text, which the children read converted to the
+     * child's type. Searching the text of a child that is not a string would match values the converted child does not hold, so it
+     * is refused.
      */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
                 checkIndexed(shards, child.fieldName().string(), function.functionName());
+                if (DataType.isString(child.dataType()) == false) {
+                    checkNotAKey(shards, child.fieldName().string(), child.dataType(), function.functionName());
+                }
             }
         });
         body.forEachDown(QueryString.class, function -> {
@@ -343,6 +351,31 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
                         + "]: it is a runtime field in ["
                         + shard.shardIdentifier()
                         + "]"
+                );
+            }
+        }
+    }
+
+    private void checkNotAKey(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards,
+        String field,
+        DataType type,
+        String functionName
+    ) {
+        for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
+            if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context
+                && context.executionContext().nestedLookup().getNestedMappers().containsKey(path)
+                && shard.fieldType(field) instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
+                throw new IllegalArgumentException(
+                    "NESTED_ANY cannot search ["
+                        + field
+                        + "] with ["
+                        + functionName
+                        + "]: it is a key of a flattened field in ["
+                        + shard.shardIdentifier()
+                        + "], which holds text rather than ["
+                        + type.typeName()
+                        + "] values"
                 );
             }
         }

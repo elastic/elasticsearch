@@ -1398,7 +1398,11 @@ public class FileSplitProvider implements SplitProvider {
         }
     }
 
-    /** Warm slicer; under serialized warm admissions, trips {@code <= 10 + ceil(P/16) + 1} across {@code P} admitted pages. */
+    /**
+     * Warm slicer; under serialized warm admissions, trips {@code <= 10 + ceil(P/16) + 1} across {@code P} admitted pages.
+     * Refills carry no live continuation token ({@code token == null}), so rewrites within the listing TTL fail on read
+     * with {@code OBJECT_CHANGED} and {@code PlanExecutor} invalidates the cache for retry, matching eager cached scans.
+     */
     private final class CachedListingPager implements Releasable {
         @Nullable
         private volatile FileList cached;

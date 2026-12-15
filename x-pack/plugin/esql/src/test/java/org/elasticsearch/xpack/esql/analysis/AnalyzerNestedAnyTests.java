@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -275,17 +276,31 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testQueryStringInTheBodyIsRejected() {
-        fullTextAnalyzer().error(
+    public void testQueryStringOverANamedCollectionSearchesItsChildren() {
+        NestedPredicate predicate = predicate(queryStringAnalyzer().query("FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\"))"));
+        assertThat(predicate.path(), equalTo("items"));
+        assertThat(predicate.body(), instanceOf(QueryString.class));
+        assertThat(predicate.inputs(), is(empty()));
+    }
+
+    public void testQueryStringBesideAChildFieldSearchesThatFieldsCollection() {
+        NestedPredicate predicate = predicate(
+            queryStringAnalyzer().query("FROM ne | WHERE NESTED_ANY(QSTR(\"items.sku:a\") AND items.qty > 1)")
+        );
+        assertThat(predicate.path(), equalTo("items"));
+    }
+
+    public void testQueryStringAloneWithoutACollectionIsRejected() {
+        queryStringAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(QSTR(\"items.sku:a\"))",
-            containsString("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions")
+            containsString("NESTED_ANY requires a mapped nested field")
         );
     }
 
     public void testKqlInTheBodyIsRejected() {
         fullTextAnalyzer().error(
-            "FROM ne | WHERE NESTED_ANY(KQL(\"items.sku:a\"))",
-            containsString("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions")
+            "FROM ne | WHERE NESTED_ANY(items, KQL(\"items.sku:a\"))",
+            containsString("NESTED_ANY allows MATCH, MATCH_PHRASE, QSTR and the : operator as its only full-text functions")
         );
     }
 
@@ -614,6 +629,15 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(nestedAnalyzer(version).query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")")), notNullValue());
     }
 
+    public void testQueryStringOnANodeThatOnlySupportsMatchIsRejected() {
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedPredicate.QUERY_STRING);
+        nestedAnalyzer(version).error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\"))",
+            containsString("NESTED_ANY requires all nodes to support QSTR in its predicate")
+        );
+        assertThat(predicate(nestedAnalyzer(version).query("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\"))")), notNullValue());
+    }
+
     public void testRuntimeFieldUnderThePathIsOutsideTheNestedScope() {
         nestedAnalyzer().error(
             "FROM ne_rt | WHERE NESTED_ANY(items.calc == 1)",
@@ -635,6 +659,33 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         )) {
             nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
         }
+    }
+
+    public void testQueryStringOverACollectionWithARuntimeFieldIsRejected() {
+        for (String query : List.of(
+            "FROM ne_rt | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id",
+            "FROM ne_rt | EVAL hit = NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id, hit",
+            "FROM ne_rt | WHERE NESTED_ANY(QSTR(\"items.sku:a\") AND items.sku == \"a\") | KEEP id",
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id",
+            "FROM ne_rt_mix | DROP items.calc | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id"
+        )) {
+            queryStringAnalyzer().error(
+                query,
+                containsString(
+                    "NESTED_ANY cannot search [items] with [QSTR]: [items.calc] is a runtime field in some indices; "
+                        + "exclude those indices to search the nested objects"
+                )
+            );
+        }
+    }
+
+    public void testQueryStringIsReadWhenOnlyTheIndexOfASubqueryHasARuntimeFieldUnderThePath() {
+        NestedPredicate predicate = predicate(
+            queryStringAnalyzer().query(
+                "FROM ne | WHERE id IN (FROM ne_rt_qty | KEEP id) | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | KEEP id"
+            )
+        );
+        assertThat(predicate.path(), equalTo("items"));
     }
 
     public void testNameThatIsARuntimeFieldInSomeIndicesIsRejectedAfterItsColumnIsDroppedOrRenamed() {
@@ -782,6 +833,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
 
     private TestAnalyzer fullTextAnalyzer() {
         return nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.FULL_TEXT));
+    }
+
+    private TestAnalyzer queryStringAnalyzer() {
+        return nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.QUERY_STRING));
     }
 
     private static TestAnalyzer nestedAnalyzer(TransportVersion minimumVersion) {

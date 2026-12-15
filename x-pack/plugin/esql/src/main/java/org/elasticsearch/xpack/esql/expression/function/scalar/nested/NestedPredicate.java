@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -54,6 +55,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeSet;
 
 /**
  * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
@@ -65,6 +67,8 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_any");
     /** Nodes that search the child documents with the full-text functions of a body. */
     public static final TransportVersion FULL_TEXT = TransportVersion.fromName("esql_nested_any_full_text");
+    /** Nodes that give the child documents to a body that searches them with {@code QSTR} and reads no child field. */
+    public static final TransportVersion QUERY_STRING = TransportVersion.fromName("esql_nested_any_query_string");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "NestedPredicate",
@@ -289,8 +293,10 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             toEvaluator.plannerSettings(),
             configuration()
         );
-        // The child documents follow the fields in the pages NestedChildren reads, and a body with no fields is constant.
-        int[] fieldChannels = new int[inputs.isEmpty() ? 0 : inputs.size() + 1];
+        // The child documents follow the fields in the pages NestedChildren reads. A body with no fields is constant, unless a
+        // full-text function in it, such as QSTR, searches the child documents.
+        boolean constant = inputs.isEmpty() && body.anyMatch(FullTextFunction.class::isInstance) == false;
+        int[] fieldChannels = new int[constant ? 0 : inputs.size() + 1];
         for (int i = 0; i < fieldChannels.length; i++) {
             fieldChannels[i] = i + 1;
         }
@@ -307,9 +313,27 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     /**
      * A full-text function of the body runs its query on the child documents, which a runtime field under the nested path is not
      * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing. Analysis refuses
-     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned.
+     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned. {@code QSTR} names its
+     * fields in its query string, so it is refused on a shard with any runtime field under the nested path.
      */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
+        if (body.anyMatch(QueryString.class::isInstance)) {
+            for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
+                for (String name : new TreeSet<>(shard.mappingLookup().getMatchingFieldNames(path + ".*"))) {
+                    if (shard.fieldType(name) instanceof AbstractScriptFieldType) {
+                        throw new IllegalArgumentException(
+                            "NESTED_ANY cannot search ["
+                                + path
+                                + "] with [QSTR]: ["
+                                + name
+                                + "] is a runtime field in ["
+                                + shard.shardIdentifier()
+                                + "]"
+                        );
+                    }
+                }
+            }
+        }
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
                 for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {

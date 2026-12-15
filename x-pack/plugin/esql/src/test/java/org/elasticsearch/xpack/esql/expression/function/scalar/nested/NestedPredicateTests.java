@@ -378,6 +378,45 @@ public class NestedPredicateTests extends ESTestCase {
         }
     }
 
+    public void testQueryStringOverACollectionWithARuntimeFieldOnTheShardIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | LIMIT 10");
+        // The shard defines a runtime field under the planned collection, as it does when one is added after the query is planned.
+        MapperService mapperService = mappers.createMapperService("""
+            {
+              "_doc": {
+                "runtime": { "items.calc": { "type": "keyword" } },
+                "properties": { "items": { "type": "nested", "properties": { "sku": { "type": "keyword" } } } }
+              }
+            }
+            """);
+        try (Directory directory = newDirectory()) {
+            new IndexWriter(directory, new IndexWriterConfig()).close();
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                SearchExecutionContext context = mappers.createSearchExecutionContext(mapperService, newSearcher(reader));
+                EsPhysicalOperationProviders.DefaultShardContext shard = new EsPhysicalOperationProviders.DefaultShardContext(
+                    0,
+                    new NoOpReleasable(),
+                    context,
+                    AliasFilter.EMPTY
+                );
+
+                IllegalArgumentException e = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard)))
+                );
+
+                assertThat(
+                    e.getMessage(),
+                    equalTo(
+                        "NESTED_ANY cannot search [items] with [QSTR]: [items.calc] is a runtime field in [" + shard.shardIdentifier() + "]"
+                    )
+                );
+            }
+        } finally {
+            mapperService.close();
+        }
+    }
+
     private static EvaluatorMapper.ToEvaluator toEvaluator(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
         return new EvaluatorMapper.ToEvaluator() {
             @Override

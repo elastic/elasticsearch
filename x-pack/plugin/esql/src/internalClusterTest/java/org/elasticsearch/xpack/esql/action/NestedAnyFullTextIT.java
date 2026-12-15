@@ -173,6 +173,51 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testQueryStringOverANamedCollection() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"items.note:hello\"))", "a", "b", "f", "g");
+    }
+
+    public void testQueryStringOnAKeywordChildIsExact() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"items.tag:x1\"))", "a", "d");
+    }
+
+    public void testQueryStringAndAComparisonHoldForTheSameChild() {
+        assertSameParents("NESTED_ANY(QSTR(\"items.note:hello\") AND items.tag == \"x1\")", "a");
+    }
+
+    public void testQueryStringOnAFieldOutsideTheNestedObjectsMatchesNoChild() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"id:a\"))");
+    }
+
+    public void testQueryStringWithoutAFieldSearchesTheFieldsOfEachChild() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"goodbye\"))", "a");
+    }
+
+    public void testQueryStringOverACollectionWithARuntimeFieldIsRefused() {
+        assertAcked(prepareCreate("runtime_notes").setMapping("""
+            {"runtime": {"items.calc": {"type": "keyword"}},
+             "properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"qty": {"type": "long"}}}}}
+            """));
+        prepareIndex("runtime_notes").setId("a").setSource("""
+            {"id": "a", "items": [{"calc": "x", "qty": 1}]}""", XContentType.JSON).get();
+        refresh("runtime_notes");
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            for (String query : List.of(
+                "FROM runtime_notes | WHERE NESTED_ANY(items, QSTR(\"items.calc:x\")) | KEEP id",
+                "FROM runtime_notes | WHERE NESTED_ANY(QSTR(\"items.qty:1\") AND items.qty == 1) | KEEP id",
+                "FROM runtime_notes | EVAL h = NESTED_ANY(items, QSTR(\"items.calc:x\")) | KEEP id, h"
+            )) {
+                Exception e = expectThrows(Exception.class, () -> run(query).close());
+                assertThat(
+                    query,
+                    e.getMessage(),
+                    containsString("NESTED_ANY cannot search [items] with [QSTR]: [items.calc] is a runtime field in some indices")
+                );
+            }
+        }
+    }
+
     private void assertSameParents(String condition, String... expected) {
         List<List<Object>> rows = Arrays.stream(expected).map(id -> List.<Object>of(id)).toList();
         for (boolean expensive : new boolean[] { true, false }) {

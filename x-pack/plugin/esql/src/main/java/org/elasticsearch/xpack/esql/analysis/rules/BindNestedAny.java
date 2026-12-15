@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -42,6 +44,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 
 /**
  * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
@@ -98,6 +103,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                     }
                 });
             }
+            if (context.minimumVersion().supports(NestedPredicate.QUERY_STRING) == false) {
+                p.forEachExpression(NestedAny.class, any -> {
+                    if (any.body().anyMatch(QueryString.class::isInstance)) {
+                        throw error(any, "NESTED_ANY requires all nodes to support QSTR in its predicate");
+                    }
+                });
+            }
             if (p instanceof Filter == false && p instanceof Eval == false) {
                 throw error(nested, "NESTED_ANY is supported in EVAL and WHERE");
             }
@@ -131,6 +143,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
         rejectRuntimeFields(nested, reads, schema, input);
+        rejectQueryStringBesideRuntimeFields(nested, reads.path(), input);
         Inputs inputs = inputs(nested, input, reads, schema);
         checkSearchesChildren(nested, body);
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
@@ -176,21 +189,61 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /**
-     * Whether an index whose documents are the rows read defines {@code name} as a runtime field. This looks at the indices
-     * rather than at the columns that reach the predicate, so dropping or renaming the runtime field's column does not hide it.
-     * A LOOKUP JOIN index is resolved without the nested fields, so it never has one. The right side of an independent subquery
-     * join gives values to compare, not rows, so its indices are not looked at.
+     * {@code QSTR} names the fields it searches in its query string, so analysis cannot tell whether it reads a runtime field
+     * under the collection. A runtime field is computed from the parent document, so the nested query and the search of each
+     * child document would disagree on it. A collection with one in some index is refused rather than searched differently.
      */
+    private static void rejectQueryStringBesideRuntimeFields(NestedAny nested, String path, LogicalPlan input) {
+        if (nested.body().anyMatch(QueryString.class::isInstance) == false) {
+            return;
+        }
+        String runtimeField = runtimeFieldOfTheRows(input, name -> name.startsWith(path + "."));
+        if (runtimeField != null) {
+            throw error(
+                nested,
+                "NESTED_ANY cannot search ["
+                    + path
+                    + "] with [QSTR]: ["
+                    + runtimeField
+                    + "] is a runtime field in some indices; exclude those indices to search the nested objects"
+            );
+        }
+    }
+
     private static boolean isRuntimeFieldOfTheRows(LogicalPlan plan, String name) {
+        return runtimeFieldOfTheRows(plan, name::equals) != null;
+    }
+
+    /**
+     * The first name, in sorted order, that an index whose documents are the rows read defines as a runtime field and that
+     * {@code name} accepts, or {@code null} when there is none. This looks at the indices rather than at the columns that reach
+     * the predicate, so dropping or renaming the runtime field's column does not hide it. A LOOKUP JOIN index is resolved without
+     * the nested fields, so it never has one. The right side of an independent subquery join gives values to compare, not rows,
+     * so its indices are not looked at.
+     */
+    @Nullable
+    private static String runtimeFieldOfTheRows(LogicalPlan plan, Predicate<String> name) {
         if (plan instanceof EsRelation relation) {
-            return namesAParentRuntimeField(relation.output(), name);
+            return parentRuntimeFields(relation.output()).stream().filter(name).findFirst().orElse(null);
         }
         for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
-            if (isRuntimeFieldOfTheRows(child, name)) {
-                return true;
+            String found = runtimeFieldOfTheRows(child, name);
+            if (found != null) {
+                return found;
             }
         }
-        return false;
+        return null;
+    }
+
+    /** The runtime fields of the parent documents that the nested collections in {@code output} name, in sorted order. */
+    private static SortedSet<String> parentRuntimeFields(List<Attribute> output) {
+        SortedSet<String> names = new TreeSet<>();
+        for (Attribute attribute : output) {
+            if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField scope) {
+                names.addAll(scope.parentRuntimeFields());
+            }
+        }
+        return names;
     }
 
     /** Whether a nested collection in {@code output} has a runtime field of its parent documents named {@code name}. */

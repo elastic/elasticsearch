@@ -2995,9 +2995,10 @@ public class NdJsonPageDecoder implements Closeable {
     private static final class NameScope {
         /**
          * A set that held more names than this is dropped rather than cleared: clearing walks the whole table, so
-         * one very wide object would otherwise tax every later object checked here.
+         * one very wide object would otherwise tax every later object checked here. Below it the set is kept, since
+         * building a set again for every object of a few hundred names costs more than clearing one.
          */
-        static final int MAX_RETAINED_NAMES = 64;
+        static final int MAX_RETAINED_NAMES = 256;
 
         @Nullable
         private String first;

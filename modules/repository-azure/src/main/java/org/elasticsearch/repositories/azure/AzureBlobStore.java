@@ -495,7 +495,8 @@ public class AzureBlobStore implements BlobStore {
      * @param chunkSize the chunk size in bytes
      * @return a Flux of ByteBuffers
      */
-    private Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
+    // package-private and static for testing
+    static Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
         assert delegate.markSupported() : "An InputStream with mark support was expected";
         // We need to introduce a read barrier in order to provide visibility for the underlying
         // input stream state as the input stream can be read from different threads.

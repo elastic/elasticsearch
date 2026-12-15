@@ -14,7 +14,6 @@ import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
-import org.elasticsearch.cluster.metadata.RepositoryMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.repositories.azure.executors.ReactorScheduledExecutorService;
@@ -26,7 +25,6 @@ import org.junit.Before;
 import org.reactivestreams.Subscription;
 
 import java.io.InputStream;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -120,17 +118,6 @@ public class AzureBlobStoreToFluxTests extends ESTestCase {
         assertBuffersAreDeliveredOnceAndInOrderUnderConcurrentDemand();
     }
 
-    /** Invokes the private, instance-state-free {@code AzureBlobStore#convertStreamToByteBuffer}. */
-    private static Flux<ByteBuffer> toFlux(InputStream stream, long length) throws Exception {
-        final RepositoryMetadata metadata = new RepositoryMetadata("test", AzureRepository.TYPE, Settings.EMPTY);
-        final AzureBlobStore blobStore = new AzureBlobStore(metadata, null, null);
-        final Method method = AzureBlobStore.class.getDeclaredMethod("convertStreamToByteBuffer", InputStream.class, long.class, int.class);
-        method.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        final Flux<ByteBuffer> flux = (Flux<ByteBuffer>) method.invoke(blobStore, stream, length, BUFFER_SIZE);
-        return flux;
-    }
-
     private void assertBuffersAreDeliveredOnceAndInOrderUnderConcurrentDemand() throws Exception {
         final int fullBuffers = 2000;
         final long length = (long) fullBuffers * BUFFER_SIZE + randomIntBetween(8, BUFFER_SIZE);
@@ -146,7 +133,7 @@ public class AzureBlobStoreToFluxTests extends ESTestCase {
                 final long seed = randomLong();
                 final RecordingSubscriber subscriber = new RecordingSubscriber(first + i, eventLoop, done);
                 subscribers.add(subscriber);
-                toFlux(new SelfDescribingStream(length, seed), length).subscribe(subscriber);
+                AzureBlobStore.convertStreamToByteBuffer(new SelfDescribingStream(length, seed), length, BUFFER_SIZE).subscribe(subscriber);
             }
             safeAwait(done, TimeValue.timeValueSeconds(60));
             for (RecordingSubscriber subscriber : subscribers) {

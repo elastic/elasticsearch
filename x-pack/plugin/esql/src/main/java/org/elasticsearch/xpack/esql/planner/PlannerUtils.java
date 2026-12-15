@@ -836,18 +836,27 @@ public class PlannerUtils {
         for (EsRelation relation : relations) {
             relation.originalIndices().forEach((cluster, names) -> byCluster.computeIfAbsent(cluster, c -> new HashSet<>()).add(names));
         }
-        Set<String> expressions = new LinkedHashSet<>();
+        List<String> expressions = new ArrayList<>();
         byCluster.forEach((cluster, lists) -> {
-            boolean keepExclusions = lists.size() == 1;
-            for (List<String> names : lists) {
-                for (String name : names) {
-                    if (keepExclusions || name.startsWith("-") == false) {
-                        expressions.add(RemoteClusterAware.buildRemoteIndexName(cluster.isEmpty() ? null : cluster, name));
+            String alias = cluster.isEmpty() ? null : cluster;
+            if (lists.size() == 1) {
+                // in order and as is: an expression after an exclusion can add back what it excluded
+                for (String name : lists.iterator().next()) {
+                    expressions.add(RemoteClusterAware.buildRemoteIndexName(alias, name));
+                }
+            } else {
+                Set<String> includes = new LinkedHashSet<>();
+                for (List<String> names : lists) {
+                    for (String name : names) {
+                        if (name.startsWith("-") == false) {
+                            includes.add(RemoteClusterAware.buildRemoteIndexName(alias, name));
+                        }
                     }
                 }
+                expressions.addAll(includes);
             }
         });
-        return new ArrayList<>(expressions);
+        return expressions;
     }
 
     /**

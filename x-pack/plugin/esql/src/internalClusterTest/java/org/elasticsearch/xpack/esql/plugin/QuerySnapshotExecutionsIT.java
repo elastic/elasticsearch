@@ -274,6 +274,19 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * An expression after an exclusion adds back what it excluded, as it does without a snapshot.
+     */
+    public void testIndexAddedBackAfterItsExclusion() {
+        assertAcked(prepareCreate("test-excluded").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        prepareIndex("test-excluded").setSource("v", 0).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        assertThat(
+            values("FROM test*,-test-excluded,test* | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"),
+            equalTo(List.of((long) DOCS + 1, (long) DOCS + 1))
+        );
+        assertNoSnapshotLeft();
+    }
+
+    /**
      * A missing index in {@code FROM} is resolved as it is without a snapshot.
      */
     public void testMissingIndex() {

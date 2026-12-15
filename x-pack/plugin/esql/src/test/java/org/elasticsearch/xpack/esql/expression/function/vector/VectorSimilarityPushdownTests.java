@@ -170,4 +170,39 @@ public class VectorSimilarityPushdownTests extends ESTestCase {
         ElementType type = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
         assertNull(push(HAMMING, type, vector(1f, 2f, 3f)));
     }
+
+    public void testSupportsBlockLoaderConfigMatchesVectorRepresentation() {
+        VectorSimilarityFunctionConfig floatConfig = new VectorSimilarityFunctionConfig(
+            DotProduct.SIMILARITY_FUNCTION,
+            new float[] { 1f, 2f, 3f }
+        );
+        VectorSimilarityFunctionConfig byteConfig = new VectorSimilarityFunctionConfig(
+            DotProduct.SIMILARITY_FUNCTION,
+            new byte[] { 1, 2, 3 }
+        );
+        VectorSimilarityFunctionConfig hammingFloatConfig = new VectorSimilarityFunctionConfig(
+            Hamming.SIMILARITY_FUNCTION,
+            new float[] { 1f, 2f, 3f }
+        );
+        VectorSimilarityFunctionConfig hammingByteConfig = new VectorSimilarityFunctionConfig(
+            Hamming.SIMILARITY_FUNCTION,
+            new byte[] { 1, 2, 3 }
+        );
+
+        for (ElementType floatType : List.of(ElementType.FLOAT, ElementType.BFLOAT16)) {
+            var ft = fieldType(floatType);
+            assertTrue(ft.supportsBlockLoaderConfig(floatConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+            assertFalse(ft.supportsBlockLoaderConfig(byteConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+            assertFalse(ft.supportsBlockLoaderConfig(hammingFloatConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+            assertFalse(ft.supportsBlockLoaderConfig(hammingByteConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+        }
+
+        for (ElementType byteType : List.of(ElementType.BYTE, ElementType.BIT)) {
+            var ft = fieldType(byteType);
+            assertFalse(ft.supportsBlockLoaderConfig(floatConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+            assertTrue(ft.supportsBlockLoaderConfig(byteConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+            assertFalse(ft.supportsBlockLoaderConfig(hammingFloatConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+            assertTrue(ft.supportsBlockLoaderConfig(hammingByteConfig, MappedFieldType.FieldExtractPreference.DOC_VALUES));
+        }
+    }
 }

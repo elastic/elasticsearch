@@ -43,6 +43,9 @@ import java.util.Map;
  * Precondition on the caller: two drains of one node never share a drain time. The Usage API answers a record that reuses an id with a
  * success and keeps the first, so a second record with the same id and other content is lost silently. The reporter guarantees it
  * by moving a drain time that would not be later than the previous one.
+ * <p>
+ * With a {@link SourceIdentity#local() local} identity (the on-prem usage store) no exempt record is built: the store has no
+ * exemption field, so failed and cancelled usage is not reported there at all.
  */
 public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
 
@@ -79,7 +82,7 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
         // Outcome order, not map order, so that the records come out in the same order for the same snapshot.
         for (Outcome outcome : Outcome.values()) {
             CpuComponents drained = snapshot.byOutcome().get(outcome);
-            if (drained == null) {
+            if (drained == null || (identity.local() && outcome != Outcome.SUCCESS)) {
                 continue;
             }
             // A negative component is an anomaly of the metrics: it is dropped before summing, so that the quantity and the
@@ -141,17 +144,19 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
     private void reportIncompleteIdentity(SourceIdentity identity, UsageSnapshot snapshot) {
         List<String> missing = new ArrayList<>();
         addIfMissing(missing, "node id", identity.nodeId());
-        addIfMissing(missing, "deployment id", identity.deploymentId());
-        addIfMissing(missing, "cluster id", identity.clusterId());
-        addIfMissing(missing, "provider", identity.provider());
-        addIfMissing(missing, "region", identity.region());
+        if (identity.local() == false) {
+            addIfMissing(missing, "deployment id", identity.deploymentId());
+            addIfMissing(missing, "cluster id", identity.clusterId());
+            addIfMissing(missing, "provider", identity.provider());
+            addIfMissing(missing, "region", identity.region());
+        }
         long lostMillis = snapshot.byOutcome().values().stream().mapToLong(c -> Math.max(0, c.totalNanos()) / NANOS_PER_MILLI).sum();
         logger.error(
             "{}",
             UsageReportingLogs.line(
                 UsageReportingLogs.IDENTITY_INCOMPLETE,
                 "deployment",
-                identity.deploymentId(),
+                identity.logLabel(),
                 "missing",
                 String.join(", ", missing),
                 "quantity_ms",

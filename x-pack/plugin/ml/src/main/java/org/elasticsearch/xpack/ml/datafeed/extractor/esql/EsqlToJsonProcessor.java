@@ -87,7 +87,7 @@ class EsqlToJsonProcessor implements Releasable {
         );
     }
 
-    private static int indexOfColumn(List<? extends ColumnInfo> columns, String columnName) {
+    static int indexOfColumn(List<? extends ColumnInfo> columns, String columnName) {
         for (int index = 0; index < columns.size(); index++) {
             if (columnName.equals(columns.get(index).name())) {
                 return index;

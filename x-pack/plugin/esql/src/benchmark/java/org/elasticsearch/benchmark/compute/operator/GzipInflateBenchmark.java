@@ -81,9 +81,7 @@ import java.util.zip.Inflater;
  *       checking versus inflate proper.</li>
  * </ul>
  *
- * <p>The {@code drainBufferBytes} values bracket {@code NdJsonFormatReader.DEFAULT_SEGMENT_SIZE}
- * (4 MiB); the smaller values cover tuned configurations and the CSV reader's typical
- * segment shape.
+ * <p>The {@code drainBufferBytes} value is {@code NdJsonFormatReader.DEFAULT_SEGMENT_SIZE} (1 MiB).
  */
 @Warmup(iterations = 3, time = 2)
 @Measurement(iterations = 5, time = 3)
@@ -108,8 +106,8 @@ public class GzipInflateBenchmark {
     /**
      * Drain buffer size used to pull bytes out of the decompressed stream. Mirrors the
      * pool-sized buffers used by {@code StreamingParallelParsingCoordinator} (chunk size
-     * derives from {@code SegmentableFormatReader#minimumSegmentSize}, typically in the
-     * 256 KiB – 4 MiB range for CSV/NDJSON). One representative value keeps the matrix
+     * derives from {@code SegmentableFormatReader#minimumSegmentSize}; the NDJSON default is
+     * 1 MiB, and a tuned {@code segment_size} can be larger). One representative value keeps the matrix
      * tractable; override with {@code -p drainBufferBytes=...} to sweep.
      */
     @Param({ "1048576" })

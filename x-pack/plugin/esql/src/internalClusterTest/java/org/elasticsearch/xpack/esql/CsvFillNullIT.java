@@ -41,7 +41,8 @@ import static org.junit.Assume.assumeTrue;
  *     result has nulls.</li>
  *     <li>{@code DEFAULT}. A null in a column of a type that has a default ({@code integer}, {@code long}, {@code unsigned_long},
  *     {@code double}, {@code keyword}, {@code text} and {@code boolean}) becomes that default, a null in any other column stays, and
- *     a result with no nulls is unchanged. The columns without a default are listed in one added warning.</li>
+ *     a result with no nulls is unchanged. The columns without a default are listed in one added warning. A spec with a column
+ *     of type {@code unsupported} only runs with {@code NULL}, see {@link #hasUnsupportedColumn}.</li>
  * </ul>
  * The query is never expected to fail, so any exception from {@code FILLNULL} fails the test.
  */
@@ -118,9 +119,11 @@ public class CsvFillNullIT extends CsvIT {
 
         Map<String, Fill> fills = new ConcurrentHashMap<>();
         for (Object[] spec : selected) {
-            // DEFAULT would collapse the multivalue of an INLINE STATS aggregate (#167811), so such a spec is sampled with the no-op only,
-            // and no slot of the sample is spent on a run that the test then skips.
-            Fill fill = collapsesInlineStatsMultivalueUnderDefault((CsvSpecReader.CsvTestCase) spec[4])
+            // DEFAULT would collapse the multivalue of an INLINE STATS aggregate (#167811), and its warnings cannot be derived for a
+            // column of type unsupported, so such a spec is sampled with the no-op only, and no slot of the sample is spent on a run that
+            // the test then skips.
+            CsvSpecReader.CsvTestCase testCase = (CsvSpecReader.CsvTestCase) spec[4];
+            Fill fill = collapsesInlineStatsMultivalueUnderDefault(testCase) || hasUnsupportedColumn(testCase)
                 ? Fill.NULL_NO_OP
                 : Fill.values()[rng.nextInt(Fill.values().length)];
             fills.put(spec[1] + "." + spec[2], fill);
@@ -201,6 +204,15 @@ public class CsvFillNullIT extends CsvIT {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the result has a column of type {@code unsupported}. {@code DEFAULT ON *} warns about one that may hold values, such as a
+     * type conflict across indices, and not about one that is always null, such as a field of a type ES|QL does not support, and the
+     * spec does not tell the two apart.
+     */
+    private static boolean hasUnsupportedColumn(CsvSpecReader.CsvTestCase testCase) {
+        return rawColumnTypes(testCase).contains("unsupported");
     }
 
     private static boolean hasMetadataColumn(CsvSpecReader.CsvTestCase testCase) {
@@ -303,11 +315,8 @@ public class CsvFillNullIT extends CsvIT {
             List<String> unfillable = new ArrayList<>();
             for (int i = 0; i < rawTypes.size(); i++) {
                 String name = loaded.columnNames().get(i);
-                // A column of type unsupported, as when the indices disagree on its type, is left unchanged without a warning, see
-                // https://github.com/elastic/elasticsearch/issues/167575.
-                if (defaultedType(rawTypes.get(i)) == null
-                    && leftAloneByAllFields(name) == false
-                    && rawTypes.get(i).equals("unsupported") == false) {
+                assert rawTypes.get(i).equals("unsupported") == false : "a spec with an unsupported column is not run with DEFAULT";
+                if (defaultedType(rawTypes.get(i)) == null && leftAloneByAllFields(name) == false) {
                     unfillable.add(name);
                 }
             }

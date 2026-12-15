@@ -26,17 +26,14 @@ import java.util.Map;
 /**
  * A Gradle runner that delegates to another runner, optionally configuring
  * - the configuring cache parameter
- * - the internal restricted build api service
  */
 public class BuildConfigurationAwareGradleRunner extends GradleRunner {
     private final GradleRunner delegate;
     private final boolean ccCompatible;
-    private final boolean buildApiRestrictionsDisabled;
 
-    public BuildConfigurationAwareGradleRunner(GradleRunner delegate, boolean ccCompatible, boolean buildApiRestrictionsDisabled) {
+    public BuildConfigurationAwareGradleRunner(GradleRunner delegate, boolean ccCompatible) {
         this.delegate = delegate;
         this.ccCompatible = ccCompatible;
-        this.buildApiRestrictionsDisabled = buildApiRestrictionsDisabled;
     }
 
     @Override
@@ -84,9 +81,6 @@ public class BuildConfigurationAwareGradleRunner extends GradleRunner {
         List<String> effectiveArgs = new ArrayList<>(arguments);
         if (ccCompatible) {
             effectiveArgs.add("--configuration-cache");
-        }
-        if (buildApiRestrictionsDisabled) {
-            effectiveArgs.add("-Dorg.elasticsearch.gradle.build-api-restriction.disabled=" + buildApiRestrictionsDisabled);
         }
         delegate.withArguments(effectiveArgs);
         return this;

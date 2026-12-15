@@ -9,15 +9,14 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The per-column min/max/null-count fold the cache serves. It had no suite of its own -- it was reached only
@@ -32,12 +31,12 @@ import java.util.Map;
  */
 public class ColumnStatsAccumulatorTests extends ESTestCase {
 
-    private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, true);
     }
 
     public void testMultivalueListFoldsEveryElement() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("v", DataType.LONG) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("v", DataType.LONG) });
         acc.acceptValueAt(0, List.of(5L, 1L, 9L));
         Map<String, ExternalStats.ColumnStats> snap = acc.snapshot();
         assertEquals(3L, snap.get("v").valueCount());
@@ -47,7 +46,7 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testEmptyListCountsAsNull() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("v", DataType.LONG) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("v", DataType.LONG) });
         acc.acceptValueAt(0, List.of());
         Map<String, ExternalStats.ColumnStats> snap = acc.snapshot();
         assertEquals(0L, snap.get("v").valueCount());
@@ -57,7 +56,7 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testNullListElementCountsAsNull() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("v", DataType.LONG) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("v", DataType.LONG) });
         acc.acceptValueAt(0, Arrays.asList(3L, null));
         Map<String, ExternalStats.ColumnStats> snap = acc.snapshot();
         assertEquals(1L, snap.get("v").valueCount());
@@ -67,7 +66,9 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testUntrackedTypeCountsValuesButNeverMinMax() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("u", DataType.UNSIGNED_LONG) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(
+            new DatasetField[] { attr("u", DataType.UNSIGNED_LONG) }
+        );
         acc.acceptValueAt(0, -1L); // 2^64-1 as stored signed long — signed min/max would be WRONG-ORDER
         acc.acceptValueAt(0, 1L);
         Map<String, ExternalStats.ColumnStats> snap = acc.snapshot();
@@ -77,7 +78,7 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testBooleanScalarMinMax() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("b", DataType.BOOLEAN) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("b", DataType.BOOLEAN) });
         acc.acceptValueAt(0, Boolean.FALSE);
         acc.acceptValueAt(0, Boolean.TRUE);
         Map<String, ExternalStats.ColumnStats> snap = acc.snapshot();
@@ -87,7 +88,9 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testTypedFeedToUntrackedColumnCountsButNoMinMax() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("u", DataType.UNSIGNED_LONG) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(
+            new DatasetField[] { attr("u", DataType.UNSIGNED_LONG) }
+        );
         acc.acceptBooleanAt(0, true);
         acc.acceptIntAt(0, 3);
         acc.acceptDoubleAt(0, 3.5);
@@ -100,7 +103,7 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testDoubleMinMaxSkipNaN() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("d", DataType.DOUBLE) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("d", DataType.DOUBLE) });
         acc.acceptDoubleAt(0, Double.NaN);
         acc.acceptDoubleAt(0, 0.0);
         acc.acceptDoubleAt(0, Double.NaN);
@@ -111,7 +114,7 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testAllNaNDoubleColumnIsNaN() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("d", DataType.DOUBLE) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("d", DataType.DOUBLE) });
         acc.acceptDoubleAt(0, Double.NaN);
         acc.acceptDoubleAt(0, Double.NaN);
         Map<String, ExternalStats.ColumnStats> snap = acc.snapshot();
@@ -120,7 +123,7 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
     }
 
     public void testOutOfRangeIndicesSilentlyIgnored() {
-        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("v", DataType.LONG) });
+        ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("v", DataType.LONG) });
         acc.acceptNullAt(-1);
         acc.acceptNullAt(1);
         acc.acceptBooleanAt(-1, true);
@@ -146,8 +149,8 @@ public class ColumnStatsAccumulatorTests extends ESTestCase {
         assertTrue(ColumnStatsAccumulator.forSchema(null).isEmpty());
         assertTrue(ColumnStatsAccumulator.forSchema(List.of()).isEmpty());
         assertTrue(ColumnStatsAccumulator.forProjectedAttributes(null).isEmpty());
-        assertTrue(ColumnStatsAccumulator.forProjectedAttributes(new Attribute[0]).isEmpty());
+        assertTrue(ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[0]).isEmpty());
         assertEquals(Map.of(), ColumnStatsAccumulator.forSchema(null).snapshot());
-        assertFalse(ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { attr("v", DataType.LONG) }).isEmpty());
+        assertFalse(ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { attr("v", DataType.LONG) }).isEmpty());
     }
 }

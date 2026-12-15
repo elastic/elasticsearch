@@ -479,6 +479,32 @@ public class SearchExecutionContextTests extends ESTestCase {
         assertEquals("Runtime field [field] was set to null but its removal is not supported in this context", exception.getMessage());
     }
 
+    public void testIsRuntimeField() {
+        MappingLookup mappingLookup = createMappingLookup(
+            List.of(new MockFieldMapper.FakeFieldType("pig"), new MockFieldMapper.FakeFieldType("cat")),
+            List.of(new TestRuntimeField("runtime", "long"), new TestRuntimeField("pig", "keyword"))
+        );
+        SearchExecutionContext context = createSearchExecutionContext(
+            "uuid",
+            null,
+            mappingLookup,
+            Map.of("dog", Map.of("type", "long"), "cat", Map.of("type", "keyword"))
+        );
+        for (String runtime : List.of("runtime", "pig", "dog", "cat")) {
+            assertTrue(runtime, context.isRuntimeField(runtime, context.getFieldType(runtime)));
+        }
+        assertFalse(context.isRuntimeField("cat", mappingLookup.getFieldType("cat")));
+        assertFalse(context.isRuntimeField("runtime", null));
+        assertFalse(context.isRuntimeField("missing", context.getFieldType("missing")));
+        SearchExecutionContext mappedOnly = createSearchExecutionContext(
+            "uuid",
+            null,
+            createMappingLookup(List.of(new MockFieldMapper.FakeFieldType("cat")), List.of()),
+            Map.of()
+        );
+        assertFalse(mappedOnly.isRuntimeField("cat", mappedOnly.getFieldType("cat")));
+    }
+
     public void testSearchRequestRuntimeFieldsAndMultifieldDetection() {
         Map<String, Object> runtimeMappings = Map.ofEntries(
             Map.entry("cat", Map.of("type", "keyword")),
@@ -989,7 +1015,7 @@ public class SearchExecutionContextTests extends ESTestCase {
     }
 
     // ------------------------------------------------------------------
-    // script field decode-buffer accounting routing (see ScriptFieldMemoryEstimator)
+    // script field decode-buffer accounting routing (see SearchLookup)
     // ------------------------------------------------------------------
 
     public void testScriptFieldMemoryAttributedToSearcherLeavesAndReleasedPerLeaf() throws IOException {
@@ -1008,8 +1034,8 @@ public class SearchExecutionContextTests extends ESTestCase {
                     searcher.setCircuitBreaker(breaker);
                     SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
 
-                    context.accountScriptFieldMemory(100L, "field", reader.leaves().get(0));
-                    context.accountScriptFieldMemory(200L, "other", reader.leaves().get(1));
+                    context.accountScriptFieldMemory(reader.leaves().get(0), 100L, "script_doc_values:field");
+                    context.accountScriptFieldMemory(reader.leaves().get(1), 200L, "script_doc_values:other");
                     assertEquals(300L, breaker.used);
                     assertEquals(
                         "the searcher's per-leaf accounting must take the memory, not the request-scoped pool",
@@ -1022,7 +1048,7 @@ public class SearchExecutionContextTests extends ESTestCase {
                     assertEquals("scoring the leaves must release the accounted memory", 0L, breaker.used);
 
                     // memory accounted against a leaf that is never scored again is released when the searcher closes
-                    context.accountScriptFieldMemory(100L, "field", reader.leaves().get(0));
+                    context.accountScriptFieldMemory(reader.leaves().get(0), 100L, "script_doc_values:field");
                     assertEquals(100L, breaker.used);
                 }
                 assertEquals("closing the searcher must release the residual accounted memory", 0L, breaker.used);
@@ -1034,7 +1060,7 @@ public class SearchExecutionContextTests extends ESTestCase {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
         SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext("uuid", null), breaker);
 
-        context.accountScriptFieldMemory(100L, "field", null);
+        context.accountScriptFieldMemory(null, 100L, "script_doc_values:field");
         assertEquals("the memory is charged to the breaker exactly once", 100L, breaker.used);
         assertEquals(
             "the request-scoped pool must record the same single charge so it can refund it",
@@ -1058,7 +1084,7 @@ public class SearchExecutionContextTests extends ESTestCase {
                 try (ContextIndexSearcher searcher = newContextIndexSearcher(reader)) {
                     context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
 
-                    context.accountScriptFieldMemory(100L, "field", reader.leaves().get(0));
+                    context.accountScriptFieldMemory(reader.leaves().get(0), 100L, "script_doc_values:field");
                     assertEquals("the memory is charged to the breaker exactly once", 100L, breaker.used);
 
                     // unlike a searcher with a breaker, this searcher cannot release per leaf: scoring the leaf and

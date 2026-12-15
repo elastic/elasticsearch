@@ -134,6 +134,9 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  */
 public class Verifier {
 
+    static final String UNBOUNDED_SORT_WITHOUT_LIMIT = "SORT [{}] without a LIMIT is not supported by [_query/stream] with [store] set to "
+        + "[none]: add a LIMIT after the SORT, or remove the SORT";
+
     static final String UNMAPPED_TIMESTAMP_SUFFIX = "; the [unmapped_fields] setting does not apply to the implicit @timestamp reference";
 
     /**
@@ -175,12 +178,6 @@ public class Verifier {
 
         Failures failures = new Failures();
 
-        // Checked first: in these modes, the join keys may resolve in ways the join does not support, and add errors of their own.
-        checkSubqueryJoinUnmappedFields(plan, unmappedResolution, context, failures);
-        if (failures.hasFailures()) {
-            return failures.failures();
-        }
-
         boolean unmappedTimestampHandled = unmappedResolution != UnmappedResolution.DEFAULT
             && isTimestampUnmappedInAllIndices(plan, failures);
 
@@ -201,6 +198,7 @@ public class Verifier {
             checkLoadAllModeSupportedCommands(plan, failures);
         }
 
+        checkUnboundedSortWithUnlimitedResults(plan, context, failures);
         checkTStepIncompatibleWithTRange(plan, failures);
         checkTimeSeriesCollapseSupported(plan, failures, context.minimumVersion());
         checkHighlightSupported(plan, failures, context.minimumVersion());
@@ -412,6 +410,24 @@ public class Verifier {
                 )
             )
         );
+    }
+
+    /**
+     * A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and max_bytes,
+     * so no implicit limit is added, and a SORT with no LIMIT after it has nothing to bound it. This is a failure of the verification
+     * and not an exception of the analysis, so that unresolved attributes and the other failures are reported first or with it.
+     * A SORT before an inference command (RERANK, COMPLETION, ...) is bounded by that command's row limit, so it is accepted.
+     * A SORT whose input is capped by a LIMIT was already given a LIMIT above it by {@code AddImplicitLimit}.
+     * INTO reports its own failure for an unbounded SORT.
+     */
+    private static void checkUnboundedSortWithUnlimitedResults(LogicalPlan plan, AnalyzerContext context, Failures failures) {
+        if (context.configuration() == null || context.configuration().unlimitedResults() == false || plan instanceof Into) {
+            return;
+        }
+        OrderBy sort = Into.unboundedSort(plan);
+        if (sort != null) {
+            failures.add(fail(sort, UNBOUNDED_SORT_WITHOUT_LIMIT, sort.sourceText()));
+        }
     }
 
     private static void checkTStepIncompatibleWithTRange(LogicalPlan plan, Failures failures) {
@@ -800,34 +816,6 @@ public class Verifier {
     }
 
     /**
-     * Rejects a {@code JOIN} on a subquery in a scope whose {@code unmapped_fields} is not the default. A view decides the mode of its
-     * own body, as in {@link #checkLoadRestrictions}.
-     */
-    private static void checkSubqueryJoinUnmappedFields(
-        LogicalPlan plan,
-        UnmappedResolution resolution,
-        AnalyzerContext context,
-        Failures failures
-    ) {
-        if (plan instanceof BranchPlan branchPlan) {
-            List<LogicalPlan> children = branchPlan.children();
-            for (int i = 0; i < children.size(); i++) {
-                UnmappedResolution childResolution = branchPlan.isViewBranch(i)
-                    ? ViewQuerySettings.forView(branchPlan.branchIdentity(i).settingsViewName(), context.viewSettings()).unmappedFields()
-                    : resolution;
-                checkSubqueryJoinUnmappedFields(children.get(i), childResolution, context, failures);
-            }
-            return;
-        }
-        if (plan instanceof SubqueryJoin join && resolution != UnmappedResolution.DEFAULT) {
-            failures.add(fail(join, "JOIN on a subquery is not supported with unmapped_fields=\"{}\"", resolution.settingValue()));
-        }
-        for (LogicalPlan child : plan.children()) {
-            checkSubqueryJoinUnmappedFields(child, resolution, context, failures);
-        }
-    }
-
-    /**
      * Applies the loading-mode restrictions to one scope, then to each nested view under that view's own mode.
      * A view branch is not inspected as part of the enclosing scope.
      * <p>
@@ -950,6 +938,8 @@ public class Verifier {
             || plan instanceof Highlight
             || plan instanceof MMR
             || plan instanceof AbstractInSubqueryJoin
+            // The subquery's unmapped fields are not returned: _unmapped_fields comes from the left side only.
+            || plan instanceof SubqueryJoin
             // The time-series commands. PackDims and UnpackDims pack and unpack the dimension columns that a time-series aggregation groups
             // by. METRICS_INFO and TS_INFO replace the columns of their input with their own, so, like STATS, they do not return the
             // _unmapped_fields column.

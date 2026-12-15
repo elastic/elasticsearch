@@ -628,6 +628,24 @@ result:double       | step:datetime            | cluster:keyword | pod:keyword
 4.123880597014925   | 2024-05-10T00:30:00.000Z | staging         | one
 ;
 
+// A label that group_left copies is an attribute of the one-side RHS, not a column of a query of its own as after a JOIN on a
+// subquery, so a full-text function can search it. dst is computed, so the search runs over its values.
+vector_match_group_left_match_on_computed_label
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_label_functions
+required_capability: fn_match_runtime_filter
+PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx) / on (cluster) group_left (dst) sum by (cluster, dst) (label_replace(network.eth0.rx, "dst", "c-$1", "cluster", "(.*)")))
+| WHERE MATCH(dst, "c-prod")
+| KEEP step, cluster, dst
+| SORT step;
+
+step:datetime            | cluster:keyword | dst:keyword
+2024-05-10T00:10:00.000Z | prod            | c-prod
+2024-05-10T00:20:00.000Z | prod            | c-prod
+2024-05-10T00:30:00.000Z | prod            | c-prod
+;
+
 // group_right(label): copy pod from the one-side LHS while matching on cluster.
 vector_match_group_right_include_label
 required_capability: promql_command_v0

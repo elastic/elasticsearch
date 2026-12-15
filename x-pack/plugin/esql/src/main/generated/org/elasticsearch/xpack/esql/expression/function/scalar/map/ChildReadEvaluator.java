@@ -31,7 +31,7 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
   private final ExpressionEvaluator maps;
 
-  private final MapLike.ChildReader reader;
+  private final MapLike.BytesChildReader reader;
 
   private final BytesRef scratch;
 
@@ -41,8 +41,9 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
   private Warnings warnings;
 
-  public ChildReadEvaluator(Source source, ExpressionEvaluator maps, MapLike.ChildReader reader,
-      BytesRef scratch, List<BytesRef> children, DriverContext driverContext) {
+  public ChildReadEvaluator(Source source, ExpressionEvaluator maps,
+      MapLike.BytesChildReader reader, BytesRef scratch, List<BytesRef> children,
+      DriverContext driverContext) {
     this.source = source;
     this.maps = maps;
     this.reader = reader;
@@ -109,13 +110,13 @@ public final class ChildReadEvaluator implements ExpressionEvaluator {
 
     private final ExpressionEvaluator.Factory maps;
 
-    private final MapLike.ChildReader reader;
+    private final MapLike.BytesChildReader reader;
 
     private final Function<DriverContext, BytesRef> scratch;
 
     private final Function<DriverContext, List<BytesRef>> children;
 
-    public Factory(Source source, ExpressionEvaluator.Factory maps, MapLike.ChildReader reader,
+    public Factory(Source source, ExpressionEvaluator.Factory maps, MapLike.BytesChildReader reader,
         Function<DriverContext, BytesRef> scratch,
         Function<DriverContext, List<BytesRef>> children) {
       this.source = source;

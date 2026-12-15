@@ -24,14 +24,6 @@ See: https://github.com/elastic/connectors/pull/4990[*PR 4990*]
 [[es-connectors-release-notes-8-19-27-bug-fixes]]
 ===== Bug fixes
 
-* Fixed the Google Cloud Storage connector completing a sync with a partial listing when listing a bucket's blobs failed. The sync now fails instead.
-See: https://github.com/elastic/connectors/pull/5143[*PR 5143*]
-* Fixed the Azure Blob Storage connector completing a sync with a partial listing when listing containers or blobs failed. The sync now fails instead.
-See: https://github.com/elastic/connectors/pull/5146[*PR 5146*]
-* Fixed the Dropbox connector reading only the first page of file and folder members when building document level security (DLS) permissions, so members past the first page were not granted access. Every page is now read.
-See: https://github.com/elastic/connectors/pull/5149[*PR 5149*]
-* Fixed Salesforce advanced sync rules that use `FIELDS()` skipping records when the query has its own `LIMIT` or `OFFSET`. Pages now follow the query's own `LIMIT`.
-See: https://github.com/elastic/connectors/pull/5153[*PR 5153*]
 * Fixed the Network Drive connector sending files again when a connection closed during a scan. Only the folder that failed is now retried, not the whole share.
 See: https://github.com/elastic/connectors/pull/5134[*PR 5134*]
 * Fixed the GitHub connector leaving files out of the index in large repositories when GitHub truncated the recursive file tree. The connector now walks the sub-trees.

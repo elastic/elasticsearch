@@ -2049,12 +2049,17 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
                 .build()
         );
         var indexName = randomIdentifier();
-        createIndex(indexName, 1, 0);
+        createIndex(indexName, indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build());
         ensureGreen(indexName);
+        var shardId = new ShardId(resolveIndex(indexName), 0);
         var shardCommitsContainer = getShardCommitsContainerForCurrentPrimaryTerm(indexName, indexNode, 0);
         indexDocsAndFlush(indexName);
         var cleaner = internalCluster().getInstance(StatelessCommitCleaner.class, indexNode);
-        assertBusy(() -> assertFalse(cleaner.hasPendingDeletes()));
+        // Commits deleted before the index is, e.g. the one superseded by the flush, must be gone from the object store
+        assertBusy(() -> {
+            assertFalse(cleaner.hasPendingDeletes());
+            assertThat(getObjectStoreService(indexNode).getCommitBlobsDeletionsInProgress(shardId), empty());
+        });
         final var commits = listBccBlobsWithAbsolutePath(shardCommitsContainer);
         assertThat(commits, not(empty()));
 

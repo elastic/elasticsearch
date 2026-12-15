@@ -360,22 +360,33 @@ final class InFlightCache<K, V> {
 
     private static <V> void invokeDirect(Consumer<ActionListener<V>> loader, ActionListener<V> listener) {
         AtomicBoolean completed = new AtomicBoolean();
+        ActionListener<V> once = ActionListener.assertOnce(ActionListener.notifyOnce(new ActionListener<>() {
+            @Override
+            public void onResponse(V result) {
+                completed.set(true);
+                listener.onResponse(result);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                completed.set(true);
+                listener.onFailure(e);
+            }
+        }));
         try {
-            loader.accept(ActionListener.wrap(result -> {
-                if (completed.compareAndSet(false, true)) {
-                    listener.onResponse(result);
-                }
-            }, e -> {
-                if (completed.compareAndSet(false, true)) {
-                    listener.onFailure(e);
-                }
-            }));
+            loader.accept(once);
         } catch (Throwable t) {
             if (completed.compareAndSet(false, true)) {
-                listener.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
-            }
-            if (t instanceof Error err) {
+                once.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
+            } else if (t instanceof RuntimeException re) {
+                throw re;
+            } else if (t instanceof Error err) {
                 throw err;
+            } else {
+                throw new AssertionError(t);
             }
         }
     }

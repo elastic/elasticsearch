@@ -18,8 +18,10 @@ import java.io.IOException;
 
 /**
  * {@code DATASET} on a node with federation enabled but the function's feature flag off. The flag is on by
- * default on a snapshot build, so the cluster turns it off explicitly, which makes this discriminate on every build:
- * were the function registered without its flag, the call would reach it and be answered by it instead.
+ * default on a snapshot build, so the cluster turns it off explicitly, which makes this discriminate on every build
+ * where federation is available: were the function registered without its flag, the call would reach it and be
+ * answered by it instead. On a Windows release build federation is unavailable whatever the setting, so this passes
+ * there regardless.
  */
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public class DatasetFunctionFlagOffRestIT extends ESRestTestCase {

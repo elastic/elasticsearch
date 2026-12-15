@@ -2654,7 +2654,7 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
         assertThat(newTemplate.modifiedDateMillis().orElseThrow(), is(2L));
     }
 
-    public void testPrivateSettingFromIndexSettingsProviderSucceeds() {
+    public void testPrivateSettingFromIndexSettingsProviderSucceeds() throws IOException {
         AtomicBoolean invoked = new AtomicBoolean(false);
         MetadataIndexTemplateService service = getMetadataIndexTemplateService(
             IndexSettingProviders.of(Set.of(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.getKey()), (additionalSettings) -> {
@@ -2775,18 +2775,42 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             .indexPatterns(List.of(dataStreamName))
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate());
 
+        // Only a mapping parameter is a reference, not a field with the same name
+        service.addIndexTemplateV2(
+            emptyProject(),
+            false,
+            "allowed",
+            systemTemplate.get()
+                .template(Template.builder().mappings(new CompressedXContent("{\"properties\":{\"inference_id\":{\"type\":\"keyword\"}}}")))
+                .build()
+        );
         final Map<String, ComposableIndexTemplate> rejected = Map.of(
             "composed_of",
             systemTemplate.get().componentTemplates(List.of("component")).build(),
             "index.default_pipeline",
-            systemTemplate.get().template(Template.builder().settings(Settings.builder().put("index.default_pipeline", "pipeline"))).build()
+            systemTemplate.get()
+                .template(Template.builder().settings(Settings.builder().put("index.default_pipeline", "pipeline")))
+                .build(),
+            "index.lifecycle.name",
+            systemTemplate.get().template(Template.builder().settings(Settings.builder().put("index.lifecycle.name", "policy"))).build(),
+            "index.analysis.filter.synonyms.synonyms_set",
+            systemTemplate.get()
+                .template(Template.builder().settings(Settings.builder().put("index.analysis.filter.synonyms.synonyms_set", "set")))
+                .build(),
+            "inference_id [endpoint]",
+            systemTemplate.get()
+                .template(
+                    Template.builder()
+                        .mappings(new CompressedXContent("{\"properties\":{\"field\":{\"type\":\"text\",\"inference_id\":\"endpoint\"}}}"))
+                )
+                .build()
         );
         for (Map.Entry<String, ComposableIndexTemplate> entry : rejected.entrySet()) {
             Exception e = expectThrows(
                 InvalidIndexTemplateException.class,
                 () -> service.addIndexTemplateV2(emptyProject(), false, "rejected", entry.getValue())
             );
-            assertThat(e.getMessage(), containsString("must not use component templates or pipelines, found [" + entry.getKey() + "]"));
+            assertThat(e.getMessage(), containsString("must not reference other resources by name, found [" + entry.getKey() + "]"));
         }
     }
 

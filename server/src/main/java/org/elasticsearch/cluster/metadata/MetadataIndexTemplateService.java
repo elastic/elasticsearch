@@ -34,6 +34,7 @@ import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -57,6 +58,9 @@ import org.elasticsearch.indices.SystemIndices.DataStreamTemplateSource;
 import org.elasticsearch.ingest.IngestMetadata;
 import org.elasticsearch.ingest.PipelineConfiguration;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -811,14 +815,18 @@ public class MetadataIndexTemplateService {
 
     private static final Set<String> SETTINGS_REFERENCING_RESOURCES = Set.of(
         IndexSettings.DEFAULT_PIPELINE.getKey(),
-        IndexSettings.FINAL_PIPELINE.getKey()
+        IndexSettings.FINAL_PIPELINE.getKey(),
+        IndexMetadata.LIFECYCLE_NAME,
+        // defined by the inference plugin, which this module doesn't depend on
+        "index.semantic_text.default_inference_id"
     );
+    private static final Set<String> MAPPING_PARAMETERS_REFERENCING_RESOURCES = Set.of("inference_id", "search_inference_id");
 
     /**
-     * Changing the template of an unmanaged system data stream requires privileges on the data stream, so it must not use component
-     * templates or pipelines, which can be changed without them.
+     * Changing the template of an unmanaged system data stream requires privileges on the data stream so it
+     * must not reference resources by name that can be changed without them.
      */
-    private void validateUnmanagedSystemDataStreamTemplate(String name, ComposableIndexTemplate template) {
+    private void validateUnmanagedSystemDataStreamTemplate(String name, ComposableIndexTemplate template) throws IOException {
         final String dataStreamName = systemIndices.findUnmanagedDataStreamForTemplate(template);
         if (dataStreamName == null) {
             return;
@@ -830,8 +838,25 @@ public class MetadataIndexTemplateService {
         final Template innerTemplate = template.template();
         if (innerTemplate != null && innerTemplate.settings() != null) {
             for (String setting : innerTemplate.settings().keySet()) {
-                if (SETTINGS_REFERENCING_RESOURCES.contains(setting)) {
+                if (SETTINGS_REFERENCING_RESOURCES.contains(setting)
+                    || (setting.startsWith("index.analysis.") && setting.endsWith(".synonyms_set"))) {
                     references.add(setting);
+                }
+            }
+        }
+        if (innerTemplate != null && innerTemplate.mappings() != null) {
+            try (
+                XContentParser parser = XContentHelper.createParser(
+                    XContentParserConfiguration.EMPTY,
+                    innerTemplate.mappings().compressedReference(),
+                    XContentType.JSON
+                )
+            ) {
+                for (XContentParser.Token token = parser.nextToken(); token != null; token = parser.nextToken()) {
+                    if (token == XContentParser.Token.VALUE_STRING
+                        && MAPPING_PARAMETERS_REFERENCING_RESOURCES.contains(parser.currentName())) {
+                        references.add(parser.currentName() + " [" + parser.text() + "]");
+                    }
                 }
             }
         }
@@ -840,14 +865,14 @@ public class MetadataIndexTemplateService {
                 name,
                 "the template of system data stream ["
                     + dataStreamName
-                    + "] must not use component templates or pipelines, found "
+                    + "] must not reference other resources by name, found "
                     + references
             );
         }
     }
 
     // Visibility for testing
-    void validateIndexTemplateV2(ProjectMetadata projectMetadata, String name, ComposableIndexTemplate indexTemplate) {
+    void validateIndexTemplateV2(ProjectMetadata projectMetadata, String name, ComposableIndexTemplate indexTemplate) throws IOException {
         validateUnmanagedSystemDataStreamTemplate(name, indexTemplate);
         // Workaround for the fact that start_time and end_time are injected by the MetadataCreateDataStreamService upon creation,
         // but when validating templates that create data streams the MetadataCreateDataStreamService isn't used.

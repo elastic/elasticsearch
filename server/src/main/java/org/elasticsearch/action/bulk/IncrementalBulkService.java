@@ -25,6 +25,7 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -284,7 +285,7 @@ public class IncrementalBulkService {
          */
         synchronized BulkResponse build() {
             assert hasReferences() : "already released";
-            return BulkResponse.combine(responses, this::decRef);
+            return new RefCountedBulkResponse(BulkResponse.combine(responses), this::decRef);
         }
 
         /**
@@ -294,6 +295,41 @@ public class IncrementalBulkService {
         protected synchronized void closeInternal() {
             responses.clear();
             reservation.close();
+        }
+    }
+
+    /**
+     * A {@link BulkResponse} that runs an action once its last reference has been released. A plain {@link BulkResponse} is always
+     * referenced, but the combined response to an incremental bulk request holds on to an indexing pressure reservation for its items,
+     * which must be kept until the REST layer has written the response out and released it.
+     */
+    private static final class RefCountedBulkResponse extends BulkResponse {
+
+        private final RefCounted refCounted;
+
+        RefCountedBulkResponse(BulkResponse response, Releasable onLastReferenceReleased) {
+            super(response.getItems(), response.getTookInMillis(), response.getIngestTookInMillis(), response.getIncrementalState());
+            this.refCounted = AbstractRefCounted.of(onLastReferenceReleased::close);
+        }
+
+        @Override
+        public void incRef() {
+            refCounted.incRef();
+        }
+
+        @Override
+        public boolean tryIncRef() {
+            return refCounted.tryIncRef();
+        }
+
+        @Override
+        public boolean decRef() {
+            return refCounted.decRef();
+        }
+
+        @Override
+        public boolean hasReferences() {
+            return refCounted.hasReferences();
         }
     }
 

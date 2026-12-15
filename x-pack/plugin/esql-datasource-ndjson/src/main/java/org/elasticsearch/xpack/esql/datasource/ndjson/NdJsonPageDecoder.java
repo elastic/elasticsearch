@@ -1106,20 +1106,21 @@ public class NdJsonPageDecoder implements Closeable {
             case StreamConstraintsException ignored -> "JSON over a parser limit";
             // A repeated field name is also well-formed JSON, rejected for being ambiguous rather than for
             // being unparseable, so it is named apart from a syntax error for the same reason.
-            case JsonParseException parseFailure -> isDuplicateFieldFailure(parseFailure) ? "duplicate field name" : "malformed JSON";
+            case NdJsonDuplicateFieldException ignored -> "duplicate field name";
+            case JsonParseException parseFailure -> isJacksonDuplicateFieldFailure(parseFailure) ? "duplicate field name" : "malformed JSON";
             default -> throw new AssertionError("unexpected NDJSON whole-line failure [" + e.getClass().getName() + "]");
         };
     }
 
     /**
-     * Whether a {@link JsonParseException} is a duplicate-field rejection rather than a syntax error.
+     * Whether a {@link JsonParseException} is Jackson's own duplicate-field rejection rather than a syntax error.
      * <p>
-     * The decoder raises its own ({@link #duplicateField}) with the message Jackson's
-     * {@code STRICT_DUPLICATE_DETECTION} uses. A caller can still hand the decoder a factory with that detection
-     * on, and Jackson's rejection is a bare {@link JsonParseException} with no type to tell it from a syntax
-     * error, so both are recognised by the message. Only the label depends on the match.
+     * The decoder's rejection has a type ({@link NdJsonDuplicateFieldException}). A caller can still hand the
+     * decoder a factory with {@code STRICT_DUPLICATE_DETECTION} on, and Jackson's rejection is a bare
+     * {@link JsonParseException} with no type to tell it from a syntax error, so that one is recognised by its
+     * message. Only the label depends on the match.
      */
-    private static boolean isDuplicateFieldFailure(JsonParseException e) {
+    private static boolean isJacksonDuplicateFieldFailure(JsonParseException e) {
         String message = e.getOriginalMessage();
         return message != null && message.startsWith("Duplicate field");
     }
@@ -1868,7 +1869,7 @@ public class NdJsonPageDecoder implements Closeable {
             ArrayEntry childEntry = entry == ArrayEntry.NONE ? ArrayEntry.NONE : ArrayEntry.BOTH;
             String fieldName;
             boolean poisoned = false;
-            long stamp = beginObjectScope();
+            long stamp = ++objectStamp;
             while ((fieldName = parser.nextFieldName()) != null) {
                 FieldNameSlot slot = lookupSlot(fieldName);
                 rejectRepeat(parser, slot, fieldName, stamp);
@@ -1888,6 +1889,9 @@ public class NdJsonPageDecoder implements Closeable {
                         skipValue(parser); // drain current field's value, then loop drains the rest
                     }
                 }
+            }
+            if (overflowStamp == stamp) {
+                overflowNames.releaseIfLarge();
             }
             // Parser is now at END_OBJECT. Re-throw so the enclosing array handler can cancel the position.
             if (poisoned) {
@@ -1957,21 +1961,16 @@ public class NdJsonPageDecoder implements Closeable {
             return resolved == null ? unprojected : resolved;
         }
 
-        /** Opens the duplicate-name scope of one object decoded at this node and returns its stamp. */
-        private long beginObjectScope() {
-            return ++objectStamp;
-        }
-
         /**
-         * Rejects a name already read in the current object, as Jackson's {@code STRICT_DUPLICATE_DETECTION} does: same
-         * exception type and message, so {@link #onNdjsonLineParseError} classifies and handles it unchanged. A node's
+         * Rejects a name already read in the current object, as Jackson's {@code STRICT_DUPLICATE_DETECTION} does and
+         * with its message, so {@link #onNdjsonLineParseError} handles the line as it did Jackson's rejection. A node's
          * objects are decoded one after another, never one inside another, since a name only ever resolves to a node
          * further down the tree, so one stamp per node is enough.
          */
         private void rejectRepeat(JsonParser parser, @Nullable FieldNameSlot slot, String fieldName, long stamp) throws JsonParseException {
             if (slot != null) {
                 if (slot.seenStamp == stamp) {
-                    throw duplicateField(parser, fieldName);
+                    throw new NdJsonDuplicateFieldException(parser, fieldName);
                 }
                 slot.seenStamp = stamp;
                 return;
@@ -1984,7 +1983,7 @@ public class NdJsonPageDecoder implements Closeable {
                 overflowStamp = stamp;
             }
             if (overflowNames.add(fieldName) == false) {
-                throw duplicateField(parser, fieldName);
+                throw new NdJsonDuplicateFieldException(parser, fieldName);
             }
         }
 
@@ -2875,11 +2874,6 @@ public class NdJsonPageDecoder implements Closeable {
         }
     }
 
-    /** The exception, and message, Jackson's {@code STRICT_DUPLICATE_DETECTION} raises for a repeated name. */
-    private static JsonParseException duplicateField(JsonParser parser, String fieldName) {
-        return new JsonParseException(parser, "Duplicate field '" + fieldName + "'");
-    }
-
     /**
      * {@link JsonParser#skipChildren()} that also rejects a name repeated within any object of the skipped subtree.
      * {@link NdJsonUtils#DECODE_JSON_FACTORY} leaves duplicate detection to the decoder, so a subtree the projection
@@ -2887,7 +2881,8 @@ public class NdJsonPageDecoder implements Closeable {
      * <p>
      * The names of each open object are held in {@link #skipScopes}, one {@link NameScope} per nesting depth, reused
      * for every skipped value this decoder reads. A scope is reset when an object opens at its depth, not when one
-     * closes, so a walk abandoned by an exception leaves nothing for the next one to trip over.
+     * closes, so a walk abandoned by an exception leaves nothing for the next one to trip over. Closing only lets
+     * go of a set too large to keep.
      * <p>
      * Every skip in this class goes through here, including the ones that today are only ever handed a scalar, so no
      * call site has to prove what it can be given.
@@ -2904,19 +2899,26 @@ public class NdJsonPageDecoder implements Closeable {
         while (true) {
             token = parser.nextToken();
             if (token == null) {
-                return;
+                // Not reachable inside a value: Jackson throws at an end of input that leaves one open.
+                throw new IllegalStateException("end of input inside a skipped value");
             }
             switch (token) {
                 case FIELD_NAME -> {
                     String name = parser.currentName();
                     if (skipScopes[depth].add(name) == false) {
-                        throw duplicateField(parser, name);
+                        throw new NdJsonDuplicateFieldException(parser, name);
                     }
                 }
                 case START_OBJECT -> openSkipScope(++depth);
                 // An array takes a depth of its own so the object it sits in keeps its scope, and holds no names.
                 case START_ARRAY -> depth++;
-                case END_OBJECT, END_ARRAY -> {
+                case END_OBJECT -> {
+                    skipScopes[depth].releaseIfLarge();
+                    if (depth-- == 0) {
+                        return;
+                    }
+                }
+                case END_ARRAY -> {
                     if (depth-- == 0) {
                         return;
                     }
@@ -2949,8 +2951,8 @@ public class NdJsonPageDecoder implements Closeable {
      */
     private static final class NameScope {
         /**
-         * A set that held more names than this is dropped on reset rather than cleared: clearing walks the whole
-         * table, so one very wide object would otherwise tax every later object checked here.
+         * A set that held more names than this is dropped rather than cleared: clearing walks the whole table, so
+         * one very wide object would otherwise tax every later object checked here.
          */
         static final int MAX_RETAINED_NAMES = 64;
 
@@ -2983,6 +2985,17 @@ public class NdJsonPageDecoder implements Closeable {
             }
             restInUse = true;
             return rest.add(name);
+        }
+
+        /**
+         * Called when the object closes, so a very wide one does not hold its names until the next object arrives
+         * here. A set small enough to keep is left for {@link #reset} to clear.
+         */
+        void releaseIfLarge() {
+            if (restInUse && rest.size() > MAX_RETAINED_NAMES) {
+                rest = null;
+                restInUse = false;
+            }
         }
 
         void reset() {

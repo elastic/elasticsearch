@@ -51,6 +51,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@code wideFlatOrderSwitch}: one order for the first half of the file and the reverse for the second.</li>
  *   <li>{@code nestedSkipped}: small objects, arrays of numbers and arrays of objects, none of them projected.</li>
  *   <li>{@code nestedProjected}: the same records with columns read from inside the nested objects.</li>
+ *   <li>{@code wideNestedSkipped}: the hundred members of {@code wideFlat} inside one nested object that is not
+ *       projected, so the decoder walks past them all.</li>
  *   <li>{@code manyNames}: forty members per record drawn from thousands of distinct names, as a file keyed by
  *       tenant or event id has.</li>
  * </ul>
@@ -85,6 +87,7 @@ public class NdJsonRecordShapeReadBenchmark {
             "wideFlatOrderSwitch",
             "nestedSkipped",
             "nestedProjected",
+            "wideNestedSkipped",
             "manyNames" }
     )
     public String shape;
@@ -113,7 +116,7 @@ public class NdJsonRecordShapeReadBenchmark {
         projectedColumns = switch (shape) {
             case "wideFlat", "wideFlatShuffled", "wideFlatOptional", "wideFlatOrderSwitch" -> List.of("f000", "f041", "f042", "f099");
             case "wideFlatNoColumns" -> List.of();
-            case "nestedSkipped", "manyNames" -> List.of("id");
+            case "nestedSkipped", "wideNestedSkipped", "manyNames" -> List.of("id");
             case "nestedProjected" -> List.of("id", "meta.a", "geo.lat");
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
@@ -177,6 +180,11 @@ public class NdJsonRecordShapeReadBenchmark {
                     appendWide(sb, row, order, random, false);
                 }
                 case "nestedSkipped", "nestedProjected" -> appendNested(sb, row);
+                case "wideNestedSkipped" -> {
+                    sb.append("{\"id\":").append(row).append(",\"attrs\":");
+                    appendWide(sb, row, order, random, false);
+                    sb.append('}');
+                }
                 case "manyNames" -> appendManyNames(sb, row);
                 default -> throw new IllegalArgumentException("unknown shape: " + shape);
             }

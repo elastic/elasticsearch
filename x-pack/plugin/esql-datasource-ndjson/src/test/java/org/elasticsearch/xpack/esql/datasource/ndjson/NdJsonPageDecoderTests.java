@@ -1203,6 +1203,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             Matchers.containsString("row [1]: duplicate field name; set [error_mode] to [skip_row] to skip the row instead")
         );
         assertThat(e.getMessage(), Matchers.not(Matchers.containsString("Duplicate field")));
+        assertThat(e.getCause(), Matchers.instanceOf(NdJsonDuplicateFieldException.class));
         assertThat(e.getCause().getMessage(), Matchers.containsString("Duplicate field '" + repeatedName + "'"));
         assertEquals(RestStatus.BAD_REQUEST, e.status());
     }
@@ -1295,7 +1296,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * The scopes that hold a skipped subtree's names are reused from one skipped value to the next. Names left in
      * one by an earlier object, including an object whose walk a repeat cut short and one wide enough that its set
-     * is thrown away, must not make a later object at the same depth look like it repeats them.
+     * is thrown away, must not make a later object at the same depth look like it repeats them. A wide object's
+     * names are let go when it closes, which must not take the names of the object it sits in with them.
      */
     public void testSkippedSubtreeScopesDoNotCarryNamesBetweenObjects() throws IOException {
         StringBuilder wide = new StringBuilder("{\"v\":1,\"x\":{\"a\":0");
@@ -1303,6 +1305,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             wide.append(",\"k").append(i).append("\":").append(i);
         }
         wide.append("}}\n");
+        String wideInside = wide.substring(0, wide.length() - 2).replace("\"v\":1,\"x\":{", "\"v\":7,\"x\":{\"n\":{")
+            + ",\"p\":1,\"q\":2,\"r\":3,\"q\":4}}\n";
         String four = "\"x\":{\"y\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"z\":[{\"a\":1,\"b\":2,\"c\":3,\"d\":4}]}";
         String ndjson = "{\"v\":2,"
             + four
@@ -1313,10 +1317,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             + "}\n"
             + wide
             + "{\"v\":5,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k2999\":3}}\n"
-            + "{\"v\":6,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k1\":3}}\n";
+            + "{\"v\":6,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k1\":3}}\n"
+            + wideInside;
         try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
             LongBlock v = page.getBlock(0);
-            assertEquals("only the two records that repeat a name drop", 4, v.getPositionCount());
+            assertEquals("only the three records that repeat a name drop", 4, v.getPositionCount());
             assertEquals(2L, v.getLong(0));
             assertEquals(4L, v.getLong(1));
             assertEquals(1L, v.getLong(2));

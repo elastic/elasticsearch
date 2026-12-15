@@ -325,14 +325,6 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     private static void appendArrayAsMultiValue(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
         List<BytesRef> elements = new ArrayList<>();
         collectScalarLeavesFromCurrentArray(parser, elements, key);
-        appendValues(builder, elements);
-    }
-
-    /**
-     * Appends {@code elements} as one position: {@code null} when there is none, a single value when there is one, and a
-     * multivalue otherwise.
-     */
-    public static void appendValues(BytesRefBlock.Builder builder, List<BytesRef> elements) {
         if (elements.isEmpty()) {
             builder.appendNull();
             return;

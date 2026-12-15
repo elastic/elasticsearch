@@ -21,33 +21,33 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
 /**
- * {@link ExpressionEvaluator} implementation for {@link FlattenedMapLike}.
+ * {@link ExpressionEvaluator} implementation for {@link ChildRead}.
  * This class is generated. Edit {@code EvaluatorImplementer} instead.
  */
-public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
-  private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(FlattenedMapLikeEvaluator.class);
+public final class ChildReadEvaluator implements ExpressionEvaluator {
+  private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(ChildReadEvaluator.class);
 
   private final Source source;
 
   private final ExpressionEvaluator maps;
 
-  private final String path;
+  private final MapLike.ChildReader reader;
 
   private final BytesRef scratch;
 
-  private final List<BytesRef> values;
+  private final List<BytesRef> children;
 
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
-  public FlattenedMapLikeEvaluator(Source source, ExpressionEvaluator maps, String path,
-      BytesRef scratch, List<BytesRef> values, DriverContext driverContext) {
+  public ChildReadEvaluator(Source source, ExpressionEvaluator maps, MapLike.ChildReader reader,
+      BytesRef scratch, List<BytesRef> children, DriverContext driverContext) {
     this.source = source;
     this.maps = maps;
-    this.path = path;
+    this.reader = reader;
     this.scratch = scratch;
-    this.values = values;
+    this.children = children;
     this.driverContext = driverContext;
   }
 
@@ -77,7 +77,7 @@ public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
           continue position;
         }
         try {
-          FlattenedMapLike.process(result, p, mapsBlock, this.path, this.scratch, this.values);
+          ChildRead.process(result, p, mapsBlock, this.reader, this.scratch, this.children);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -89,7 +89,7 @@ public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
 
   @Override
   public String toString() {
-    return "FlattenedMapLikeEvaluator[" + "maps=" + maps + ", path=" + path + "]";
+    return "ChildReadEvaluator[" + "maps=" + maps + ", reader=" + reader + "]";
   }
 
   @Override
@@ -109,29 +109,30 @@ public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
 
     private final ExpressionEvaluator.Factory maps;
 
-    private final String path;
+    private final MapLike.ChildReader reader;
 
     private final Function<DriverContext, BytesRef> scratch;
 
-    private final Function<DriverContext, List<BytesRef>> values;
+    private final Function<DriverContext, List<BytesRef>> children;
 
-    public Factory(Source source, ExpressionEvaluator.Factory maps, String path,
-        Function<DriverContext, BytesRef> scratch, Function<DriverContext, List<BytesRef>> values) {
+    public Factory(Source source, ExpressionEvaluator.Factory maps, MapLike.ChildReader reader,
+        Function<DriverContext, BytesRef> scratch,
+        Function<DriverContext, List<BytesRef>> children) {
       this.source = source;
       this.maps = maps;
-      this.path = path;
+      this.reader = reader;
       this.scratch = scratch;
-      this.values = values;
+      this.children = children;
     }
 
     @Override
-    public FlattenedMapLikeEvaluator get(DriverContext context) {
-      return new FlattenedMapLikeEvaluator(source, maps.get(context), path, scratch.apply(context), values.apply(context), context);
+    public ChildReadEvaluator get(DriverContext context) {
+      return new ChildReadEvaluator(source, maps.get(context), reader, scratch.apply(context), children.apply(context), context);
     }
 
     @Override
     public String toString() {
-      return "FlattenedMapLikeEvaluator[" + "maps=" + maps + ", path=" + path + "]";
+      return "ChildReadEvaluator[" + "maps=" + maps + ", reader=" + reader + "]";
     }
   }
 }

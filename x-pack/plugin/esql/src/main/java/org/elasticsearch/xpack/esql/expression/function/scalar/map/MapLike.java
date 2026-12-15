@@ -7,10 +7,11 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
-import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+
+import java.util.List;
 
 /**
  * A data type whose value has children, as a {@code flattened} field has its keys. {@code flattened} is the only such type.
@@ -20,7 +21,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  * child has a {@code null} child. Where the column is a field of an index, reading the child from the index is an optimization
  * of this, and not another meaning.
  * <p>
- * This is all that a type has to say for its children to be read: which children it has and how one is read from a value.
+ * This is all that a type has to say for its children to be read: which children it has and how one is read from one value.
  * {@link ChildRead} asks the type and knows no type itself. A type never resolves a name, so that two map-like types cannot
  * resolve names differently.
  */
@@ -34,11 +35,29 @@ public interface MapLike {
     DataType childType(String path);
 
     /**
-     * Reads the child at {@code path} from the values that {@code map} gives. Only called for a path that has a
-     * {@link #childType}. A row without a map, and a row whose maps do not hold the child, are {@code null} without a warning,
-     * and a row with several maps has the children of all of them.
+     * How the child at {@code path} is read from one value of the type. Only called for a path that has a {@link #childType}.
+     * <p>
+     * This is all that differs between the types. What a row is made of the children, also of a row without a value or with
+     * several, is the same for every type and is up to {@link ChildRead}.
      */
-    ExpressionEvaluator.Factory childEvaluator(Source source, ExpressionEvaluator.Factory map, String path);
+    ChildReader childReader(String path);
+
+    /**
+     * Reads one child from one value of a map-like type. One reader is shared by all threads that run a query, so it keeps no
+     * state.
+     * <p>
+     * The value and the children are bytes, because those of {@code flattened}, the only map-like type, are. A type whose
+     * values or children are of another kind needs a reader for them, and no other handling of rows.
+     */
+    interface ChildReader {
+        /**
+         * Adds the values of the child that {@code map} holds to {@code children}, in their order, and nothing when it does not
+         * hold the child. The bytes of {@code map} are only valid during the call.
+         *
+         * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row
+         */
+        void read(BytesRef map, List<BytesRef> children);
+    }
 
     /**
      * The map-like type that {@code type} is, or {@code null}.

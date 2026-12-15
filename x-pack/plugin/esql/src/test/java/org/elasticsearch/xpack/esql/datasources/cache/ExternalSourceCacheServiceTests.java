@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -46,6 +47,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -729,6 +731,91 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             PlainActionFuture<FileList> second = new PlainActionFuture<>();
             service.getOrComputeListingAsync(key, l -> l.onResponse(fresh), second);
             assertSame(fresh, second.actionGet());
+        }
+    }
+
+    /** Async follower retrying after leader cancellation when cache was disabled must bypass caching and flight registration. */
+    public void testAsyncFollowerRetryAfterSetEnabledFalseDoesNotPublishOrRegisterFlight() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+            AtomicReference<ActionListener<FileList>> leaderCompletion = new AtomicReference<>();
+            AtomicInteger followerComputeCalls = new AtomicInteger();
+            PlainActionFuture<FileList> leader = new PlainActionFuture<>();
+            PlainActionFuture<FileList> follower = new PlainActionFuture<>();
+            FileList followerResult = testCompactFileList();
+
+            service.getOrComputeListingAsync(key, leaderCompletion::set, leader);
+            service.getOrComputeListingAsync(key, l -> {
+                followerComputeCalls.incrementAndGet();
+                l.onResponse(followerResult);
+            }, follower);
+            assertFalse(follower.isDone());
+
+            service.setEnabled(false);
+            leaderCompletion.get().onFailure(new TaskCancelledException("leader cancelled"));
+
+            expectThrows(TaskCancelledException.class, leader::actionGet);
+            assertSame(followerResult, follower.actionGet());
+            assertEquals(1, followerComputeCalls.get());
+            assertNull("disabled cache must not publish retry result", service.listingCache().getIfCompleted(key));
+            assertEquals(0, service.usageStats().get("listing_cache.count"));
+        }
+    }
+
+    /** Sync follower retrying after leader failure when cache was disabled must bypass caching and flight registration. */
+    public void testSyncFollowerRetryAfterSetEnabledFalseDoesNotPublishOrRegisterFlight() throws Exception {
+        for (boolean cancelFailure : new boolean[] { true, false }) {
+            ExecutorService exec = Executors.newFixedThreadPool(2);
+            try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+                ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+                CountDownLatch leaderParked = new CountDownLatch(1);
+                CountDownLatch releaseLeader = new CountDownLatch(1);
+                CountDownLatch firstCancelledPoll = new CountDownLatch(1);
+                AtomicReference<Thread> followerThread = new AtomicReference<>();
+                AtomicInteger followerCalls = new AtomicInteger();
+                FileList followerResult = testCompactFileList();
+
+                Future<FileList> leader = exec.submit(() -> service.getOrComputeListing(key, k -> {
+                    leaderParked.countDown();
+                    assertTrue(releaseLeader.await(10, TimeUnit.SECONDS));
+                    if (cancelFailure) {
+                        throw new TaskCancelledException("leader cancelled");
+                    }
+                    throw new IOException("transient leader io failure");
+                }));
+                assertTrue(leaderParked.await(10, TimeUnit.SECONDS));
+
+                Future<FileList> follower = exec.submit(() -> {
+                    followerThread.set(Thread.currentThread());
+                    return service.getOrComputeListing(key, k -> {
+                        followerCalls.incrementAndGet();
+                        return followerResult;
+                    }, () -> {
+                        firstCancelledPoll.countDown();
+                        return false;
+                    });
+                });
+                assertTrue(firstCancelledPoll.await(10, TimeUnit.SECONDS));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (followerThread.get() == null || followerThread.get().getState() != Thread.State.TIMED_WAITING) {
+                    assertTrue("follower did not enter get(50ms)", System.nanoTime() < deadline);
+                    Thread.onSpinWait();
+                }
+
+                service.setEnabled(false);
+                releaseLeader.countDown();
+
+                ExecutionException leaderEx = expectThrows(ExecutionException.class, () -> leader.get(10, TimeUnit.SECONDS));
+                assertTrue(
+                    cancelFailure ? leaderEx.getCause() instanceof TaskCancelledException : leaderEx.getCause() instanceof IOException
+                );
+                assertSame(followerResult, follower.get(10, TimeUnit.SECONDS));
+                assertEquals(1, followerCalls.get());
+                assertNull("disabled cache must not publish retry result", service.listingCache().getIfCompleted(key));
+                assertEquals(0, service.usageStats().get("listing_cache.count"));
+            } finally {
+                exec.shutdownNow();
+            }
         }
     }
 

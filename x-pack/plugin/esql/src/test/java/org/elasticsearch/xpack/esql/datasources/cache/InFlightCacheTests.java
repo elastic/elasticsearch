@@ -415,6 +415,32 @@ public class InFlightCacheTests extends ESTestCase {
         });
     }
 
+    /** Direct InFlightCache disabled-gate test: cleared + disabled supplier skips flight registration and publication. */
+    public void testDisabledSupplierSkipsFlightRegistrationAndPublication() throws Exception {
+        WeightedStore<String, String> store = newStore();
+        AtomicBoolean enabled = new AtomicBoolean(true);
+        InFlightCache<String, String> cache = new InFlightCache<>(store, String::hashCode, l -> l, k -> {}, enabled::get);
+        enabled.set(false);
+        cache.clear();
+
+        PlainActionFuture<String> asyncFuture = new PlainActionFuture<>();
+        cache.getOrLoad("k-disabled-a", l -> l.onResponse("direct-a"), asyncFuture);
+        assertEquals("direct-a", asyncFuture.actionGet());
+        assertNull(store.cache().getIfCompleted("k-disabled-a"));
+
+        assertEquals("direct-s", cache.getOrLoadSync("k-disabled-s", k -> "direct-s", () -> false));
+        assertNull(store.cache().getIfCompleted("k-disabled-s"));
+
+        enabled.set(true);
+        AtomicInteger freshLoads = new AtomicInteger();
+        assertEquals("cached-s", cache.getOrLoadSync("k-disabled-s", k -> {
+            freshLoads.incrementAndGet();
+            return "cached-s";
+        }, () -> false));
+        assertEquals(1, freshLoads.get());
+        assertEquals("cached-s", store.cache().getIfCompleted("k-disabled-s"));
+    }
+
     /** S0b-4 + P3#4 stress: concurrent operations leave zero stranded waiters, leaked flights, or stale residents. */
     public void testConcurrentStressNoStrandedWaitersLeakedFlightsOrStaleGenerations() throws Exception {
         WeightedStore<String, Long> store = WeightedStore.of("stress", 1024 * 1024L, v -> 64L, null);

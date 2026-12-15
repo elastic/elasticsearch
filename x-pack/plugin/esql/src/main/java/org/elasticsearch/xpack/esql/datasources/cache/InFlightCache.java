@@ -46,6 +46,7 @@ final class InFlightCache<K, V> {
     private final ToIntFunction<K> partitioner;
     private final UnaryOperator<ActionListener<V>> followerDecorator;
     private final Consumer<K> onPublish;
+    private final BooleanSupplier isEnabled;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
 
@@ -59,10 +60,25 @@ final class InFlightCache<K, V> {
         UnaryOperator<ActionListener<V>> followerDecorator,
         Consumer<K> onPublish
     ) {
+        this(store, partitioner, followerDecorator, onPublish, () -> true);
+    }
+
+    /**
+     * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
+     * {@code InFlightCache}, because eviction listeners run under {@code Cache}'s LRU lock and would invert lock order.
+     */
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        Consumer<K> onPublish,
+        BooleanSupplier isEnabled
+    ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
+        this.isEnabled = Objects.requireNonNull(isEnabled);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
 
@@ -96,17 +112,22 @@ final class InFlightCache<K, V> {
         return published[0];
     }
 
-    private record Probe<V, F>(V hit, F flight, F existing) {}
+    private record Probe<V, F>(boolean disabled, V hit, F flight, F existing) {}
 
     private <F> Probe<V, F> probeOrRegister(Partition<K, V> part, K key, Map<K, F> flights, Supplier<F> factory) {
         V cached = store.get(key);
         if (cached != null) {
-            return new Probe<>(cached, null, null);
+            return new Probe<>(false, cached, null, null);
         }
         F newFlight = factory.get();
         synchronized (part) {
+            if (isEnabled.getAsBoolean() == false) {
+                return new Probe<>(true, null, null, null);
+            }
             V raced = store.cache().getIfCompleted(key);
-            return raced != null ? new Probe<>(raced, null, null) : new Probe<>(null, newFlight, flights.putIfAbsent(key, newFlight));
+            return raced != null
+                ? new Probe<>(false, raced, null, null)
+                : new Probe<>(false, null, newFlight, flights.putIfAbsent(key, newFlight));
         }
     }
 
@@ -117,6 +138,10 @@ final class InFlightCache<K, V> {
     void getOrLoad(K key, Consumer<ActionListener<V>> loader, ActionListener<V> listener) {
         Partition<K, V> part = partitionOf(key);
         Probe<V, SubscribableListener<V>> probe = probeOrRegister(part, key, part.asyncFlights, SubscribableListener::new);
+        if (probe.disabled()) {
+            loader.accept(listener);
+            return;
+        }
         if (probe.hit() != null) {
             listener.onResponse(probe.hit());
             return;
@@ -159,6 +184,9 @@ final class InFlightCache<K, V> {
         while (true) {
             Partition<K, V> part = partitionOf(key);
             Probe<V, CompletableFuture<V>> probe = probeOrRegister(part, key, part.syncFlights, CompletableFuture::new);
+            if (probe.disabled()) {
+                return loader.load(key);
+            }
             if (probe.hit() != null) {
                 return probe.hit();
             }

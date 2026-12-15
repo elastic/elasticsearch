@@ -506,6 +506,65 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
         });
     }
 
+    /**
+     * Delete tombstones carry the fields that the synthetic _id is built from, so they have the same term as the document they
+     * delete. Like with a regular _id field, the statistics and the postings of the term cover both the deleted document and its
+     * tombstone, since they don't account for deletions.
+     */
+    public void testTermStatisticsCountDeleteTombstones() throws IOException {
+        // The delete tombstones are built with skippers, like the documents they delete
+        runTest(false, (writer, parser) -> {
+            final int routing = randomNonNegativeInt();
+            final long now = Instant.now().toEpochMilli();
+            // Expected number of documents per synthetic id term
+            final var expectedDocFreqs = new TreeMap<BytesRef, Integer>();
+            final int docs = randomIntBetween(2, 50);
+            for (int i = 0; i < docs; i++) {
+                var doc = new Doc(now - i, "vm-prod-" + randomIntBetween(0, 3), "cpu-load", randomInt(), 1, routing);
+                writer.addDocument(parser.parse(doc));
+                assertThat(expectedDocFreqs.put(uidEncodedSyntheticId(doc), 1), nullValue());
+            }
+            // Always delete the first document, and never the last one: a segment whose documents are all deleted gets dropped
+            final BytesRef firstUid = expectedDocFreqs.firstKey();
+            final BytesRef lastUid = expectedDocFreqs.lastKey();
+            int deletes = 0;
+            for (var entry : expectedDocFreqs.entrySet()) {
+                if (entry.getKey().equals(firstUid) || (entry.getKey().equals(lastUid) == false && randomBoolean())) {
+                    var uid = entry.getKey();
+                    writer.softUpdateDocument(new Term(IdFieldMapper.NAME, uid), syntheticIdTombstone(uid), Lucene.newSoftDeletesField());
+                    entry.setValue(2);
+                    deletes++;
+                }
+            }
+
+            try (var reader = DirectoryReader.open(writer)) {
+                assertThat(reader.leaves(), hasSize(1));
+                final var leafReader = reader.leaves().getFirst().reader();
+                assertThat(leafReader.maxDoc(), equalTo(docs + deletes));
+
+                final Terms terms = leafReader.terms(IdFieldMapper.NAME);
+                assertNotNull(terms);
+                assertThat(terms.getDocCount(), equalTo(docs + deletes));
+                assertThat(terms.getSumDocFreq(), equalTo((long) docs + deletes));
+
+                final TermsEnum termsEnum = terms.iterator();
+                for (var expected : expectedDocFreqs.entrySet()) {
+                    assertThat(termsEnum.next(), equalTo(expected.getKey()));
+                    assertThat(termsEnum.docFreq(), equalTo(expected.getValue()));
+                    assertThat(termsEnum.totalTermFreq(), equalTo((long) expected.getValue()));
+
+                    final PostingsEnum postings = termsEnum.postings(null);
+                    int postingsDocs = 0;
+                    while (postings.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        postingsDocs++;
+                    }
+                    assertThat(postingsDocs, equalTo(expected.getValue()));
+                }
+                assertThat(termsEnum.next(), nullValue());
+            }
+        });
+    }
+
     public void testSeekCeilWithInvalidEscapedTerms() throws IOException {
         runTestWithRandomDocs((writer, finalDocs) -> {
             try (var reader = DirectoryReader.open(writer)) {

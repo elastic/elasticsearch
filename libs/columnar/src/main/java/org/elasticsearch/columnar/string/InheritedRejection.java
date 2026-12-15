@@ -18,6 +18,9 @@ package org.elasticsearch.columnar.string;
  * <p>The merged column records the rejection again. Locality that appears only across inputs, for example segments that
  * each cover their own range of random values, is therefore not found. The rejection is also taken over when the merged
  * column is written with other chunk bounds or bound length than its inputs.
+ *
+ * <p>A merged column can be in order, when deletes remove what put its inputs out of order. It records the rejection
+ * all the same. This does no harm: a reader searches a column in order by bisection and never reads bounds for it.
  */
 public final class InheritedRejection {
 

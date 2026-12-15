@@ -130,6 +130,7 @@ final class PageColumnReader implements Releasable {
     @Nullable
     private IntConsumer failedPositionSink;
     private final int maxDefLevel;
+    private final int maxRepLevel;
 
     private Dictionary dictionary;
     private boolean dictionaryLoaded;
@@ -221,6 +222,7 @@ final class PageColumnReader implements Releasable {
         this.coercionWarnings = coercionWarnings;
         this.informationalWarningSink = informationalWarningSink;
         this.maxDefLevel = descriptor.getMaxDefinitionLevel();
+        this.maxRepLevel = descriptor.getMaxRepetitionLevel();
         this.columnExhausted = false;
         this.rowPositionInRowGroup = 0;
         this.currentPageConsumed = 0;
@@ -789,7 +791,12 @@ final class PageColumnReader implements Releasable {
         return loadNextPage();
     }
 
-    private boolean loadNextPage() {
+    @Nullable
+    private PrefetchedPageReader prefetchedPageReaderOrNull() {
+        return maxRepLevel == 0 && pageReader instanceof PrefetchedPageReader p ? p : null;
+    }
+
+    private void finishCurrentPageRemainder() {
         if (physicalPageValueCount > 0 && currentPageConsumed < physicalPageValueCount) {
             int remainder = physicalPageValueCount - currentPageConsumed;
             if (remainder > 0) {
@@ -799,11 +806,44 @@ final class PageColumnReader implements Releasable {
                 currentPageConsumed = physicalPageValueCount;
             }
         }
+    }
+
+    private void clearCurrentPage() {
+        currentPageValueCount = 0;
+        physicalPageValueCount = 0;
+        currentPageConsumed = 0;
+        currentDefLevelBytes = null;
+        currentValueBytes = null;
+        fallbackReader = null;
+        useFallbackReader = false;
+    }
+
+    private boolean loadNextPage() {
+        finishCurrentPageRemainder();
+        PrefetchedPageReader prefetched = (rowRanges != null && rowRanges.isAll() == false) ? prefetchedPageReaderOrNull() : null;
         while (true) {
+            if (prefetched != null) {
+                PrefetchedPageReader.PageHeaderMeta meta = prefetched.peekNextPageMeta();
+                if (meta == null) {
+                    columnExhausted = true;
+                    clearCurrentPage();
+                    return false;
+                }
+                if (meta.rowCount() > 0) {
+                    long pageStart = Math.max(meta.firstRowIndex(), rowPositionInRowGroup);
+                    long pageEnd = pageStart + meta.rowCount();
+                    if (rowRanges != null && rowRanges.overlaps(pageStart, pageEnd) == false) {
+                        rowPositionInRowGroup = pageEnd;
+                        prefetched.discardNextPage();
+                        clearCurrentPage();
+                        continue;
+                    }
+                }
+            }
             DataPage page = pageReader.readPage();
             if (page == null) {
                 columnExhausted = true;
-                physicalPageValueCount = 0;
+                clearCurrentPage();
                 return false;
             }
 
@@ -933,10 +973,41 @@ final class PageColumnReader implements Releasable {
         // (pendingPrejumped += rowPositionInRowGroup - target) is only correct when
         // target measures how far the caller wants to advance from the current cursor.
         long target = rowPositionInRowGroup + count;
+        PrefetchedPageReader prefetched = prefetchedPageReaderOrNull();
         while (rowPositionInRowGroup < target) {
-            if (ensurePage() == false) {
-                break;
+            if (currentPageConsumed >= currentPageValueCount && prefetched != null && columnExhausted == false) {
+                finishCurrentPageRemainder();
+                if (rowPositionInRowGroup >= target) {
+                    pendingPrejumped += rowPositionInRowGroup - target;
+                    break;
+                }
+                PrefetchedPageReader.PageHeaderMeta meta = prefetched.peekNextPageMeta();
+                if (meta == null) {
+                    columnExhausted = true;
+                    clearCurrentPage();
+                    break;
+                }
+                if (meta.rowCount() > 0) {
+                    long pageStart = Math.max(meta.firstRowIndex(), rowPositionInRowGroup);
+                    long pageEnd = pageStart + meta.rowCount();
+                    if ((rowRanges != null && rowRanges.overlaps(pageStart, pageEnd) == false) || pageEnd <= target) {
+                        rowPositionInRowGroup = pageEnd;
+                        prefetched.discardNextPage();
+                        clearCurrentPage();
+                        if (rowPositionInRowGroup >= target) {
+                            pendingPrejumped += rowPositionInRowGroup - target;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (pageStart >= target) {
+                        rowPositionInRowGroup = pageStart;
+                        pendingPrejumped += rowPositionInRowGroup - target;
+                        break;
+                    }
+                }
             }
+            boolean hasPage = ensurePage();
             if (rowPositionInRowGroup >= target) {
                 // ensurePage advanced past target via a firstRowIndex / excluded-page jump in
                 // loadNextPage (page-filtered prefetch with a survivor-range gap wider than
@@ -944,6 +1015,9 @@ final class PageColumnReader implements Releasable {
                 // page-consumed state. Bank the surplus so the next skip credits it instead of the
                 // physical cursor advancing again, since the caller still counts those source rows.
                 pendingPrejumped += rowPositionInRowGroup - target;
+                break;
+            }
+            if (hasPage == false) {
                 break;
             }
             int fromPage = (int) Math.min(target - rowPositionInRowGroup, availableInPage());

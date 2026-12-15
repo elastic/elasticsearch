@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
@@ -379,7 +379,7 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
     /** METADATA names reach the leaf, so a source function carries them exactly as a pattern does. */
     public void testFollowedByMetadata() {
         UnresolvedSourceFunctionRelation leaf = onlyLeaf("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"}) METADATA _index");
-        assertThat(leaf.metadataFields().stream().map(NamedExpression::name).toList(), equalTo(List.of("_index")));
+        assertThat(leaf.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), equalTo(List.of("_index")));
     }
 
     public void testFollowedByPipe() {

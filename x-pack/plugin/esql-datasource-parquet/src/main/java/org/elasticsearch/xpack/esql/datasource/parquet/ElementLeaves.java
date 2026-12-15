@@ -157,7 +157,8 @@ final class ElementLeaves {
 
     /**
      * The schema path of a dotted column name. Any field on the way may have dots in its own name, so every one the name
-     * starts with is tried; a field with the whole name wins.
+     * starts with is tried; a field with the whole name wins. The groups that encode a list, a map or a variant are no
+     * fields a name can mean.
      */
     @Nullable
     static String[] find(GroupType group, String name) {
@@ -165,7 +166,9 @@ final class ElementLeaves {
             return new String[] { name };
         }
         for (Type field : group.getFields()) {
-            if (field.isPrimitive() == false && name.startsWith(field.getName() + ".")) {
+            if (field.isPrimitive() == false
+                && name.startsWith(field.getName() + ".")
+                && ParquetFormatReader.isListMapOrVariant(field.asGroupType()) == false) {
                 String[] below = find(field.asGroupType(), name.substring(field.getName().length() + 1));
                 if (below != null) {
                     return append(new String[] { field.getName() }, below);

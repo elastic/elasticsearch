@@ -193,6 +193,23 @@ public class ElementLeavesTests extends ESTestCase {
         return out;
     }
 
+    /** Another file may have structs of the names that a list or a map uses inside. */
+    public void testFieldsThatEncodeAListOrAMapAreNotFound() {
+        String items = "optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } }";
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message m { optional group tags (MAP) { repeated group key_value { required binary key (STRING); "
+                + items
+                + " } } optional group outer (LIST) { repeated group list { optional group element { "
+                + items
+                + " } } } optional group plain { optional group key_value { "
+                + items
+                + " } } }"
+        );
+        assertNull(ElementLeaves.find(schema, "tags.key_value.items"));
+        assertNull(ElementLeaves.find(schema, "outer.list.element.items"));
+        assertArrayEquals(new String[] { "plain", "key_value", "items" }, ElementLeaves.find(schema, "plain.key_value.items"));
+    }
+
     public void testLevelsForEachEncoding() {
         assertLevels(collection("standard", "optional int64 x;", false), "items", 3, 4, "items.list.element.x");
         assertLevels(
@@ -668,7 +685,7 @@ public class ElementLeavesTests extends ESTestCase {
         }
     }
 
-    private static AbstractTestStorageObject storageObject(byte[] data) {
+    static AbstractTestStorageObject storageObject(byte[] data) {
         // A fresh version per file, so no footer cached for an earlier file is ever served for this one.
         String version = "v" + VERSIONS.incrementAndGet();
         return new AbstractTestStorageObject() {
@@ -709,7 +726,7 @@ public class ElementLeavesTests extends ESTestCase {
         };
     }
 
-    private static OutputFile outputFile(ByteArrayOutputStream bytes) {
+    static OutputFile outputFile(ByteArrayOutputStream bytes) {
         return new OutputFile() {
             @Override
             public PositionOutputStream create(long blockSizeHint) {

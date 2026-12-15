@@ -7,9 +7,12 @@
 package org.elasticsearch.xpack.eql.action;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
@@ -26,7 +29,12 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.elasticsearch.index.query.AbstractQueryBuilder.parseTopLevelQuery;
+import static org.elasticsearch.xpack.eql.EqlTestUtils.pitId;
 import static org.elasticsearch.xpack.ql.TestUtils.randomRuntimeMappings;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.startsWith;
 
 public class EqlSearchRequestTests extends AbstractBWCSerializationTestCase<EqlSearchRequest> {
 
@@ -120,6 +128,79 @@ public class EqlSearchRequestTests extends AbstractBWCSerializationTestCase<EqlS
         assertArrayEquals(new String[] { "logs-0001" }, received.originalIndices());
         received.indices("logs-0001", "logs-0002");
         assertArrayEquals(new String[] { "logs-0001" }, received.originalIndices());
+    }
+
+    public void testExternalPointInTimeIsNeverSerialized() {
+        EqlSearchRequest request = createTestInstance().externalPointInTime(new ExternalPointInTime(pitId("logs"), id -> {}));
+        AssertionError e = expectThrows(
+            AssertionError.class,
+            () -> copyWriteable(request, getNamedWriteableRegistry(), EqlSearchRequest::new)
+        );
+        assertThat(e.getMessage(), containsString("an external point in time is coordinator-local"));
+    }
+
+    public void testAnExternalPointInTimeAcceptsOnlyLocalSynchronousSearches() {
+        ExternalPointInTime external = new ExternalPointInTime(pitId("logs"), id -> {});
+        assertNull(new EqlSearchRequest().indices("logs", "-logs-old").query("any where true").externalPointInTime(external).validate());
+        assertNull(new EqlSearchRequest().indices("remote1:logs").query("any where true").validate());
+
+        ActionRequestValidationException remote = new EqlSearchRequest().indices("logs", "remote1:logs", "remote2:logs")
+            .query("any where true")
+            .externalPointInTime(external)
+            .validate();
+        assertThat(
+            remote.validationErrors(),
+            equalTo(List.of("remote index [remote1:logs] is not supported with an external point in time"))
+        );
+
+        ActionRequestValidationException crossProject = new EqlSearchRequest().indices("logs")
+            .query("any where true")
+            .projectRouting("_alias:linked")
+            .externalPointInTime(external)
+            .validate();
+        assertThat(
+            crossProject.validationErrors(),
+            equalTo(List.of("cross-project search is not supported with an external point in time"))
+        );
+
+        ActionRequestValidationException async = new EqlSearchRequest().indices("logs")
+            .query("any where true")
+            .waitForCompletionTimeout(TimeValue.timeValueSeconds(1))
+            .externalPointInTime(external)
+            .validate();
+        assertThat(
+            async.validationErrors(),
+            equalTo(List.of("[wait_for_completion_timeout] is not supported with an external point in time"))
+        );
+    }
+
+    public void testAnExternalPointInTimeWithARemoteContextIsRejected() {
+        ExternalPointInTime external = new ExternalPointInTime(pitId("logs", "remote1:logs"), id -> {});
+        ActionRequestValidationException e = new EqlSearchRequest().indices("logs")
+            .query("any where true")
+            .externalPointInTime(external)
+            .validate();
+        assertThat(
+            e.validationErrors(),
+            equalTo(List.of("the external point in time holds remote index [remote1:logs], which is not supported"))
+        );
+    }
+
+    public void testAnUndecodableExternalPointInTimeIsRejected() {
+        BytesArray garbage = new BytesArray(randomByteArrayOfLength(between(0, 64)));
+        ActionRequestValidationException e = new EqlSearchRequest().indices("logs")
+            .query("any where true")
+            .externalPointInTime(new ExternalPointInTime(garbage, id -> {}))
+            .validate();
+        assertThat(e.validationErrors(), contains(startsWith("invalid external point in time id: ")));
+    }
+
+    public void testTurningOffTheSourceIsCoordinatorLocal() throws IOException {
+        EqlSearchRequest request = createTestInstance();
+        assertTrue(request.fetchSource());
+        assertTrue(copyInstance(request).fetchSource());
+        request.fetchSource(false);
+        expectThrows(AssertionError.class, () -> copyInstance(request));
     }
 
     @Override

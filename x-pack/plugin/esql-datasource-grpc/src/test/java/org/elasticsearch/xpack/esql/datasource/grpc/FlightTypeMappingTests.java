@@ -13,8 +13,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
 
@@ -35,19 +34,19 @@ public class FlightTypeMappingTests extends ESTestCase {
             )
         );
 
-        List<Attribute> attributes = FlightTypeMapping.toAttributes(schema);
+        List<DatasetField> attributes = FlightTypeMapping.toAttributes(schema);
         assertEquals(4, attributes.size());
 
         assertEquals("req_id", attributes.get(0).name());
-        assertEquals(Nullability.FALSE, attributes.get(0).nullable());
+        assertFalse(attributes.get(0).nullable());
 
         assertEquals("opt_name", attributes.get(1).name());
-        assertEquals(Nullability.TRUE, attributes.get(1).nullable());
+        assertTrue(attributes.get(1).nullable());
 
         assertEquals("req_score", attributes.get(2).name());
-        assertEquals(Nullability.FALSE, attributes.get(2).nullable());
+        assertFalse(attributes.get(2).nullable());
 
         assertEquals("opt_active", attributes.get(3).name());
-        assertEquals(Nullability.TRUE, attributes.get(3).nullable());
+        assertTrue(attributes.get(3).nullable());
     }
 }

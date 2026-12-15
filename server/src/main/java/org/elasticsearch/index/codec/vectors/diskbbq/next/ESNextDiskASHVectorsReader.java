@@ -300,6 +300,11 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
         return fields.get(fieldInfo.number).ashBitsPerDim();
     }
 
+    /** Returns the number of slices recorded for the given field in this segment, for tests. */
+    int getNumSlicesForTest(FieldInfo fieldInfo) {
+        return fields.get(fieldInfo.number).numSlices();
+    }
+
     @Override
     protected PostingListBounds postingListBounds(FieldInfo fieldInfo, ASHFieldEntry entry) throws IOException {
         // as its posting visitor reads a list: the size and the centroid ordinal (vints), the centroid's float norm and the doc

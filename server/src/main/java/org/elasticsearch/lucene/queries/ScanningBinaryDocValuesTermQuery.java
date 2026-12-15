@@ -16,8 +16,10 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
@@ -42,8 +44,13 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
     private final BytesRef term;
 
     public ScanningBinaryDocValuesTermQuery(String fieldName, BytesRef term, BinaryDocValuesFormat binaryFormat) {
-        super(fieldName, term::equals, binaryFormat);
-        this.term = Objects.requireNonNull(term);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(term)), fieldName, binaryFormat);
+    }
+
+    /** Takes a term this query owns, so the matcher and the field share the same copy. */
+    private ScanningBinaryDocValuesTermQuery(BytesRef ownedTerm, String fieldName, BinaryDocValuesFormat binaryFormat) {
+        super(fieldName, ownedTerm::equals, binaryFormat);
+        this.term = ownedTerm;
     }
 
     @Override
@@ -60,7 +67,11 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
         if (values == null) {
             return null;
         }
-        BinaryDocValuesDecodeCharge.charge(charger, context, values);
+        charger.charge(
+            context,
+            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+        );
         DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(fieldName + COUNT_FIELD_SUFFIX);
         // tryTermEqualIterator is only valid for single-valued fields (see its javadoc on
         // BlockLoader.OptionalColumnAtATimeReader). It returns a TwoPhaseIterator-backed iterator,

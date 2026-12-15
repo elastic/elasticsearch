@@ -1798,8 +1798,31 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
 
         assertEquals(3, pinned.size());
-        ExternalSchema pin = pinned.get(unlisted).fileSchema();
-        assertTrue("the unlisted file reads under one of the listed files' schemas", pin == withA || pin == withB);
+        // The listed files keep their own description; the unlisted one reads under the shared columns and claims neither.
+        assertSame(withA, pinned.get(first).fileSchema());
+        assertSame(withB, pinned.get(second).fileSchema());
+        assertEquals(listColumnSchema(Map.of()), pinned.get(unlisted).fileSchema());
+    }
+
+    /** Where every listed file describes the element alike, a file resolution did not list reads under that description. */
+    public void testAgreedElementFieldsArePinnedOverAnUnlistedFile() {
+        StoragePath first = StoragePath.of("s3://b/a.parquet");
+        StoragePath second = StoragePath.of("s3://b/b.parquet");
+        StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
+        Map<String, DatasetField> element = Map.of("a", DatasetField.value("a", DataType.LONG, true));
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
+            first,
+            new SchemaReconciliation.FileSchemaInfo(listColumnSchema(element), null, null),
+            second,
+            new SchemaReconciliation.FileSchemaInfo(listColumnSchema(element), null, null)
+        );
+
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(
+            known,
+            threeFiles(first, second, unlisted)
+        );
+
+        assertEquals(listColumnSchema(element), pinned.get(unlisted).fileSchema());
     }
 
     /** A top-level type or nullability difference does change how a column is read, so it still has no shared contract. */

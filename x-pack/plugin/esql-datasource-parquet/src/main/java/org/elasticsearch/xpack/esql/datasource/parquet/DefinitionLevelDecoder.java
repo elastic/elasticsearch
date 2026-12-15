@@ -52,6 +52,7 @@ final class DefinitionLevelDecoder {
 
     /**
      * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
+     * Repetition levels have the same encoding: below 1 are the values that start a row.
      *
      * @param threshold from 1 to {@code maxDefLevel}
      */

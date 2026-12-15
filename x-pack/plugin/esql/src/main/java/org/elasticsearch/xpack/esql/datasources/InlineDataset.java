@@ -31,15 +31,18 @@ public record InlineDataset(String dataSource, Map<String, Object> definition) {
     /** The key a registration body gives the data source, which this carries separately. */
     private static final String DATA_SOURCE_FIELD = "data_source";
 
+    /** The key a registration body gives the resource. */
+    private static final String RESOURCE_FIELD = "resource";
+
     public InlineDataset {
         Objects.requireNonNull(dataSource, "dataSource");
         // Insertion order kept, as the argument it came from keeps it, so one bad definition is always reported the same way.
         definition = Collections.unmodifiableMap(new LinkedHashMap<>(Objects.requireNonNull(definition, "definition")));
     }
 
-    /** What a message names it by: the data source, the only name an inline read has. */
-    public String describe() {
-        return dataSource;
+    /** A definition whose only field is its resource. */
+    public static InlineDataset ofResource(String dataSource, String resource) {
+        return new InlineDataset(dataSource, Map.of(RESOURCE_FIELD, resource));
     }
 
     /** Field names only: the values are the caller's text, and a record's generated toString would render them. */
@@ -55,7 +58,7 @@ public record InlineDataset(String dataSource, Map<String, Object> definition) {
     public PutDatasetAction.Request asRegistrationRequest(TimeValue timeout) {
         if (definition.containsKey(DATA_SOURCE_FIELD)) {
             throw new IllegalArgumentException(
-                "a dataset definition read inline takes its data source from its first argument; remove ["
+                "the data source of a dataset definition read inline is given separately; remove ["
                     + DATA_SOURCE_FIELD
                     + "] from the definition"
             );

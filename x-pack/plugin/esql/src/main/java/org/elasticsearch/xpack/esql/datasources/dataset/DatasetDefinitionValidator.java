@@ -43,7 +43,11 @@ public final class DatasetDefinitionValidator {
         this.validatorsByType = Map.copyOf(validatorsByType);
     }
 
-    /** A validated definition together with the data source it was validated against, which its query config needs. */
+    /**
+     * A validated definition together with the data source it was validated against, which its query config needs.
+     * For a definition read inline, the dataset's name is a placeholder, the data source's: read it through
+     * {@code DatasetRewriter.inlineRelation}, which names no dataset.
+     */
     public record BoundDataset(DataSource dataSource, Dataset dataset) {}
 
     /**
@@ -78,7 +82,7 @@ public final class DatasetDefinitionValidator {
     }
 
     /** The data source a definition reads through, as {@code project} has it. */
-    public DataSource requireDataSource(ProjectMetadata project, String name) {
+    public static DataSource requireDataSource(ProjectMetadata project, String name) {
         DataSource parent = DataSourceMetadata.get(project).get(name);
         if (parent == null) {
             throw new ResourceNotFoundException("data source [{}] not found", name);
@@ -109,7 +113,7 @@ public final class DatasetDefinitionValidator {
             request.rawSettings()
         );
         // Over what the validator returned: catches one that RETURNS a shadowing key the request never sent. Before the
-        // mapping is looked at, as registration always ran it; aligning with the mapping changes no key.
+        // mapping is looked at; aligning with the mapping changes no key.
         for (String key : validatedSettings.keySet()) {
             DataSourceSetting parentSetting = parent.settings().get(key);
             if (parentSetting != null && parentSetting.secret()) {

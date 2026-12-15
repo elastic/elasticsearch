@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources.dataset;
 
 import org.elasticsearch.ResourceAlreadyExistsException;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.cluster.ClusterState;
@@ -180,6 +181,40 @@ public class DatasetServiceTests extends ESTestCase {
         ProjectMetadata project = projectWithClosedParent(null, index);
 
         expectThrows(ResourceAlreadyExistsException.class, () -> service.validatePutDataset(project, requestOn("off", "ds1")));
+    }
+
+    /** A request naming no registered data source is told that, even when an index also holds the name. */
+    public void testAMissingDataSourceIsReportedBeforeANameConflict() {
+        DatasetService service = new DatasetService(clusterService, Map.of("strict", new AcceptAllValidator()));
+        IndexMetadata.Builder index = IndexMetadata.builder("ds1").settings(indexSettings(IndexVersion.current(), 1, 0));
+        ProjectMetadata project = projectWithClosedParent(null, index);
+
+        ResourceNotFoundException e = expectThrows(
+            ResourceNotFoundException.class,
+            () -> service.validatePutDataset(project, requestOn("nowhere", "ds1"))
+        );
+        assertThat(e.getMessage(), containsString("data source [nowhere] not found"));
+    }
+
+    /** A closed data source is refused before anything about the definition is looked at, a shadowed secret included. */
+    public void testAClosedDataSourceIsReportedBeforeAShadowedSecret() {
+        DatasetService service = new DatasetService(clusterService, Map.of("strict", new AcceptAllValidator()));
+        DataSource closed = new DataSource("off", "strict", null, Map.of("secret_key", new DataSourceSetting("s3cr3t", true)), false);
+        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("off", closed)))
+            .build();
+        PutDatasetAction.Request request = new PutDatasetAction.Request(
+            TimeValue.timeValueSeconds(30),
+            TimeValue.timeValueSeconds(30),
+            "ds1",
+            "off",
+            "s3://bucket/*.csv",
+            null,
+            Map.of("secret_key", "override")
+        );
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> service.validatePutDataset(project, request));
+        assertThat(e.getMessage(), containsString("closed data source [off]"));
     }
 
     /**

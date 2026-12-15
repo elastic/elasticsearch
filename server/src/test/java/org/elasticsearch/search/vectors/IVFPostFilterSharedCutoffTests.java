@@ -45,9 +45,8 @@ import java.util.concurrent.Executors;
 import static org.hamcrest.Matchers.empty;
 
 /**
- * A leaf can retain candidates below the cutoff it shares with the other leaves, depending on when it adopted that cutoff.
- * {@link PostFilterKnnQuery} filters its delegate's un-merged per-leaf candidates, where those would make results differ
- * between runs on the same reader, so a post-filter delegate must search its leaves independently.
+ * {@link PostFilterKnnQuery} filters its delegate's un-merged per-leaf candidates, so the delegate must not share a cutoff
+ * across leaves: which candidates a leaf keeps below it depends on leaf timing.
  */
 public class IVFPostFilterSharedCutoffTests extends ESTestCase {
 
@@ -57,9 +56,8 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
     private static final float OVERSAMPLE = 3f;
 
     /**
-     * Clustered vectors over two large and many small segments, with a filter that rejects every doc of the query's own
-     * cluster so the result is drawn from the low end of each leaf's candidates. The same query on the same reader must
-     * return the same hits whether the leaves are searched one after another or concurrently.
+     * The filter rejects the query's own cluster, so hits come from the low end of each leaf's candidates. Sequential and
+     * concurrent searches on the same reader must return the same hits.
      */
     public void testPostFilteredResultsDoNotDependOnLeafSchedule() throws Exception {
         int numCenters = 100;
@@ -67,7 +65,7 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
         for (int c = 0; c < numCenters; c++) {
             centers[c] = VectorTestUtils.randomNormalizedFloatVector(DIMS);
         }
-        // halving the large segments drops the failure rate of a schedule-dependent delegate from every run to about 2 in 3
+        // halving the large segments drops the pre-fix failure rate from every run to about 2 in 3
         int[] segmentSizes = new int[32];
         Arrays.fill(segmentSizes, 150);
         segmentSizes[0] = 12000;
@@ -100,7 +98,7 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
                 writer.commit();
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                // compile the scoring kernels on every thread first: interpreted and compiled SIMD scores differ by a few ulps
+                // warm up the scoring kernels: interpreted and compiled SIMD scores differ by a few ulps
                 float[] warmup = near(centers[0]);
                 for (int w = 0; w < 3; w++) {
                     search(new IndexSearcher(reader), warmup);
@@ -126,9 +124,9 @@ public class IVFPostFilterSharedCutoffTests extends ESTestCase {
         }
     }
 
-    /** The sorted doc ids of the hits. Scores are left out: they can shift by a few ulps once the scoring kernels are compiled. */
+    /** Sorted hit doc ids. Scores are left out: they shift by a few ulps once the scoring kernels are compiled. */
     private static List<Integer> search(IndexSearcher searcher, float[] queryVector) throws Exception {
-        // a cached filter reports a different cost than an uncached one, which is a separate source of variation
+        // a cached filter reports a different cost, a separate source of variation
         searcher.setQueryCache(null);
         Query filter = new TermQuery(new Term("pass", "y"));
         IVFKnnFloatVectorQuery inner = new IVFKnnFloatVectorQuery(

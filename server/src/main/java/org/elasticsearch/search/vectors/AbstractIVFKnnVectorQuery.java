@@ -184,10 +184,8 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             }
         }
 
-        // Sharing a cutoff only helps when more than one leaf can search. A post-filter delegate does not share one: which
-        // candidates a leaf retains below the shared cutoff depends on when it adopted it. The merged top hits never include
-        // those, but PostFilterKnnQuery filters the un-merged per-leaf candidates, so its result would differ between runs
-        // on the same reader.
+        // Sharing a cutoff only helps when more than one leaf can search. Post-filter delegates do not share one:
+        // PostFilterKnnQuery reads the un-merged per-leaf candidates, and those below a shared cutoff depend on leaf timing.
         final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 && postFilterDelegate == false
             ? new SharedMinCompetitiveScore()
             : null;

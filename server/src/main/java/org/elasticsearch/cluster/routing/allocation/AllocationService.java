@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.AutoExpandReplicas;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type;
@@ -442,9 +443,32 @@ public class AllocationService {
             return null;
         }
 
+        return updateNumberOfReplicas(project, projectRoutingTable, autoExpandReplicaChanges, leaving);
+    }
+
+    /**
+     * Sets the number of replicas of the given indices in one cluster state, keyed by the new number of replicas. Copies on nodes being
+     * removed go first. Unlike a settings update, this checks neither the shard limit nor the index blocks.
+     */
+    public ClusterState updateNumberOfReplicas(ClusterState clusterState, ProjectId projectId, Map<Integer, List<String>> replicas) {
+        final var tuple = updateNumberOfReplicas(
+            clusterState.metadata().getProject(projectId),
+            clusterState.routingTable(projectId),
+            replicas,
+            clusterState.metadata().nodeShutdowns()::isNodeRemovedWithoutReplacement
+        );
+        return ClusterState.builder(clusterState).putProjectMetadata(tuple.v1()).putRoutingTable(projectId, tuple.v2().build()).build();
+    }
+
+    private Tuple<ProjectMetadata.Builder, RoutingTable.Builder> updateNumberOfReplicas(
+        ProjectMetadata project,
+        RoutingTable projectRoutingTable,
+        Map<Integer, List<String>> replicas,
+        Predicate<String> leaving
+    ) {
         final RoutingTable.Builder routingTableBuilder = RoutingTable.builder(shardRoutingRoleStrategy, projectRoutingTable);
         ProjectMetadata.Builder projectBuilder = ProjectMetadata.builder(project);
-        for (Map.Entry<Integer, List<String>> entry : autoExpandReplicaChanges.entrySet()) {
+        for (Map.Entry<Integer, List<String>> entry : replicas.entrySet()) {
             final int numberOfReplicas = entry.getKey();
             final String[] indices = entry.getValue().toArray(Strings.EMPTY_ARRAY);
             // we do *not* update the in sync allocation ids as they will be removed upon the first index

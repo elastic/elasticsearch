@@ -24,9 +24,9 @@ import java.io.IOException;
  * where each chunk starts in that stream and where it lands in the file.
  *
  * <p>A stream written in document order is told where each document starts, and closes its chunk at the first cut
- * point of a new {@link BlockWindows block window} once that chunk holds at least half of either bound; a smaller chunk
- * stays open for the next window, so a sparse column keeps full chunks. Bytes cannot be appended in a new window before
- * that cut point is reached.
+ * point of a new {@link BlockWindows block window} if the previous window closed a chunk or the chunk holds at least
+ * half of either bound. A smaller chunk of a window that closed none stays open for the next window, so a sparse column
+ * keeps full chunks. Bytes cannot be appended in a new window before that cut point is reached.
  *
  * <p>The chunks go to the data and the two tables to the navigation, each as it is produced. Nothing on the
  * heap grows with the column: one chunk is buffered, and a table holds at most one block of its entries.
@@ -63,6 +63,7 @@ public final class ChunkedBytesWriter {
     private final BlockWindows windows;
     private int lastDoc = -1;
     private boolean windowStarted = false;
+    private boolean closedInWindow = false;
 
     public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, BlockWindows windows, IndexOutput data, IndexOutput navigation) {
         this.codec = codec;
@@ -125,9 +126,11 @@ public final class ChunkedBytesWriter {
     private void cutAtWindowStart() throws IOException {
         if (windowStarted) {
             windowStarted = false;
-            if (pendingLength > 0 && (pendingLength >= bounds.targetBytes() / 2 || pendingValues >= bounds.maxValues() / 2)) {
+            if (pendingLength > 0
+                && (closedInWindow || pendingLength >= bounds.targetBytes() / 2 || pendingValues >= bounds.maxValues() / 2)) {
                 flushChunk();
             }
+            closedInWindow = false;
         }
     }
 
@@ -178,6 +181,7 @@ public final class ChunkedBytesWriter {
         pendingLength = 0;
         pendingValues = 0;
         numChunks++;
+        closedInWindow = true;
     }
 
     private void record(long start, long fileOffset) throws IOException {

@@ -239,9 +239,14 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
         );
     }
 
-    /** Documents in a block window of the columns this test writes. */
+    private int blockWindowSize;
+
+    /** Documents in a block window of the columns this test writes: a random power of two, chosen once for each test. */
     protected int blockWindowSize() {
-        return ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE;
+        if (blockWindowSize == 0) {
+            blockWindowSize = 1 << between(0, 14);
+        }
+        return blockWindowSize;
     }
 
     /** What a test does with the column it asked for and the file its skip index was written to. */

@@ -19,6 +19,12 @@ import static org.hamcrest.Matchers.greaterThan;
 
 public class PlainSkipChunkAlignmentTests extends ColumnarStringTestCase {
 
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
+
     private static final int NO_VALUE_CAP = Integer.MAX_VALUE;
 
     public void testEntriesStartWhereTheByteCapClosesTheChunks() throws IOException {

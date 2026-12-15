@@ -25,6 +25,12 @@ import static org.hamcrest.Matchers.greaterThan;
 /** Which bound closes a chunk of which stream, and that a column cut either way reads back the same. */
 public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
 
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
+
     private static final int SMALL_CHUNK = 32;
     private static final int LARGE_CHUNK = 1024 * 1024;
 

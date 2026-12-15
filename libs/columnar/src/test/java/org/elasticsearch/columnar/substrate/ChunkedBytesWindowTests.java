@@ -49,6 +49,22 @@ public class ChunkedBytesWindowTests extends ESTestCase {
     }
 
     /**
+     * Windows of sixteen 7-byte documents in 100-byte chunks: each window closes a chunk after 14 documents and leaves
+     * 14 bytes open, which the next window start still closes because the window closed a chunk.
+     */
+    public void testAWindowThatClosedAChunkStartsTheNextEvenWithLittleLeft() throws IOException {
+        final byte[] value = new byte[7];
+        withWriter(BlockWindows.of(16), writer -> {
+            for (int doc = 0; doc < 64; doc++) {
+                writer.startDoc(doc);
+                writer.fit(value.length);
+                assertEquals("document " + doc, doc / 16 * 2 + (doc % 16 >= 14 ? 1 : 0), writer.chunkBeingFilled());
+                writer.append(value, 0, value.length);
+            }
+        });
+    }
+
+    /**
      * A stream that appends groups of three documents, and closes chunks only between groups, cuts for a new window at
      * the start of the group holding it, so every other group starts a chunk.
      */

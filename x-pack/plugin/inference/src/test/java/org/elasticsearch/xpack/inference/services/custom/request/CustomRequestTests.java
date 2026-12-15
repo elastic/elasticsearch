@@ -9,10 +9,13 @@ package org.elasticsearch.xpack.inference.services.custom.request;
 
 import org.apache.http.HttpHeaders;
 import org.apache.http.client.methods.HttpPost;
+import org.apache.http.client.utils.URIBuilder;
+import org.apache.http.message.BasicNameValuePair;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.inference.InputType;
 import org.elasticsearch.inference.SimilarityMeasure;
@@ -22,6 +25,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.inference.external.http.sender.EmbeddingsInput;
 import org.elasticsearch.xpack.inference.external.http.sender.QueryAndDocsInputs;
 import org.elasticsearch.xpack.inference.external.request.RequestTests;
+import org.elasticsearch.xpack.inference.services.custom.CustomModel;
 import org.elasticsearch.xpack.inference.services.custom.CustomModelTests;
 import org.elasticsearch.xpack.inference.services.custom.CustomSecretSettings;
 import org.elasticsearch.xpack.inference.services.custom.CustomServiceEmbeddingType;
@@ -37,6 +41,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -519,6 +524,134 @@ public class CustomRequestTests extends ESTestCase {
             )
         );
         assertThat(exception.getMessage(), startsWith("Failed to build URI, error: Illegal character in path"));
+    }
+
+    /**
+     * The input is free-form text and not a template. Text in it that looks like a placeholder, or like an escaped placeholder,
+     * is sent as is, whether a parameter with that name is defined or not.
+     */
+    public void testCreateRequest_DoesNotReplacePlaceholders_InInput() throws IOException {
+        var model = createEmbeddingModel(
+            Map.of(HttpHeaders.AUTHORIZATION, "Bearer ${api_key}"),
+            new CustomTaskSettings(Map.of("task_key", "task_value")),
+            new CustomSecretSettings(Map.of("api_key", new SecureString("my-secret-key".toCharArray()))),
+            new QueryParameters(List.of(new QueryParameters.Parameter("task_key", "${task_key}")))
+        );
+
+        var request = new CustomRequest(
+            EmbeddingParameters.of(
+                new EmbeddingsInput(
+                    List.of("Expand the product ${4(x-5)(x+8)}$.", "${input}", "${task_key}", "${api_key}", "$${escaped_input}"),
+                    null
+                ),
+                model.getServiceSettings().getInputTypeTranslator()
+            ),
+            model
+        );
+        var httpRequest = RequestTests.getHttpRequestSync(request);
+        assertThat(httpRequest.httpRequestBase(), instanceOf(HttpPost.class));
+
+        var httpPost = (HttpPost) httpRequest.httpRequestBase();
+        assertThat(httpPost.getURI().toString(), is("http://www.elastic.co?task_key=task_value"));
+        assertThat(httpPost.getLastHeader(HttpHeaders.AUTHORIZATION).getValue(), is("Bearer my-secret-key"));
+        assertThat(convertToString(httpPost.getEntity().getContent()), is(XContentHelper.stripWhitespace("""
+            {
+              "input": ["Expand the product ${4(x-5)(x+8)}$.", "${input}", "${task_key}", "${api_key}", "$${escaped_input}"],
+              "task_key": "task_value"
+            }
+            """)));
+    }
+
+    /**
+     * The values of the task settings parameters are not templates either.
+     */
+    public void testCreateRequest_DoesNotReplacePlaceholders_InTaskSettingsParameters() throws IOException {
+        var taskValue = "${other_key} ${api_key} ${input} ${undefined} $${escaped}";
+        var model = createEmbeddingModel(
+            Map.of(HttpHeaders.ACCEPT, "${task_key}"),
+            new CustomTaskSettings(Map.of("task_key", taskValue, "other_key", "other_value")),
+            new CustomSecretSettings(Map.of("api_key", new SecureString("my-secret-key".toCharArray()))),
+            new QueryParameters(List.of(new QueryParameters.Parameter("task_key", "${task_key}")))
+        );
+
+        var request = new CustomRequest(
+            EmbeddingParameters.of(new EmbeddingsInput(List.of("abc"), null), model.getServiceSettings().getInputTypeTranslator()),
+            model
+        );
+        var httpRequest = RequestTests.getHttpRequestSync(request);
+        assertThat(httpRequest.httpRequestBase(), instanceOf(HttpPost.class));
+
+        var httpPost = (HttpPost) httpRequest.httpRequestBase();
+        // The query parameter is URL encoded, so compare the decoded value
+        assertThat(new URIBuilder(httpPost.getURI()).getQueryParams(), is(List.of(new BasicNameValuePair("task_key", taskValue))));
+        assertThat(httpPost.getLastHeader(HttpHeaders.ACCEPT).getValue(), is(taskValue));
+        assertThat(convertToString(httpPost.getEntity().getContent()), is(XContentHelper.stripWhitespace("""
+            {
+              "input": ["abc"],
+              "task_key": "${other_key} ${api_key} ${input} ${undefined} $${escaped}"
+            }
+            """)));
+    }
+
+    /**
+     * Task settings parameters provided with the inference request are not templates either.
+     */
+    public void testCreateRequest_DoesNotReplacePlaceholders_InRequestTaskSettingsParameters() throws IOException {
+        var model = CustomModel.of(
+            createEmbeddingModel(
+                Map.of(HttpHeaders.AUTHORIZATION, "Bearer ${api_key}"),
+                new CustomTaskSettings(Map.of("task_key", "task_value")),
+                new CustomSecretSettings(Map.of("api_key", new SecureString("my-secret-key".toCharArray()))),
+                new QueryParameters(List.of(new QueryParameters.Parameter("task_key", "${task_key}")))
+            ),
+            new HashMap<>(Map.of(CustomTaskSettings.PARAMETERS, new HashMap<>(Map.of("task_key", "${api_key}"))))
+        );
+
+        var request = new CustomRequest(
+            EmbeddingParameters.of(new EmbeddingsInput(List.of("abc"), null), model.getServiceSettings().getInputTypeTranslator()),
+            model
+        );
+        var httpRequest = RequestTests.getHttpRequestSync(request);
+        assertThat(httpRequest.httpRequestBase(), instanceOf(HttpPost.class));
+
+        var httpPost = (HttpPost) httpRequest.httpRequestBase();
+        // The query parameter is URL encoded, so compare the decoded value
+        assertThat(new URIBuilder(httpPost.getURI()).getQueryParams(), is(List.of(new BasicNameValuePair("task_key", "${api_key}"))));
+        assertThat(httpPost.getLastHeader(HttpHeaders.AUTHORIZATION).getValue(), is("Bearer my-secret-key"));
+        assertThat(convertToString(httpPost.getEntity().getContent()), is(XContentHelper.stripWhitespace("""
+            {
+              "input": ["abc"],
+              "task_key": "${api_key}"
+            }
+            """)));
+    }
+
+    private static CustomModel createEmbeddingModel(
+        Map<String, String> headers,
+        CustomTaskSettings taskSettings,
+        CustomSecretSettings secretSettings,
+        @Nullable QueryParameters queryParameters
+    ) {
+        var requestContentString = """
+            {
+                "input": ${input},
+                "task_key": ${task_key}
+            }
+            """;
+
+        var serviceSettings = new CustomServiceSettings(
+            new CustomServiceSettings.TextEmbeddingSettings(SimilarityMeasure.DOT_PRODUCT, 1536, 512),
+            "http://www.elastic.co",
+            headers,
+            queryParameters,
+            requestContentString,
+            new DenseEmbeddingResponseParser("$.result.embeddings", CustomServiceEmbeddingType.FLOAT),
+            new RateLimitSettings(10_000),
+            null,
+            new InputTypeTranslator(Map.of(InputType.INGEST, "value"), "default")
+        );
+
+        return CustomModelTests.createModel("inference_id", TaskType.TEXT_EMBEDDING, serviceSettings, taskSettings, secretSettings);
     }
 
     private static String convertToString(InputStream inputStream) throws IOException {

@@ -9,8 +9,6 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
-import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.Float16;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.elasticsearch.core.Nullable;
@@ -21,25 +19,22 @@ import java.util.Set;
 /**
  * Null-safe min/max leaf rules for a Parquet column chunk. The bound comparisons are {@link StatsLeafRules},
  * which the planner's split classifier also uses. What Parquet adds here is the proof that the chunk has no
- * nulls, and whether its extrema may omit NaN.
+ * nulls.
  * <ul>
- *   <li>All-rows rules ({@link #equal}, {@link #in}, {@link #greaterThan} and the like), used by
- *       {@link TriviallyPassesChecker}: every row satisfies the leaf, so hidden NaN rows withhold the proof.</li>
+ *   <li>All-rows rules ({@link #equal}, {@link #notEqual}, {@link #greaterThan} and the like), used by
+ *       {@link TriviallyPassesChecker}: every row satisfies the leaf. The caller must first rule out NaN
+ *       rows that float extrema omit; the checker does so from {@code nan_count}.</li>
  *   <li>Existence rules ({@link #storesConstant}, {@link #storesConstantIn}), used by
  *       {@link FilterLevelUsefulness}: the literal is a stored value, which hidden NaN rows do not change.</li>
- *   <li>{@link #mayOmitNaN} and {@link #float16}, which {@link DictionaryPruning} reuses.</li>
+ *   <li>{@link #mayOmitNaN} and {@link #float16}, which {@link DictionaryPruning} and the checker reuse.</li>
  * </ul>
  */
 final class NonNullableMinMax {
 
     private final Statistics<?> stats;
-    private final boolean mayHideNaN;
-    private final boolean float16;
 
-    private NonNullableMinMax(Statistics<?> stats, boolean mayHideNaN, boolean float16) {
+    private NonNullableMinMax(Statistics<?> stats) {
         this.stats = stats;
-        this.mayHideNaN = mayHideNaN;
-        this.float16 = float16;
     }
 
     /**
@@ -59,7 +54,7 @@ final class NonNullableMinMax {
         if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
             return null;
         }
-        return new NonNullableMinMax(stats, mayOmitNaN(chunk), float16(chunk));
+        return new NonNullableMinMax(stats);
     }
 
     /** Float, double, and float16 statistics do not include NaN in min/max. */
@@ -73,23 +68,24 @@ final class NonNullableMinMax {
     }
 
     boolean greaterThan(Comparable<?> value) {
-        return StatsLeafRules.greaterThan(minVs(value), mayHideNaN);
+        return StatsLeafRules.greaterThan(minVs(value), false);
     }
 
     boolean greaterThanOrEqual(Comparable<?> value) {
-        return StatsLeafRules.greaterThanOrEqual(minVs(value), mayHideNaN);
+        return StatsLeafRules.greaterThanOrEqual(minVs(value), false);
     }
 
     boolean lessThan(Comparable<?> value) {
-        return StatsLeafRules.lessThan(maxVs(value), mayHideNaN);
+        return StatsLeafRules.lessThan(maxVs(value), false);
     }
 
     boolean lessThanOrEqual(Comparable<?> value) {
-        return StatsLeafRules.lessThanOrEqual(maxVs(value), mayHideNaN);
+        return StatsLeafRules.lessThanOrEqual(maxVs(value), false);
     }
 
+    /** {@code min == max == value}. Float callers must have ruled out NaN rows first. */
     boolean equal(Comparable<?> value) {
-        return StatsLeafRules.equal(minVs(value), maxVs(value), mayHideNaN);
+        return StatsLeafRules.equal(minVs(value), maxVs(value), false);
     }
 
     /**
@@ -98,7 +94,7 @@ final class NonNullableMinMax {
      * {@code value}. It does not prove every row equals {@code value}; use {@link #equal} for that.
      */
     boolean storesConstant(Comparable<?> value) {
-        return StatsLeafRules.equal(minVs(value), maxVs(value), false);
+        return equal(value);
     }
 
     /** True when {@link #storesConstant} holds for some non-null member of {@code values}. */
@@ -111,48 +107,8 @@ final class NonNullableMinMax {
         return false;
     }
 
-    /**
-     * A hidden NaN row satisfies {@code != literal} for a finite literal. A NaN literal may equal it
-     * ({@code Double.compare} orders NaN equal to itself), so only a literal known to be finite is trusted.
-     */
     boolean notEqual(Comparable<?> value) {
-        if (mayHideNaN && finite(value) == false) {
-            return false;
-        }
         return StatsLeafRules.notEqual(minVs(value), maxVs(value));
-    }
-
-    /**
-     * {@code col IN (values)} holds for every row only when the column has a single distinct value
-     * and that value is in the set. Null members are ignored.
-     */
-    boolean in(Set<? extends Comparable<?>> values) {
-        for (Comparable<?> candidate : values) {
-            if (candidate != null && equal(candidate)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * {@code col NOT IN (values)} holds for every row only when no member can equal a column value.
-     * A null member makes the result unknowable, so it never matches.
-     */
-    boolean notIn(Set<? extends Comparable<?>> values) {
-        for (Comparable<?> candidate : values) {
-            if (candidate == null || notEqual(candidate) == false) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean finite(Comparable<?> value) {
-        if (float16 && value instanceof Binary binary) {
-            return binary.length() == 2 && Float16.isNaN(binary.get2BytesLittleEndian()) == false;
-        }
-        return (value instanceof Double d && d.isNaN() == false) || (value instanceof Float f && f.isNaN() == false);
     }
 
     @SuppressWarnings({ "unchecked", "rawtypes" })

@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.parquet.column.statistics.DoubleStatistics;
+import org.apache.parquet.column.statistics.FloatStatistics;
+import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
@@ -15,6 +18,8 @@ import org.apache.parquet.filter2.statisticslevel.StatisticsFilter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.schema.ColumnOrder;
+import org.apache.parquet.schema.PrimitiveType;
 
 import java.util.HashMap;
 import java.util.List;
@@ -23,8 +28,8 @@ import java.util.Set;
 
 /**
  * Determines whether a row group's statistics guarantee that ALL rows satisfy a
- * {@link FilterPredicate}. This is the logical complement of parquet-mr's
- * {@link StatisticsFilter}, which proves that NO rows match (so the row group can be skipped).
+ * {@link FilterPredicate}. This is the logical complement of {@link StatisticsFilter},
+ * which proves that NO rows match (so the row group can be skipped).
  *
  * <p>When this check returns {@code true} for a row group, the iterator can route that row
  * group through the standard read path: filter evaluation, survivor mask construction, and
@@ -53,19 +58,56 @@ final class TriviallyPassesChecker {
      * @return {@code true} if every row in the row group is guaranteed to pass the filter
      */
     static boolean check(FilterPredicate predicate, BlockMetaData rowGroup) {
+        return check(predicate, rowGroup, Set.of());
+    }
+
+    /**
+     * Returns {@code true} when row-group statistics prove every row satisfies {@code predicate},
+     * additionally verifying that any column in {@code temporalBoundsColumns} has statistics
+     * {@code min} and {@code max} that both decode to non-null via
+     * {@link ParquetColumnDecoding#decodeTemporalStat}. Because that decode is monotone over the
+     * representable range, finite non-null bounds guarantee no row in the group overflows to null.
+     */
+    static boolean check(FilterPredicate predicate, BlockMetaData rowGroup, Set<ColumnPath> temporalBoundsColumns) {
+        return check(predicate, rowGroup, temporalBoundsColumns, Set.of());
+    }
+
+    /**
+     * Returns {@code true} when row-group statistics prove every row satisfies {@code predicate},
+     * additionally verifying:
+     * <ul>
+     *   <li>Any column in {@code temporalBoundsColumns} has statistics {@code min} and {@code max}
+     *       that both decode to non-null via {@link ParquetColumnDecoding#decodeTemporalStat}.</li>
+     *   <li>Any column in {@code nonNegativeLongColumns} (plain/signed {@code INT64} read as
+     *       {@code UNSIGNED_LONG}) has a non-negative row-group minimum ({@code min >= 0}) when
+     *       non-null rows exist.</li>
+     * </ul>
+     */
+    static boolean check(
+        FilterPredicate predicate,
+        BlockMetaData rowGroup,
+        Set<ColumnPath> temporalBoundsColumns,
+        Set<ColumnPath> nonNegativeLongColumns
+    ) {
         if (predicate == null || rowGroup == null) {
             return false;
         }
-        return predicate.accept(new Visitor(rowGroup));
+        Set<ColumnPath> bounded = temporalBoundsColumns == null ? Set.of() : temporalBoundsColumns;
+        Set<ColumnPath> nonNegative = nonNegativeLongColumns == null ? Set.of() : nonNegativeLongColumns;
+        return predicate.accept(new Visitor(rowGroup, bounded, nonNegative));
     }
 
     private static final class Visitor implements FilterPredicate.Visitor<Boolean> {
 
         private final BlockMetaData rowGroup;
         private final Map<ColumnPath, ColumnChunkMetaData> columns;
+        private final Set<ColumnPath> temporalBoundsColumns;
+        private final Set<ColumnPath> nonNegativeLongColumns;
 
-        Visitor(BlockMetaData rowGroup) {
+        Visitor(BlockMetaData rowGroup, Set<ColumnPath> temporalBoundsColumns, Set<ColumnPath> nonNegativeLongColumns) {
             this.rowGroup = rowGroup;
+            this.temporalBoundsColumns = temporalBoundsColumns;
+            this.nonNegativeLongColumns = nonNegativeLongColumns;
             this.columns = new HashMap<>();
             for (ColumnChunkMetaData c : rowGroup.getColumns()) {
                 columns.put(c.getPath(), c);
@@ -76,9 +118,96 @@ final class TriviallyPassesChecker {
             return columns.get(col.getColumnPath());
         }
 
+        /**
+         * Returns column statistics suitable for reasoning about a value comparison ({@code Eq},
+         * {@code NotEq}, {@code Lt}, {@code LtEq}, {@code Gt}, {@code GtEq}, {@code In},
+         * {@code NotIn}). In addition to {@link NonNullableMinMax#of}:
+         * <ul>
+         *   <li>Any column in {@link #temporalBoundsColumns} must have {@code min} and {@code max}
+         *       that both decode to non-null via {@link ParquetColumnDecoding#decodeTemporalStat}.</li>
+         *   <li>Any column in {@link #nonNegativeLongColumns} must have {@code LongStatistics}
+         *       with {@code min >= 0}.</li>
+         *   <li>Floating-point columns where statistics may omit {@code NaN}
+         *       ({@link NonNullableMinMax#mayOmitNaN}) are accepted under
+         *       {@code TYPE_DEFINED_ORDER} or {@code IEEE_754_TOTAL_ORDER} only when
+         *       {@code nan_count} is explicitly {@code 0} and both {@code min} and {@code max} are
+         *       non-{@code NaN}, which together prove the row group contains no {@code NaN}.</li>
+         * </ul>
+         */
+        private NonNullableMinMax rulesForValue(Operators.Column<?> col) {
+            ColumnChunkMetaData chunk = column(col);
+            NonNullableMinMax rules = NonNullableMinMax.of(chunk);
+            if (rules == null) {
+                return null;
+            }
+            Statistics<?> stats = chunk.getStatistics();
+            if (hasUsableTemporalBounds(chunk, stats) == false) {
+                return null;
+            }
+            if (hasNonNegativeLongBounds(chunk, stats) == false) {
+                return null;
+            }
+            if (NonNullableMinMax.mayOmitNaN(chunk)) {
+                ColumnOrder order = chunk.getPrimitiveType().columnOrder();
+                if (order == null || order.getColumnOrderName() == ColumnOrder.ColumnOrderName.UNDEFINED) {
+                    return null;
+                }
+                // Standard Parquet float/double statistics skip NaN in min/max and record NaNs
+                // only in nan_count (both TYPE_ORDER and IEEE_754_TOTAL_ORDER). Require an explicit
+                // nan_count == 0 and non-NaN min/max bounds so mixed or NaN row groups decline.
+                if (stats.isNanCountSet() == false || stats.getNanCount() != 0L) {
+                    return null;
+                }
+                if (stats instanceof DoubleStatistics doubleStats) {
+                    if (Double.isNaN(doubleStats.getMin()) || Double.isNaN(doubleStats.getMax())) {
+                        return null;
+                    }
+                } else if (stats instanceof FloatStatistics floatStats) {
+                    if (Float.isNaN(floatStats.getMin()) || Float.isNaN(floatStats.getMax())) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            } else {
+                Class<?> colType = col.getColumnType();
+                if (colType == Float.class || colType == Double.class) {
+                    return null;
+                }
+            }
+            return rules;
+        }
+
+        private boolean hasUsableTemporalBounds(ColumnChunkMetaData chunk, Statistics<?> stats) {
+            if (temporalBoundsColumns.contains(chunk.getPath()) == false) {
+                return true;
+            }
+            PrimitiveType ptype = chunk.getPrimitiveType();
+            return ParquetColumnDecoding.decodeTemporalStat(stats.genericGetMin(), ptype) != null
+                && ParquetColumnDecoding.decodeTemporalStat(stats.genericGetMax(), ptype) != null;
+        }
+
+        private boolean hasNonNegativeLongBounds(ColumnChunkMetaData chunk, Statistics<?> stats) {
+            if (nonNegativeLongColumns.contains(chunk.getPath()) == false) {
+                return true;
+            }
+            return stats instanceof LongStatistics longStats && longStats.hasNonNullValue() && longStats.getMin() >= 0L;
+        }
+
+        private static boolean isFloatingZeroOrNaN(Object value) {
+            if (value instanceof Double d) {
+                return Double.isNaN(d) || d == 0.0d;
+            }
+            if (value instanceof Float f) {
+                return Float.isNaN(f) || f == 0.0f;
+            }
+            return false;
+        }
+
         // ---------- comparison predicates ----------
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Eq<T> eq) {
             T value = eq.getValue();
             if (value == null) {
@@ -86,49 +215,82 @@ final class TriviallyPassesChecker {
                 ColumnChunkMetaData chunk = column(eq.getColumn());
                 return chunk != null && chunk.getValueCount() == numNulls(chunk);
             }
-            NonNullableMinMax rules = NonNullableMinMax.of(column(eq.getColumn()));
+            if (isFloatingZeroOrNaN(value)) {
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(eq.getColumn());
             return rules != null && rules.equal(value);
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.NotEq<T> notEq) {
             T value = notEq.getValue();
-            NonNullableMinMax rules = NonNullableMinMax.of(column(notEq.getColumn()));
             if (value == null) {
-                // NotEq(col, null) == IsNotNull(col): trivially passes iff no nulls.
+                // NotEq(col, null) == IsNotNull(col): trivially passes iff no nulls (and the
+                // column is neither decode-nullable via temporalBoundsColumns nor requiring
+                // non-negative bounds via nonNegativeLongColumns without min >= 0).
                 // Intentionally goes through NonNullableMinMax.of (which also requires hasNonNullValue)
                 // so this branch is consistent with the comparison branches: stats with numNulls == 0
                 // but no observed non-null value are too weak to prove "every row is non-null".
-                return rules != null;
+                ColumnChunkMetaData chunk = column(notEq.getColumn());
+                return NonNullableMinMax.of(chunk) != null
+                    && temporalBoundsColumns.contains(chunk.getPath()) == false
+                    && hasNonNegativeLongBounds(chunk, chunk.getStatistics());
             }
+            if (isFloatingZeroOrNaN(value)) {
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(notEq.getColumn());
             return rules != null && rules.notEqual(value);
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Lt<T> lt) {
-            NonNullableMinMax rules = NonNullableMinMax.of(column(lt.getColumn()));
-            return rules != null && rules.lessThan(lt.getValue());
+            T value = lt.getValue();
+            if (value == null || isFloatingZeroOrNaN(value)) {
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(lt.getColumn());
+            return rules != null && rules.lessThan(value);
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.LtEq<T> ltEq) {
-            NonNullableMinMax rules = NonNullableMinMax.of(column(ltEq.getColumn()));
-            return rules != null && rules.lessThanOrEqual(ltEq.getValue());
+            T value = ltEq.getValue();
+            if (value == null || isFloatingZeroOrNaN(value)) {
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(ltEq.getColumn());
+            return rules != null && rules.lessThanOrEqual(value);
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Gt<T> gt) {
-            NonNullableMinMax rules = NonNullableMinMax.of(column(gt.getColumn()));
-            return rules != null && rules.greaterThan(gt.getValue());
+            T value = gt.getValue();
+            if (value == null || isFloatingZeroOrNaN(value)) {
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(gt.getColumn());
+            return rules != null && rules.greaterThan(value);
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.GtEq<T> gtEq) {
-            NonNullableMinMax rules = NonNullableMinMax.of(column(gtEq.getColumn()));
-            return rules != null && rules.greaterThanOrEqual(gtEq.getValue());
+            T value = gtEq.getValue();
+            if (value == null || isFloatingZeroOrNaN(value)) {
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(gtEq.getColumn());
+            return rules != null && rules.greaterThanOrEqual(value);
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
             Set<T> values = in.getValues();
             if (values == null || values.isEmpty()) {
@@ -136,24 +298,46 @@ final class TriviallyPassesChecker {
             }
             // In(col, set) where the set already includes null is treated like
             // Eq(col, null) || In(col, set\{null}) — handled conservatively here.
-            NonNullableMinMax rules = NonNullableMinMax.of(column(in.getColumn()));
+            NonNullableMinMax rules = rulesForValue(in.getColumn());
+            if (rules == null) {
+                return false;
+            }
             // Conservative: trivially passes only if the column has a single distinct value
-            // (min == max) and that value is in the set. Stronger conditions exist in theory
-            // but are rare in practice and add complexity.
-            return rules != null && rules.in(values);
+            // (min == max) and that value is in the set.
+            for (T candidate : values) {
+                if (candidate == null || isFloatingZeroOrNaN(candidate)) {
+                    continue;
+                }
+                if (rules.equal(candidate)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.NotIn<T> notIn) {
             Set<T> values = notIn.getValues();
             if (values == null || values.isEmpty()) {
-                // NotIn(col, {}) is trivially true; but parquet-mr doesn't generate this.
+                // NotIn(col, {}) is trivially true; filter translation does not emit an empty NotIn.
+                return false;
+            }
+            NonNullableMinMax rules = rulesForValue(notIn.getColumn());
+            if (rules == null) {
                 return false;
             }
             // Trivially passes when every set value is strictly outside [min, max]: no value in
             // the column can equal any value in the set.
-            NonNullableMinMax rules = NonNullableMinMax.of(column(notIn.getColumn()));
-            return rules != null && rules.notIn(values);
+            for (T candidate : values) {
+                if (candidate == null || isFloatingZeroOrNaN(candidate)) {
+                    return false;
+                }
+                if (rules.notEqual(candidate) == false) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         @Override
@@ -176,21 +360,93 @@ final class TriviallyPassesChecker {
 
         @Override
         public Boolean visit(Operators.Not not) {
-            // Not(p) trivially passes iff p is provably empty for this row group — i.e., no row
-            // matches p. Delegate to parquet-mr's StatisticsFilter for that direction so the
-            // inversion is consistent with row-group pruning.
+            // Not(p) trivially passes iff p is provably empty for every row AND no column
+            // evaluated under p can yield UNKNOWN (null), omit NaN from finite bounds, or overflow
+            // temporal bounds to null. Delegate the emptiness direction to Parquet's StatisticsFilter
+            // only after verifying those preconditions on all non-null-check leaves.
             //
-            // parquet-mr's StatisticsFilter rejects nested Not nodes (its visit(Not) throws
-            // IllegalArgumentException recommending LogicalInverseRewriter). Any other RuntimeException
-            // thrown by parquet on malformed input is also degraded to "no optimization" so a
+            // StatisticsFilter rejects nested Not nodes (its visit(Not) throws
+            // IllegalArgumentException recommending LogicalInverseRewriter). Any other
+            // RuntimeException thrown on malformed input is also degraded to "no optimization" so a
             // best-effort guard never breaks an otherwise-valid scan.
             FilterPredicate inner = not.getPredicate();
+            if (allReferencedColumnsSafeForNot(inner) == false) {
+                return false;
+            }
             List<ColumnChunkMetaData> cols = rowGroup.getColumns();
             try {
                 return StatisticsFilter.canDrop(inner, cols);
             } catch (RuntimeException e) {
                 return false;
             }
+        }
+
+        private boolean isNullCheckSafeForNot(Operators.Column<?> col) {
+            ColumnChunkMetaData chunk = column(col);
+            if (chunk == null) {
+                return true;
+            }
+            if (temporalBoundsColumns.contains(chunk.getPath())) {
+                return false;
+            }
+            if (nonNegativeLongColumns.contains(chunk.getPath())) {
+                return chunk.getValueCount() == numNulls(chunk) || hasNonNegativeLongBounds(chunk, chunk.getStatistics());
+            }
+            return true;
+        }
+
+        private boolean allReferencedColumnsSafeForNot(FilterPredicate pred) {
+            if (pred instanceof Operators.Eq<?> eq) {
+                if (eq.getValue() == null) {
+                    return isNullCheckSafeForNot(eq.getColumn());
+                }
+                return isFloatingZeroOrNaN(eq.getValue()) == false && rulesForValue(eq.getColumn()) != null;
+            }
+            if (pred instanceof Operators.NotEq<?> notEq) {
+                if (notEq.getValue() == null) {
+                    return isNullCheckSafeForNot(notEq.getColumn());
+                }
+                return isFloatingZeroOrNaN(notEq.getValue()) == false && rulesForValue(notEq.getColumn()) != null;
+            }
+            if (pred instanceof Operators.Lt<?> lt) {
+                return lt.getValue() != null && isFloatingZeroOrNaN(lt.getValue()) == false && rulesForValue(lt.getColumn()) != null;
+            }
+            if (pred instanceof Operators.LtEq<?> ltEq) {
+                return ltEq.getValue() != null && isFloatingZeroOrNaN(ltEq.getValue()) == false && rulesForValue(ltEq.getColumn()) != null;
+            }
+            if (pred instanceof Operators.Gt<?> gt) {
+                return gt.getValue() != null && isFloatingZeroOrNaN(gt.getValue()) == false && rulesForValue(gt.getColumn()) != null;
+            }
+            if (pred instanceof Operators.GtEq<?> gtEq) {
+                return gtEq.getValue() != null && isFloatingZeroOrNaN(gtEq.getValue()) == false && rulesForValue(gtEq.getColumn()) != null;
+            }
+            if (pred instanceof Operators.In<?> in) {
+                if (in.getValues() != null) {
+                    for (Object v : in.getValues()) {
+                        if (isFloatingZeroOrNaN(v)) {
+                            return false;
+                        }
+                    }
+                }
+                return rulesForValue(in.getColumn()) != null;
+            }
+            if (pred instanceof Operators.NotIn<?> notIn) {
+                if (notIn.getValues() != null) {
+                    for (Object v : notIn.getValues()) {
+                        if (isFloatingZeroOrNaN(v)) {
+                            return false;
+                        }
+                    }
+                }
+                return rulesForValue(notIn.getColumn()) != null;
+            }
+            if (pred instanceof Operators.And and) {
+                return allReferencedColumnsSafeForNot(and.getLeft()) && allReferencedColumnsSafeForNot(and.getRight());
+            }
+            if (pred instanceof Operators.Or or) {
+                return allReferencedColumnsSafeForNot(or.getLeft()) && allReferencedColumnsSafeForNot(or.getRight());
+            }
+            return false;
         }
 
         @Override

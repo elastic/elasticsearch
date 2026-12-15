@@ -13,6 +13,7 @@ import org.apache.lucene.codecs.FilterCodec;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.KnnVectorsWriter;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -180,7 +181,9 @@ public class ES970DiskBBQVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
 
         if (r instanceof CodecReader codecReader) {
             KnnVectorsReader knnVectorsReader = codecReader.getVectorReader();
-            knnVectorsReader = knnVectorsReader.unwrapReaderForField(fieldName);
+            if (knnVectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                knnVectorsReader = fieldsReader.getFieldReader(fieldName);
+            }
             var offHeap = knnVectorsReader.getOffHeapByteSize(fieldInfo);
             long totalByteSize = offHeap.values().stream().mapToLong(Long::longValue).sum();
             assertThat(offHeap, aMapWithSize(3));
@@ -227,7 +230,9 @@ public class ES970DiskBBQVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
                 LeafReader r = getOnlyLeafReader(reader);
                 if (r instanceof CodecReader codecReader) {
                     KnnVectorsReader knnVectorsReader = codecReader.getVectorReader();
-                    knnVectorsReader = knnVectorsReader.unwrapReaderForField("f");
+                    if (knnVectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                        knnVectorsReader = fieldsReader.getFieldReader("f");
+                    }
                     var fieldInfo = r.getFieldInfos().fieldInfo("f");
                     var offHeap = knnVectorsReader.getOffHeapByteSize(fieldInfo);
                     assertThat(offHeap, aMapWithSize(3));
@@ -657,7 +662,9 @@ public class ES970DiskBBQVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
                 assertEquals(1, reader.leaves().size());
                 LeafReader leafReader = reader.leaves().get(0).reader();
                 KnnVectorsReader vectorReader = ((CodecReader) leafReader).getVectorReader();
-                vectorReader = vectorReader.unwrapReaderForField(vectorField);
+                if (vectorReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                    vectorReader = fieldsReader.getFieldReader(vectorField);
+                }
                 assertThat(vectorReader, instanceOf(ES970DiskBBQVectorsReader.class));
                 try (
                     IVFVectorsReader.CentroidData<?> centroidData = ((ES970DiskBBQVectorsReader) vectorReader).readCentroidData(vectorField)
@@ -704,7 +711,9 @@ public class ES970DiskBBQVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
                 for (LeafReaderContext context : reader.leaves()) {
                     LeafReader leafReader = context.reader();
                     KnnVectorsReader vectorReader = ((CodecReader) leafReader).getVectorReader();
-                    vectorReader = vectorReader.unwrapReaderForField(vectorField);
+                    if (vectorReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                        vectorReader = fieldsReader.getFieldReader(vectorField);
+                    }
                     assertThat(vectorReader, instanceOf(ES970DiskBBQVectorsReader.class));
                     // a flushed sliced segment is written as a single flat posting list, i.e. without per-slice centroids
                     try (

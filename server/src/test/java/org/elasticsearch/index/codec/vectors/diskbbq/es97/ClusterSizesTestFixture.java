@@ -11,6 +11,7 @@ package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.index.CodecReader;
@@ -79,7 +80,9 @@ final class ClusterSizesTestFixture {
             try (IndexReader reader = DirectoryReader.open(writer)) {
                 assertThat(reader.leaves(), hasSize(1));
                 KnnVectorsReader vectorsReader = ((CodecReader) reader.leaves().get(0).reader()).getVectorReader();
-                vectorsReader = vectorsReader.unwrapReaderForField(FIELD);
+                if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                    vectorsReader = fieldsReader.getFieldReader(FIELD);
+                }
                 assertThat(vectorsReader, instanceOf(IVFVectorsReader.class));
                 try (IVFVectorsReader.CentroidData<?> centroidData = ((IVFVectorsReader) vectorsReader).readCentroidData(FIELD)) {
                     assertThat(centroidData, notNullValue());

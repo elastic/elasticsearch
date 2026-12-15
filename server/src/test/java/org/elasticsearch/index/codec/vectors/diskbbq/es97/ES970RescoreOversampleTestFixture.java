@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -424,7 +425,9 @@ public final class ES970RescoreOversampleTestFixture {
             return null;
         }
         KnnVectorsReader kvr = segmentReader.getVectorReader();
-        kvr = kvr.unwrapReaderForField(FIELD_NAME);
+        if (kvr instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+            kvr = fieldsReader.getFieldReader(FIELD_NAME);
+        }
         if (kvr instanceof CalibrationAwareReader calibrationAwareReader) {
             return calibrationAwareReader;
         }

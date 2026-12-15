@@ -13,6 +13,7 @@ import org.apache.lucene.codecs.DocValuesConsumer;
 import org.apache.lucene.codecs.DocValuesProducer;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.hnsw.FlatVectorsWriter;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
@@ -283,7 +284,9 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             if (reader == null) {
                 continue;
             }
-            reader = reader.unwrapReaderForField(fieldInfo.name);
+            if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                reader = fieldsReader.getFieldReader(fieldInfo.name);
+            }
             // the input segment's own FieldInfo: its field numbers can differ from the merged segment's, e.g. with addIndexes
             FieldInfo inputFieldInfo = mergeState.fieldInfos[i].fieldInfo(fieldInfo.name);
             if (reader instanceof ES970DiskASHVectorsReader ashReader && inputFieldInfo != null) {
@@ -629,8 +632,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         try {
             for (int i = 0; i < numSegments; i++) {
                 KnnVectorsReader reader = mergeState.knnVectorsReaders[i];
-                if (reader != null) {
-                    reader = reader.unwrapReaderForField(fieldInfo.name);
+                if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader perFieldReader) {
+                    reader = perFieldReader.getFieldReader(fieldInfo.name);
                 }
                 if (reader instanceof IVFVectorsReader<?> ivfReader && mergeState.fieldInfos[i].fieldInfo(fieldInfo.name) != null) {
                     if (fieldInfo.getVectorEncoding() == VectorEncoding.BYTE) {

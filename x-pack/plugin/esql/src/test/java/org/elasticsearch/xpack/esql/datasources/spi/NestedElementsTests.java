@@ -166,6 +166,9 @@ public class NestedElementsTests extends ComputeTestCase {
         BlockFactory factory = blockFactory();
         try (Block block = pack(factory, rows, types, new boolean[] { false, true }, false)) {
             assertUnpacksTo(block, withAbsentField(rows, 1), types, new int[] { 0, 1 }, factory);
+            try (NestedElements.Elements elements = NestedElements.unpack(block, types, new int[] { 0, 1 }, factory)) {
+                assertThat("not one null per element", elements.fields()[1].elementType(), equalTo(ElementType.NULL));
+            }
         }
     }
 
@@ -469,7 +472,9 @@ public class NestedElementsTests extends ComputeTestCase {
             }
             for (int f = 0; f < fieldSlots.length; f++) {
                 Block field = elements.fields()[f];
-                assertThat(field.elementType(), equalTo(types[f]));
+                if (field.areAllValuesNull() == false) {
+                    assertThat(field.elementType(), equalTo(types[f]));
+                }
                 assertThat(field.getPositionCount(), equalTo(first[rows.size()]));
                 List<Object> actual = values(field);
                 for (int r = 0; r < rows.size(); r++) {

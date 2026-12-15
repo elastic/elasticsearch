@@ -9,13 +9,17 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.CompositeBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
-import java.util.EnumSet;
 import java.util.Set;
 
 /**
@@ -36,7 +40,7 @@ import java.util.Set;
  */
 public final class NestedElements {
     /** The element types {@link #unpack} copies: one value per position, copyable by {@link Block.Builder#copyFrom}. */
-    public static final Set<ElementType> SUPPORTED_TYPES = EnumSet.of(
+    public static final Set<ElementType> SUPPORTED_TYPES = Set.of(
         ElementType.BOOLEAN,
         ElementType.INT,
         ElementType.LONG,
@@ -129,7 +133,8 @@ public final class NestedElements {
     }
 
     /**
-     * Builds one block per requested child with one position per element, null where the element's child is null. The
+     * Builds one block per requested child with one position per element, null where the element's child is null; a child
+     * that is null in every element may come back as a constant null block whatever its type. The
      * elements of row {@code r} are positions {@code firstElement[r]} to {@code firstElement[r + 1]} of each.
      *
      * @param types      per requested child, the element type of its values
@@ -184,6 +189,9 @@ public final class NestedElements {
         if (values.areAllValuesNull() == false && values.elementType() != type) {
             throw new IllegalArgumentException("child [" + slot + "] holds [" + values.elementType() + "], not [" + type + "]");
         }
+        if (values.areAllValuesNull() && nullOrdinals.areAllValuesNull()) {
+            return factory.newConstantNullBlock(firstElement[composite.getPositionCount()]);
+        }
         int rows = composite.getPositionCount();
         try (Block expanded = values.expand(); Block.Builder builder = type.newBlockBuilder(firstElement[rows], factory)) {
             // A row occupies max(1, valueCount) positions of the expanded block: a null row keeps one null position.
@@ -228,19 +236,32 @@ public final class NestedElements {
                         int nullOrdinal = nullOrdinals.getInt(firstNull + n);
                         int run = nullOrdinal - element;
                         if (run > 0) {
-                            builder.copyFrom(expanded, next, next + run);
+                            copyRun(builder, expanded, next, next + run);
                             next += run;
                         }
                         builder.appendNull();
                         element = nullOrdinal + 1;
                     }
                     if (elements > element) {
-                        builder.copyFrom(expanded, next, next + elements - element);
+                        copyRun(builder, expanded, next, next + elements - element);
                     }
                 }
                 rowStart += Math.max(1, valueCount);
             }
             return builder.build();
+        }
+    }
+
+    /** {@link Block.Builder#copyFrom} checks the whole source for nulls on every call, so a run is copied by its type. */
+    private static void copyRun(Block.Builder builder, Block from, int begin, int end) {
+        switch (from.elementType()) {
+            case BOOLEAN -> ((BooleanBlock.Builder) builder).copyFrom((BooleanBlock) from, begin, end);
+            case INT -> ((IntBlock.Builder) builder).copyFrom((IntBlock) from, begin, end);
+            case LONG -> ((LongBlock.Builder) builder).copyFrom((LongBlock) from, begin, end);
+            case FLOAT -> ((FloatBlock.Builder) builder).copyFrom((FloatBlock) from, begin, end);
+            case DOUBLE -> ((DoubleBlock.Builder) builder).copyFrom((DoubleBlock) from, begin, end);
+            case BYTES_REF -> ((BytesRefBlock.Builder) builder).copyFrom((BytesRefBlock) from, begin, end);
+            default -> throw new IllegalStateException("cannot copy values of type [" + from.elementType() + "]");
         }
     }
 

@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * Schema reconciliation algorithms for multi-file external sources.
@@ -446,18 +447,20 @@ public final class SchemaReconciliation {
         DatasetField fileAttr,
         Function<StoragePath, String> label
     ) {
-        if (refAttr.dataType() != fileAttr.dataType()) {
+        if (refAttr.dataType() != fileAttr.dataType()
+            || refAttr.kind() != fileAttr.kind()
+            || refAttr.children().equals(fileAttr.children()) == false) {
             throw new IllegalArgumentException(
                 "["
                     + label.apply(filePath)
                     + "]: column ["
                     + fileAttr.name()
                     + "] is ["
-                    + fileAttr.dataType().typeName()
+                    + described(fileAttr)
                     + "], in ["
                     + label.apply(refPath)
                     + "] it is ["
-                    + refAttr.dataType().typeName()
+                    + described(refAttr)
                     + "]"
                     + STRICT_MISMATCH_FIX
             );
@@ -521,7 +524,7 @@ public final class SchemaReconciliation {
     ) {
         Objects.requireNonNull(interner, "interner");
         Objects.requireNonNull(warningSink, "warningSink: a null sink would fall back to HeaderWarning off the request thread");
-        LinkedHashMap<String, MergeEntry> unified = new LinkedHashMap<>();
+        LinkedHashMap<String, DatasetField> unified = new LinkedHashMap<>();
         // Warning detail quotes at most MAX_FILES_IN_WARNING_DETAIL paths, then "+N more", then the
         // distinct types in first-seen order. Later files still update the type set and the count, so a
         // type change after the third file is not lost, but their paths are never stored: the printer
@@ -543,26 +546,10 @@ public final class SchemaReconciliation {
             for (DatasetField attr : fileSchema) {
                 String name = attr.name();
                 contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr.dataType());
-                MergeEntry existing = unified.get(name);
-                if (existing == null) {
-                    boolean attrNullable = attr.nullable();
-                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
-                    if (unified.size() > maxFields) {
-                        throw ExternalClientException.schemaTooWide(
-                            "the union of the files' columns has more than [" + maxFields + "] columns; "
-                            // At the ceiling raising the cap is rejected too, so point at declaring the columns.
-                                + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
-                                    ? "declare the dataset's columns with [dynamic: false] to skip inference"
-                                    : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] "
-                                        + "to merge a wider schema")
-                        );
-                    }
-                } else {
-                    if (existing.type != attr.dataType()) {
-                        existing.type = widenToCommonOrKeyword(existing.type, attr.dataType());
-                    }
-                    boolean fileIsNullable = attr.nullable();
-                    existing.nullable = existing.nullable || fileIsNullable;
+                DatasetField existing = unified.get(name);
+                unified.put(name, existing == null ? attr : joined(existing, attr));
+                if (unified.size() > maxFields) {
+                    throw unionTooWide(maxFields);
                 }
             }
         }
@@ -576,18 +563,22 @@ public final class SchemaReconciliation {
             for (DatasetField attr : entry.getValue().schema()) {
                 fileColumnNames.add(attr.name());
             }
-            for (Map.Entry<String, MergeEntry> ue : unified.entrySet()) {
+            for (Map.Entry<String, DatasetField> ue : unified.entrySet()) {
                 if (fileColumnNames.contains(ue.getKey()) == false) {
-                    ue.getValue().nullable = true;
+                    ue.setValue(ue.getValue().withNullability(true));
                 }
             }
         }
 
         List<DatasetField> unifiedSchema = new ArrayList<>(unified.size());
-        for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
-            String name = e.getKey();
-            MergeEntry me = e.getValue();
-            unifiedSchema.add(DatasetField.value(name, me.type, me.nullable));
+        // Fields below a column count towards the cap, as in one file's schema.
+        long fields = 0;
+        for (DatasetField column : unified.values()) {
+            fields += 1 + fieldsBelow(column);
+            if (fields > maxFields) {
+                throw unionTooWide(maxFields);
+            }
+            unifiedSchema.add(column);
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
@@ -687,16 +678,16 @@ public final class SchemaReconciliation {
      * at its reconciled type} replaced by an attribute of that reconciled type, preserving the column
      * name and nullability. Returns the input list unchanged when no column needs pinning.
      */
-    private static List<DatasetField> pinToReconciledTypes(List<DatasetField> fileSchema, Map<String, MergeEntry> unified) {
+    private static List<DatasetField> pinToReconciledTypes(List<DatasetField> fileSchema, Map<String, DatasetField> unified) {
         List<DatasetField> pinned = null;
         for (int i = 0; i < fileSchema.size(); i++) {
             DatasetField attr = fileSchema.get(i);
-            MergeEntry unifiedEntry = unified.get(attr.name());
-            if (unifiedEntry != null && shouldPinAtReconciledType(attr.dataType(), unifiedEntry.type)) {
+            DatasetField unifiedEntry = unified.get(attr.name());
+            if (unifiedEntry != null && shouldPinAtReconciledType(attr.dataType(), unifiedEntry.dataType())) {
                 if (pinned == null) {
                     pinned = new ArrayList<>(fileSchema);
                 }
-                pinned.set(i, DatasetField.value(attr.name(), unifiedEntry.type, attr.nullable()));
+                pinned.set(i, DatasetField.value(attr.name(), unifiedEntry.dataType(), attr.nullable()));
             }
         }
         return pinned != null ? pinned : fileSchema;
@@ -808,16 +799,70 @@ public final class SchemaReconciliation {
         }
     }
 
-    private static class MergeEntry {
-        DataType type;
-        boolean nullable;
-        final StoragePath firstSeenIn;
-
-        MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn) {
-            this.type = type;
-            this.nullable = nullable;
-            this.firstSeenIn = firstSeenIn;
+    /**
+     * One field as two files describe it: values widen or become keyword, structs join their fields, lists their
+     * elements, maps their keys and values. Different kinds are unsupported. Nullable if either is.
+     */
+    private static DatasetField joined(DatasetField x, DatasetField y) {
+        String name = x.name();
+        boolean nullable = x.nullable() || y.nullable();
+        if (x.kind() != y.kind()) {
+            return DatasetField.value(name, DataType.UNSUPPORTED, nullable);
         }
+        return switch (x.kind()) {
+            case VALUE -> DatasetField.value(
+                name,
+                x.dataType() == y.dataType() ? x.dataType() : widenToCommonOrKeyword(x.dataType(), y.dataType()),
+                nullable
+            );
+            case STRUCT -> DatasetField.struct(name, nullable, unionOf(x.children(), y.children()));
+            case LIST -> DatasetField.list(name, nullable, joined(x.element(), y.element()));
+            case MAP -> DatasetField.map(name, nullable, joined(x.key(), y.key()), joined(x.value(), y.value()));
+        };
+    }
+
+    /** The fields of two structs by name. A field only one has is null for the other. */
+    private static Map<String, DatasetField> unionOf(Map<String, DatasetField> a, Map<String, DatasetField> b) {
+        Map<String, DatasetField> union = Maps.newHashMapWithExpectedSize(a.size() + b.size());
+        for (DatasetField field : a.values()) {
+            DatasetField other = b.get(field.name());
+            union.put(field.name(), other == null ? field.withNullability(true) : joined(field, other));
+        }
+        for (DatasetField field : b.values()) {
+            union.putIfAbsent(field.name(), field.withNullability(true));
+        }
+        return union;
+    }
+
+    private static long fieldsBelow(DatasetField field) {
+        long count = field.children().size();
+        for (DatasetField child : field.children().values()) {
+            count += fieldsBelow(child);
+        }
+        return count;
+    }
+
+    private static ExternalClientException unionTooWide(int maxFields) {
+        return ExternalClientException.schemaTooWide("the union of the files' columns has more than [" + maxFields + "] fields; "
+        // At the ceiling raising the cap is rejected too, so point at declaring the columns.
+            + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
+                ? "declare the dataset's columns with [dynamic: false] to skip inference"
+                : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] to merge a wider schema"));
+    }
+
+    /** What a field is, for an error message: {@code list<struct<ttl: long, type: keyword>>}. */
+    static String described(DatasetField field) {
+        return switch (field.kind()) {
+            case VALUE -> field.dataType().typeName();
+            case STRUCT -> field.children()
+                .values()
+                .stream()
+                .map(child -> child.name() + ": " + described(child))
+                .sorted()
+                .collect(Collectors.joining(", ", "struct<", ">"));
+            case LIST -> "list<" + described(field.element()) + ">";
+            case MAP -> "map<" + described(field.key()) + ", " + described(field.value()) + ">";
+        };
     }
 
     private static boolean isStringType(DataType type) {
@@ -832,7 +877,7 @@ public final class SchemaReconciliation {
     private static final int MAX_FILES_IN_WARNING_DETAIL = 3;
 
     private static void emitKeywordFallbackWarnings(
-        LinkedHashMap<String, MergeEntry> unified,
+        LinkedHashMap<String, DatasetField> unified,
         LinkedHashMap<String, ColumnContributions> contributions,
         Consumer<String> warningSink,
         Function<StoragePath, String> label
@@ -841,8 +886,8 @@ public final class SchemaReconciliation {
         // A column that was KEYWORD in every file (and stayed KEYWORD) is not a degradation: the
         // user-visible type matches the on-disk inferences and nothing was stringified.
         List<ColumnContributions> warned = new ArrayList<>();
-        for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
-            if (e.getValue().type != DataType.KEYWORD) {
+        for (Map.Entry<String, DatasetField> e : unified.entrySet()) {
+            if (e.getValue().dataType() != DataType.KEYWORD) {
                 continue;
             }
             ColumnContributions fb = contributions.get(e.getKey());
@@ -864,7 +909,7 @@ public final class SchemaReconciliation {
     }
 
     private static void emitPrecisionLossWarnings(
-        LinkedHashMap<String, MergeEntry> unified,
+        LinkedHashMap<String, DatasetField> unified,
         LinkedHashMap<String, ColumnContributions> contributions,
         Consumer<String> warningSink,
         Function<StoragePath, String> label
@@ -873,8 +918,8 @@ public final class SchemaReconciliation {
         // promotion and stays silent. LONG + DOUBLE + KEYWORD unifies to KEYWORD, so this gate
         // does not fire and the keyword warning is the only one.
         List<ColumnContributions> warned = new ArrayList<>();
-        for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
-            if (e.getValue().type != DataType.DOUBLE) {
+        for (Map.Entry<String, DatasetField> e : unified.entrySet()) {
+            if (e.getValue().dataType() != DataType.DOUBLE) {
                 continue;
             }
             ColumnContributions fb = contributions.get(e.getKey());

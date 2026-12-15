@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -342,7 +343,7 @@ public class SchemaReconciliationTests extends ESTestCase {
             ExternalClientException.class,
             () -> SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 3)
         );
-        assertThat(e.getMessage(), containsString("more than [3] columns"));
+        assertThat(e.getMessage(), containsString("more than [3] fields"));
         assertThat(e.getMessage(), containsString("raise [esql.external.schema_max_fields]"));
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
         // At the cap the merge still succeeds.
@@ -1773,38 +1774,160 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("per-file read schemas"));
     }
 
-    /**
-     * Merging a dataset's files looks at each column's name and type, as before, so files that hold lists and maps merge
-     * into the columns they always merged into: one unsupported column for each.
-     */
-    public void testUnionOfFilesWithListsAndMapsHasTheColumnsItAlwaysHad() {
-        DatasetField list = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("e", true, Map.of("a", DatasetField.value("a", DataType.LONG, true)))
-        );
-        DatasetField otherList = DatasetField.list("items", true, DatasetField.value("e", DataType.KEYWORD, true));
-        DatasetField map = DatasetField.map(
-            "attrs",
-            true,
-            DatasetField.value("k", DataType.KEYWORD, true),
-            DatasetField.value("v", DataType.LONG, true)
-        );
-        Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
-        metadata.put(StoragePath.of("s3://b/a.parquet"), meta(List.of(DatasetField.value("id", DataType.INTEGER, false), list, map)));
-        metadata.put(StoragePath.of("s3://b/b.parquet"), meta(List.of(DatasetField.value("id", DataType.LONG, false), otherList)));
+    private static DatasetField listOfStructs(String name, DatasetField... fields) {
+        Map<String, DatasetField> byName = new HashMap<>();
+        for (DatasetField field : fields) {
+            byName.put(field.name(), field);
+        }
+        return DatasetField.list(name, true, DatasetField.struct("e", true, byName));
+    }
 
-        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+    private static DatasetField below(String name, DataType type) {
+        return DatasetField.value(name, type, true);
+    }
 
+    private static ExternalSchema unionOf(List<DatasetField> first, List<DatasetField> second) {
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            path("s3://b/a.parquet"),
+            meta(first),
+            path("s3://b/b.parquet"),
+            meta(second)
+        );
+        return SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema();
+    }
+
+    /** Two lists of structs join their fields: one both have is widened, one only one has is kept. */
+    public void testUnionJoinsTheFieldsOfAListOfStructs() {
+        ExternalSchema union = unionOf(
+            List.of(listOfStructs("answers", below("type", DataType.KEYWORD), below("ttl", DataType.INTEGER))),
+            List.of(
+                listOfStructs("answers", below("type", DataType.KEYWORD), below("ttl", DataType.LONG), below("rdata", DataType.KEYWORD))
+            )
+        );
         assertEquals(
             new ExternalSchema(
                 List.of(
-                    DatasetField.value("id", DataType.LONG, false),
-                    DatasetField.value("items", DataType.UNSUPPORTED, true),
-                    DatasetField.value("attrs", DataType.UNSUPPORTED, true)
+                    listOfStructs("answers", below("type", DataType.KEYWORD), below("ttl", DataType.LONG), below("rdata", DataType.KEYWORD))
                 )
             ),
-            result.unifiedSchema()
+            union
+        );
+    }
+
+    /** Joining goes to every level: a struct in a struct, a list in a struct, a map's key and value. */
+    public void testUnionJoinsAtEveryLevel() {
+        DatasetField key = below("k", DataType.KEYWORD);
+        DatasetField first = listOfStructs(
+            "orders",
+            DatasetField.struct("buyer", true, Map.of("id", below("id", DataType.INTEGER))),
+            listOfStructs("items", below("sku", DataType.KEYWORD)),
+            DatasetField.map("tags", true, key, below("v", DataType.INTEGER))
+        );
+        DatasetField second = listOfStructs(
+            "orders",
+            DatasetField.struct("buyer", true, Map.of("name", below("name", DataType.KEYWORD))),
+            listOfStructs("items", below("qty", DataType.INTEGER)),
+            DatasetField.map("tags", true, key, below("v", DataType.LONG))
+        );
+        DatasetField expected = listOfStructs(
+            "orders",
+            DatasetField.struct("buyer", true, Map.of("id", below("id", DataType.INTEGER), "name", below("name", DataType.KEYWORD))),
+            listOfStructs("items", below("sku", DataType.KEYWORD), below("qty", DataType.INTEGER)),
+            DatasetField.map("tags", true, key, below("v", DataType.LONG))
+        );
+        assertEquals(new ExternalSchema(List.of(expected)), unionOf(List.of(first), List.of(second)));
+    }
+
+    /** A column the files have as different kinds of thing is unsupported, with nothing below it. */
+    public void testUnionOfDifferentKindsIsUnsupported() {
+        DatasetField list = listOfStructs("x", below("a", DataType.LONG));
+        DatasetField map = DatasetField.map("x", true, below("k", DataType.KEYWORD), below("v", DataType.LONG));
+        DatasetField value = DatasetField.value("x", DataType.KEYWORD, true);
+        ExternalSchema unsupported = new ExternalSchema(List.of(DatasetField.value("x", DataType.UNSUPPORTED, true)));
+        assertEquals(unsupported, unionOf(List.of(list), List.of(map)));
+        assertEquals(unsupported, unionOf(List.of(list), List.of(value)));
+        assertEquals(unsupported, unionOf(List.of(value), List.of(map)));
+        // A third file that agrees with the first does not bring the description back.
+        Map<StoragePath, SourceMetadata> three = new LinkedHashMap<>();
+        three.put(path("s3://b/a.parquet"), meta(List.of(list)));
+        three.put(path("s3://b/b.parquet"), meta(List.of(map)));
+        three.put(path("s3://b/c.parquet"), meta(List.of(list)));
+        assertEquals(unsupported, SchemaReconciliation.reconcileUnionByName(three, WarningSinks.FAILING).unifiedSchema());
+    }
+
+    /** Below a column the same holds field by field: the rest of the description is kept. */
+    public void testUnionOfDifferentKindsBelowAColumnIsUnsupportedThere() {
+        DatasetField first = listOfStructs("x", below("a", DataType.LONG), below("b", DataType.LONG));
+        DatasetField second = listOfStructs("x", listOfStructs("a", below("n", DataType.LONG)), below("b", DataType.LONG));
+        assertEquals(
+            new ExternalSchema(List.of(listOfStructs("x", below("a", DataType.UNSUPPORTED), below("b", DataType.LONG)))),
+            unionOf(List.of(first), List.of(second))
+        );
+    }
+
+    /** A list or a map only one file has is kept as that file describes it. */
+    public void testUnionKeepsAColumnOnlyOneFileHas() {
+        DatasetField list = listOfStructs("items", below("a", DataType.LONG));
+        DatasetField map = DatasetField.map("attrs", true, below("k", DataType.KEYWORD), below("v", DataType.LONG));
+        assertEquals(
+            new ExternalSchema(List.of(DatasetField.value("id", DataType.LONG, false), list, map)),
+            unionOf(
+                List.of(DatasetField.value("id", DataType.INTEGER, false), list),
+                List.of(DatasetField.value("id", DataType.LONG, false), map)
+            )
+        );
+    }
+
+    /** The fields below the merged columns count towards the cap with the columns. */
+    public void testUnionRefusesMergedFieldsOverCap() {
+        // answers, its element, and three fields once joined: five fields, and the id column makes six.
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            path("s3://b/a.parquet"),
+            meta(
+                List.of(
+                    attr("id", DataType.INTEGER),
+                    listOfStructs("answers", below("type", DataType.KEYWORD), below("ttl", DataType.LONG))
+                )
+            ),
+            path("s3://b/b.parquet"),
+            meta(List.of(attr("id", DataType.INTEGER), listOfStructs("answers", below("rdata", DataType.KEYWORD))))
+        );
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 5)
+        );
+        assertThat(e.getMessage(), containsString("more than [5] fields"));
+        assertEquals(
+            2,
+            SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 6).unifiedSchema().size()
+        );
+    }
+
+    /** Strict mode compares what is below a column too. */
+    public void testStrictRefusesFilesThatDescribeAColumnDifferently() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        DatasetField both = listOfStructs("answers", below("type", DataType.KEYWORD), below("ttl", DataType.LONG));
+        DatasetField one = listOfStructs("answers", below("type", DataType.KEYWORD));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(one))))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString(
+                "column [answers] is [list<struct<type: keyword>>], in [f1.parquet] it is [list<struct<ttl: long, type: keyword>>]"
+            )
+        );
+        DatasetField map = DatasetField.map("answers", true, below("k", DataType.KEYWORD), below("v", DataType.LONG));
+        IllegalArgumentException kinds = expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(map))))
+        );
+        assertThat(kinds.getMessage(), containsString("column [answers] is [map<keyword, long>], in ["));
+        assertEquals(
+            new ExternalSchema(List.of(both)),
+            SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(both)))).unifiedSchema()
         );
     }
 }

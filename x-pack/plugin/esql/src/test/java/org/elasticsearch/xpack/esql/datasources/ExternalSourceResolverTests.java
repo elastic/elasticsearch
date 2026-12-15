@@ -937,7 +937,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         Map<String, Object> capped = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
         capped.put("schema_max_fields", 3);
         Exception e = expectThrows(Exception.class, () -> resolveMultiFileWithConfig(DECLARED_GLOB, schemasByPath, listing, capped));
-        assertThat(e.getMessage(), containsString("the union of the files' columns has more than [3] columns"));
+        assertThat(e.getMessage(), containsString("the union of the files' columns has more than [3] fields"));
         assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
 
         capped.put("schema_max_fields", 4);

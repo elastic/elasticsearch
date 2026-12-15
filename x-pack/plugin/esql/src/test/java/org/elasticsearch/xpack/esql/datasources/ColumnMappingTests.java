@@ -203,27 +203,6 @@ public class ColumnMappingTests extends ESTestCase {
     }
 
     /** A column the query has as unsupported is null-filled for a file that has it as a type: nothing casts to unsupported. */
-    public void testAlignToQueryNullFillsATypedColumnTheQueryHasAsUnsupported() {
-        ExternalSchema query = new ExternalSchema(
-            List.of(DatasetField.value("id", DataType.INTEGER, true), DatasetField.value("x", DataType.UNSUPPORTED, true))
-        );
-        List<String> perFileCols = List.of("id", "x");
-
-        ColumnMapping typed = ColumnMapping.alignToQuery(
-            query,
-            List.of(DatasetField.value("id", DataType.INTEGER, true), DatasetField.value("x", DataType.INTEGER, true)),
-            perFileCols
-        );
-        assertEquals(0, typed.localIndex(0));
-        assertEquals(-1, typed.localIndex(1));
-        assertNull(typed.cast(1));
-
-        // A file that has it as unsupported too keeps its slot.
-        ColumnMapping unsupported = ColumnMapping.alignToQuery(query, query.attributes(), perFileCols);
-        assertEquals(1, unsupported.localIndex(1));
-        assertNull(unsupported.cast(1));
-    }
-
     public void testAlignToQueryWideningCastIntToLong() {
         ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(List.of(longAttr("id"), intAttr("value"))));
         List<DatasetField> fileAttrs = ExternalSchema.fieldsOf(List.of(intAttr("id"), intAttr("value")));

@@ -1519,14 +1519,30 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * every name in {@code queryProjection}, so the result equals {@code queryProjection} (modulo
      * order). When {@code perFileReadSchema} is null (no pin from the coordinator), the original
      * projection passes through unchanged.
+     * <p>
+     * A column the query has as unsupported where this file has a type is left out like a missing one: nothing casts to
+     * unsupported, so its values would be read only to be dropped.
      */
-    static List<String> perFileQueryProjection(List<String> queryProjection, @Nullable List<DatasetField> perFileReadSchema) {
+    static List<String> perFileQueryProjection(
+        List<String> queryProjection,
+        @Nullable List<DatasetField> perFileReadSchema,
+        ExternalSchema queryDataSchema
+    ) {
         if (perFileReadSchema == null || perFileReadSchema.isEmpty() || queryProjection == null || queryProjection.isEmpty()) {
             return queryProjection;
         }
         Set<String> wanted = new HashSet<>(queryProjection);
+        Set<String> unsupported = new HashSet<>();
+        for (DatasetField queryAttr : queryDataSchema) {
+            if (queryAttr.dataType() == DataType.UNSUPPORTED) {
+                unsupported.add(queryAttr.name());
+            }
+        }
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
         for (DatasetField attr : perFileReadSchema) {
+            if (attr.dataType() != DataType.UNSUPPORTED && unsupported.contains(attr.name())) {
+                continue;
+            }
             if (wanted.contains(attr.name())) {
                 result.add(attr.name());
             }
@@ -3084,7 +3100,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // may include columns absent from this file; perFileQueryProjection narrows to the columns
         // actually present, and the adapter (SchemaAdaptingIterator) null-fills the rest.
         List<DatasetField> perFileReadSchema = fileSplit.readSchema();
-        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
+        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, queryDataSchema);
 
         CloseableIterator<Page> pages = null;
         SharedErrorBudget splitBudget = SharedErrorBudget.forPolicy(errorPolicy, fileSplit.path().objectName());
@@ -3456,7 +3472,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     perFileReadSchema = info.fileSchema().attributes();
                 }
             }
-            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
+            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, queryDataSchema);
             if (mapping != null && queryDataSchema.isEmpty() == false) {
                 mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols);
             }

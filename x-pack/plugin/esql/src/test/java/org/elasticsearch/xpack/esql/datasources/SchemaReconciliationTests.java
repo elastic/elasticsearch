@@ -42,7 +42,6 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
-import static org.hamcrest.Matchers.sameInstance;
 
 public class SchemaReconciliationTests extends ESTestCase {
 
@@ -1843,7 +1842,7 @@ public class SchemaReconciliationTests extends ESTestCase {
     }
 
     private static final String UNSUPPORTED_SUMMARY =
-        "Columns that differ in kind between files, or are [unsupported] in only some, cannot be read; "
+        "Columns that differ in kind between files, or are [unsupported] in only some, are read as [unsupported]; "
             + "set [schema_resolution] to [strict] to fail instead";
 
     /** The union of files {@code a.parquet}, {@code b.parquet} and so on, each of one column, and the warnings it gives. */
@@ -2057,8 +2056,8 @@ public class SchemaReconciliationTests extends ESTestCase {
         }
     }
 
-    /** A file that holds part of what is merged so far changes nothing, and the merged column is the same object as before. */
-    public void testUnionWithASubsetFileKeepsTheMergedColumn() {
+    /** A file that holds part of what is merged so far changes nothing. */
+    public void testUnionWithASubsetFileChangesNothing() {
         DatasetField key = below("k", DataType.KEYWORD);
         DatasetField wide = listOfStructs(
             "x",
@@ -2075,10 +2074,9 @@ public class SchemaReconciliationTests extends ESTestCase {
             below("u", DataType.LONG)
         );
         List<String> warnings = new ArrayList<>();
-        assertThat(unionOf(warnings, wide, subset).get(0), sameInstance(wide));
-        assertThat(unionOf(warnings, wide, subset, subset, wide).get(0), sameInstance(wide));
+        assertEquals(new ExternalSchema(List.of(wide)), unionOf(warnings, wide, subset));
+        assertEquals(new ExternalSchema(List.of(wide)), unionOf(warnings, wide, subset, subset, wide));
         assertEquals(List.of(), warnings);
-        // The other way round the subset is not the answer, and the result is what the wide file has.
         assertEquals(new ExternalSchema(List.of(wide)), unionOf(warnings, subset, wide));
     }
 
@@ -2092,7 +2090,7 @@ public class SchemaReconciliationTests extends ESTestCase {
             DatasetField b = randomField("x", 3);
             DatasetField ab = unionOf(new ArrayList<>(), a, b).get(0);
             assertEquals(a + " and " + b, ab, unionOf(new ArrayList<>(), b, a).get(0));
-            assertThat(a + " and " + b, unionOf(new ArrayList<>(), ab, a, b).get(0), sameInstance(ab));
+            assertEquals(a + " and " + b, ab, unionOf(new ArrayList<>(), ab, a, b).get(0));
             assertEquals(a.nullable() || b.nullable(), ab.nullable());
         }
     }
@@ -2115,6 +2113,27 @@ public class SchemaReconciliationTests extends ESTestCase {
                 nullable
             );
         };
+    }
+
+    /** Many files, each with fields of its own beside one they share: every field is kept, and only the shared one is never null. */
+    public void testUnionOfManyFilesWithFieldsOfTheirOwn() {
+        int files = 500;
+        Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+        Map<String, DatasetField> expected = new HashMap<>();
+        DatasetField shared = DatasetField.value("shared", DataType.LONG, false);
+        expected.put("shared", shared);
+        for (int i = 0; i < files; i++) {
+            DatasetField[] fields = new DatasetField[21];
+            fields[0] = shared;
+            for (int f = 1; f < fields.length; f++) {
+                String name = "f" + i + "_" + f;
+                fields[f] = DatasetField.value(name, DataType.LONG, false);
+                expected.put(name, below(name, DataType.LONG));
+            }
+            metadata.put(path("s3://b/" + i + ".parquet"), meta(List.of(listOfStructs("x", fields))));
+        }
+        ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(metadata, warning -> {}).unifiedSchema();
+        assertEquals(expected, merged.get(0).element().children());
     }
 
     /** A struct field only one file has is nullable in the merged struct, and one both have is nullable if either is. */

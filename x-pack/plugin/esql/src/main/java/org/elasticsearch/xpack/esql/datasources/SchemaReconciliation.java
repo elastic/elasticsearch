@@ -549,7 +549,7 @@ public final class SchemaReconciliation {
      * Missing columns are NULL-filled. Type differences use {@link TypeWidening#join}: lossless
      * promotions, {@code LONG + DOUBLE → DOUBLE} with a precision-loss warning, or
      * {@link DataType#KEYWORD} with a stringification warning when there is no closer supertype.
-     * Lists, maps and structs merge what they hold ({@link #joined}). A column the files have as different
+     * Lists, maps and structs merge what they hold ({@link MergedField}). A column the files have as different
      * kinds, or that is unsupported in any file, is unsupported; when the files disagree about it, with a warning.
      * <p>
      * The merge is by exact name for every format, so a scalar {@code user} in one file and dotted
@@ -590,9 +590,9 @@ public final class SchemaReconciliation {
      * than {@code maxFields} fields, counting columns and the fields below them. Each file is already held to the schema
      * cap by its reader, but files that diverge merge into a schema that is the sum of their distinct names, so the
      * per-file cap does not bound it. The number of columns is checked as columns are added, so a merge of too many
-     * columns stops before the rest of it is built; that also bounds the merge scratch below, which has one entry per
-     * merged column. Every field is counted once the merge is done, not before: files that disagree about a column make
-     * it unsupported and drop what was below it, so a count taken part-way would depend on the order of the files.
+     * columns stops before the rest of it is built. Every field is counted once the merge is done, not before: files
+     * that disagree about a column make it unsupported and drop what was below it, so a count taken part-way would
+     * depend on the order of the files.
      *
      * @param maxFields the most fields the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
@@ -605,7 +605,7 @@ public final class SchemaReconciliation {
     ) {
         Objects.requireNonNull(interner, "interner");
         Objects.requireNonNull(warningSink, "warningSink: a null sink would fall back to HeaderWarning off the request thread");
-        LinkedHashMap<String, DatasetField> unified = new LinkedHashMap<>();
+        LinkedHashMap<String, MergedField> merged = new LinkedHashMap<>();
         // Warning detail quotes at most MAX_FILES_IN_WARNING_DETAIL paths, then "+N more", then the
         // distinct types in first-seen order. Later files still update the type set and the count, so a
         // type change after the third file is not lost, but their paths are never stored: the printer
@@ -627,9 +627,8 @@ public final class SchemaReconciliation {
             for (DatasetField attr : fileSchema) {
                 String name = attr.name();
                 contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr);
-                DatasetField existing = unified.get(name);
-                unified.put(name, existing == null ? attr : joined(existing, attr));
-                if (unified.size() > maxFields) {
+                merged.computeIfAbsent(name, MergedField::new).add(attr);
+                if (merged.size() > maxFields) {
                     throw unionTooWide(maxFields);
                 }
             }
@@ -637,29 +636,21 @@ public final class SchemaReconciliation {
 
         // Fields below a column count towards the cap, as in one file's schema.
         long fields = 0;
-        for (DatasetField column : unified.values()) {
-            fields += 1 + fieldsBelow(column);
+        for (MergedField column : merged.values()) {
+            fields += column.fields();
             if (fields > maxFields) {
                 throw unionTooWide(maxFields);
             }
         }
 
+        LinkedHashMap<String, DatasetField> unified = new LinkedHashMap<>();
+        for (MergedField column : merged.values()) {
+            unified.put(column.name, column.toField(fileMetadata.size()));
+        }
+
         emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
         emitPrecisionLossWarnings(unified, contributions, warningSink, label);
         emitUnsupportedWarnings(unified, contributions, warningSink, label);
-
-        // Mark columns as nullable when missing from any file
-        for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
-            Set<String> fileColumnNames = new HashSet<>();
-            for (DatasetField attr : entry.getValue().schema()) {
-                fileColumnNames.add(attr.name());
-            }
-            for (Map.Entry<String, DatasetField> ue : unified.entrySet()) {
-                if (fileColumnNames.contains(ue.getKey()) == false) {
-                    ue.setValue(ue.getValue().withNullability(true));
-                }
-            }
-        }
 
         List<DatasetField> unifiedSchema = new ArrayList<>(unified.values());
 
@@ -885,79 +876,79 @@ public final class SchemaReconciliation {
     }
 
     /**
-     * One field as two files describe it: values widen or become keyword, structs join their fields, lists their
-     * elements, maps their keys and values. Different kinds are unsupported, and unsupported stays unsupported whatever
-     * it meets, so the result does not depend on the order of the files. Nullable if either is.
+     * One field as the files so far describe it: values widen or become keyword, structs join their fields, lists their
+     * elements, maps their keys and values. Different kinds are unsupported, and unsupported stays unsupported whatever it
+     * meets, so the result does not depend on the order of the files.
+     * <p>
+     * Adding a file costs that file's own fields, however many the files before it had.
      */
-    private static DatasetField joined(DatasetField x, DatasetField y) {
-        if (x.equals(y)) {
-            return x;
+    private static final class MergedField {
+        private final String name;
+        private DatasetField.Kind kind;
+        private DataType type;
+        private boolean nullable;
+        private int count;
+        private final Map<String, MergedField> children = new HashMap<>();
+
+        MergedField(String name) {
+            this.name = name;
         }
-        String name = x.name();
-        boolean nullable = x.nullable() || y.nullable();
-        // Where y changes nothing, x itself is the answer: a file holding part of what is merged so far allocates nothing.
-        boolean keepsNullability = nullable == x.nullable();
-        if (x.kind() != y.kind() || isUnsupportedValue(x) || isUnsupportedValue(y)) {
-            return isUnsupportedValue(x) && keepsNullability ? x : DatasetField.value(name, DataType.UNSUPPORTED, nullable);
+
+        void add(DatasetField field) {
+            nullable |= field.nullable();
+            if (count++ == 0) {
+                kind = field.kind();
+                type = field.dataType();
+            } else if (kind != field.kind()) {
+                kind = DatasetField.Kind.VALUE;
+                type = DataType.UNSUPPORTED;
+                children.clear();
+            } else if (type != field.dataType()) {
+                type = type == DataType.UNSUPPORTED || field.dataType() == DataType.UNSUPPORTED
+                    ? DataType.UNSUPPORTED
+                    : widenToCommonOrKeyword(type, field.dataType());
+            }
+            if (kind == field.kind()) {
+                for (DatasetField child : field.children().values()) {
+                    children.computeIfAbsent(child.name(), MergedField::new).add(child);
+                }
+            }
         }
-        return switch (x.kind()) {
-            case VALUE -> {
-                DataType type = x.dataType() == y.dataType() ? x.dataType() : widenToCommonOrKeyword(x.dataType(), y.dataType());
-                yield type == x.dataType() && keepsNullability ? x : DatasetField.value(name, type, nullable);
+
+        /** This field and every field below it. */
+        long fields() {
+            long fields = 1;
+            for (MergedField child : children.values()) {
+                fields += child.fields();
             }
-            case STRUCT -> {
-                Map<String, DatasetField> fields = unionOf(x.children(), y.children());
-                yield fields == x.children() && keepsNullability ? x : DatasetField.struct(name, nullable, fields);
-            }
-            case LIST -> {
-                DatasetField element = joined(x.element(), y.element());
-                yield element == x.element() && keepsNullability ? x : DatasetField.list(name, nullable, element);
-            }
-            case MAP -> {
-                DatasetField key = joined(x.key(), y.key());
-                DatasetField value = joined(x.value(), y.value());
-                yield key == x.key() && value == x.value() && keepsNullability ? x : DatasetField.map(name, nullable, key, value);
-            }
-        };
+            return fields;
+        }
+
+        /** The merged field, nullable if it is in any file or fewer than {@code parents} of them have it. */
+        DatasetField toField(int parents) {
+            boolean orMissing = nullable || count < parents;
+            return switch (kind) {
+                case VALUE -> DatasetField.value(name, type, orMissing);
+                case STRUCT -> {
+                    Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(children.size());
+                    for (MergedField child : children.values()) {
+                        fields.put(child.name, child.toField(count));
+                    }
+                    yield DatasetField.struct(name, orMissing, fields);
+                }
+                case LIST -> DatasetField.list(name, orMissing, children.get(DatasetField.ELEMENT_NAME).toField(count));
+                case MAP -> DatasetField.map(
+                    name,
+                    orMissing,
+                    children.get(DatasetField.KEY_NAME).toField(count),
+                    children.get(DatasetField.VALUE_NAME).toField(count)
+                );
+            };
+        }
     }
 
     private static boolean isUnsupportedValue(DatasetField field) {
         return field.kind() == DatasetField.Kind.VALUE && field.dataType() == DataType.UNSUPPORTED;
-    }
-
-    /**
-     * The fields of two structs by name. A field only one has is null for the other. Returns {@code a} itself when
-     * {@code b} changes none of its fields and adds none, and copies it only at the first field that does.
-     */
-    private static Map<String, DatasetField> unionOf(Map<String, DatasetField> a, Map<String, DatasetField> b) {
-        Map<String, DatasetField> union = null;
-        for (DatasetField field : a.values()) {
-            DatasetField other = b.get(field.name());
-            DatasetField merged = other == null ? field.withNullability(true) : joined(field, other);
-            if (merged != field) {
-                if (union == null) {
-                    union = new HashMap<>(a);
-                }
-                union.put(field.name(), merged);
-            }
-        }
-        for (DatasetField field : b.values()) {
-            if (a.containsKey(field.name()) == false) {
-                if (union == null) {
-                    union = new HashMap<>(a);
-                }
-                union.put(field.name(), field.withNullability(true));
-            }
-        }
-        return union == null ? a : union;
-    }
-
-    private static long fieldsBelow(DatasetField field) {
-        long count = field.children().size();
-        for (DatasetField child : field.children().values()) {
-            count += fieldsBelow(child);
-        }
-        return count;
     }
 
     private static ExternalClientException unionTooWide(int maxFields) {
@@ -1064,7 +1055,7 @@ public final class SchemaReconciliation {
             return;
         }
         SkipWarnings warnings = new SkipWarnings(
-            "Columns that differ in kind between files, or are [unsupported] in only some, cannot be read; "
+            "Columns that differ in kind between files, or are [unsupported] in only some, are read as [unsupported]; "
                 + "set [schema_resolution] to [strict] to fail instead",
             warningSink
         );

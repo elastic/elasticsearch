@@ -5798,7 +5798,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("age", DataType.INTEGER, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, ExternalSchema.EMPTY);
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5814,8 +5814,25 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, ExternalSchema.EMPTY);
         assertEquals(List.of("name", "city"), result);
+    }
+
+    /**
+     * UBN: the files disagree about {@code x}, so the query has it as unsupported. A file that has it as a typed value is not
+     * asked for it, even when that leaves no column to read; a file that has it as unsupported too still is.
+     */
+    public void testPerFileQueryProjectionDropsTypedColumnTheQueryHasAsUnsupported() {
+        ExternalSchema query = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("x", DataType.UNSUPPORTED, true))
+        );
+        List<DatasetField> typed = List.of(datasetColumn("x", DataType.LONG, true), datasetColumn("id", DataType.LONG, true));
+        assertEquals(List.of("id"), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), typed, query));
+        assertEquals(List.of(), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("x"), typed, query));
+        assertEquals(
+            List.of("id", "x"),
+            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), query.attributes(), query)
+        );
     }
 
     /**
@@ -5824,7 +5841,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, ExternalSchema.EMPTY));
     }
 
     /**
@@ -5838,7 +5855,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, ExternalSchema.EMPTY);
         assertEquals(List.of("name", "age", "city"), result);
     }
 

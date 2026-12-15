@@ -220,10 +220,10 @@ You can rotate each node's password independently without restarting {{es}}. The
 
 The `cluster_state_encryption` health indicator reports on the status of the cluster state encryption:
 
-* **Green**: encryption is either working normally, or hasn't been configured (which is expected on most self-managed clusters that haven't set a password).
+* **Green**: encryption is either working normally, or hasn't been configured (which is expected on most self-managed clusters that haven't set a password). A node that has a password but isn't the elected master also reports green while the elected master waits for nodes without a password before it creates the key.
 * **Yellow**: a password is missing where one is required, a master-eligible or data node can't persist the key to disk, {{es}} failed to decrypt the key, or the elected master is waiting for nodes without a password before it creates the key.
 
-The health report is calculated by the node that receives the request. Only the elected master knows which nodes it's waiting for: send the request to the elected master to see them in `nodes_without_password`.
+The health report is calculated by the node that receives the request, and only the elected master reports that it's waiting for nodes. To check whether key creation is waiting, find the elected master with `GET /_cat/master`, then send `GET /_health_report/cluster_state_encryption` directly to that node. The nodes it's waiting for are listed in `nodes_without_password`.
 
 ## Reset the cluster state encryption key [cluster-state-encryption-key-reset]
 

@@ -155,6 +155,20 @@ public final class NestedChildSearch {
         condition.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (searchesChild(function, columns)) {
                 NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", function, parents.shardContexts());
+                String name = ((FieldAttribute) function.field()).fieldName().string();
+                for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
+                    if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
+                        throw new IllegalArgumentException(
+                            "NESTED_EXPAND cannot search ["
+                                + name
+                                + "] with ["
+                                + function.functionName()
+                                + "]: it is a key of a flattened field in ["
+                                + shard.shardIdentifier()
+                                + "], which the expansion reads as a converted value"
+                        );
+                    }
+                }
             }
         });
     }

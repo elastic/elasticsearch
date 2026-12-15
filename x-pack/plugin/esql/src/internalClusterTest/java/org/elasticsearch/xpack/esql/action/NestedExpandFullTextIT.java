@@ -112,11 +112,7 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testMatchOnACopyOfAChild() {
-        assertQuery(
-            "NESTED_EXPAND items | EVAL s = items.note | WHERE MATCH(s, \"hello\") | KEEP id, s | SORT id",
-            row("a", "hello world"),
-            row("b", "say Hello there")
-        );
+        assertQuery("NESTED_EXPAND items | EVAL s = items.folded | WHERE MATCH(s, \"ABC\") | KEEP id, s", row("a", "abc"));
     }
 
     public void testMatchOnAParentFieldOrAChildField() {
@@ -193,6 +189,17 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
     public void testScoredDisjunctionOfAParentFieldAndAChild() {
         List<List<Object>> rows = scored("MATCH(title, \"alpha\") OR MATCH(items.note, \"say\")");
         assertThat(rows.stream().map(r -> r.get(0)).toList(), equalTo(List.of("a", "a", "b")));
+        assertThat((Double) rows.get(0).get(1), equalTo((Double) rows.get(1).get(1)));
+        assertThat((Double) rows.get(2).get(1), greaterThan(0.0));
+    }
+
+    public void testScoredDisjunctionAddsTheScoreOfBothSides() {
+        List<List<Object>> rows = scored("MATCH(title, \"alpha\") OR MATCH(items.note, \"hello\")");
+        assertThat(rows.stream().map(r -> r.get(0)).toList(), equalTo(List.of("a", "a", "b")));
+        double parentOnly = (Double) rows.get(0).get(1);
+        double both = (Double) rows.get(1).get(1);
+        assertThat(parentOnly, greaterThan(0.0));
+        assertThat(both, greaterThan(parentOnly));
     }
 
     private List<List<Object>> scored(String condition) {
@@ -231,7 +238,7 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testSearchOfAChildMappedAsDifferentTypesIsRefused() {
+    public void testSearchOfAChildMappedAsDifferentTypesSearchesItsConvertedValues() {
         assertAcked(prepareCreate("typed_a").setMapping("""
             {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"v": {"type": "keyword"}}}}}
             """));
@@ -246,11 +253,13 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         String bare = "FROM typed_a, typed_b | NESTED_EXPAND items | WHERE MATCH(items.v, \"1\") | KEEP id";
         Exception e = expectThrows(Exception.class, () -> run(bare).close());
         assertThat(e.getMessage(), containsString("Cannot use field [items.v] due to ambiguities being mapped as [2] incompatible types"));
-        for (String condition : List.of("MATCH(items.v::keyword, \"1\")", "MATCH(items.v::long, 1)")) {
-            String query = "FROM typed_a, typed_b | NESTED_EXPAND items | WHERE " + condition + " | KEEP id";
-            Exception converted = expectThrows(Exception.class, () -> run(query).close());
-            assertThat(query, converted.getMessage(), containsString("mapped as one type, can be searched"));
+        String keyword = "FROM typed_a, typed_b | NESTED_EXPAND items | WHERE MATCH(items.v::keyword, \"1\") | KEEP id | SORT id";
+        try (EsqlQueryResponse response = run(keyword)) {
+            assertThat(getValuesList(response), equalTo(List.of(row("a"), row("b"))));
         }
+        String number = "FROM typed_a, typed_b | NESTED_EXPAND items | WHERE MATCH(items.v::long, 1) | KEEP id";
+        Exception converted = expectThrows(Exception.class, () -> run(number).close());
+        assertThat(converted.getMessage(), containsString("mapped as one type, can be searched"));
     }
 
     public void testSearchOfAnExpressionOverAChildIsRefused() {
@@ -259,6 +268,51 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
             Exception e = expectThrows(Exception.class, () -> run(query).close());
             assertThat(query, e.getMessage(), containsString("only a field of an expanded nested field itself can be searched"));
         }
+    }
+
+    public void testSearchOfAComputedValueOverTwoExpansionsIsARuntimeSearch() {
+        assertAcked(prepareCreate("pairs").setMapping("""
+            {"properties": {"id": {"type": "keyword"},
+              "items": {"type": "nested", "properties": {"sku": {"type": "keyword"}}},
+              "events": {"type": "nested", "properties": {"start": {"type": "long"}}}}}
+            """));
+        prepareIndex("pairs").setId("1").setSource("""
+            {"id": "a", "items": [{"sku": "abc"}], "events": [{"start": 999}]}""", XContentType.JSON).get();
+        refresh("pairs");
+        String query = "FROM pairs | NESTED_EXPAND items | NESTED_EXPAND events "
+            + "| WHERE MATCH(CONCAT(items.sku, TO_STRING(events.start)), \"abc999\") | KEEP id";
+        try (EsqlQueryResponse response = run(query)) {
+            assertThat(getValuesList(response), equalTo(List.of(row("a"))));
+        }
+    }
+
+    public void testSearchOfAKeyOfAFlattenedFieldIsRefused() {
+        assumeTrue("flattened keys are behind a feature flag", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
+        assertAcked(prepareCreate("attrs_long").setMapping("""
+            {"properties": {"items": {"type": "nested", "properties": {"attrs": {"properties": {"score": {"type": "long"}}}}}}}
+            """));
+        assertAcked(prepareCreate("attrs_flattened").setMapping("""
+            {"properties": {"items": {"type": "nested", "properties": {"attrs": {"type": "flattened"}}}}}
+            """));
+        prepareIndex("attrs_long").setId("1").setSource("""
+            {"items": [{"attrs": {"score": 7}}]}""", XContentType.JSON).get();
+        prepareIndex("attrs_flattened").setId("1").setSource("""
+            {"items": [{"attrs": {"score": "42"}}, {"attrs": {"score": "not-a-number"}}]}""", XContentType.JSON).get();
+        refresh("attrs_long", "attrs_flattened");
+        String query = "FROM attrs_long, attrs_flattened | NESTED_EXPAND items | WHERE MATCH(items.attrs.score, \"not-a-number\") "
+            + "| KEEP items.attrs.score";
+        Exception e = expectThrows(Exception.class, () -> run(query).close());
+        assertThat(e.getMessage(), containsString("a key of a flattened field"));
+    }
+
+    public void testSearchOrOfAnEvalOverTheExpansionKeepsTheSearchOfTheChildDocuments() {
+        assertQuery(
+            "NESTED_EXPAND items | EVAL n = LENGTH(items.tag) | WHERE MATCH(items.note, \"hello\") OR n == 1 | KEEP id, n | SORT id, n",
+            row("a", 1),
+            row("a", 2),
+            row("b", 2),
+            row("e", 1)
+        );
     }
 
     public void testMatchAfterALimitIsRefused() {

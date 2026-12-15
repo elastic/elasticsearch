@@ -1856,7 +1856,10 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planEval(EvalExec eval, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(eval.child(), context);
+        return planEval(eval, plan(eval.child(), context), context);
+    }
+
+    private PhysicalOperation planEval(EvalExec eval, PhysicalOperation source, LocalExecutionPlannerContext context) {
         if (eval.fields().isEmpty()) {
             return source;
         }
@@ -2963,20 +2966,25 @@ public class LocalExecutionPlanner {
     private record ChildSearch(Set<NameId> columns, int channel) {}
 
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
+        if (filter.condition().anyMatch(LocalExecutionPlanner::searchesIndex) == false) {
+            return planFilter(filter, plan(filter.child(), context), null, context);
+        }
         NestedExpandExec expand = expansionUnder(filter.child());
-        rejectSearchOfUnreadableColumns(filter, expand);
-        if (expand != null) {
-            Set<NameId> columns = NestedChildSearch.searchable(expand);
-            if (NestedChildSearch.searchesChildren(filter.condition(), columns)) {
-                ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
-                PhysicalOperation source = planWithChildDocs(filter.child(), expand, childDocs, context);
-                ChildSearch childSearch = new ChildSearch(columns, source.layout.get(childDocs.id()).channel());
-                PhysicalOperation filtered = planFilter(filter, source, childSearch, context);
-                List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
-                return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
-            }
+        Set<NameId> columns = expand == null ? Set.of() : NestedChildSearch.searchable(expand);
+        rejectSearchOfUnreadableColumns(filter, columns);
+        if (NestedChildSearch.searchesChildren(filter.condition(), columns)) {
+            ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
+            PhysicalOperation source = planWithChildDocs(filter.child(), expand, childDocs, context);
+            ChildSearch childSearch = new ChildSearch(columns, source.layout.get(childDocs.id()).channel());
+            PhysicalOperation filtered = planFilter(filter, source, childSearch, context);
+            List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
+            return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
         }
         return planFilter(filter, plan(filter.child(), context), null, context);
+    }
+
+    private static boolean searchesIndex(Expression expression) {
+        return expression instanceof SingleFieldFullTextFunction function && function.isRuntimeSearch() == false;
     }
 
     private PhysicalOperation planFilter(
@@ -3069,33 +3077,37 @@ public class LocalExecutionPlanner {
      * Only the expansion that directly precedes a filter gives the child documents its rows read, and only for the fields it
      * maps as one type, so a search of any other column of an expansion would search the parents of its rows.
      */
-    private static void rejectSearchOfUnreadableColumns(FilterExec filter, @Nullable NestedExpandExec expand) {
+    private static void rejectSearchOfUnreadableColumns(FilterExec filter, Set<NameId> searchable) {
         Set<NameId> unreadable = new HashSet<>();
         filter.forEachDown(NestedExpandExec.class, other -> other.expanded().forEach(column -> unreadable.add(column.id())));
-        if (expand != null) {
-            unreadable.removeAll(NestedChildSearch.searchable(expand));
-        }
+        unreadable.removeAll(searchable);
         filter.condition().forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (function instanceof Knn == false
+            if (searchesIndex(function)
+                && function instanceof Knn == false
                 && function.field().anyMatch(e -> e instanceof Attribute column && unreadable.contains(column.id()))) {
                 throw new IllegalArgumentException(
                     "["
                         + function.functionName()
                         + "] cannot search ["
-                        + function.field().sourceText()
+                        + Expressions.name(function.field())
                         + "]: only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched"
                 );
             }
         });
     }
 
-    /** The expansion {@code node} reads its rows from, when only field extractions separate them. */
+    /** The expansion {@code node} reads its rows from, when only field extractions and evaluations separate them. */
     @Nullable
     private static NestedExpandExec expansionUnder(PhysicalPlan node) {
-        while (node instanceof FieldExtractExec extract) {
-            node = extract.child();
+        while (true) {
+            if (node instanceof FieldExtractExec extract) {
+                node = extract.child();
+            } else if (node instanceof EvalExec eval) {
+                node = eval.child();
+            } else {
+                return node instanceof NestedExpandExec expand ? expand : null;
+            }
         }
-        return node instanceof NestedExpandExec expand ? expand : null;
     }
 
     private PhysicalOperation planWithChildDocs(
@@ -3107,6 +3119,8 @@ public class LocalExecutionPlanner {
         PhysicalOperation operation;
         if (node == expand) {
             operation = planNestedExpand(expand, context, childDocs);
+        } else if (node instanceof EvalExec eval) {
+            operation = planEval(eval, planWithChildDocs(eval.child(), expand, childDocs, context), context);
         } else {
             FieldExtractExec extract = (FieldExtractExec) node;
             operation = physicalOperationProviders.fieldExtractPhysicalOperation(

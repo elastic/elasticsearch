@@ -40,12 +40,18 @@ import java.util.List;
  * {@link #buildPartition(int)} once all rows for a partition are committed; the resulting
  * {@link EscfBatch} owns the column buffers and must be closed to release them.
  *
+ * <p>A caller whose rows are already held column by column can skip the row buffer: it writes each column of a run of rows
+ * straight into the builder that {@link #column(int, String)} returns, then calls {@link #commitRows(int, int)}. Both ways of
+ * writing can be used on the same partition, between rows.
+ *
  * <p>Partition keys must be non-negative integers (e.g., shard indices).
  */
 public final class EscfBatchBuilder implements Releasable {
 
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARTITION_CAPACITY = 4;
+    /** Parent index of top-level fields. */
+    private static final int ROOT = 0;
 
     private final SourceSchema schema;
     private final Recycler<BytesRef> recycler;
@@ -112,6 +118,51 @@ public final class EscfBatchBuilder implements Releasable {
         partition.docCount++;
         rowBuffer.rowStarted = false;
         return rowIndex;
+    }
+
+    /**
+     * Returns the builder of the top-level leaf {@code name} in {@code partitionKey}, adding the leaf to the schema if it is
+     * new. The builder is at the partition's row count, with every row committed so far absent if the leaf is new. The caller
+     * appends the leaf's values for a run of rows to it, in row order, and then calls {@link #commitRows(int, int)} with the
+     * number of rows. A column that is not written for the run, or only for its first rows, is absent in the others.
+     *
+     * <p>The values land in the column right away, so a caller that fails before {@link #commitRows(int, int)} must discard
+     * this builder.
+     */
+    public EscfColumnBuilder column(int partitionKey, String name) {
+        assert rowBuffer.isStarted() == false : "column written while a staged row is not committed";
+        final int leaf = schema.appendLeaf(name, ROOT);
+        // A row staged later reads its scratch for every leaf, this one included.
+        rowBuffer.ensureScratchCapacity(leaf + 1);
+        final Partition partition = getOrCreatePartition(partitionKey);
+        ensurePartitionBuilders(partition, schema.leafCount());
+        return partition.builders.get(leaf);
+    }
+
+    /**
+     * Commits {@code rows} rows written through the builders that {@link #column(int, String)} returned, and returns the
+     * zero-based index of the first of them within the partition.
+     *
+     * @throws IllegalStateException if a column was given more than {@code rows} values
+     */
+    public int commitRows(int partitionKey, int rows) {
+        assert rows > 0 : "no rows to commit";
+        final Partition partition = getOrCreatePartition(partitionKey);
+        ensurePartitionBuilders(partition, schema.leafCount());
+        final int firstRow = partition.docCount;
+        final int docCount = firstRow + rows;
+        for (int c = 0; c < partition.builders.size(); c++) {
+            EscfColumnBuilder builder = partition.builders.get(c);
+            int missing = docCount - builder.nextAppendRow();
+            if (missing < 0) {
+                throw new IllegalStateException(
+                    "column [" + schema.getFullPath(c) + "] has [" + -missing + "] more rows than the [" + rows + "] committed"
+                );
+            }
+            builder.addAbsents(missing);
+        }
+        partition.docCount = docCount;
+        return firstRow;
     }
 
     /**

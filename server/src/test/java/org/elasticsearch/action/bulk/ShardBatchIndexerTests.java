@@ -1130,11 +1130,12 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
 
     /**
      * Reads the live Lucene documents of {@code shard} and asserts that they are blocks of the children, then their root, in which the
-     * children and the root have the sequence number of the root, and only the root has a primary term. {@code childrenBySeqNo[s]} is
-     * the number of children of the document with sequence number {@code s}.
+     * children and the root have the sequence number of the root, and only the root has a primary term. The live blocks must be exactly
+     * {@code expectedChildren}, which maps the sequence number of each live document to its number of children.
      */
-    private static void assertBlocks(IndexShard shard, int[] childrenBySeqNo) throws IOException {
+    private static void assertBlocks(IndexShard shard, Map<Long, Integer> expectedChildren) throws IOException {
         shard.refresh("test");
+        final Map<Long, Integer> liveChildren = new HashMap<>();
         int roots = 0;
         int children = 0;
         try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
@@ -1160,7 +1161,7 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
                             pendingChildren == 0 || pendingSeqNo == seqNo,
                             equalTo(true)
                         );
-                        assertThat("children of seqNo [" + seqNo + "]", pendingChildren, equalTo(childrenBySeqNo[(int) seqNo]));
+                        assertNull("two live blocks with seqNo [" + seqNo + "]", liveChildren.put(seqNo, pendingChildren));
                         roots++;
                         pendingChildren = 0;
                     } else {
@@ -1174,6 +1175,16 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
             }
             assertThat(searcher.getIndexReader().numDocs(), equalTo(roots + children));
         }
+        assertThat("the live blocks, by seqNo of the root and number of children", liveChildren, equalTo(expectedChildren));
+    }
+
+    /** The expected blocks of documents that got the sequence numbers 0, 1, ... in order. */
+    private static Map<Long, Integer> blocksInOrder(int[] children) {
+        final Map<Long, Integer> blocks = new HashMap<>();
+        for (int seqNo = 0; seqNo < children.length; seqNo++) {
+            blocks.put((long) seqNo, children[seqNo]);
+        }
+        return blocks;
     }
 
     private static int total(int[] counts) {
@@ -1208,7 +1219,7 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         try (EscfBatch batch = encode(sources)) {
             indexNestedOnPrimary(shard, itemsFor(idsUpTo(numDocs)), batch);
         }
-        assertBlocks(shard, children);
+        assertBlocks(shard, blocksInOrder(children));
         closeShards(shard);
     }
 
@@ -1217,17 +1228,18 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         try (EscfBatch batch = encode(List.of(nestedSource("a", 3), nestedSource("b", 2)))) {
             indexNestedOnPrimary(shard, itemsFor(List.of("a", "b")), batch);
         }
-        assertBlocks(shard, new int[] { 3, 2 });
+        assertBlocks(shard, Map.of(0L, 3, 1L, 2));
 
         // an update with fewer children, then with none: the children of the old version must not stay behind
         try (EscfBatch batch = encode(List.of(nestedSource("a", 1)))) {
             indexNestedOnPrimary(shard, itemsFor(List.of("a")), batch);
         }
-        assertBlocks(shard, new int[] { 3, 2, 1 });
+        // the update of a got seqNo 2, so the block of seqNo 0 is gone
+        assertBlocks(shard, Map.of(1L, 2, 2L, 1));
         try (EscfBatch batch = encode(List.of(nestedSource("a", 0)))) {
             indexNestedOnPrimary(shard, itemsFor(List.of("a")), batch);
         }
-        assertBlocks(shard, new int[] { 3, 2, 1, 0 });
+        assertBlocks(shard, Map.of(1L, 2, 3L, 0));
         closeShards(shard);
     }
 
@@ -1255,8 +1267,8 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
             ShardBatchIndexer.ReplicaBatchResult result = shardBatchIndexer.performBatchIndexOnReplica(items, batch, replica);
             assertThat("the replica takes the whole batch", result.processedItems(), equalTo(3));
         }
-        assertBlocks(primary, children);
-        assertBlocks(replica, children);
+        assertBlocks(primary, blocksInOrder(children));
+        assertBlocks(replica, blocksInOrder(children));
         closeShards(primary, replica);
     }
 
@@ -1267,12 +1279,12 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         try (EscfBatch batch = encode(List.of(nestedSource("a", 2), nestedSource("b", 0), nestedSource("c", 3)))) {
             indexNestedOnPrimary(shard, itemsFor(List.of("a", "b", "c")), batch);
         }
-        assertBlocks(shard, children);
+        assertBlocks(shard, blocksInOrder(children));
         // closed without a flush, so that the new shard replays the translog, which holds the batch as one row for each document
         IndexShard recovered = reinitShard(shard);
         trackedShards.add(recovered);
         recoverShardFromStore(recovered);
-        assertBlocks(recovered, children);
+        assertBlocks(recovered, blocksInOrder(children));
         closeShards(recovered);
     }
 }

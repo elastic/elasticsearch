@@ -87,6 +87,8 @@ def adaptive_search(call, index, primary, fallback, *, timeout_ms=500,
     first = execute("primary", primary)
     if first is None:
         return exhausted(None)
+    if remaining() <= 0 and on_budget == "fail":
+        raise TimeoutError("retrieval deadline exceeded")
     if len(first["hits"]["hits"]) >= min_results:
         diagnostics.append({"stage": "fallback", "status": "skipped",
                             "reason": "minimum_results_satisfied"})

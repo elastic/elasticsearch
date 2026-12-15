@@ -139,6 +139,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
@@ -1523,22 +1524,19 @@ public class FileSplitProvider implements SplitProvider {
         List<String> warnings,
         @Nullable Releasable listingReservation,
         @Nullable ListingCacheKey prefixKey,
-        long startGen
+        long startGen,
+        @Nullable ExternalSliceQueue.EofPromotion eof
     ) {
         ListedPage {
             warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
 
-        ListedPage(FileList files, @Nullable String nextToken, long listed, long keptCount, List<String> warnings) {
-            this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, null, null, -1L);
-        }
-
         ListedPage(FileList files, @Nullable ListingResume nextResume, List<String> warnings, @Nullable Releasable listingReservation) {
-            this(files, nextResume, warnings, listingReservation, null, -1L);
+            this(files, nextResume, warnings, listingReservation, null, -1L, null);
         }
 
         ExternalSliceQueue.PrefetchedPage toPrefetch(ListingResume listedFrom) {
-            return new ExternalSliceQueue.PrefetchedPage(files, nextResume, warnings, listedFrom, listingReservation, prefixKey);
+            return new ExternalSliceQueue.PrefetchedPage(files, nextResume, warnings, listedFrom, listingReservation, prefixKey, eof);
         }
     }
 
@@ -1652,13 +1650,23 @@ public class FileSplitProvider implements SplitProvider {
             ListingResume nextResume = filtered.nextToken() == null
                 ? null
                 : new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), ListingResume.NO_SLOT, null, chainId);
+            boolean eligibleRoute = (resume == null && startGen >= 0) || (resume != null && token != null && chainId > 0);
+            ExternalSliceQueue.EofPromotion eof = filtered.nextToken() == null
+                && prefixKey != null
+                && eligibleRoute
+                && listing.narrowing() == null
+                && listing.folderRange() == null
+                && FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT)
+                    ? new ExternalSliceQueue.EofPromotion(prefixKey, filtered.listed(), startGen, token, chainId)
+                    : null;
             ListedPage listed = new ListedPage(
                 pageFiles,
                 nextResume,
                 warnings,
                 pageListing == null ? null : pageListing.take(),
                 prefixKey,
-                startGen
+                startGen,
+                eof
             );
             handedOff = true;
             return listed;
@@ -2425,6 +2433,16 @@ public class FileSplitProvider implements SplitProvider {
                     listed.nextResume()
                 );
                 result = result.withResume(publishedResume);
+            } else {
+                try {
+                    promoteCompletedListingOnEof(ctx, listed.eof(), pf, warmPager);
+                } catch (Exception e) {
+                    LOGGER.debug(
+                        "Failed to promote completed listing for cache key [{}]; ignoring",
+                        listed.eof() == null ? null : listed.eof().key(),
+                        e
+                    );
+                }
             }
             return result.withPlanningReservation(pageReservation);
         } catch (Exception e) {
@@ -2436,7 +2454,15 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ExternalSliceQueue.PrefetchedPage page) {
-        ListedPage listed = new ListedPage(page.files(), page.resume(), page.warnings(), page.listingReservation(), page.prefixKey(), -1L);
+        ListedPage listed = new ListedPage(
+            page.files(),
+            page.resume(),
+            page.warnings(),
+            page.listingReservation(),
+            page.prefixKey(),
+            -1L,
+            page.eof()
+        );
         return planListedPage(handedContext, listed);
     }
 
@@ -2472,6 +2498,47 @@ public class FileSplitProvider implements SplitProvider {
         List<StorageEntry> entries = entriesSlice(files, 0, files.fileCount());
         cache.publishPrefetchedPage(key, listedFromToken, entries, next.token(), next.listedSoFar(), expectedChainId);
         return next;
+    }
+
+    /**
+     * Promotes a terminal paged drain (either page-1 EOF or a multi-page chain reaching EOF) into
+     * {@code listingStore}. Late/dropped prefetched EOFs are stopped by queue close never calling
+     * {@code planPage}. {@code isCancelled} is a best-effort policy check (cancellation can race after
+     * the check while compaction runs); the generation and snapshot fences govern freshness.
+     */
+    private void promoteCompletedListingOnEof(
+        SplitDiscoveryContext ctx,
+        @Nullable ExternalSliceQueue.EofPromotion eof,
+        FileList pf,
+        @Nullable CachedListingPager warmPager
+    ) {
+        if (warmPager != null || eof == null || ctx.isCancelled().getAsBoolean()) {
+            return;
+        }
+        ExternalSourceCacheService cache = listingService.cacheService();
+        String pattern = ctx.metadata() == null ? null : ctx.metadata().location();
+        if (cache == null || cache.isEnabled() == false || pattern == null) {
+            return;
+        }
+        int maxDiscovered = listingService.maxDiscoveredFiles();
+        int maxListed = listingService.maxListedObjects();
+        List<StorageEntry> tailEntries = pf.fileCount() == 0 ? List.of() : entriesSlice(pf, 0, pf.fileCount());
+        Map<String, Object> config = ctx.config();
+        Function<List<StorageEntry>, FileList> compactor = combined -> GlobExpander.compactedListingOf(combined, pattern, config);
+        if (eof.listedFromToken() == null) {
+            cache.publishListingIfAbsent(eof.key(), tailEntries, eof.startGen(), eof.listedSoFar(), maxDiscovered, maxListed, compactor);
+        } else {
+            cache.promotePrefixToCompleteListing(
+                eof.key(),
+                eof.listedFromToken(),
+                tailEntries,
+                eof.chainId(),
+                eof.listedSoFar(),
+                maxDiscovered,
+                maxListed,
+                compactor
+            );
+        }
     }
 
     private static List<StorageEntry> entriesSlice(FileList files, int from, int to) {

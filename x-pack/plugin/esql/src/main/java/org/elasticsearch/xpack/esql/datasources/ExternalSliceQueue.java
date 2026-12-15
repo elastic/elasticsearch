@@ -55,7 +55,7 @@ public final class ExternalSliceQueue {
     private static final Logger logger = LogManager.getLogger(ExternalSliceQueue.class);
 
     /** Lock-free path: data nodes, and coordinator scans that listed eagerly. */
-    private static final PrefetchedPage NOT_ABANDONED = new PrefetchedPage(FileList.EMPTY, null, List.of(), null, null, null);
+    private static final PrefetchedPage NOT_ABANDONED = new PrefetchedPage(FileList.EMPTY, null, List.of(), null, null, null, null);
 
     @Nullable
     private final ExternalSplit[] splits;
@@ -137,6 +137,9 @@ public final class ExternalSliceQueue {
     @Nullable
     private volatile Consumer<PrefetchedPage> prefetchPublisher;
 
+    /** Payload carried across the page boundary only when an eligible listing reaches EOF. */
+    public record EofPromotion(ListingCacheKey key, long listedSoFar, long startGen, @Nullable String listedFromToken, long chainId) {}
+
     /**
      * One LIST+filter page that has not been planned yet. {@code resume} is the token
      * for the page after this one; {@code null} means this was the last listing page.
@@ -149,14 +152,15 @@ public final class ExternalSliceQueue {
         List<String> warnings,
         @Nullable ListingResume listedFrom,
         @Nullable Releasable listingReservation,
-        @Nullable ListingCacheKey prefixKey
+        @Nullable ListingCacheKey prefixKey,
+        @Nullable EofPromotion eof
     ) {
         public PrefetchedPage {
             warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
 
         public PrefetchedPage(FileList files, @Nullable ListingResume resume, List<String> warnings, @Nullable ListingResume listedFrom) {
-            this(files, resume, warnings, listedFrom, null, null);
+            this(files, resume, warnings, listedFrom, null, null, null);
         }
     }
 
@@ -1067,7 +1071,15 @@ public final class ExternalSliceQueue {
         if (page == null || Objects.equals(page.listedFrom(), listedFrom)) {
             return page;
         }
-        return new PrefetchedPage(page.files(), page.resume(), page.warnings(), listedFrom, page.listingReservation(), page.prefixKey());
+        return new PrefetchedPage(
+            page.files(),
+            page.resume(),
+            page.warnings(),
+            listedFrom,
+            page.listingReservation(),
+            page.prefixKey(),
+            page.eof()
+        );
     }
 
     void appendPageForTest(SplitDiscoveryResult result) {

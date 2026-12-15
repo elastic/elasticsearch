@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -85,6 +86,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -3024,6 +3026,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
             // (a) Typed continuation rejection and null resume response invalidate prefix + complete variant without restarting page 1.
             for (boolean nullResume : new boolean[] { false, true }) {
+                env.cache().clearAll();
                 env.fsp().discoverSplits(env.ctx());
                 env.cache()
                     .publishListingIfAbsent(
@@ -3416,6 +3419,429 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
         assertEquals(expected, paths.size());
         assertEquals(expected, Set.copyOf(paths).size());
+    }
+
+    public void testTerminalFirstPageAndMultiPageEofPromoteCompactedListing() throws Exception {
+        // 1. Terminal first page (page size 5 > 3 files): promotes compacted FileList, repeat pays 0 LISTs.
+        List<StorageEntry> files3 = csvFiles(3);
+        ListingWalkHarness termHarness = new ListingWalkHarness(files3, 5);
+        withCachedEnv(CACHE_SETTINGS, termHarness, (cache, reg, fsp) -> {
+            ListingCacheKey key = defaultPrefixKey();
+            SplitDiscoveryResult p1 = fsp.discoverSplits(pagedContext());
+            assertNull(p1.resume());
+            assertEquals(3, p1.splits().size());
+            assertEquals(1, termHarness.listObjectPages());
+
+            FileList promoted = cache.getListingIfPresent(key);
+            assertNotNull("terminal page 1 must promote to listingStore", promoted);
+            assertNull("terminal page 1 must leave prefixListingStore empty", cache.getPrefixListingIfPresent(key));
+            FileList eager = GlobExpander.expandAndCompact(
+                PATTERN,
+                new ListingWalkHarness(files3, 5),
+                List.of(),
+                FFW,
+                StoragePath.of(PATTERN),
+                Integer.MAX_VALUE,
+                Integer.MAX_VALUE,
+                Integer.MAX_VALUE
+            );
+            assertEquals(eager.fileCount(), promoted.fileCount());
+            assertEquals(eager.originalPattern(), promoted.originalPattern());
+            assertEquals(eager.partitionMetadata(), promoted.partitionMetadata());
+            assertEquals(eager.listingWarnings(), promoted.listingWarnings());
+            for (int i = 0; i < eager.fileCount(); i++) {
+                assertEquals(eager.path(i), promoted.path(i));
+                assertEquals(eager.size(i), promoted.size(i));
+            }
+
+            long pagesBefore = termHarness.listObjectPages();
+            SplitDiscoveryResult repeat = fsp.discoverSplits(pagedContext());
+            assertNull(repeat.resume());
+            assertEquals(3, repeat.splits().size());
+            assertEquals("repeat after terminal page-1 promotion must pay 0 LISTs", pagesBefore, termHarness.listObjectPages());
+        });
+
+        // 2. Multi-page drain with non-matching trailing entries (G4: empty tail page promotes when total kept > 0).
+        List<StorageEntry> mixedFiles = new ArrayList<>(csvFiles(4));
+        mixedFiles.add(entry("s3://bucket/logs/_SUCCESS"));
+        mixedFiles.add(entry("s3://bucket/logs/README.txt"));
+        ListingWalkHarness multiHarness = new ListingWalkHarness(mixedFiles, 2);
+        withCachedEnv(CACHE_SETTINGS, multiHarness, (cache, reg, fsp) -> {
+            ListingCacheKey key = defaultPrefixKey();
+            SplitDiscoveryContext ctx = pagedContext();
+            List<String> drained = new ArrayList<>();
+            SplitDiscoveryResult r = fsp.discoverSplits(ctx);
+            collectPaths(r, drained);
+            Releasables.close(r.planningReservation());
+            while (r.resume() != null) {
+                r = fsp.discoverSplits(ctx.withResume(r.resume()));
+                collectPaths(r, drained);
+                Releasables.close(r.planningReservation());
+            }
+            assertEquals(4, drained.size());
+            assertEquals(3, multiHarness.listObjectPages());
+
+            FileList promoted = cache.getListingIfPresent(key);
+            assertNotNull("multi-page EOF with empty tail page must promote when total kept > 0", promoted);
+            assertNull("multi-page promotion must invalidate prefixListingStore", cache.getPrefixListingIfPresent(key));
+            FileList eager = GlobExpander.expandAndCompact(
+                PATTERN,
+                new ListingWalkHarness(mixedFiles, 2),
+                List.of(),
+                FFW,
+                StoragePath.of(PATTERN),
+                Integer.MAX_VALUE,
+                Integer.MAX_VALUE,
+                Integer.MAX_VALUE
+            );
+            assertEquals(eager.fileCount(), promoted.fileCount());
+            for (int i = 0; i < eager.fileCount(); i++) {
+                assertEquals(eager.path(i), promoted.path(i));
+            }
+
+            long pagesBefore = multiHarness.listObjectPages();
+            List<String> repeatPaths = new ArrayList<>();
+            SplitDiscoveryResult rep = fsp.discoverSplits(ctx);
+            collectPaths(rep, repeatPaths);
+            Releasables.close(rep.planningReservation());
+            while (rep.resume() != null) {
+                rep = fsp.discoverSplits(ctx.withResume(rep.resume()));
+                collectPaths(rep, repeatPaths);
+                Releasables.close(rep.planningReservation());
+            }
+            assertEquals(drained, repeatPaths);
+            assertEquals("repeat after multi-page EOF must pay 0 LISTs", pagesBefore, multiHarness.listObjectPages());
+        });
+
+        // 3. G2: non-empty narrowing (_file.name hint or non-default file_order) must never promote.
+        ListingWalkHarness narrowHarness = new ListingWalkHarness(csvFiles(2), 5);
+        withCachedEnv(CACHE_SETTINGS, narrowHarness, (cache, reg, fsp) -> {
+            Map<String, Object> orderedCfg = Map.of("schema_resolution", "first_file_wins", "file_sort_by", "mtime", "file_order", "desc");
+            SplitDiscoveryContext orderedCtx = new SplitDiscoveryContext(
+                metadata(),
+                FileList.EMPTY,
+                orderedCfg,
+                PartitionMetadata.EMPTY,
+                List.of()
+            ).withPagedListing(true);
+            SplitDiscoveryResult orderedRes = fsp.discoverSplits(orderedCtx);
+            assertNull(orderedRes.resume());
+            ListingCacheKey orderedKey = DatasetListingService.listingCacheKey(
+                PATTERN,
+                StoragePath.of(PATTERN),
+                "",
+                "",
+                null,
+                orderedCfg,
+                ListingExtents.UNBOUNDED,
+                null
+            );
+            assertNull("non-default file_order must not promote", cache.getListingIfPresent(orderedKey));
+
+            // Simulate #3012 opening paging for _file.* hints: list+plan with _file.name hint must not promote.
+            Expression fileNameEq = new Equals(
+                Source.EMPTY,
+                new FieldAttribute(
+                    Source.EMPTY,
+                    "_file.name",
+                    new EsField("_file.name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+                ),
+                new Literal(Source.EMPTY, new BytesRef("file-0.csv"), DataType.KEYWORD)
+            );
+            SplitDiscoveryContext hintedCtx = new SplitDiscoveryContext(
+                metadata(),
+                FileList.EMPTY,
+                Map.of(),
+                FFW,
+                PartitionMetadata.EMPTY,
+                List.of(fileNameEq),
+                ExternalSchema.EMPTY,
+                Set.of("_file.name")
+            ).withPagedListing(true);
+            FileSplitProvider.ListedPage listed = fsp.listListingPage(hintedCtx);
+            try {
+                SplitDiscoveryResult hintedRes = fsp.planListedPage(hintedCtx, listed);
+                assertNull(hintedRes.resume());
+                Releasables.close(hintedRes.planningReservation());
+            } finally {
+                Releasables.close(listed.listingReservation());
+            }
+            assertNotNull(listed.prefixKey());
+            assertNull("G2: _file.* hinted page must not promote", cache.getListingIfPresent(listed.prefixKey()));
+        });
+
+        // 4. G3: streamed reducer draining > max_discovered_files across pages must not promote.
+        Settings cappedSettings = Settings.builder().put(CACHE_SETTINGS).put("esql.external.max_discovered_files", 3).build();
+        ListingWalkHarness capHarness = new ListingWalkHarness(csvFiles(5), 2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(cappedSettings);
+            StorageProviderRegistry reg = registry(capHarness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(cappedSettings, cache, null, null, null);
+            FileSplitProvider fsp = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                new DecompressionCodecRegistry(),
+                reg,
+                null,
+                cappedSettings,
+                null,
+                ls,
+                null
+            );
+            SplitDiscoveryContext ctx = reducingPagedContext(PATTERN).withLive(() -> false, PlanningMemory.NONE);
+            SplitDiscoveryResult r = fsp.discoverSplits(ctx);
+            Releasables.close(r.planningReservation());
+            while (r.resume() != null) {
+                // Streamed reducer passes residentUnclaimed = 0 so per-page checks succeed while cumulative total reaches 5 > 3.
+                FileSplitProvider.ListedPage page = fsp.listListingPage(ctx.withResume(r.resume()), 0);
+                try {
+                    r = fsp.planListedPage(ctx.withResume(r.resume()), page);
+                    Releasables.close(r.planningReservation());
+                } finally {
+                    Releasables.close(page.listingReservation());
+                }
+            }
+            assertNull("G3: over-cap streamed drain (5 > 3) must not promote", cache.getListingIfPresent(defaultPrefixKey()));
+        }
+    }
+
+    /**
+     * Latched interleavings and failure pins: page-1 invalidation during LIST, multi-page stale Q-old vs
+     * fresh chainId=2, and terminal-page cancellation / OBJECT_CHANGED must not promote.
+     */
+    public void testStalePage1AndMultiPageCancelledAndObjectChangedEofNeverPromote() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            // Arm 1 (Contrarian): terminal page-1 invalidation between startGen capture and publish.
+            CountDownLatch inPage1 = new CountDownLatch(1), releasePage1 = new CountDownLatch(1);
+            StorageProvider p1Parked = parkedListProvider(new ListingWalkHarness(csvFiles(2), 5), (dir, tok) -> tok == null, () -> {
+                inPage1.countDown();
+                awaitQuietly(releasePage1);
+            });
+            try (
+                ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                StorageProviderRegistry reg = new StorageProviderRegistry(Settings.EMPTY)
+            ) {
+                reg.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> p1Parked));
+                FileSplitProvider fsp = cachedProvider(reg, cache);
+                PlainActionFuture<SplitDiscoveryResult> fut = new PlainActionFuture<>();
+                fsp.discoverSplitsAsync(pagedContext(), io, fut);
+                assertTrue(inPage1.await(10, TimeUnit.SECONDS));
+                cache.invalidateListingsAt(StoragePath.of(PATTERN), "");
+                releasePage1.countDown();
+                SplitDiscoveryResult res = fut.actionGet(10, TimeUnit.SECONDS);
+                assertNull(res.resume());
+                assertEquals(2, res.splits().size());
+                assertNull("invalidated page-1 EOF must not promote", cache.getListingIfPresent(defaultPrefixKey()));
+            } finally {
+                releasePage1.countDown();
+            }
+
+            // Arm 2: Q-old parked on terminal page 2 while dataset invalidates and Q-new installs fresh prefix (chainId=2).
+            CountDownLatch inPage2 = new CountDownLatch(1), releasePage2 = new CountDownLatch(1);
+            AtomicBoolean parkNextToken = new AtomicBoolean(false);
+            StorageProvider p2Parked = parkedListProvider(new ListingWalkHarness(csvFiles(4), 2), (dir, tok) -> {
+                if (tok != null && parkNextToken.compareAndSet(true, false)) {
+                    return true;
+                }
+                return false;
+            }, () -> {
+                inPage2.countDown();
+                awaitQuietly(releasePage2);
+            });
+            try (
+                ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                StorageProviderRegistry reg = new StorageProviderRegistry(Settings.EMPTY)
+            ) {
+                reg.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> p2Parked));
+                FileSplitProvider fsp = cachedProvider(reg, cache);
+                ListingCacheKey key = defaultPrefixKey();
+
+                SplitDiscoveryResult qOldP1 = fsp.discoverSplits(pagedContext());
+                assertNotNull(qOldP1.resume());
+                long oldChainId = qOldP1.resume().prefixChainId();
+                assertTrue(oldChainId > 0);
+
+                parkNextToken.set(true);
+                PlainActionFuture<SplitDiscoveryResult> qOldP2Future = new PlainActionFuture<>();
+                fsp.discoverSplitsAsync(pagedContext().withResume(qOldP1.resume()), io, qOldP2Future);
+                assertTrue(inPage2.await(10, TimeUnit.SECONDS));
+
+                cache.invalidateListingsAt(StoragePath.of(PATTERN), "");
+                SplitDiscoveryResult qNewP1 = fsp.discoverSplits(pagedContext());
+                assertNotNull(qNewP1.resume());
+                long freshChainId = qNewP1.resume().prefixChainId();
+                assertTrue(freshChainId > oldChainId);
+
+                releasePage2.countDown();
+                SplitDiscoveryResult qOldP2 = qOldP2Future.actionGet(10, TimeUnit.SECONDS);
+                assertNull(qOldP2.resume());
+                assertNull("stale Q-old must not promote after invalidation", cache.getListingIfPresent(key));
+                var livePrefix = cache.getPrefixListingIfPresent(key);
+                assertNotNull("fresh prefix chain must survive stale Q-old EOF", livePrefix);
+                assertEquals(freshChainId, livePrefix.chainId());
+            } finally {
+                releasePage2.countDown();
+            }
+
+            // Arm 3: cancellation and OBJECT_CHANGED during terminal-page planning (after terminal LIST succeeds) do not promote.
+            List<StorageEntry> termFiles = List.of(
+                entry("s3://bucket/logs/part-0.csv"),
+                entry("s3://bucket/logs/part-1.csv"),
+                entry("s3://bucket/logs/part-2.csv"),
+                new StorageEntry(StoragePath.of("s3://bucket/logs/part-3.csv"), 2L << 20, Instant.EPOCH)
+            );
+            ListingWalkHarness termHarness = new ListingWalkHarness(termFiles, 2);
+            try (
+                ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                StorageProviderRegistry reg = registry(termHarness)
+            ) {
+                DatasetListingService ls = new DatasetListingService(Settings.EMPTY, cache, null, null, null);
+                FileSplitProvider fsp = warmProvider(reg, ls, csvFormats(), 512L << 10);
+                ListingCacheKey key = defaultPrefixKey();
+                SplitDiscoveryResult p1 = fsp.discoverSplits(pagedContext());
+                assertNotNull(p1.resume());
+                assertNotNull(cache.getPrefixListingIfPresent(key));
+                assertEquals(1, termHarness.listObjectPages());
+
+                AtomicBoolean cancelled = new AtomicBoolean(false);
+                termHarness.setOnNewStream(path -> {
+                    if ("part-3.csv".equals(path.objectName())) {
+                        cancelled.set(true);
+                    }
+                    return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+                });
+                SplitDiscoveryContext cancelledCtx = pagedContext().withLive(cancelled::get, PlanningMemory.NONE).withResume(p1.resume());
+                expectThrows(TaskCancelledException.class, () -> fsp.discoverSplits(cancelledCtx));
+                assertEquals("terminal LIST must succeed before planning cancellation", 2, termHarness.listObjectPages());
+                assertNull("cancelled terminal planning must not promote", cache.getListingIfPresent(key));
+
+                termHarness.setOnNewStream(path -> {
+                    if ("part-3.csv".equals(path.objectName())) {
+                        throw new ExternalClientException(ExternalException.Condition.OBJECT_CHANGED, path, "changed", "");
+                    }
+                    return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+                });
+                expectThrows(ExternalException.class, () -> fsp.discoverSplits(pagedContext().withResume(p1.resume())));
+                assertEquals("terminal LIST must succeed before planning OBJECT_CHANGED", 3, termHarness.listObjectPages());
+                assertNull("OBJECT_CHANGED during terminal planning must not promote", cache.getListingIfPresent(key));
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testLiveCapsAndPrefetchedVisitedCountPreventEofPromotion() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/logs/file-0.csv"),
+            entry("s3://bucket/logs/file-1.csv"),
+            entry("s3://bucket/logs/_SUCCESS"),
+            entry("s3://bucket/logs/README.txt"),
+            entry("s3://bucket/logs/file-2.csv"),
+            entry("s3://bucket/logs/other.parquet")
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(entries, 4);
+        AtomicInteger maxDiscovered = new AtomicInteger(100);
+        AtomicInteger maxListed = new AtomicInteger(100);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, maxDiscovered::get, null, maxListed::get);
+            FileSplitProvider fsp = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                new DecompressionCodecRegistry(),
+                reg,
+                null,
+                CACHE_SETTINGS,
+                null,
+                ls,
+                null
+            );
+            ListingCacheKey key = defaultPrefixKey();
+            SplitDiscoveryContext ctx = pagedContext();
+
+            // 1. Lower live max_listed_objects below the consumed prefetch's visited count (6) while >= kept (3)
+            // and >= resume.listedSoFar() + pf.fileCount() (4 + 1 = 5). Startup settings remain at default 1_000_000.
+            SplitDiscoveryResult p1 = fsp.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+            assertEquals(4L, p1.resume().listedSoFar());
+            FileSplitProvider.ListedPage p2Listed = fsp.listListingPage(ctx.withResume(p1.resume()), 0);
+            ExternalSliceQueue.PrefetchedPage p2Prefetch = p2Listed.toPrefetch(p1.resume());
+            maxListed.set(5);
+            SplitDiscoveryResult p2 = fsp.planListedPage(ctx.withResume(p1.resume()), p2Prefetch);
+            try {
+                assertNull(p2.resume());
+                assertEquals(1, p2.splits().size());
+                assertNull("prefetched EOF exceeding live max_listed_objects must not promote", cache.getListingIfPresent(key));
+            } finally {
+                Releasables.close(p2.planningReservation(), p1.planningReservation());
+            }
+
+            // 2. Lower live max_discovered_files below kept (3) on a consumed prefetch -> no promotion.
+            cache.clearAll();
+            maxListed.set(100);
+            maxDiscovered.set(100);
+            p1 = fsp.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+            p2Prefetch = fsp.listListingPage(ctx.withResume(p1.resume()), 0).toPrefetch(p1.resume());
+            maxDiscovered.set(2);
+            p2 = fsp.planListedPage(ctx.withResume(p1.resume()), p2Prefetch);
+            try {
+                assertNull(p2.resume());
+                assertNull("prefetched EOF exceeding live max_discovered_files must not promote", cache.getListingIfPresent(key));
+            } finally {
+                Releasables.close(p2.planningReservation(), p1.planningReservation());
+            }
+
+            // 3. Control: under live caps, consumed prefetched EOF promotes.
+            cache.clearAll();
+            maxDiscovered.set(100);
+            maxListed.set(100);
+            p1 = fsp.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+            p2Prefetch = fsp.listListingPage(ctx.withResume(p1.resume()), 0).toPrefetch(p1.resume());
+            p2 = fsp.planListedPage(ctx.withResume(p1.resume()), p2Prefetch);
+            try {
+                assertNull(p2.resume());
+                FileList promoted = cache.getListingIfPresent(key);
+                assertNotNull("prefetched EOF within live caps must promote", promoted);
+                assertEquals(3, promoted.fileCount());
+            } finally {
+                Releasables.close(p2.planningReservation(), p1.planningReservation());
+            }
+        }
+    }
+
+    /**
+     * Best-effort EOF promotion failure pin (Contrarian P3 #2): an exception from promotion after page
+     * planning must be logged and ignored so the already-planned query still succeeds without promoting.
+     */
+    public void testPromotionFailureDoesNotFailAlreadyPlannedQuery() throws Exception {
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles(4), 2);
+        try (ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS) {
+            @Override
+            public boolean promotePrefixToCompleteListing(
+                ListingCacheKey key,
+                String listedFromToken,
+                List<StorageEntry> tailEntries,
+                long expectedChainId,
+                long listedSoFar,
+                int maxDiscoveredFiles,
+                int maxListedObjects,
+                Function<List<StorageEntry>, FileList> compactor
+            ) {
+                throw new IllegalStateException("inconsistent partition layout");
+            }
+        }; StorageProviderRegistry reg = registry(harness)) {
+            FileSplitProvider fsp = cachedProvider(reg, cache);
+            SplitDiscoveryResult p1 = fsp.discoverSplits(pagedContext());
+            assertNotNull(p1.resume());
+            SplitDiscoveryResult p2 = fsp.discoverSplits(pagedContext().withResume(p1.resume()));
+            assertNull(p2.resume());
+            assertEquals(2, p2.splits().size());
+            assertNull("failed promotion must leave listing uncached", cache.getListingIfPresent(defaultPrefixKey()));
+        }
     }
 
     private static FileSplitProvider cachedProvider(StorageProviderRegistry reg, ExternalSourceCacheService cache) {

@@ -49,6 +49,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 
@@ -100,9 +101,9 @@ public class ExternalSourceCacheService implements Closeable {
      */
     private final WeightedStore<DatasetAggregateKey, DatasetAggregate> datasetAggregateStore;
     private final Cache<FileMetadataCacheKey, FileMetadata> fileMetadataCache;
-    private final WeightedStore<ListingCacheKey, FileList> listingStore;
+    private final WeightedStore<ListingCacheKey, ListingEntry> listingStore;
     private final WeightedStore<ListingCacheKey, PrefixListingEntry> prefixListingStore;
-    private final InFlightCache<ListingCacheKey, FileList> listingInFlightCache;
+    private final InFlightCache<ListingCacheKey, ListingEntry> listingInFlightCache;
     /** Strictly monotonic prefix-chain ids ({@code > 0}); never reset on clear or disable. */
     private final AtomicLong nextPrefixChainId = new AtomicLong();
     private final long maxTotalBytes;
@@ -266,7 +267,7 @@ public class ExternalSourceCacheService implements Closeable {
             .setExpireAfterWrite(listingTtl)
             .build();
 
-        this.listingStore = WeightedStore.of("listing_cache", listingBudget, FileList::estimatedBytes, listingTtl);
+        this.listingStore = WeightedStore.of("listing_cache", listingBudget, ListingEntry::estimatedBytes, listingTtl);
         this.prefixListingStore = WeightedStore.of(
             "prefix_listing_cache",
             prefixListingBudget,
@@ -278,7 +279,8 @@ public class ExternalSourceCacheService implements Closeable {
             k -> listingPartitionOf(datasetId(k)),
             PlanningCpuTracker::inheritMeteredCpu,
             prefixListingStore::invalidate,
-            pred -> prefixListingStore.cache().removeIf(pred)
+            pred -> prefixListingStore.cache().removeIf(pred),
+            this::isListingExpired
         );
 
         logger.info(
@@ -598,7 +600,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (enabled == false) {
             return loader.load(key);
         }
-        return listingInFlightCache.getOrLoadSync(key, loader, cancelled);
+        return listingInFlightCache.getOrLoadSync(key, k -> new ListingEntry.Ordinary(loader.load(k)), cancelled).files();
     }
 
     /**
@@ -614,11 +616,16 @@ public class ExternalSourceCacheService implements Closeable {
             compute.accept(listener);
             return;
         }
-        listingInFlightCache.getOrLoad(key, compute, listener);
+        listingInFlightCache.getOrLoad(key, c -> compute.accept(c.map(ListingEntry.Ordinary::new)), listener.safeMap(ListingEntry::files));
     }
 
     public long captureListingGeneration(ListingCacheKey key) {
         return listingInFlightCache.captureGeneration(key);
+    }
+
+    // Visible for testing
+    long listingMaxEntryBytes() {
+        return listingStore.maxEntryBytes();
     }
 
     /**
@@ -628,15 +635,83 @@ public class ExternalSourceCacheService implements Closeable {
      */
     public void publishListingIfAbsent(ListingCacheKey key, FileList listing, long expectedGeneration) {
         if (enabled) {
-            listingInFlightCache.offerIfIdle(key, listing, expectedGeneration);
+            listingInFlightCache.offerIfIdle(key, new ListingEntry.Ordinary(listing), expectedGeneration);
         }
+    }
+
+    /**
+     * Compacts and stores a terminal page-1 listing at {@code key} when caps, entry ceiling, and the
+     * generation/idle fences all hold.
+     */
+    public boolean publishListingIfAbsent(
+        ListingCacheKey key,
+        List<StorageEntry> entries,
+        long expectedGeneration,
+        long listedSoFar,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        Function<List<StorageEntry>, FileList> compactor
+    ) {
+        if (enabled == false
+            || key == null
+            || expectedGeneration < 0
+            || entries == null
+            || withinListingAdmissionCaps(entries.size(), listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
+            return false;
+        }
+        ListingEntry entry = new ListingEntry.Ordinary(compactor.apply(entries));
+        return entry.estimatedBytes() <= listingStore.maxEntryBytes() && listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
     }
 
     /** Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
      * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock. */
     @Nullable
     public FileList getListingIfPresent(ListingCacheKey key) {
-        return enabled ? listingStore.cache().getIfCompleted(key) : null;
+        if (enabled == false) {
+            return null;
+        }
+        ListingEntry entry = listingStore.cache().getIfCompleted(key);
+        return entry == null || isListingExpired(entry) ? null : entry.files();
+    }
+
+    private boolean isListingExpired(ListingEntry entry) {
+        return entry instanceof ListingEntry.Expiring expiring && clockNanos.getAsLong() - expiring.expiresAtNanos() >= 0L;
+    }
+
+    private boolean hasLiveListing(ListingCacheKey key) {
+        ListingEntry entry = listingStore.cache().getIfCompleted(key);
+        return entry != null && isListingExpired(entry) == false;
+    }
+
+    static final long LISTING_ENTRY_SHALLOW_BYTES = 24L;
+
+    /** Cache-private listing entry; only {@link Expiring} stores an inherited chain deadline and wrapper weight. */
+    sealed interface ListingEntry permits ListingEntry.Ordinary, ListingEntry.Expiring {
+        FileList files();
+
+        long estimatedBytes();
+
+        record Ordinary(FileList files) implements ListingEntry {
+            public Ordinary {
+                Objects.requireNonNull(files, "null listing");
+            }
+
+            @Override
+            public long estimatedBytes() {
+                return files.estimatedBytes();
+            }
+        }
+
+        record Expiring(FileList files, long expiresAtNanos) implements ListingEntry {
+            public Expiring {
+                Objects.requireNonNull(files, "null listing");
+            }
+
+            @Override
+            public long estimatedBytes() {
+                return LISTING_ENTRY_SHALLOW_BYTES + files.estimatedBytes();
+            }
+        }
     }
 
     /**
@@ -678,7 +753,7 @@ public class ExternalSourceCacheService implements Closeable {
             return entries.size();
         }
 
-        static long estimateBytes(int count) {
+        public static long estimateBytes(int count) {
             return 64L + (long) count * FileList.LISTING_BYTES_PER_ENTRY;
         }
     }
@@ -713,8 +788,12 @@ public class ExternalSourceCacheService implements Closeable {
         long expiresAtNanos = clockNanos.getAsLong() + listingTtlNanos;
         long[] minted = { -1L };
         listingInFlightCache.runIfIdle(key, expectedGeneration, () -> {
-            if (listingStore.cache().getIfCompleted(key) != null) {
-                return false;
+            ListingEntry currentListing = listingStore.cache().getIfCompleted(key);
+            if (currentListing != null) {
+                if (isListingExpired(currentListing) == false) {
+                    return false;
+                }
+                listingStore.invalidate(key);
             }
             PrefixListingEntry existing = prefixListingStore.cache().getIfCompleted(key);
             if (existing == null || isExpired(existing) || existing.keptSoFar() < entries.size()) {
@@ -797,7 +876,7 @@ public class ExternalSourceCacheService implements Closeable {
             afterSnapshotRead.run();
         }
         return listingInFlightCache.runIfNoFlight(key, () -> {
-            if (listingStore.cache().getIfCompleted(key) == null
+            if (hasLiveListing(key) == false
                 && prefixListingStore.cache().getIfCompleted(key) == snapshot
                 && isExpired(snapshot) == false) {
                 prefixListingStore.put(key, extended);
@@ -805,6 +884,68 @@ public class ExternalSourceCacheService implements Closeable {
             }
             return false;
         });
+    }
+
+    /**
+     * Promotes a warm prefix chain reaching EOF into the complete {@code listingStore}, keeping the
+     * chain's original deadline ({@code snapshot.expiresAtNanos()}) and freeing the superseded prefix
+     * atomically under the listing partition monitor.
+     */
+    public boolean promotePrefixToCompleteListing(
+        ListingCacheKey key,
+        @Nullable String listedFromToken,
+        List<StorageEntry> tailEntries,
+        long expectedChainId,
+        long listedSoFar,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        Function<List<StorageEntry>, FileList> compactor
+    ) {
+        if (enabled == false || key == null || listedFromToken == null || tailEntries == null || expectedChainId <= 0) {
+            return false;
+        }
+        PrefixListingEntry snapshot = prefixListingStore.cache().getIfCompleted(key);
+        if (snapshot == null
+            || hasPromotionTtlRemaining(snapshot) == false
+            || snapshot.chainId() != expectedChainId
+            || Objects.equals(snapshot.nextToken(), listedFromToken) == false) {
+            return false;
+        }
+        int totalKept = snapshot.entries().size() + tailEntries.size();
+        if (withinListingAdmissionCaps(totalKept, listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
+            return false;
+        }
+        List<StorageEntry> combined = new ArrayList<>(totalKept);
+        combined.addAll(snapshot.entries());
+        combined.addAll(tailEntries);
+        ListingEntry deadlineEntry = new ListingEntry.Expiring(compactor.apply(combined), snapshot.expiresAtNanos());
+        if (deadlineEntry.estimatedBytes() > listingStore.maxEntryBytes()) {
+            return false;
+        }
+        return listingInFlightCache.runIfNoFlight(key, () -> {
+            if (hasLiveListing(key) == false
+                && prefixListingStore.cache().getIfCompleted(key) == snapshot
+                && hasPromotionTtlRemaining(snapshot)) {
+                listingStore.put(key, deadlineEntry);
+                prefixListingStore.invalidate(key);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    private boolean hasPromotionTtlRemaining(PrefixListingEntry snapshot) {
+        // Require strictly positive remaining TTL and at least listingTtlNanos / 4 from one clock sample
+        // so compaction/monitor waits cannot park a near-dead entry in listingStore for a full physical TTL.
+        long remainingNanos = snapshot.expiresAtNanos() - clockNanos.getAsLong();
+        return remainingNanos > 0L && remainingNanos >= listingTtlNanos / 4L;
+    }
+
+    private boolean withinListingAdmissionCaps(int totalKept, long listedSoFar, int maxDiscoveredFiles, int maxListedObjects) {
+        return totalKept > 0
+            && totalKept <= maxDiscoveredFiles
+            && listedSoFar <= maxListedObjects
+            && PrefixListingEntry.estimateBytes(totalKept) <= listingStore.maxEntryBytes();
     }
 
     /**
@@ -2255,7 +2396,7 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     // Visible for testing
-    Cache<ListingCacheKey, FileList> listingCache() {
+    Cache<ListingCacheKey, ListingEntry> listingCache() {
         return listingStore.cache();
     }
 }

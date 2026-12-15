@@ -32,6 +32,13 @@ import java.util.function.UnaryOperator;
  * keeping incomplete futures out of the underlying {@code Cache}. Sync and async flights stay separate so sync
  * callers never starve async continuations on a shared pool. Lock order: {@code partitions[p] -> Cache} locks;
  * loaders and listeners run outside locks.
+ * <p>
+ * {@code store}'s hit/miss counters are physical {@link org.elasticsearch.common.cache.Cache} counters and
+ * logical {@code isExpired} filtering on reads is best-effort: {@link #probeOrRegister} peeks via
+ * {@code getIfCompleted} before {@code store.get} so entries already expired on entry do not count a hit or
+ * touch LRU, at the cost of that extra segment peek on normal lookups. If an entry expires (or is replaced)
+ * between the peek and {@code store.get}, the backing cache may record a physical hit and touch LRU before the
+ * second {@code isExpired} check rejects it; no expired value is ever served.
  */
 final class InFlightCache<K, V> {
     static final int NUM_PARTITIONS = 64;
@@ -47,6 +54,7 @@ final class InFlightCache<K, V> {
     private final UnaryOperator<ActionListener<V>> followerDecorator;
     private final Consumer<K> onPublish;
     private final Consumer<Predicate<K>> onInvalidate;
+    private final Predicate<V> isExpired;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
 
@@ -61,11 +69,23 @@ final class InFlightCache<K, V> {
         Consumer<K> onPublish,
         Consumer<Predicate<K>> onInvalidate
     ) {
+        this(store, partitioner, followerDecorator, onPublish, onInvalidate, v -> false);
+    }
+
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        Consumer<K> onPublish,
+        Consumer<Predicate<K>> onInvalidate,
+        Predicate<V> isExpired
+    ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
         this.onInvalidate = Objects.requireNonNull(onInvalidate);
+        this.isExpired = Objects.requireNonNull(isExpired);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
 
@@ -98,7 +118,8 @@ final class InFlightCache<K, V> {
 
     boolean offerIfIdle(K key, V value, long expectedGeneration) {
         return runIfIdle(key, expectedGeneration, () -> {
-            if (store.cache().getIfCompleted(key) == null) {
+            V existing = store.cache().getIfCompleted(key);
+            if (existing == null || isExpired.test(existing)) {
                 store.put(key, value);
                 onPublish.accept(key);
                 return true;
@@ -110,13 +131,24 @@ final class InFlightCache<K, V> {
     private record Probe<V, F>(V hit, F flight, F existing) {}
 
     private <F> Probe<V, F> probeOrRegister(Partition<K, V> part, K key, Map<K, F> flights, Supplier<F> factory) {
-        V cached = store.get(key);
-        if (cached != null) {
-            return new Probe<>(cached, null, null);
+        V peek = store.cache().getIfCompleted(key);
+        boolean checkedStats = peek == null || isExpired.test(peek) == false;
+        if (checkedStats) {
+            V cached = store.get(key);
+            if (cached != null && isExpired.test(cached) == false) {
+                return new Probe<>(cached, null, null);
+            }
         }
         F newFlight = factory.get();
         synchronized (part) {
             V raced = store.cache().getIfCompleted(key);
+            if (raced != null && isExpired.test(raced)) {
+                store.invalidate(key);
+                raced = null;
+            }
+            if (raced == null && checkedStats == false) {
+                store.get(key);
+            }
             return raced != null ? new Probe<>(raced, null, null) : new Probe<>(null, newFlight, flights.putIfAbsent(key, newFlight));
         }
     }

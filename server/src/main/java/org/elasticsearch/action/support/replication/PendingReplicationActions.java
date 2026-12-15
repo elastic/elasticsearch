@@ -25,11 +25,6 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
-/**
- * Tracks the in-flight replica requests of a primary so they can be cancelled promptly. Requests to a replica that leaves the replication
- * group fail with an {@link IndexShardClosedException}. Once the primary itself is closed they fail with a {@link PrimaryClosedException}
- * instead, so the replication operation can tell the two apart from the exception alone.
- */
 public class PendingReplicationActions implements Consumer<ReplicationGroup>, Releasable {
 
     private final Map<String, Set<RetryableAction<?>>> onGoingReplicationActions = ConcurrentCollections.newConcurrentMap();
@@ -48,14 +43,14 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
         if (ongoingActionsOnNode != null) {
             ongoingActionsOnNode.add(replicationAction);
             if (onGoingReplicationActions.containsKey(allocationId) == false) {
-                replicationAction.cancel(replicaUnavailable());
+                replicationAction.cancel(untrackedReplicaFailure());
             }
         } else {
-            replicationAction.cancel(replicaUnavailable());
+            replicationAction.cancel(untrackedReplicaFailure());
         }
     }
 
-    private Exception replicaUnavailable() {
+    private Exception untrackedReplicaFailure() {
         if (closed) {
             return primaryClosed();
         }
@@ -125,10 +120,8 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
     }
 
     /**
-     * The failure of a replica request that was cancelled because its primary closed. It only ever travels from the cancellation to the
-     * listener of the replication operation on the primary, which turns it into a retryable failure. It is deliberately not an
-     * {@code ElasticsearchException}, so it needs no entry in the exception registry and can never be mistaken for a failure that came
-     * back from a replica.
+     * Created only when {@link #close()} cancels a replica request, and read by {@code ReplicationOperation}. It is deliberately not an
+     * {@code ElasticsearchException}, so it needs no registration.
      */
     static final class PrimaryClosedException extends Exception {
         PrimaryClosedException(ShardId shardId) {

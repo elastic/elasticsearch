@@ -20,7 +20,7 @@ groups:
         }
       }
       ```
-    settings:          
+    settings:
       - setting: esql.query.allow_partial_results
         id: esql-query-allow-partial-results
         description: |

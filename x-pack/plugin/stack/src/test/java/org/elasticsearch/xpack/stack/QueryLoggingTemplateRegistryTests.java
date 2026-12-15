@@ -212,11 +212,7 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
         "is_remote",
         "dsl.is_remote",
         "settings",
-        "esql.settings",
-        "view_settings",
-        "esql.view_settings",
-        "time_range_filter",
-        "esql.time_range_filter"
+        "esql.settings"
     );
 
     private static final Map<String, Object> SHIPPED_MAPPINGS = Map.of(
@@ -225,11 +221,7 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
         "is_remote",
         Map.of("type", "boolean", "index", false),
         "settings",
-        Map.of("dynamic", true, "type", "object"),
-        "view_settings",
-        Map.of("type", "flattened", "ignore_above", 256),
-        "time_range_filter",
-        Map.of("properties", Map.of("from", Map.of("type", "date"), "to", Map.of("type", "date")))
+        Map.of("dynamic", true, "type", "object")
     );
 
     private Map<String, Object> queryLogMapping() throws IOException {

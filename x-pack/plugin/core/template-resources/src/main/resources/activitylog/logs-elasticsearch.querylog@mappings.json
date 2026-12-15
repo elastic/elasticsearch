@@ -225,20 +225,6 @@
                   "preserve_leaf_arrays": "exact",
                   "ignore_above": 32765
                 },
-                "view_settings": {
-                  "type": "flattened",
-                  "ignore_above": 256
-                },
-                "time_range_filter": {
-                  "properties": {
-                    "from": {
-                      "type": "date"
-                    },
-                    "to": {
-                      "type": "date"
-                    }
-                  }
-                },
                 "resources": {
                   "properties": {
                     "cpu_ns": {
@@ -246,6 +232,10 @@
                       "index": false
                     },
                     "load_ns": {
+                      "type": "long",
+                      "index": false
+                    },
+                    "peak_memory_bytes": {
                       "type": "long",
                       "index": false
                     },

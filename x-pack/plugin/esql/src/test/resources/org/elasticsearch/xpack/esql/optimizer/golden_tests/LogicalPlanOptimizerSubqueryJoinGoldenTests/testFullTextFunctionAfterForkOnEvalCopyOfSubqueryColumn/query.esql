@@ -1,0 +1,6 @@
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages) ON language_code
+| EVAL l = language_name
+| FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+| WHERE MATCH(l, "French")

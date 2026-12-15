@@ -249,7 +249,8 @@ public final class ExternalSourceCacheSettings {
      * Byte budget for a columnar format reader's parsed-footer cache ({@link ParsedFooterCache}):
      * deserialized footer structures (Parquet {@code ParquetMetadata}, ORC {@code OrcTail}),
      * weighed by a per-format structural estimate. Like {@link #FOOTER_CACHE_SIZE} the budget is
-     * per reader instance, so the node-wide worst case is twice this value.
+     * per reader instance, so the byte cache and the parsed cache together can hold twice this value.
+     * Parquet also keeps a derived split-range cache of the same budget, which makes three.
      * <p>
      * A parsed footer costs several times its serialized form and scales with column count rather
      * than file size (at Parquet's estimate a single-row-group file weighs ~13 KiB at 15 columns

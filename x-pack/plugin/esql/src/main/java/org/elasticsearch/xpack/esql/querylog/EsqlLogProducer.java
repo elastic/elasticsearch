@@ -71,14 +71,11 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
     private static final String[] SETTINGS_FIELDS = settingsFields(SETTINGS_PREFIX);
 
     /**
-     * The root names these fields were written under before they moved under {@code esql}. Readers query them there, so they are
-     * still written.
+     * The root names 9.6 wrote the settings under before they moved under {@code esql}. Readers query them there, so they are still
+     * written.
      */
     static final class Legacy {
         static final String SETTINGS_PREFIX = Namespace.ROOT.field("settings.");
-        static final String VIEW_SETTINGS_FIELD = Namespace.ROOT.field("view_settings");
-        static final String TIME_RANGE_FILTER_FROM_FIELD = Namespace.ROOT.field("time_range_filter.from");
-        static final String TIME_RANGE_FILTER_TO_FIELD = Namespace.ROOT.field("time_range_filter.to");
         private static final String[] SETTINGS_FIELDS = settingsFields(SETTINGS_PREFIX);
     }
 
@@ -106,14 +103,10 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
         msg.field(VIEWS_FIELD, context.getViews());
         context.getRequestedTimeRange().ifPresent(range -> {
             if (range.from() != null) {
-                String from = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.from());
-                msg.field(TIME_RANGE_FILTER_FROM_FIELD, from);
-                msg.field(Legacy.TIME_RANGE_FILTER_FROM_FIELD, from);
+                msg.field(TIME_RANGE_FILTER_FROM_FIELD, DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.from()));
             }
             if (range.to() != null) {
-                String to = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.to());
-                msg.field(TIME_RANGE_FILTER_TO_FIELD, to);
-                msg.field(Legacy.TIME_RANGE_FILTER_TO_FIELD, to);
+                msg.field(TIME_RANGE_FILTER_TO_FIELD, DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.to()));
             }
         });
         context.getQueryProfile().ifPresent(profile -> {
@@ -127,7 +120,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                     msg.field(PROFILE_PREFIX + timeSpanMarker.name() + ".took", timeTook.nanos());
                 }
             }
-            // Written as the profile writes them: planning CPU always, each split discovery field only when it is not zero.
+            // Planning CPU always; each split discovery field only when not zero (the profile response always has both).
             msg.field(PROFILE_PLANNING_CPU_FIELD, profile.planningCpuNanos());
             if (profile.splitDiscoveryNanos() > 0) {
                 msg.field(PROFILE_SPLIT_DISCOVERY_FIELD, profile.splitDiscoveryNanos());
@@ -140,7 +133,6 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
         var viewSettings = ViewQuerySettings.logValues(context.getViewSettings());
         if (viewSettings.isEmpty() == false) {
             msg.field(VIEW_SETTINGS_FIELD, viewSettings);
-            msg.field(Legacy.VIEW_SETTINGS_FIELD, viewSettings);
         }
         context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.QUERY_FIELD_FILTER, filter));
 
@@ -168,6 +160,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_CPU_NANOS_FIELD, rollup.cpuNanos());
             msg.field(PROFILE_DRIVER_NANOS_FIELD, rollup.driverNanos());
             QueryLogging.addSearchLoad(msg, rollup.searchLoad());
+            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, rollup.peakMemoryBytes());
         });
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);

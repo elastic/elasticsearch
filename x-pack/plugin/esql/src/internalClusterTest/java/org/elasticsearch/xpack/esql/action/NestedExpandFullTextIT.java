@@ -185,6 +185,35 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testMatchOptionsOnAKeywordChildSearchTheChildDocuments() {
+        assertRows("MATCH(items.folded, \"ABC\", {\"boost\": 3.0})", "items.folded", row("a", "abc"));
+    }
+
+    public void testSearchOfAColumnOfAnEarlierExpansionIsRefused() {
+        assertAcked(prepareCreate("two").setMapping("""
+            {"properties": {"id": {"type": "keyword"},
+              "items": {"type": "nested", "properties": {"folded": {"type": "keyword"}}},
+              "events": {"type": "nested", "properties": {"start": {"type": "long"}}}}}
+            """));
+        prepareIndex("two").setId("1").setSource("""
+            {"id": "a", "items": [{"folded": "abc"}], "events": [{"start": 999}]}""", XContentType.JSON).get();
+        refresh("two");
+        String query = "FROM two | NESTED_EXPAND items | NESTED_EXPAND events "
+            + "| WHERE MATCH(items.folded, \"abc\") OR events.start == 999 | KEEP id";
+        Exception e = expectThrows(Exception.class, () -> run(query).close());
+        assertThat(e.getMessage(), containsString("only the fields of the NESTED_EXPAND that directly precedes the WHERE"));
+    }
+
+    public void testSearchOutsideAWhereIsRefused() {
+        for (String query : List.of(
+            "FROM notes | NESTED_EXPAND items | STATS total = COUNT(*), matched = COUNT(*) WHERE MATCH(items.folded, \"ABC\")",
+            "FROM notes METADATA _score | NESTED_EXPAND items | EVAL s = SCORE(MATCH(items.folded, \"ABC\")) | KEEP id, s"
+        )) {
+            Exception e = expectThrows(Exception.class, () -> run(query).close());
+            assertThat(query, e.getMessage(), containsString("outside a WHERE"));
+        }
+    }
+
     public void testMatchAfterALimitIsRefused() {
         assertRefused("FROM notes | NESTED_EXPAND items | LIMIT 100 | WHERE MATCH(items.searched, \"Hello\") | KEEP id");
     }
@@ -209,7 +238,7 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
                 boolean matches = (parent + child) % 3 == 0;
                 children.append(child == 0 ? "" : ",").append("{\"n\": ").append(child).append(", \"note\": \"");
                 children.append(matches ? "match" : "other").append("\"}");
-                if (matches && parent != 5) {
+                if (matches && parent != 6) {
                     expected.add(row(String.format(Locale.ROOT, "p%02d", parent), child));
                 }
             }
@@ -223,7 +252,7 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
                 refresh("wide");
             }
         }
-        client().prepareDelete("wide", "p5").get();
+        client().prepareDelete("wide", "p6").get();
         refresh("wide");
         String query = "FROM wide | NESTED_EXPAND items | WHERE MATCH(items.note, \"match\") | KEEP id, items.n | SORT id, items.n";
         try (

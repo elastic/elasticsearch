@@ -365,7 +365,10 @@ public class MatchPhrase extends SingleFieldFullTextFunction implements Optional
         Failures failures
     ) {
         super.fieldVerifier(plan, function, field, analysisRegistry, failures);
-        if (isRuntimeSearch() == false) {
+        if (isRuntimeSearch() == false || searchesExpandedChild(plan, this)) {
+            return;
+        }
+        if (isHeldBy(plan) == false) {
             return;
         }
         if (options() != null && field().dataType() == TEXT) {

@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
@@ -65,6 +66,7 @@ public final class NestedChildSearch {
     /** Whether {@code expression} is a full-text function that searches a column named by {@code sources}. */
     public static boolean searchesChild(Expression expression, Map<NameId, Attribute> sources) {
         return expression instanceof SingleFieldFullTextFunction function
+            && function instanceof Knn == false
             && function.field() instanceof Attribute field
             && sources.containsKey(field.id());
     }
@@ -161,7 +163,11 @@ public final class NestedChildSearch {
         Map<NameId, Attribute> sources,
         EvaluatorMapper.ToEvaluator parents
     ) {
-        NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", onSources(condition, sources), parents.shardContexts());
+        condition.forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (searchesChild(function, sources)) {
+                NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", onSources(function, sources), parents.shardContexts());
+            }
+        });
     }
 
     private static EvaluatorMapper.ToEvaluator childAware(

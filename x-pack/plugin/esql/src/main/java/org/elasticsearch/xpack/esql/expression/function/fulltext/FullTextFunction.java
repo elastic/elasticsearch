@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -260,6 +261,22 @@ public abstract class FullTextFunction extends Function
      * @param failures failures found
      */
     private static void checkFullTextQueryFunctions(LogicalPlan plan, Failures failures) {
+        if (plan instanceof Filter == false) {
+            // The child documents of an expansion are only read by the WHERE that follows it.
+            plan.forEachExpression(SingleFieldFullTextFunction.class, function -> {
+                if (searchesExpandedChild(plan, function)) {
+                    failures.add(
+                        fail(
+                            function,
+                            "[{}] {} cannot search [{}], a field of an expanded nested field, outside a WHERE",
+                            function.functionName(),
+                            function.functionType(),
+                            function.field().sourceText()
+                        )
+                    );
+                }
+            });
+        }
         if (plan instanceof Filter f) {
             checkFullTextFunctionsInFilter(f, failures, false);
         } else if (plan instanceof Aggregate agg) {
@@ -767,9 +784,20 @@ public abstract class FullTextFunction extends Function
     /**
      * Whether {@code expression} is a full-text function over a column of a {@code NESTED_EXPAND} of {@code plan}. It searches the
      * child documents the expansion read, as a function over an indexed field searches its documents, so it is as limited as that.
+     * {@code KNN} is not one: it takes the per-row search.
      */
-    private static boolean searchesExpandedChild(LogicalPlan plan, Expression expression) {
-        if (expression instanceof SingleFieldFullTextFunction function && function.field() instanceof ReferenceAttribute column) {
+    /**
+     * Whether {@code plan} is a node that holds this function. Verification visits every node of the plan with every function,
+     * so a check that depends on where the function is should only run where it is held.
+     */
+    final boolean isHeldBy(LogicalPlan plan) {
+        return plan.expressions().stream().anyMatch(expression -> expression.anyMatch(e -> e == this));
+    }
+
+    static boolean searchesExpandedChild(LogicalPlan plan, Expression expression) {
+        if (expression instanceof SingleFieldFullTextFunction function
+            && function instanceof Knn == false
+            && function.field() instanceof ReferenceAttribute column) {
             Holder<Boolean> expanded = new Holder<>(false);
             plan.forEachDown(NestedExpand.class, expand -> {
                 if (expand.expanded().stream().anyMatch(child -> child.id().equals(column.id()))) {

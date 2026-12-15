@@ -193,6 +193,7 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
@@ -2962,6 +2963,7 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
         NestedExpandExec expand = expansionUnder(filter.child());
+        rejectSearchOfOtherExpansions(filter, expand);
         if (expand != null) {
             Map<NameId, Attribute> sources = NestedChildSearch.sources(expand);
             if (NestedChildSearch.searchesChildren(filter.condition(), sources)) {
@@ -3060,6 +3062,30 @@ public class LocalExecutionPlanner {
             ? ScoreMapper.toScorer(condition, context.shardContexts, toEvaluator)
             : NestedChildSearch.scorer(condition, childSearch.sources(), childSearch.channel(), filterOperation.layout, toEvaluator);
         return filterOperation.with(new ScoreOperator.ScoreOperatorFactory(scorer, scoreBlock), filterOperation.layout);
+    }
+
+    /**
+     * Only the expansion that directly precedes a filter gives the child documents its rows read, so a search of a column of
+     * another expansion would search the values of the rows.
+     */
+    private static void rejectSearchOfOtherExpansions(FilterExec filter, @Nullable NestedExpandExec expand) {
+        Map<NameId, Attribute> others = new HashMap<>();
+        filter.forEachDown(NestedExpandExec.class, other -> {
+            if (other != expand) {
+                others.putAll(NestedChildSearch.sources(other));
+            }
+        });
+        filter.condition().forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (NestedChildSearch.searchesChild(function, others)) {
+                throw new IllegalArgumentException(
+                    "["
+                        + function.functionName()
+                        + "] cannot search ["
+                        + function.field().sourceText()
+                        + "]: only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched"
+                );
+            }
+        });
     }
 
     /** The expansion {@code node} reads its rows from, when only field extractions separate them. */

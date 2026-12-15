@@ -499,7 +499,7 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         Failures failures
     ) {
         super.fieldVerifier(plan, function, field, analysisRegistry, failures);
-        if (isRuntimeSearch() == false) {
+        if (isRuntimeSearch() == false || searchesExpandedChild(plan, this)) {
             return;
         }
 
@@ -524,7 +524,7 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
             }
         }
 
-        if (options() != null) {
+        if (options() != null && isHeldBy(plan)) {
             if (field().dataType() == TEXT) {
                 verifyRuntimeOptions(function, field, analysisRegistry, failures);
             } else {

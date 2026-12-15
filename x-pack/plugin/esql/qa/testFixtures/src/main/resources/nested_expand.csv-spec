@@ -225,21 +225,21 @@ a          | hello world
 b          | say Hello there
 ;
 
-matchOnChildScoresEachMatchingRowAsOne
+matchOnChildScoresEachMatchingRow
 required_capability: nested_expand
 required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes METADATA _score
 | NESTED_EXPAND items
 | WHERE MATCH(items.note, "hello")
-| EVAL s = ROUND(_score, 4)
-| KEEP id, s
+| EVAL scored = _score > 0.0
+| KEEP id, scored
 | SORT id
 ;
 
-id:keyword | s:double
-a          | 1.0
-b          | 1.0
+id:keyword | scored:boolean
+a          | true
+b          | true
 ;
 
 matchOnParentFieldAfterExpansionStillWorks

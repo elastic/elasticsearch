@@ -75,15 +75,15 @@ In case of name collisions, the newly created columns will override existing col
 
 ## Limitations [esql-enrich-limitations]
 
-A mapped field is either an [object field](/reference/elasticsearch/mapping-reference/object.md) or a leaf field.
-An object field is a container: it has `properties` (subfields) and no value of its own.
-A leaf field is a subfield that holds a value and has a mapping `type`, such as `keyword` or `long`.
+Each enrich field must be a leaf field.
+A _leaf field_ holds a value and has a mapping `type`, such as `keyword` or `long`.
+An [object field](/reference/elasticsearch/mapping-reference/object.md) does not.
 `ENRICH` adds a column only for each leaf field.
 If the policy lists an object field and you run `ENRICH ... WITH` that field, the query fails with a `verification_exception` that the enrich field is not found in the policy.
 List each leaf field in the policy instead.
-The ingest [enrich processor](/reference/ingest-processor/enrich-processor.md) can copy an object field as a whole, including its leaf fields.
 
-An enrich policy cannot traverse a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field. {{esql}} also does not support the `nested` field type. Refer to [{{esql}} limitations](/reference/query-languages/esql/limitations.md#_unsupported_types).
+An enrich policy cannot traverse a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field.
+{{esql}} also does not support the `nested` field type. Refer to [{{esql}} limitations](/reference/query-languages/esql/limitations.md#_unsupported_types).
 
 ## Examples
 

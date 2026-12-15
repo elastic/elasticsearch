@@ -16,7 +16,6 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
@@ -34,7 +33,7 @@ import java.util.function.Consumer;
 public class InFlightCacheTests extends ESTestCase {
 
     private static InFlightCache<String, String> newCache(WeightedStore<String, String> store, Consumer<String> onPublish) {
-        return new InFlightCache<>(store, String::hashCode, l -> l, onPublish, pred -> {});
+        return new InFlightCache<>(store, String::hashCode, l -> l, onPublish);
     }
 
     private static InFlightCache<String, String> newCache(WeightedStore<String, String> store) {
@@ -452,7 +451,7 @@ public class InFlightCacheTests extends ESTestCase {
     /** S0b-4 + P3#4 stress: concurrent operations leave zero stranded waiters, leaked flights, or stale residents. */
     public void testConcurrentStressNoStrandedWaitersLeakedFlightsOrStaleGenerations() throws Exception {
         WeightedStore<String, Long> store = WeightedStore.of("stress", 1024 * 1024L, v -> 64L, null);
-        InFlightCache<String, Long> cache = new InFlightCache<>(store, String::hashCode, l -> l, k -> {}, pred -> {});
+        InFlightCache<String, Long> cache = new InFlightCache<>(store, String::hashCode, l -> l, k -> {});
         List<String> keys = List.of("k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7");
         AtomicLongArray minAllowedGen = new AtomicLongArray(InFlightCache.NUM_PARTITIONS);
         withExec(6, exec -> {
@@ -535,59 +534,25 @@ public class InFlightCacheTests extends ESTestCase {
         });
     }
 
-    public void testOnInvalidateAndClearInvokeHookUnderPartitionLock() throws Exception {
+    public void testNonServableEntryIsBypassedAndReplacedOnPublish() throws Exception {
         WeightedStore<String, String> store = newStore();
-        List<String> companion = Collections.synchronizedList(new ArrayList<>(List.of("a", "b")));
-        AtomicInteger calls = new AtomicInteger();
-        CountDownLatch inClear = new CountDownLatch(1);
-        CountDownLatch releaseClear = new CountDownLatch(1);
-        AtomicBoolean latchOnA = new AtomicBoolean();
-        InFlightCache<String, String> cache = new InFlightCache<>(store, String::hashCode, l -> l, k -> {}, pred -> {
-            calls.incrementAndGet();
-            if (latchOnA.get() && pred.test("a")) {
-                inClear.countDown();
-                try {
-                    assertTrue(releaseClear.await(10, TimeUnit.SECONDS));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            companion.removeIf(pred);
-        });
-        long genA = cache.captureGeneration("a");
-        cache.offerIfIdle("a", "va", genA);
-        cache.offerIfIdle("b", "vb", cache.captureGeneration("b"));
-        cache.invalidatePartitionIf("a".hashCode(), "a"::equals);
-        assertEquals(List.of("b"), companion);
-        assertNull(store.cache().getIfCompleted("a"));
-        assertEquals(1, calls.get());
+        InFlightCache<String, String> cache = new InFlightCache<>(
+            store,
+            String::hashCode,
+            l -> l,
+            k -> {},
+            () -> true,
+            v -> v.startsWith("servable:")
+        );
+        store.put("k", "prefix:1");
+        assertEquals("servable:loaded", cache.getOrLoadSync("k", k -> "servable:loaded", () -> false));
+        assertEquals("servable:loaded", store.cache().getIfCompleted("k"));
+        assertEquals(0L, store.cache().stats().getHits());
 
-        // Seed live "a" again and latch inside clear()'s onInvalidate under the partition lock:
-        // a concurrent pre-clear generation offer must block on the partition lock and fail after release.
-        long liveGenA = cache.captureGeneration("a");
-        assertTrue(cache.offerIfIdle("a", "va-live", liveGenA));
-        assertTrue(companion.add("a"));
-        latchOnA.set(true);
-        withExec(2, exec -> {
-            Future<?> clearing = exec.submit(cache::clear);
-            assertTrue(inClear.await(10, TimeUnit.SECONDS));
-            AtomicReference<Thread> racer = new AtomicReference<>();
-            Future<Boolean> staleOffer = exec.submit(() -> {
-                racer.set(Thread.currentThread());
-                return cache.offerIfIdle("a", "va-stale", liveGenA);
-            });
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (racer.get() == null || racer.get().getState() != Thread.State.BLOCKED) {
-                assertTrue("concurrent offer must block on partition lock during latched clear", System.nanoTime() < deadline);
-                Thread.onSpinWait();
-            }
-            releaseClear.countDown();
-            clearing.get(10, TimeUnit.SECONDS);
-            assertFalse("stale pre-clear offer must be fenced after latched clear", staleOffer.get(10, TimeUnit.SECONDS));
-        });
-        assertTrue(companion.isEmpty());
-        assertNull(store.cache().getIfCompleted("a"));
-        assertNull(store.cache().getIfCompleted("b"));
-        assertEquals(1 + InFlightCache.NUM_PARTITIONS, calls.get());
+        store.put("k-offer", "prefix:2");
+        assertTrue(cache.offerIfIdle("k-offer", "servable:offered", cache.captureGeneration("k-offer")));
+        assertEquals("servable:offered", store.cache().getIfCompleted("k-offer"));
+        assertFalse(cache.offerIfIdle("k-offer", "servable:ignored", cache.captureGeneration("k-offer")));
+        assertEquals("servable:offered", store.cache().getIfCompleted("k-offer"));
     }
 }

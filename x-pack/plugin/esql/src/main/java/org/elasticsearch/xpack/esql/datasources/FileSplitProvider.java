@@ -1386,15 +1386,11 @@ public class FileSplitProvider implements SplitProvider {
         } else {
             return null;
         }
-        long snapshotBytes = prefix != null && cached == null ? prefix.estimatedBytes() : snapshot.estimatedBytes();
+        long snapshotBytes = prefix != null && cached == null ? prefix.estimatedBytes() : snapshot.planningBytes();
         throwIfCancelled(handedContext);
         Releasable snapshotLease;
         try {
-<<<<<<< HEAD
             snapshotLease = scanMemory(handedContext).reservePage(snapshotBytes);
-=======
-            snapshotLease = scanMemory(handedContext).reservePage(cached.planningBytes());
->>>>>>> esql/2958-s1-warm-slicing
         } catch (CircuitBreakingException e) {
             return null;
         }

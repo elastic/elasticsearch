@@ -46,8 +46,8 @@ final class InFlightCache<K, V> {
     private final ToIntFunction<K> partitioner;
     private final UnaryOperator<ActionListener<V>> followerDecorator;
     private final Consumer<K> onPublish;
-    private final Consumer<Predicate<K>> onInvalidate;
     private final BooleanSupplier isEnabled;
+    private final Predicate<V> isServable;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
 
@@ -59,10 +59,9 @@ final class InFlightCache<K, V> {
         WeightedStore<K, V> store,
         ToIntFunction<K> partitioner,
         UnaryOperator<ActionListener<V>> followerDecorator,
-        Consumer<K> onPublish,
-        Consumer<Predicate<K>> onInvalidate
+        Consumer<K> onPublish
     ) {
-        this(store, partitioner, followerDecorator, onPublish, onInvalidate, () -> true);
+        this(store, partitioner, followerDecorator, onPublish, () -> true, v -> true);
     }
 
     /**
@@ -76,7 +75,7 @@ final class InFlightCache<K, V> {
         Consumer<K> onPublish,
         BooleanSupplier isEnabled
     ) {
-        this(store, partitioner, followerDecorator, onPublish, pred -> {}, isEnabled);
+        this(store, partitioner, followerDecorator, onPublish, isEnabled, v -> true);
     }
 
     /**
@@ -88,15 +87,15 @@ final class InFlightCache<K, V> {
         ToIntFunction<K> partitioner,
         UnaryOperator<ActionListener<V>> followerDecorator,
         Consumer<K> onPublish,
-        Consumer<Predicate<K>> onInvalidate,
-        BooleanSupplier isEnabled
+        BooleanSupplier isEnabled,
+        Predicate<V> isServable
     ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
-        this.onInvalidate = Objects.requireNonNull(onInvalidate);
         this.isEnabled = Objects.requireNonNull(isEnabled);
+        this.isServable = Objects.requireNonNull(isServable);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
 
@@ -129,7 +128,8 @@ final class InFlightCache<K, V> {
 
     boolean offerIfIdle(K key, V value, long expectedGeneration) {
         return runIfIdle(key, expectedGeneration, () -> {
-            if (store.cache().getIfCompleted(key) == null) {
+            V existing = store.cache().getIfCompleted(key);
+            if (existing == null || isServable.test(existing) == false) {
                 store.put(key, value);
                 onPublish.accept(key);
                 return true;
@@ -141,9 +141,12 @@ final class InFlightCache<K, V> {
     private record Probe<V, F>(boolean disabled, V hit, F flight, F existing) {}
 
     private <F> Probe<V, F> probeOrRegister(Partition<K, V> part, K key, Map<K, F> flights, Supplier<F> factory) {
-        V cached = store.get(key);
-        if (cached != null) {
-            return new Probe<>(false, cached, null, null);
+        V peek = store.cache().getIfCompleted(key);
+        if (peek == null || isServable.test(peek)) {
+            V cached = store.get(key);
+            if (cached != null && isServable.test(cached)) {
+                return new Probe<>(false, cached, null, null);
+            }
         }
         F newFlight = factory.get();
         synchronized (part) {
@@ -151,7 +154,7 @@ final class InFlightCache<K, V> {
                 return new Probe<>(true, null, null, null);
             }
             V raced = store.cache().getIfCompleted(key);
-            return raced != null
+            return raced != null && isServable.test(raced)
                 ? new Probe<>(false, raced, null, null)
                 : new Probe<>(false, null, newFlight, flights.putIfAbsent(key, newFlight));
         }
@@ -287,7 +290,6 @@ final class InFlightCache<K, V> {
         part.syncFlights.keySet().removeIf(keyPredicate);
         Predicate<K> partMatch = k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k);
         store.cache().removeIf(partMatch);
-        onInvalidate.accept(partMatch);
     }
 
     /**
@@ -308,7 +310,8 @@ final class InFlightCache<K, V> {
     private <F> void publishAndRemove(Partition<K, V> part, K key, Map<K, F> flights, F flight, V result) {
         Objects.requireNonNull(result, "null value loaded");
         synchronized (part) {
-            if (flights.remove(key, flight) && store.cache().getIfCompleted(key) == null) {
+            V existing = store.cache().getIfCompleted(key);
+            if (flights.remove(key, flight) && (existing == null || isServable.test(existing) == false)) {
                 store.put(key, result);
                 onPublish.accept(key);
             }

@@ -328,3 +328,5 @@ $$$index-dense-vector-post-filter-selectivity-threshold$$$ `index.dense_vector.p
 
 $$$index-use_time_series_doc_values_format$$$ `index.use_time_series_doc_values_format` {applies_to}`stack: ga 9.3`
 :   Indicates whether the time series doc values format should be used. Defaults to `true` if `index.mode` is `time_series` or `logsdb`, otherwise `false`.
+
+    {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` Setting this explicitly is rejected on indices that use the `columnar`, `logsdb_columnar`, or `vectordb_columnar` [index modes](#index-mode-setting). These indices always use the columnar doc values format, which defaults to the value required by the mode. Indices created before 9.7 that already set it keep working.

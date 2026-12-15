@@ -672,3 +672,8 @@ tests:
   tasks:
   - :server:test
   issue: https://github.com/elastic/elasticsearch/issues/170276
+- class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
+  tasks:
+  - :x-pack:plugin:otel-data:javaRestTest
+  method: testKillSwitchBypassesBatchIndexing
+  issue: https://github.com/elastic/elasticsearch/issues/170310

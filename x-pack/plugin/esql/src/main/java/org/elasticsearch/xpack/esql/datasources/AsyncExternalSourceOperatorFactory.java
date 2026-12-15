@@ -264,6 +264,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * empty and LimitOperator has charged the pages that left them.
      */
     private final List<AsyncExternalSourceBuffer> liveBuffers = new CopyOnWriteArrayList<>();
+    /**
+     * Latched to {@code true} when any driver buffer is removed from {@link #liveBuffers} after
+     * being hard-cut ({@link AsyncExternalSourceBuffer#readCancelled()}). Keeps
+     * {@link #refillCancelled()} accurate after the last operator closes while an in-flight
+     * shared refill is still unwinding.
+     */
+    private volatile boolean anyDriverReadCancelled;
     /** Pages returned from {@code getOutput} that LimitOperator has not yet charged. */
     private final AtomicInteger outstandingEmitted = new AtomicInteger();
     private final Object caughtUpLock = new Object();
@@ -477,7 +484,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.fileList = fileList;
         this.schemaMap = schemaMap != null ? schemaMap : Map.of();
         // Route bound ExternalMetadataAttribute names through VirtualColumnIterator's constant-block
-        // path by unioning them into the partition-column set. Analyzer.bindMetadataFields builds
+        // path by unioning them into the partition-column set. Analyzer.ResolveExternalRelations builds
         // every ExternalMetadataAttribute from exactly two registries, so a third kind would fall
         // through both arms below and silently become an all-null column. Fail loud instead.
         Set<String> metadataNames = ExternalMetadataColumns.metadataNames(attributes);
@@ -1027,6 +1034,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
             liveBuffers.add(buffer);
             operatorHold = Releasables.releaseOnce(() -> {
+                if (buffer.readCancelled()) {
+                    anyDriverReadCancelled = true;
+                }
                 liveBuffers.remove(buffer);
                 notifyCaughtUp();
                 Releasables.close(producerMemory, this::releaseOperator);
@@ -2088,6 +2098,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return readerRamp.parkedCount();
     }
 
+    /** Visible for tests waiting for {@code quiesceThenRefill} to park on {@link #caughtUp}. */
+    boolean hasCaughtUpWaiter() {
+        synchronized (caughtUpLock) {
+            return caughtUp != null;
+        }
+    }
+
     private void dispatchParked(List<ParkedProducer> toStart, List<ParkedProducer> toSkip) {
         for (ParkedProducer parked : toSkip) {
             parked.finishBuffer().onResponse(null);
@@ -2927,7 +2944,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             state.refillSignal = quiesceThenRefill(state);
             return;
         }
-        SubscribableListener<Void> refill = state.queue.refill(state.buffer::readCancelled);
+        SubscribableListener<Void> refill = state.queue.refill(this::refillCancelled);
         if (refill.isDone()) {
             Holder<Exception> failure = new Holder<>();
             refill.addListener(ActionListener.wrap(v -> {}, failure::set));
@@ -2978,7 +2995,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 // refill() re-checks pending/continuation under the lock. Do not gate on
                 // needsRefill() here: a concurrent append between that check and refill()
                 // would complete the producer while splits sit in pending.
-                state.queue.refill(state.buffer::readCancelled).addListener(ActionListener.wrap(v -> {
+                state.queue.refill(AsyncExternalSourceOperatorFactory.this::refillCancelled).addListener(ActionListener.wrap(v -> {
                     state.buffer.setSplitsTotal(state.queue.totalSlices());
                     done.onResponse(null);
                 }, done::onFailure));
@@ -2991,6 +3008,27 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         new Arm().onResponse(null);
         return done;
+    }
+
+    /**
+     * Task/factory-level read-cancellation check for shared {@link ExternalSliceQueue#refill} calls:
+     * returns {@code true} only when every live driver buffer has finished and at least one was
+     * hard-cut ({@code readCancelled}). One driver's hard-cut must not cancel a shared refill while
+     * sibling drivers are still reading.
+     */
+    private boolean refillCancelled() {
+        boolean anyReadCancelled = false;
+        for (AsyncExternalSourceBuffer buffer : liveBuffers) {
+            if (buffer.noMoreInputs() == false) {
+                return false;
+            }
+            if (buffer.readCancelled()) {
+                anyReadCancelled = true;
+            }
+        }
+        // Check anyDriverReadCancelled after scanning liveBuffers: operatorHold records it before
+        // removing the buffer, so a refill running after all drivers closed still observes the cut.
+        return anyReadCancelled || anyDriverReadCancelled;
     }
 
     /**

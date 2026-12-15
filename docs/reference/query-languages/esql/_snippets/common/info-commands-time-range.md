@@ -45,7 +45,7 @@ of the {{prom}}-compatible HTTP API that are built on these commands:
 For {{serverless-short}}, refer to [{{prom}} APIs]({{es-serverless-apis}}group/endpoint-prometheus).
 
 {applies_to}`serverless: unavailable` To read more than a day at a time, change the limit with the
-`esql.query.metrics_info_max_time_range` dynamic cluster setting. It takes a time value such as `12h` or `7d`, and `-1`
+[`esql.query.metrics_info_max_time_range`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-metrics-info-max-time-range) dynamic cluster setting. It takes a time value such as `12h` or `7d`, and `-1`
 removes the limit:
 
 ```console

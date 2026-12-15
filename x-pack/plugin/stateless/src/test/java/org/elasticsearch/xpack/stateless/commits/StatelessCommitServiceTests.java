@@ -157,6 +157,41 @@ public class StatelessCommitServiceTests extends ESTestCase {
         ThreadPool.terminate(threadPool, 30, TimeUnit.SECONDS);
     }
 
+    public void testGetUploadedBlobLocationOrNull() throws Exception {
+        final var uploadStarted = new CountDownLatch(1);
+        final var releaseUpload = new CountDownLatch(1);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), (compoundCommitFile, runnable) -> {
+            // block the upload of the BCC, once its files are tracked but before it is uploaded
+            uploadStarted.countDown();
+            safeAwait(releaseUpload);
+            runnable.run();
+        }, 1)) {
+            final var commitRef = testHarness.generateIndexCommits(1).get(0);
+            final var fileName = commitRef.getAdditionalFiles()
+                .stream()
+                .filter(file -> file.startsWith(IndexFileNames.SEGMENTS) == false)
+                .findFirst()
+                .orElseThrow();
+
+            testHarness.commitService.onCommitCreation(commitRef);
+            testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commitRef.getGeneration());
+            safeAwait(uploadStarted);
+
+            final var trackedLocation = testHarness.commitService.getBlobLocation(testHarness.shardId, fileName);
+            assertThat(trackedLocation, notNullValue());
+            assertThat(testHarness.commitService.getUploadedBlobLocationOrNull(testHarness.shardId, fileName), nullValue());
+
+            releaseUpload.countDown();
+            final var future = new PlainActionFuture<Void>();
+            testHarness.commitService.addListenerForUploadedGeneration(testHarness.shardId, commitRef.getGeneration(), future);
+            safeGet(future);
+
+            assertThat(testHarness.commitService.getUploadedBlobLocationOrNull(testHarness.shardId, fileName), equalTo(trackedLocation));
+            assertThat(testHarness.commitService.getUploadedBlobLocationOrNull(testHarness.shardId, "unknown_file"), nullValue());
+        }
+    }
+
     public void testCloseIdempotentlyChangesStateAndCompletesListeners() throws Exception {
         Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
         try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {

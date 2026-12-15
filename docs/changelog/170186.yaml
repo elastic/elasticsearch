@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169681
+pr: 170186
+summary: Prevent premature cancel of shared refill
+type: bug

@@ -2694,6 +2694,67 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
+     * The same where the file has the declared column as unsupported, such as a map: the merged column is unsupported, and
+     * the declared type is still read from the file that has it as a value.
+     */
+    public void testNonStrictOverlayUnsupportedInOneFileFollowsErrorMode() throws Exception {
+        String readablePath = "s3://bucket/data/a.parquet";
+        String unsupportedPath = "s3://bucket/data/b.parquet";
+        for (String errorMode : List.of("fail_fast", "null_field", "skip_row")) {
+            Map<String, List<DatasetField>> schemas = new HashMap<>();
+            schemas.put(readablePath, List.of(attr("x", DataType.KEYWORD)));
+            schemas.put(unsupportedPath, List.of(attr("x", DataType.UNSUPPORTED)));
+            ThreeFileStats stats = new ThreeFileStats(schemas, Map.of(readablePath, 2L, unsupportedPath, 2L));
+            List<StorageEntry> listing = List.of(entry(readablePath, 100), entry(unsupportedPath, 200));
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, null);
+            DatasetMapping mapping = new DatasetMapping(
+                new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("keyword", null)))
+            );
+            Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+            config.put("error_mode", errorMode);
+
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), future);
+            if (errorMode.equals("fail_fast")) {
+                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+                assertEquals(
+                    DeclaredTypeCoercions.uncoercibleColumnFailure("x", "b.parquet", DataType.UNSUPPORTED, DataType.KEYWORD),
+                    e.getMessage()
+                );
+            } else {
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+                assertEquals(DataType.KEYWORD, resolved.metadata().schema().get(0).dataType());
+                assertEquals(0, resolved.schemaMap().get(StoragePath.of(readablePath)).mapping().localIndex(0));
+            }
+        }
+    }
+
+    /** A declared column that is unsupported in every file is refused whatever the error mode: no file can be read as declared. */
+    public void testNonStrictOverlayUnsupportedInEveryFileIsRefused() throws Exception {
+        Map<String, List<DatasetField>> schemas = Map.of(
+            "s3://bucket/data/a.parquet",
+            List.of(attr("x", DataType.UNSUPPORTED)),
+            "s3://bucket/data/b.parquet",
+            List.of(attr("x", DataType.UNSUPPORTED))
+        );
+        ThreeFileStats stats = new ThreeFileStats(schemas, Map.of("s3://bucket/data/a.parquet", 2L, "s3://bucket/data/b.parquet", 2L));
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/a.parquet", 100), entry("s3://bucket/data/b.parquet", 200));
+        CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+        ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, null);
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("keyword", null)))
+        );
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+        config.put("error_mode", "null_field");
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), future);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("cannot be read from the file's type [unsupported]"));
+    }
+
+    /**
      * Under first_file_wins a later file whose declared column drifts to an uncoercible type is left to the readers
      * even under fail_fast, also when the eager stats gather has recorded that file's own types: a plan-time check on
      * them would fail a query only for the shapes (or cache states) that gather, whether or not it reads the column.

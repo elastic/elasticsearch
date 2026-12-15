@@ -245,7 +245,9 @@ public class EsqlSessionTests extends ESTestCase {
                     readSchema,
                     null,
                     null,
-                    List.of(DatasetField.value("x", DataType.INTEGER, true), DatasetField.value("z", DataType.INTEGER, true))
+                    new ExternalSchema(
+                        List.of(DatasetField.value("x", DataType.INTEGER, true), DatasetField.value("z", DataType.INTEGER, true))
+                    )
                 ),
                 StoragePath.of(drift),
                 new SchemaReconciliation.FileSchemaInfo(
@@ -253,7 +255,9 @@ public class EsqlSessionTests extends ESTestCase {
                     null,
                     null,
                     knownNativeTypes
-                        ? List.of(DatasetField.value("x", DataType.LONG, true), DatasetField.value("z", DataType.INTEGER, true))
+                        ? new ExternalSchema(
+                            List.of(DatasetField.value("x", DataType.LONG, true), DatasetField.value("z", DataType.INTEGER, true))
+                        )
                         : null
                 )
             ),
@@ -461,7 +465,12 @@ public class EsqlSessionTests extends ESTestCase {
             GlobExpander.fileListOf(List.of(new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH)), path),
             Map.of(
                 StoragePath.of(path),
-                new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, List.of(DatasetField.value("val", DataType.LONG, true)))
+                new SchemaReconciliation.FileSchemaInfo(
+                    readSchema,
+                    null,
+                    null,
+                    new ExternalSchema(List.of(DatasetField.value("val", DataType.LONG, true)))
+                )
             )
         );
     }

@@ -145,7 +145,7 @@ public final class SchemaReconciliation {
         // snapshots every file's own footer types when known, including files that agree with
         // the anchor). Lets stats boundaries normalize footer stats with the real inferred types
         // and identify pinned columns to safe-miss on the read-schema-blind cache.
-        @Nullable List<DatasetField> inferredSchema
+        @Nullable ExternalSchema inferredSchema
     ) {
         public FileSchemaInfo(ExternalSchema fileSchema, @Nullable ColumnMapping mapping, @Nullable SourceStatistics statistics) {
             this(fileSchema, mapping, statistics, null);
@@ -595,7 +595,7 @@ public final class SchemaReconciliation {
             StoragePath filePath = entry.getKey();
             SourceMetadata meta = entry.getValue();
             List<DatasetField> fileSchema = meta.schema();
-            List<DatasetField> inferredSchema = null;
+            ExternalSchema inferredSchema = null;
             if (readsColumnsAtReconciledType(meta.sourceType())) {
                 // Text readers parse each token at the pinned read type, so pin every widened column
                 // to its reconciled type. The reader then reads at the wider type directly (raw text
@@ -610,9 +610,10 @@ public final class SchemaReconciliation {
                     // so the resolve-side stats boundary can identify the pinned columns: their per-file stats were
                     // harvested at the narrower read type but the cache identity is read-schema-blind, so they must
                     // safe-miss rather than fold a stale count/extremum.
-                    // The fan-out already interned the inferred shape. The pinned list is a second shape charge.
+                    // The fan-out already interned the inferred shape, so files of one shape share one inferred schema
+                    // and its name-to-type index. The pinned list is a second shape charge.
                     // That extra charge is not refunded.
-                    inferredSchema = prePin;
+                    inferredSchema = interner.intern(interner.canonicalize(prePin));
                 }
             }
             SourceStatistics stats = SourceStatisticsSerializer.fromSource(meta);

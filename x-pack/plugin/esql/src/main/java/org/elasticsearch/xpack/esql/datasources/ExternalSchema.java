@@ -21,13 +21,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * Coordinator-only carrier for the four-schema-model units (File, Unified, Query, Per-file Query —
  * see {@link SchemaReconciliation}) inside the datasources subsystem. Pairs a positional
- * {@code List<DatasetField>} with a name set built eagerly at construction for O(1) membership tests
- * at the prune / skip / map-filter seams. Not a wire form — schemas that travel across nodes go
+ * {@code List<DatasetField>} with a name-to-type index built eagerly at construction, for O(1) membership
+ * tests at the prune / skip / map-filter seams and for the type of a column by name. Not a wire form — schemas that travel across nodes go
  * through their own paths (post-prune {@code attributes} on {@code ExternalSourceExec} via the
  * planner contract, and {@code FileSplit.readSchema} via primitive {@code (name, type, nullable)}
  * tuples). It also hosts {@link #fieldsOf}, the stateless conversion of schema attributes to
@@ -116,11 +115,11 @@ public final class ExternalSchema implements Iterable<DatasetField> {
     }
 
     private final List<DatasetField> attributes;
-    private final Set<String> names;
+    private final Map<String, DataType> typesByName;
 
     public ExternalSchema(List<DatasetField> attributes) {
         this.attributes = List.copyOf(attributes);
-        this.names = this.attributes.stream().map(DatasetField::name).collect(Collectors.toUnmodifiableSet());
+        this.typesByName = Map.copyOf(typesByName(this.attributes));
     }
 
     public List<DatasetField> attributes() {
@@ -128,7 +127,12 @@ public final class ExternalSchema implements Iterable<DatasetField> {
     }
 
     public Set<String> names() {
-        return names;
+        return typesByName.keySet();
+    }
+
+    /** Each field's type under its name. Unmodifiable, and the same map on every call. */
+    public Map<String, DataType> typesByName() {
+        return typesByName;
     }
 
     public int size() {

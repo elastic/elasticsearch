@@ -574,7 +574,7 @@ public class SchemaReconciliationTests extends ESTestCase {
 
         assertThat(result.unifiedSchema().get(0).dataType(), equalTo(DataType.DOUBLE));
         assertThat(result.perFileInfo().get(f1).fileSchema().get(0).dataType(), equalTo(DataType.DOUBLE));
-        assertThat(ExternalSchema.typesByName(result.perFileInfo().get(f1).inferredSchema()), equalTo(Map.of("val", DataType.LONG)));
+        assertThat(result.perFileInfo().get(f1).inferredSchema().typesByName(), equalTo(Map.of("val", DataType.LONG)));
         assertThat(result.perFileInfo().get(f2).fileSchema().get(0).dataType(), equalTo(DataType.DOUBLE));
         assertThat(result.perFileInfo().get(f2).inferredSchema(), nullValue());
     }
@@ -1396,7 +1396,7 @@ public class SchemaReconciliationTests extends ESTestCase {
             assertThat(result.perFileInfo().get(f1).mapping().cast(0), nullValue());
             // The pinned file carries its pre-pin (inferred) types so the resolve-side stats boundary can identify the
             // pinned column and safe-miss its read-schema-blind cached stats. The already-LONG file is not pinned.
-            assertThat(ExternalSchema.typesByName(result.perFileInfo().get(f1).inferredSchema()), equalTo(Map.of("c", DataType.INTEGER)));
+            assertThat(result.perFileInfo().get(f1).inferredSchema().typesByName(), equalTo(Map.of("c", DataType.INTEGER)));
             assertThat(result.perFileInfo().get(f2).inferredSchema(), nullValue());
         }
     }
@@ -1481,7 +1481,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(result.perFileInfo().get(f1).fileSchema().get(1).dataType(), equalTo(DataType.KEYWORD));
         // The snapshot carries the pre-pin type for every column, so the pinned delta (inferred != fileSchema) is {a}.
         assertThat(
-            ExternalSchema.typesByName(result.perFileInfo().get(f1).inferredSchema()),
+            result.perFileInfo().get(f1).inferredSchema().typesByName(),
             equalTo(Map.of("a", DataType.INTEGER, "b", DataType.KEYWORD))
         );
     }
@@ -1505,7 +1505,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         // CSV file: pinned to LONG, no cast, carries the pre-pin snapshot.
         assertThat(result.perFileInfo().get(csv).fileSchema().get(0).dataType(), equalTo(DataType.LONG));
         assertThat(result.perFileInfo().get(csv).mapping().cast(0), nullValue());
-        assertThat(ExternalSchema.typesByName(result.perFileInfo().get(csv).inferredSchema()), equalTo(Map.of("val", DataType.INTEGER)));
+        assertThat(result.perFileInfo().get(csv).inferredSchema().typesByName(), equalTo(Map.of("val", DataType.INTEGER)));
         // Parquet file: already LONG, self-typed read, no pin, no snapshot.
         assertThat(result.perFileInfo().get(parquet).fileSchema().get(0).dataType(), equalTo(DataType.LONG));
         assertThat(result.perFileInfo().get(parquet).inferredSchema(), nullValue());
@@ -1698,7 +1698,12 @@ public class SchemaReconciliationTests extends ESTestCase {
         // The resolved file also carries a harvest, which the unlisted one cannot have.
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
             resolved,
-            new SchemaReconciliation.FileSchemaInfo(anchor, mapping, null, List.of(DatasetField.value("v", DataType.INTEGER, true)))
+            new SchemaReconciliation.FileSchemaInfo(
+                anchor,
+                mapping,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("v", DataType.INTEGER, true)))
+            )
         );
 
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(

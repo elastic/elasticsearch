@@ -2922,7 +2922,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> reconciledTypes,
         int maxRecordBytes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable List<DatasetField> inferredFileSchema,
+        @Nullable ExternalSchema inferredFileSchema,
         @Nullable SourceStatistics statistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean unknownNativeTypes,
@@ -2992,9 +2992,7 @@ public class FileSplitProvider implements SplitProvider {
         int survivors = 0;
         // Unified schema is query-wide. One unmodifiable map is shared by every file; the
         // concurrent split path only reads it.
-        Map<String, DataType> reconciledTypes = unifiedSchema == null
-            ? null
-            : Map.copyOf(ExternalSchema.typesByName(unifiedSchema.attributes()));
+        Map<String, DataType> reconciledTypes = unifiedSchema == null ? null : unifiedSchema.typesByName();
         // Hive / _file.* listing values live in the temporary map the filter reads. Copy and strip
         // unbound _file.* (or overlay engine per-file constants) only when a hint names one of those keys.
         boolean overlayPerFileConstants = referencedNames(
@@ -3350,7 +3348,7 @@ public class FileSplitProvider implements SplitProvider {
         SchemaReconciliation.FileSchemaInfo fileSchemaInfo = context.schemaMap().get(filePath);
         ColumnMapping columnMapping = null;
         List<DatasetField> readSchema = null;
-        List<DatasetField> inferredFileSchema = null;
+        ExternalSchema inferredFileSchema = null;
         SourceStatistics fileStatistics = null;
         ExternalSchema unifiedSchema = context.unifiedSchema();
         if (fileSchemaInfo != null) {
@@ -4379,7 +4377,7 @@ public class FileSplitProvider implements SplitProvider {
         // The file's own schema, under physical names. Null when this file's types were not obtained or when
         // fileSchema itself is native. The stats-type authority for normalizing footer range stats,
         // not the overlaid or pinned readSchema types.
-        @Nullable List<DatasetField> inferredFileSchema,
+        @Nullable ExternalSchema inferredFileSchema,
         // File-level statistics: a live harvest from this query's schema resolution, or the same
         // harvest reconstructed from the schema cache's flat _stats.* map. Null when this file was
         // never harvested (no cache entry). tryRangeAwareSplits emits a whole-file split without
@@ -5162,7 +5160,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable List<DatasetField> inferredFileSchema,
+        @Nullable ExternalSchema inferredFileSchema,
         @Nullable SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         List<ExternalSplit> splits,
@@ -5271,7 +5269,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable List<DatasetField> inferredFileSchema,
+        @Nullable ExternalSchema inferredFileSchema,
         SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
@@ -5282,7 +5280,7 @@ public class FileSplitProvider implements SplitProvider {
             readSchema,
             reconciledTypes,
             declaredReadSpec,
-            inferredFileSchema == null ? null : ExternalSchema.typesByName(inferredFileSchema),
+            inferredFileSchema == null ? null : inferredFileSchema.typesByName(),
             foldedSourceMetadata,
             implicitNulls,
             unknownNativeTypes
@@ -5418,7 +5416,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable List<DatasetField> inferredFileSchema,
+        @Nullable ExternalSchema inferredFileSchema,
         List<SplitRange> ranges,
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
@@ -5429,8 +5427,7 @@ public class FileSplitProvider implements SplitProvider {
         splitConfig.put(RANGE_SPLIT_KEY, "true");
         splitConfig.put(FILE_LENGTH_KEY, Long.toString(fileLength));
 
-        // One index for the file: every range of it is normalized against the same inferred types.
-        Map<String, DataType> inferredFileTypes = inferredFileSchema == null ? null : ExternalSchema.typesByName(inferredFileSchema);
+        Map<String, DataType> inferredFileTypes = inferredFileSchema == null ? null : inferredFileSchema.typesByName();
         for (SplitRange range : ranges) {
             Map<String, Object> rawStats = range.statistics().isEmpty() ? null : range.statistics();
             // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just

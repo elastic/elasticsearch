@@ -2021,6 +2021,7 @@ public class ExternalSourceResolver {
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap;
         if (physicalSchema != null && physicalSchema.isEmpty() == false) {
             Map<StoragePath, SchemaReconciliation.FileSchemaInfo> perFileInfo = Maps.newHashMapWithExpectedSize(listing.fileCount());
+            Map<List<DatasetField>, ExternalSchema> inferredByShape = new HashMap<>();
             ExternalSchema fileSchema = new ExternalSchema(physicalSchema);
             ColumnMapping mapping = dataOnlySchema.size() == physicalSchema.size()
                 ? new ColumnMapping(identityMapping(physicalSchema.size()), null)
@@ -2048,13 +2049,15 @@ public class ExternalSourceResolver {
                 if (inferred == null && path.equals(anchorPath)) {
                     inferred = physicalSchema;
                 }
+                // Files of one shape share one schema, and with it one name-to-type index.
+                ExternalSchema inferredSchema = inferred == null ? null : inferredByShape.computeIfAbsent(inferred, ExternalSchema::new);
                 perFileInfo.put(
                     path,
                     new SchemaReconciliation.FileSchemaInfo(
                         fileSchema,
                         mapping,
                         fileStatisticsForFirstFileWins(listing, extMetadata, cached, slimStatsByPath.get(path)),
-                        inferred
+                        inferredSchema
                     )
                 );
             }
@@ -4174,8 +4177,8 @@ public class ExternalSourceResolver {
      * type would make {@code file == reconciled} and skip {@code LONG} to {@code DOUBLE} conversion.
      */
     public static Map<String, DataType> statsFileTypesOf(SchemaReconciliation.FileSchemaInfo info) {
-        List<DatasetField> inferred = info.inferredSchema();
-        return ExternalSchema.typesByName(inferred != null ? inferred : info.fileSchema().attributes());
+        ExternalSchema inferred = info.inferredSchema();
+        return (inferred != null ? inferred : info.fileSchema()).typesByName();
     }
 
     /**
@@ -4254,14 +4257,14 @@ public class ExternalSourceResolver {
         if (nativeTypesUnknown(info, anchorPinnedFirstFileWins)) {
             return fileBackedPhysicalColumns(info.fileSchema().attributes(), declaredReadSpec);
         }
-        List<DatasetField> inferred = info.inferredSchema();
+        ExternalSchema inferred = info.inferredSchema();
         if (inferred == null) {
             return Set.of();
         }
-        Map<String, DataType> fileTypes = ExternalSchema.typesByName(info.fileSchema().attributes());
+        Map<String, DataType> fileTypes = info.fileSchema().typesByName();
         Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec == null ? Map.of() : declaredReadSpec.renames());
         Set<String> pinned = new HashSet<>();
-        for (Map.Entry<String, DataType> e : ExternalSchema.typesByName(inferred).entrySet()) {
+        for (Map.Entry<String, DataType> e : inferred.typesByName().entrySet()) {
             String logical = physicalToLogical.getOrDefault(e.getKey(), e.getKey());
             DataType fileType = fileTypes.get(logical);
             if (fileType != null && fileType != e.getValue()) {
@@ -5908,7 +5911,7 @@ public class ExternalSourceResolver {
             if (info.inferredSchema() == null) {
                 continue;
             }
-            Map<String, DataType> fileTypes = ExternalSchema.typesByName(info.inferredSchema());
+            Map<String, DataType> fileTypes = info.inferredSchema().typesByName();
             for (String logical : epochScales.keySet()) {
                 String physical = declaredReadSpec.renames().getOrDefault(logical, logical);
                 DataType inferred = fileTypes.get(physical);
@@ -6054,7 +6057,7 @@ public class ExternalSourceResolver {
                 // cache, and checking it would make the outcome depend on those rather than on whether the column
                 // is read. Names are physical on both sides here (pre-overlay), matching the declared `path` physicals.
                 rejectUncoercibleFileTypedRetypes(
-                    ExternalSchema.typesByName(info.fileSchema().attributes()),
+                    info.fileSchema().typesByName(),
                     inferred.sourceType(),
                     declaredMapping,
                     e.getKey().objectName()
@@ -6107,13 +6110,13 @@ public class ExternalSourceResolver {
             // info.fileSchema() still carry the inferred types, so fall back to it for the declared-overlay-only path.
             // An inferred FIRST_FILE_WINS glob is the exception: a missing snapshot means the native types were
             // never obtained, and filling from the pinned fileSchema would treat the pin as the found type.
-            List<DatasetField> preRetypeInferredSchema;
+            ExternalSchema preRetypeInferredSchema;
             if (info.inferredSchema() != null) {
                 preRetypeInferredSchema = info.inferredSchema();
             } else if (anchorPinnedFirstFileWins) {
                 preRetypeInferredSchema = null;
             } else {
-                preRetypeInferredSchema = info.fileSchema().attributes();
+                preRetypeInferredSchema = info.fileSchema();
             }
             overlaidSchemaMap.put(
                 e.getKey(),

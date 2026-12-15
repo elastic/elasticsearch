@@ -64,13 +64,6 @@ Leftover files from earlier builds are inputs.
 - Cap RAM-derived JVM heaps at ~31g (compressed oops).
 - Use `buildDirectory: /dev/shm/bk` when the job fits in RAM alongside its heap.
 
-## Gradle
-
-- The configuration cache (CC) is on by default. New jobs and tasks work with it or opt out with a comment saying why. Watch Packer `resolveAllDependencies`, `branchConsistency`, and tasks reading `gradle.startParameter`/`project` at execution time.
-- Drop a plugin's exclusions from `.buildkite/scripts/gradle-configuration-cache-validation.sh` once it is CC-compatible.
-- Put CI-only build logic behind a CI check.
-- Keep test-task inputs free of measurement-only values; they change every test task's cache key.
-
 ## Image bake (`packer_cache*.sh`)
 
 - Fail when dependency resolution fails, and prove the warm-up provisions what it claims (e.g. toolchain directories exist after `--dry-run`); otherwise the image stays cold silently.
@@ -87,11 +80,3 @@ Leftover files from earlier builds are inputs.
 - A new flakiness outcome category is checked against every marker (suite timeout, temp-dir exhaustion, OOM) for `rc == 0` and `rc != 0`, with the analyzer README updated. State precedence for overlapping rules (a short rc 137 stays `oom_killed` even with a heap dump).
 - Give skip/exemption lists (e.g. `NON_BLOCKING_TESTS`) a `reason`, ideally an issue; keep them short and temporary.
 - Extract data such as seeds before truncating failure text.
-
-## Verification and PRs
-
-- Cover release/DRA script changes with a regression test that stubs the external tool (see `dra-maven-publish.test.sh`); a syntax check is not a test.
-- After moving or renaming Gradle tasks, every pipeline and runner script that calls them (benchmarks `run.sh`, nightly jobs) is updated.
-- Link the manual test build in the PR and state what is untested end-to-end: `status` and post-merge workflows run only from `main`.
-- Check backport labels; CI changes often don't apply to `8.19`.
-- Keep PR title and body in sync with what ships (e.g. dependency versions).

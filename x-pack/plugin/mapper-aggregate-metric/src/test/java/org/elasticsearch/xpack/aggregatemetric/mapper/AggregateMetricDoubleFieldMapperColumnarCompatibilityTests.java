@@ -386,6 +386,7 @@ public class AggregateMetricDoubleFieldMapperColumnarCompatibilityTests extends 
      * path records the value in {@code _ignored_source} and the field in {@code _ignored}.
      */
     public void testMalformedStillFallsBackUnderIgnoreMalformed() throws IOException {
+        // TODO: add proper support for ignore_malformed, see issue https://github.com/elastic/elasticsearch/issues/169212
         for (boolean ignoreMalformed : List.of(true, false)) {
             assertFallsBack(
                 metricMapping(ALL_METRICS, b -> b.field("ignore_malformed", ignoreMalformed)),

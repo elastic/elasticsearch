@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170322
+summary: Optimize pushed numeric filter comparisons in Parquet
+type: enhancement

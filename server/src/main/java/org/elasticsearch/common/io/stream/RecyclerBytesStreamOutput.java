@@ -457,7 +457,7 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         final int charCount = str.length();
         int bytesNeededForVInt = vIntLength(charCount);
         // maximum serialized length is 3 bytes per char + n bytes for the vInt
-        if (charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
+        if ((long) charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
             writeStringWithBoundsChecks(charCount, str);
             return;
         }

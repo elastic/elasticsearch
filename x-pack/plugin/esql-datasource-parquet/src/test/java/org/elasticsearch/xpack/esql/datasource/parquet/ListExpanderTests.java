@@ -286,7 +286,9 @@ public class ListExpanderTests extends ESTestCase {
                 assertTrue(expander.nextBatch(1000));
                 int[] kept = new int[250];
                 Arrays.setAll(kept, i -> 2 * i);
-                try (Expanded expanded = filter ? expander.read(kept, 250, blockFactory) : expander.read(null, 0, blockFactory)) {
+                try (
+                    Expanded expanded = filter ? expander.read(kept, 250, blockFactory) : expander.read(null, expander.rows(), blockFactory)
+                ) {
                     assertEquals(filter ? 500 : 1000, expanded.rows().length);
                     assertNotNull(((BytesRefBlock) expanded.children()[0]).asOrdinals());
                 }
@@ -342,7 +344,7 @@ public class ListExpanderTests extends ESTestCase {
         List<String> batches = new ArrayList<>();
         onRowGroup(file, blockFactory, List.of(value("qty", DataType.LONG)), expander -> {
             while (expander.nextBatch(10)) {
-                try (Expanded expanded = expander.read(null, 0, blockFactory)) {
+                try (Expanded expanded = expander.read(null, expander.rows(), blockFactory)) {
                     batches.add(expander.rows() + " rows, " + expanded.rows().length + " out, again " + expander.needsLastRowAgain());
                 }
             }
@@ -405,6 +407,21 @@ public class ListExpanderTests extends ESTestCase {
             );
             assertMalformed("[items.y] has a value in row [102] where [items.x] has no element", pages, 2);
         }
+    }
+
+    /** The same in a batch that keeps some rows only, where a value is not at the position of its entry. */
+    public void testValueWithoutAnElementInAFilteredBatchFails() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 0, 0), defs(VALUE, VALUE, EMPTY_LIST), 1)),
+            "y",
+            pages(page(reps(0, 0, 0), defs(VALUE, VALUE, VALUE), 1))
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan(), pages::get, 3, 100, 64, row -> row > 0, blockFactory)
+        );
+        assertThat(e.getMessage(), containsString("[items.y] has a value in row [103] where [items.x] has no element"));
     }
 
     public void testRowGroupStartingInsideARowFails() {
@@ -625,7 +642,7 @@ public class ListExpanderTests extends ESTestCase {
         BlockFactory factory
     ) {
         SkipWarnings nullElements = new SkipWarnings(ParquetColumnDecoding.NULL_LIST_ELEMENTS_SUMMARY, warnings::add);
-        return new ListExpander(plan, pages, rows, rowsBefore, FILE, factory.breaker(), null, nullElements, warnings::add);
+        return new ListExpander(plan, pages, true, rows, rowsBefore, FILE, factory.breaker(), null, nullElements, warnings::add);
     }
 
     private List<String> expand(

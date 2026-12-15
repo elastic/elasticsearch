@@ -44,8 +44,11 @@ public class EntryBitsTests extends ESTestCase {
                 assertEquals(first.lastIndexOf(true), bits.lastSetBefore(end));
                 int next = expected.subList(from, end).indexOf(true);
                 assertEquals(next < 0 ? end : from + next, bits.nextSet(from, end));
+                int[] rows = new int[end];
+                bits.rowOfEach(rows, end);
                 for (int i = 0; i < end; i++) {
                     assertEquals(expected.get(i), bits.get(i));
+                    assertEquals(bits.cardinality(i + 1) - 1, rows[i]);
                 }
                 assertEquals(end, bits.firstDifference(other, end));
             }

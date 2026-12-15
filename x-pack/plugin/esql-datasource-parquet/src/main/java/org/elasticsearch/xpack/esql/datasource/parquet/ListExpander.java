@@ -82,12 +82,15 @@ final class ListExpander implements Releasable {
 
     /**
      * @param pages           the pages of a leaf in this row group
+     * @param allPages        whether {@code pages} has every page. With a limit it has only the first ones, not as many entries
+     *                        for each child, and the caller stops before they run out.
      * @param rowsInGroup     how many rows the file says the row group has
      * @param rowsBeforeGroup how many rows the file has before it, to name a row in a failure
      */
     ListExpander(
         Plan plan,
         Function<ColumnDescriptor, PageReader> pages,
+        boolean allPages,
         long rowsInGroup,
         long rowsBeforeGroup,
         String fileLocation,
@@ -138,7 +141,7 @@ final class ListExpander implements Releasable {
             this.referenceValues = reference.values;
         }
         for (Child child : children) {
-            if (child.pages.getTotalValueCount() != referencePages.getTotalValueCount()) {
+            if (allPages && child.pages.getTotalValueCount() != referencePages.getTotalValueCount()) {
                 throw malformed(
                     "[%s] has [%d] entries in the row group after row [%d] where [%s] has [%d]",
                     child.name,
@@ -156,6 +159,7 @@ final class ListExpander implements Releasable {
      * batches only when it has more entries than that, or when it goes on in the next page.
      */
     boolean nextBatch(int maxEntries) {
+        assert maxEntries > 0;
         int left = entriesLeftInPage();
         EntryBits starts = referencePages.rowStarts();
         boolean startsRow = left == 0 || starts.get(0);
@@ -171,6 +175,14 @@ final class ListExpander implements Releasable {
             return true;
         }
         if (left == 0) {
+            if (hasMore()) {
+                throw malformed(
+                    "[%s] has fewer than the [%d] entries declared for the row group after row [%d]",
+                    referenceName,
+                    referencePages.getTotalValueCount(),
+                    rowsBeforeGroup
+                );
+            }
             if (rowsRead != rowsInGroup) {
                 throw malformed(
                     "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
@@ -194,8 +206,21 @@ final class ListExpander implements Releasable {
         }
         entries = count;
         rows = starts.cardinality(count);
+        if (rowsRead + rows > rowsInGroup) {
+            throw malformed(
+                "[%s] has more than the [%d] rows of the row group after row [%d]",
+                referenceName,
+                rowsInGroup,
+                rowsBeforeGroup
+            );
+        }
         rowMayContinue = count < left ? starts.get(count) == false : referencePages.allPagesRead() == false;
         return true;
+    }
+
+    /** Whether there may be another batch; reads nothing. */
+    boolean hasMore() {
+        return referencePages.rowStarts().size() > 0 || referencePages.allPagesRead() == false;
     }
 
     private int entriesLeftInPage() {
@@ -230,8 +255,9 @@ final class ListExpander implements Releasable {
     /**
      * Reads the children of the batch.
      *
-     * @param keptRows ascending positions, among the {@link #rows} of the batch, of the ones to keep; {@code null} keeps all.
-     *                 A batch that continues a row follows what was decided for the row.
+     * @param keptRows  ascending positions, among the {@link #rows} of the batch, of the ones to keep. Not read when all or
+     *                  none are kept. A batch that continues a row follows what was decided for the row.
+     * @param keptCount how many rows are kept
      */
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         started = true;
@@ -239,7 +265,7 @@ final class ListExpander implements Releasable {
             lastRowGiven = true;
             return new Expanded(nullBlocks(1, blockFactory), new int[1]);
         }
-        boolean keepsAll = continuesRow ? lastRowKept : keptRows == null || keptCount == rows;
+        boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         int[] rowOf = new int[entries];
         int[] kept = keepsAll ? null : new int[entries];
         int keptEntries = keepsAll ? allEntries(rowOf) : continuesRow ? 0 : entriesOf(keptRows, keptCount, kept, rowOf);
@@ -247,12 +273,16 @@ final class ListExpander implements Releasable {
         boolean success = false;
         try {
             for (Child child : children) {
-                if (keptEntries == 0) {
-                    child.values.skipRows(entries);
-                } else if (keepsAll) {
-                    blocks[child.slot] = child.values.readBatch(entries, blockFactory);
-                } else {
-                    blocks[child.slot] = child.values.readSurvivors(entries, blockFactory, kept, keptEntries);
+                try {
+                    if (keptEntries == 0) {
+                        child.values.skipRows(entries);
+                    } else if (keepsAll) {
+                        blocks[child.slot] = child.values.readBatch(entries, blockFactory);
+                    } else {
+                        blocks[child.slot] = child.values.readSurvivors(entries, blockFactory, kept, keptEntries);
+                    }
+                } catch (RuntimeException e) {
+                    throw ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + child.name + "]");
                 }
                 checkRowStarts(child);
             }
@@ -291,25 +321,24 @@ final class ListExpander implements Releasable {
 
     private int allEntries(int[] rowOf) {
         if (continuesRow == false) {
-            EntryBits starts = referencePages.rowStarts();
-            for (int entry = 0, row = -1; entry < entries; entry++) {
-                row += starts.get(entry) ? 1 : 0;
-                rowOf[entry] = row;
-            }
+            referencePages.rowStarts().rowOfEach(rowOf, entries);
         }
         return entries;
     }
 
     private int entriesOf(int[] keptRows, int keptCount, int[] kept, int[] rowOf) {
-        EntryBits starts = referencePages.rowStarts();
+        referencePages.rowStarts().rowOfEach(rowOf, entries);
         int count = 0;
         int next = 0;
-        for (int entry = 0, row = -1; entry < entries && next < keptCount; entry++) {
-            if (starts.get(entry)) {
-                next += row == keptRows[next] ? 1 : 0;
-                row++;
+        for (int entry = 0; entry < entries; entry++) {
+            int row = rowOf[entry];
+            while (next < keptCount && keptRows[next] < row) {
+                next++;
             }
-            if (next < keptCount && row == keptRows[next]) {
+            if (next == keptCount) {
+                break;
+            }
+            if (keptRows[next] == row) {
                 kept[count] = entry;
                 rowOf[count++] = next;
             }
@@ -345,12 +374,12 @@ final class ListExpander implements Releasable {
      * @return the number of output rows
      */
     private int dropNullElements(Block[] blocks, @Nullable int[] kept, int[] rowOf, int count, BlockFactory blockFactory) {
-        EntryBits noElement = referencePages.noElement();
-        if (noElement.nextSet(0, entries) == entries) {
+        checkNoValues(blocks, kept, count);
+        EntryBits nullElement = referencePages.nullElement();
+        if (nullElement == null || nullElement.nextSet(0, entries) == entries) {
             lastRowGiven |= lastRowKept;
             return count;
         }
-        EntryBits nullElement = referencePages.nullElement();
         int[] output = new int[count];
         int length = 0;
         boolean dropped = false;
@@ -363,12 +392,9 @@ final class ListExpander implements Releasable {
                 }
                 given = false;
             }
-            if (noElement.get(entry)) {
-                checkNoValue(blocks, i, entry);
-                if (nullElement != null && nullElement.get(entry)) {
-                    dropped = true;
-                    continue;
-                }
+            if (nullElement.get(entry)) {
+                dropped = true;
+                continue;
             }
             output[length++] = i;
             given = true;
@@ -395,6 +421,23 @@ final class ListExpander implements Releasable {
             }
         }
         return length;
+    }
+
+    private void checkNoValues(Block[] blocks, @Nullable int[] kept, int count) {
+        EntryBits noElement = referencePages.noElement();
+        int position = 0;
+        for (int entry = noElement.nextSet(0, entries); entry < entries; entry = noElement.nextSet(entry + 1, entries)) {
+            if (kept == null) {
+                checkNoValue(blocks, entry, entry);
+                continue;
+            }
+            while (position < count && kept[position] < entry) {
+                position++;
+            }
+            if (position < count && kept[position] == entry) {
+                checkNoValue(blocks, position, entry);
+            }
+        }
     }
 
     private void checkNoValue(Block[] blocks, int position, int entry) {

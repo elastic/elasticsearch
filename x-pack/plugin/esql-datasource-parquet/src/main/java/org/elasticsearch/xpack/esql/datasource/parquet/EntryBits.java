@@ -56,8 +56,7 @@ final class EntryBits implements Releasable {
     private void makeRoom(int count) {
         int from = head >>> 6;
         int used = wordsFor(head + (long) size) - from;
-        head &= 63;
-        int needed = wordsFor(head + (long) size + count);
+        int needed = wordsFor((head & 63) + (long) size + count);
         long[] target = words;
         long bytes = 0;
         // Moving the entries down is enough only when it frees half the array; otherwise appends would move them every time.
@@ -69,6 +68,7 @@ final class EntryBits implements Releasable {
             target = new long[length];
         }
         System.arraycopy(words, from, target, 0, used);
+        head &= 63;
         if (grow) {
             breaker.addWithoutBreaking(-charged);
             charged = bytes;
@@ -119,12 +119,26 @@ final class EntryBits implements Releasable {
 
     /** The last set bit before {@code end}, or {@code -1}. */
     int lastSetBefore(int end) {
-        for (int i = end - 1; i >= 0; i--) {
-            if (get(i)) {
-                return i;
+        for (int to = end; to > 0; to -= 64) {
+            int from = Math.max(0, to - 64);
+            long bits = word(from) & (-1L >>> -(to - from));
+            if (bits != 0) {
+                return from + 63 - Long.numberOfLeadingZeros(bits);
             }
         }
         return -1;
+    }
+
+    /** With bits that mark row starts, the row of each of the first {@code count} entries, counted from the first start. */
+    void rowOfEach(int[] rows, int count) {
+        int row = -1;
+        for (int i = 0; i < count; i += 64) {
+            long bits = word(i);
+            for (int entry = i, end = Math.min(count, i + 64); entry < end; entry++, bits >>>= 1) {
+                row += (int) (bits & 1);
+                rows[entry] = row;
+            }
+        }
     }
 
     /** How many of the first {@code count} bits are set. */

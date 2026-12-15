@@ -83,6 +83,7 @@ final class ChildPageReader implements PageReader, Releasable {
         return rowStarts;
     }
 
+    @Nullable
     EntryBits noElement() {
         return noElement;
     }
@@ -206,20 +207,20 @@ final class ChildPageReader implements PageReader, Releasable {
             for (int w = 0, at = 0; at < chunk; w++, at += 64) {
                 int bits = Math.min(64, chunk - at);
                 long entry = inInnerList ? entries.mask.wordAt(w) : -1L >>> -bits;
-                append(rowStarts, rows.mask.wordAt(w), entry);
+                append(rowStarts, rows.mask.wordAt(w), entry, inInnerList);
                 if (noElement != null) {
-                    append(noElement, elements.mask.wordAt(w), entry);
+                    append(noElement, elements.mask.wordAt(w), entry, inInnerList);
                 }
                 if (nullElement != null) {
-                    append(nullElement, elements.mask.wordAt(w) & ~lists.mask.wordAt(w), entry);
+                    append(nullElement, elements.mask.wordAt(w) & ~lists.mask.wordAt(w), entry, inInnerList);
                 }
             }
         }
         levelsRead += count;
     }
 
-    private static void append(EntryBits to, long bits, long entries) {
-        to.append(Long.compress(bits, entries), Long.bitCount(entries));
+    private static void append(EntryBits to, long bits, long entries, boolean inInnerList) {
+        to.append(inInnerList ? Long.compress(bits, entries) : bits, Long.bitCount(entries));
     }
 
     @Override

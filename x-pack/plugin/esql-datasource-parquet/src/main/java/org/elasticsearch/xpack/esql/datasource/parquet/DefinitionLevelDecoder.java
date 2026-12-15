@@ -62,6 +62,7 @@ final class DefinitionLevelDecoder {
             return;
         }
         this.nonNullable = false;
+        assert threshold >= 1 && threshold <= maxDefLevel : threshold;
         this.bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteBuffer source = defLevelBytes.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         if (hasLengthPrefix) {

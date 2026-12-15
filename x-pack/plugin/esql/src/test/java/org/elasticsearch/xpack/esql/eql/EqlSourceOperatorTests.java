@@ -148,8 +148,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
     @Override
     protected Matcher<String> expectedToStringOfSimple() {
-        // EqlSourceOperator does not override toString, so it is the default identity string.
-        return containsString("EqlSourceOperator@");
+        return expectedDescriptionOfSimple();
     }
 
     @Override
@@ -204,6 +203,36 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         try (SourceOperator operator = factory.get(driverContext)) {
             assertNotNull(operator);
             assertThat("no request until first poll", client.executions, equalTo(0));
+        }
+    }
+
+    public void testDescriptionKeepsThePatternOnceTheSearchRewritesItsIndices() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        EqlSearchRequest request = eqlRequest(1000);
+        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a")));
+        EqlSourceOperator.Factory factory = new EqlSourceOperator.Factory(
+            client,
+            request,
+            Set.of(LOCAL),
+            EqlRelation.Mode.EVENT,
+            keywordSchema(),
+            Source.EMPTY,
+            false,
+            true,
+            executionInfo(LOCAL)
+        );
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            assertBlocked(operator);
+            request.indices("logs-000001", "logs-000002");
+            assertThat(factory.describe(), equalTo("EqlSourceOperator[mode=EVENT, indices=logs]"));
+            assertThat(operator.toString(), equalTo("EqlSourceOperator[mode=EVENT, indices=logs]"));
+            operator.close();
+            client.capturedListener.onResponse(response);
+        } finally {
+            operator.close();
+            response.decRef();
         }
     }
 
@@ -1558,6 +1587,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         DriverContext driverContext = driverContext();
         SourceOperator operator = operator(client, driverContext, null, EqlRelation.Mode.EVENT, keywordSchema(), executionInfo(LOCAL));
         try {
+            assertThat(operator.toString(), equalTo("EqlSourceOperator[mode=EVENT, indices=]"));
             assertNotBlocked(operator);
             assertThat(operator.getOutput(), nullValue());
             assertTrue(operator.isFinished());

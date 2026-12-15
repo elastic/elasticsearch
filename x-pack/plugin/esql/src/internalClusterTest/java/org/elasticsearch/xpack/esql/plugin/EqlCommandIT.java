@@ -60,6 +60,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -202,6 +203,19 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
             assertEquals(1, rows.get(1).get(1));
             assertEquals("network", Objects.toString(rows.get(1).get(4)));
             assertNull(rows.get(1).get(5));
+        }
+    }
+
+    public void testProfileNamesTheEqlSourceOperator() {
+        String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\" | KEEP process.name";
+        try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true))) {
+            List<String> operators = resp.profile()
+                .drivers()
+                .stream()
+                .flatMap(driver -> driver.operators().stream())
+                .map(operator -> operator.operator())
+                .toList();
+            assertThat(operators, hasItem("EqlSourceOperator[mode=SEQUENCE, indices=" + INDEX + "]"));
         }
     }
 

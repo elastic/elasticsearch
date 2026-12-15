@@ -69,12 +69,39 @@ public class EqlSourceOperator extends SourceOperator {
         Source source,
         boolean warnOnDefaultSize,
         boolean accumulateShardCounts,
-        EsqlExecutionInfo executionInfo
+        EsqlExecutionInfo executionInfo,
+        String description
     ) implements SourceOperatorFactory {
+        // The description is taken at planning time: security rewrites the request's indices in place once the search runs
+        // (IndicesRequest.Replaceable), while _tasks and the profile keep reading the description.
+        public Factory(
+            Client client,
+            @Nullable EqlSearchRequest request,
+            Set<String> searchedClusters,
+            EqlRelation.Mode mode,
+            List<Attribute> schema,
+            Source source,
+            boolean warnOnDefaultSize,
+            boolean accumulateShardCounts,
+            EsqlExecutionInfo executionInfo
+        ) {
+            this(
+                client,
+                request,
+                searchedClusters,
+                mode,
+                schema,
+                source,
+                warnOnDefaultSize,
+                accumulateShardCounts,
+                executionInfo,
+                EqlSourceOperator.describe(mode, request)
+            );
+        }
+
         @Override
         public String describe() {
-            String indices = request == null ? "" : String.join(",", request.indices());
-            return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
+            return description;
         }
 
         @Override
@@ -89,7 +116,8 @@ public class EqlSourceOperator extends SourceOperator {
                 source,
                 warnOnDefaultSize,
                 accumulateShardCounts,
-                executionInfo
+                executionInfo,
+                description
             );
         }
     }
@@ -111,6 +139,7 @@ public class EqlSourceOperator extends SourceOperator {
     private final boolean warnOnDefaultSize;
     private final boolean accumulateShardCounts;
     private final EsqlExecutionInfo executionInfo;
+    private final String description;
 
     private boolean requested;
     private boolean emitted;
@@ -132,7 +161,8 @@ public class EqlSourceOperator extends SourceOperator {
         Source source,
         boolean warnOnDefaultSize,
         boolean accumulateShardCounts,
-        EsqlExecutionInfo executionInfo
+        EsqlExecutionInfo executionInfo,
+        String description
     ) {
         this.driverContext = driverContext;
         this.client = client;
@@ -144,6 +174,7 @@ public class EqlSourceOperator extends SourceOperator {
         this.warnOnDefaultSize = warnOnDefaultSize;
         this.accumulateShardCounts = accumulateShardCounts;
         this.executionInfo = executionInfo;
+        this.description = description;
     }
 
     private void ensureRequested() {
@@ -540,6 +571,16 @@ public class EqlSourceOperator extends SourceOperator {
     @Override
     public void finish() {
         emitted = true;
+    }
+
+    @Override
+    public String toString() {
+        return description;
+    }
+
+    private static String describe(EqlRelation.Mode mode, @Nullable EqlSearchRequest request) {
+        String indices = request == null ? "" : String.join(",", request.indices());
+        return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
     }
 
     @Override

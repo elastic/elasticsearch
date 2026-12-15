@@ -111,7 +111,10 @@ public class ElementDecoderTests extends ESTestCase {
         }
     }
 
-    /** The failure names the user's fields and the row in the file, not a row within the batch or a Parquet path. */
+    /**
+     * The failure names the user's fields and the row in the file, not a row within the batch or a Parquet path. The
+     * batch's rows need not be adjacent in the file.
+     */
     public void testLeavesDisagreeingOnCountsFail() {
         Plan plan = plan(items("optional int64 x; optional int64 y;"), value("x", DataType.LONG), value("y", DataType.LONG));
         FakeColumnReader x = new FakeColumnReader(new int[] { 0, 0, 1 }, new int[] { 4, 4, 4 }, new int[] { 1, 2, 3 });
@@ -120,9 +123,9 @@ public class ElementDecoderTests extends ESTestCase {
         ListColumnReader[] readers = bindFields(plan, info -> leaves.next());
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> ElementDecoder.read(plan, readers, null, 2, 4, blockFactory, FILE, warnings::add)
+            () -> ElementDecoder.read(plan, readers, null, 2, row -> row == 0 ? 4 : 100, blockFactory, FILE, warnings::add)
         );
-        String expected = "]: field [items.y] has [1] elements in row [6] where [items.x] has [2]";
+        String expected = "]: field [items.y] has [1] elements in row [101] where [items.x] has [2]";
         assertEquals("Malformed Parquet LIST column [items] in file [" + FILE + expected, e.getMessage());
     }
 
@@ -147,7 +150,7 @@ public class ElementDecoderTests extends ESTestCase {
         ListColumnReader[] readers = bindFields(plan, info -> leaves.next());
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> ElementDecoder.read(plan, readers, null, 1, 9, blockFactory, FILE, warnings::add)
+            () -> ElementDecoder.read(plan, readers, null, 1, row -> 9, blockFactory, FILE, warnings::add)
         );
         String expected = "]: field [items.y] has elements at other entries than [items.x] in row [10]";
         assertEquals("Malformed Parquet LIST column [items] in file [" + FILE + expected, e.getMessage());
@@ -436,7 +439,7 @@ public class ElementDecoderTests extends ESTestCase {
         Iterator<FakeColumnReader> next = List.of(leaves).iterator();
         ListColumnReader[] fieldReaders = bindFields(plan, info -> next.next());
         ListColumnReader count = plan.countLeaf() == null ? null : bind(next.next(), plan.countLeaf());
-        return ElementDecoder.read(plan, fieldReaders, count, rows, 0, blockFactory, FILE, warnings::add);
+        return ElementDecoder.read(plan, fieldReaders, count, rows, row -> row, blockFactory, FILE, warnings::add);
     }
 
     private ListColumnReader[] bindFields(Plan plan, Function<ColumnInfo, ColumnReader> leaf) {
@@ -481,7 +484,8 @@ public class ElementDecoderTests extends ESTestCase {
             ElementDecoder.skip(plan, fieldReaders, count, skipFirst);
             long firstRow = skipFirst;
             for (int rows : batches) {
-                blocks.add(ElementDecoder.read(plan, fieldReaders, count, rows, firstRow, factory, FILE, warnings::add));
+                long before = firstRow;
+                blocks.add(ElementDecoder.read(plan, fieldReaders, count, rows, row -> before + row, factory, FILE, warnings::add));
                 firstRow += rows;
             }
             success = true;

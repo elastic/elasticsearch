@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
 
 import java.util.BitSet;
 import java.util.function.Consumer;
+import java.util.function.IntToLongFunction;
 
 /**
  * Decodes the children of a list-of-structs column into the block {@link NestedElements#pack} defines, one leaf
@@ -50,14 +51,14 @@ final class ElementDecoder {
      *
      * @param fieldReaders per plan field, its bound leaf; non-null iff the field is {@link FieldKind#VALUES}
      * @param countReader  the bound {@link Plan#countLeaf()}; non-null iff the plan has one
-     * @param firstRow     how many rows of the file precede this batch, so that a failure names the row in the file
+     * @param rowsBefore   how many rows of the file precede a row of this batch, so that a failure names the row in the file
      */
     static Block read(
         Plan plan,
         ListColumnReader[] fieldReaders,
         @Nullable ListColumnReader countReader,
         int rows,
-        long firstRow,
+        IntToLongFunction rowsBefore,
         BlockFactory factory,
         String fileLocation,
         @Nullable Consumer<String> informationalWarningSink
@@ -66,13 +67,14 @@ final class ElementDecoder {
         int fieldCount = plan.fields().size();
         Block[] values = new Block[fieldCount];
         Block[] nullOrdinals = new Block[fieldCount];
-        Entries entries = new Entries(rows);
+        boolean compared = plan.fields().stream().filter(field -> field.kind() == FieldKind.VALUES).count() > 1;
+        Entries entries = new Entries(rows, compared);
         String countedBy = null;
         boolean success = false;
         try {
             if (countReader != null) {
                 // The plan has a count leaf only when no field is decoded, so no other leaf is compared with it.
-                walk(plan, countReader, null, rows, entries, null, firstRow, fileLocation);
+                walk(plan, countReader, null, rows, entries, null, rowsBefore, fileLocation);
             }
             for (int i = 0; i < fieldCount; i++) {
                 Field field = plan.fields().get(i);
@@ -83,7 +85,7 @@ final class ElementDecoder {
                 }
                 String name = plan.column() + "." + field.name();
                 try (FieldValues decode = new FieldValues(field.info(), name, rows, factory)) {
-                    walk(plan, fieldReaders[i], decode, rows, entries, countedBy, firstRow, fileLocation);
+                    walk(plan, fieldReaders[i], decode, rows, entries, countedBy, rowsBefore, fileLocation);
                     if (decode.overflowed) {
                         ParquetColumnDecoding.warnTimestampOutOfRange(name, informationalWarningSink);
                     }
@@ -130,15 +132,17 @@ final class ElementDecoder {
 
     /**
      * The list entries of each row in a batch as the first leaf walked found them: how many entries and elements each row
-     * has, and which entries, numbered across the batch, are elements. One bit per entry, beside the values the block
-     * holds for each element.
+     * has, and which entries, numbered across the batch, are elements. The last, one bit per entry, is kept only when
+     * another leaf is compared with it.
      */
     private static final class Entries {
         private final int[] perRow;
         private final int[] elements;
-        private final BitSet isElement = new BitSet();
+        @Nullable
+        private final BitSet isElement;
 
-        Entries(int rows) {
+        Entries(int rows, boolean compared) {
+            this.isElement = compared ? new BitSet() : null;
             this.perRow = new int[rows];
             this.elements = new int[rows];
         }
@@ -156,7 +160,7 @@ final class ElementDecoder {
         int rows,
         Entries entries,
         @Nullable String countedBy,
-        long firstRow,
+        IntToLongFunction rowsBefore,
         String fileLocation
     ) {
         int listRep = plan.listRepLevel();
@@ -174,7 +178,9 @@ final class ElementDecoder {
                 boolean isElement = startsEntry && def >= elementDef;
                 if (startsEntry) {
                     if (countedBy == null) {
-                        entries.isElement.set(entry, isElement);
+                        if (entries.isElement != null) {
+                            entries.isElement.set(entry, isElement);
+                        }
                     } else {
                         sameEntries &= entries.isElement.get(entry) == isElement;
                     }
@@ -214,7 +220,7 @@ final class ElementDecoder {
                         fileLocation,
                         field.name,
                         elements,
-                        firstRow + r + 1,
+                        rowsBefore.applyAsLong(r) + 1,
                         countedBy,
                         entries.elements[r]
                     )
@@ -227,7 +233,7 @@ final class ElementDecoder {
                         fileLocation,
                         field.name,
                         countedBy,
-                        firstRow + r + 1
+                        rowsBefore.applyAsLong(r) + 1
                     )
                 );
             }

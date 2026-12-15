@@ -92,6 +92,13 @@ public class ChildReadTests extends AbstractScalarFunctionTestCase {
         reads(suppliers, "a missing key", List.of("{\"host\":\"a\"}"), "port", nullValue());
         reads(suppliers, "a key of a map without keys", List.of("{}"), "port", nullValue());
 
+        // A name is the key as it is written, whatever its characters. FIELD_EXTRACT refuses a key with brackets, so there is
+        // nothing to compare these with
+        String oddKeys = "{\"a\":[\"x\",\"y\"],\"a[0]\":\"z\",\"foo!#[]bar\":\"w\"}";
+        reads(suppliers, "a key with an index in brackets", List.of(oddKeys), "a[0]", equalTo(new BytesRef("z")));
+        reads(suppliers, "a key with brackets and other characters", List.of(oddKeys), "foo!#[]bar", equalTo(new BytesRef("w")));
+        reads(suppliers, "a missing key with brackets", List.of(oddKeys), "a[1]", nullValue());
+
         // A value that does not start as an object holds no key, without a warning: it is not read further, so it does not
         // matter whether it is another JSON value, nothing or the start of one
         for (String noObject : List.of("\"abc\"", "42", "[1]", "", "  ", "[1,")) {

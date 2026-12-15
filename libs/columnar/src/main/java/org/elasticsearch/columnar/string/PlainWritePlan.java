@@ -20,9 +20,9 @@ package org.elasticsearch.columnar.string;
 record PlainWritePlan(PlainSkipKind skipKind, boolean streamsValues, boolean checksOrder, boolean skipsRepeatedValueReads) {
 
     /**
-     * Returns the plan for a column, given its options and what its cursor offers. At most one of
-     * {@link #capturesBounds}, {@code streamsValues} and {@code checksOrder} is true. A column that asks for both kinds
-     * of region gets the separators of an ordered one.
+     * Returns the plan for a column, given its options and what its cursor offers. Exactly one of three holds: a
+     * skip kind captures the column, or {@code streamsValues} is true, or {@code checksOrder} is true. A column that
+     * asks for both kinds of region gets the separators of an ordered one.
      *
      * <p>Capturing needs the values to find the bounds of each chunk, so it does not stream. It tracks the order itself.
      * Where the cursor reports repeats, a repeat of a value already seen cannot change a bound and is not read. A column

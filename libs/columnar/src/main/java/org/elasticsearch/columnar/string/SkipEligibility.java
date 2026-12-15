@@ -20,14 +20,16 @@ import java.util.Arrays;
  * of the column cannot be ruled out of, averaged over sampled values. A lower score means the bounds rule out more
  * chunks, and one minus it is the share a query for a stored value skips. The sampled values come from entries spread
  * over the column, one from each, drawn by {@link ProbeSampler}. Each is compared with at most
- * {@link #MAX_SCORED_ENTRIES} entries, also spread over the column. The same column always gets the same answer.
+ * {@link #MAX_SCORED_ENTRIES} entries, also spread over the column. Up to that many entries every entry is compared, so
+ * the entry a probe came from counts. Above it only a spread subset is compared, and that entry counts only if it is in
+ * the subset. The same column always gets the same answer.
  *
  * <p>A column with {@code minEntriesToKeep} or more entries is kept or rejected. A column with fewer entries, but at
  * least {@code minEntriesToReject}, is rejected when its score reaches {@code minScoreToReject}. Otherwise nothing is
  * concluded.
  *
  * <p>For example, take 8 chunks and one probe drawn from each. The row "matches" counts the chunks whose bounds contain
- * the probe, the chunk it came from included. The bounds are shown uncut. When the bounds do not overlap, a probe
+ * the probe, the chunk it came from included, as all eight entries are compared. The bounds are shown uncut. When the bounds do not overlap, a probe
  * matches only its own chunk:
  * <pre>
  * chunk    0         1         2         ...  7

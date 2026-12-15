@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 
 /**
@@ -50,6 +51,7 @@ public final class EscfBatchBuilder implements Releasable {
 
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARTITION_CAPACITY = 4;
+    private static final int NO_PARTITION = -1;
     /** Parent index of top-level fields. */
     private static final int ROOT = 0;
 
@@ -57,6 +59,8 @@ public final class EscfBatchBuilder implements Releasable {
     private final Recycler<BytesRef> recycler;
     private final EscfRowBuffer rowBuffer;
     private Partition[] partitions;
+    /** The partition whose columns are being written and are not committed yet, or {@link #NO_PARTITION}. */
+    private int columnsPartition = NO_PARTITION;
     private String[] cachedPath;
 
     /** Creates a builder using the non-recycling recycler (suitable for tests). */
@@ -78,6 +82,7 @@ public final class EscfBatchBuilder implements Releasable {
      * {@link EscfRowBuffer#finishRow()} before {@link #commit(int)}.
      */
     public EscfRowBuffer beginRow() {
+        assert columnsPartition == NO_PARTITION : "row staged while the columns of partition [" + columnsPartition + "] are not committed";
         rowBuffer.beginRow();
         return rowBuffer;
     }
@@ -123,19 +128,24 @@ public final class EscfBatchBuilder implements Releasable {
     /**
      * Returns the builder of the top-level leaf {@code name} in {@code partitionKey}, adding the leaf to the schema if it is
      * new. The builder is at the partition's row count, with every row committed so far absent if the leaf is new. The caller
-     * appends the leaf's values for a run of rows to it, in row order, and then calls {@link #commitRows(int, int)} with the
-     * number of rows. A column that is not written for the run, or only for its first rows, is absent in the others.
+     * appends one value for each row of a run of rows to it, in row order, with {@link EscfColumnBuilder#addAbsent()} for a row
+     * that has none, and then calls {@link #commitRows(int, int)} with the number of rows. A leaf whose builder is not asked for
+     * is absent in those rows.
      *
      * <p>The values land in the column right away, so a caller that fails before {@link #commitRows(int, int)} must discard
      * this builder.
      */
     public EscfColumnBuilder column(int partitionKey, String name) {
         assert rowBuffer.isStarted() == false : "column written while a staged row is not committed";
+        assert columnsPartition == NO_PARTITION || columnsPartition == partitionKey
+            : "columns of partition [" + partitionKey + "] written while those of [" + columnsPartition + "] are not committed";
+        columnsPartition = partitionKey;
         final int leaf = schema.appendLeaf(name, ROOT);
         // A row staged later reads its scratch for every leaf, this one included.
         rowBuffer.ensureScratchCapacity(leaf + 1);
         final Partition partition = getOrCreatePartition(partitionKey);
         ensurePartitionBuilders(partition, schema.leafCount());
+        partition.written.set(leaf);
         return partition.builders.get(leaf);
     }
 
@@ -143,7 +153,8 @@ public final class EscfBatchBuilder implements Releasable {
      * Commits {@code rows} rows written through the builders that {@link #column(int, String)} returned, and returns the
      * zero-based index of the first of them within the partition.
      *
-     * @throws IllegalStateException if a column was given more than {@code rows} values
+     * @throws IllegalStateException if a column was given more than {@code rows} values. Fewer is as much of a mistake, as the
+     *     values after the row that was skipped are then one row early, but it is only asserted on.
      */
     public int commitRows(int partitionKey, int rows) {
         assert rows > 0 : "no rows to commit";
@@ -159,8 +170,12 @@ public final class EscfBatchBuilder implements Releasable {
                     "column [" + schema.getFullPath(c) + "] has [" + -missing + "] more rows than the [" + rows + "] committed"
                 );
             }
+            assert missing == 0 || partition.written.get(c) == false
+                : "column [" + schema.getFullPath(c) + "] was given [" + (rows - missing) + "] values for [" + rows + "] rows";
             builder.addAbsents(missing);
         }
+        partition.written.clear();
+        columnsPartition = NO_PARTITION;
         partition.docCount = docCount;
         return firstRow;
     }
@@ -310,6 +325,8 @@ public final class EscfBatchBuilder implements Releasable {
 
     private static final class Partition {
         final List<EscfColumnBuilder> builders = new ArrayList<>(INITIAL_CAPACITY);
+        /** The leaves whose builders {@link #column} returned since the last {@link #commitRows}. */
+        final BitSet written = new BitSet();
         int docCount;
     }
 }

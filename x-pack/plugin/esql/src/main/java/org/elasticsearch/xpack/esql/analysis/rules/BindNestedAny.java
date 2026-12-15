@@ -121,16 +121,27 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /**
-     * Inside {@code NESTED_ANY(collection, ...)} the names of the collection's fields are read through the column that has the name
-     * of the collection, wherever that column came from. Without a collection argument a name is a field of the nested object it
-     * names, and the column of the collection has to be there, with that name.
+     * Inside {@code NESTED_ANY(collection, ...)} the collection is the column of exactly that name, wherever that column came from,
+     * and the names of its fields are read through it: other columns of the row, whatever they are called, never change what a
+     * name of the condition reads. Without a collection argument a name is a field of the nested object it names, and the column of
+     * the collection has to be there, with that name.
      */
     private static Expression scope(NestedAny nested, Names names, Set<String> assigned, Map<String, String> aliases) {
+        Expression collection = nested.collection();
+        String argument = collection instanceof UnresolvedAttribute unresolved ? unresolved.name() : null;
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
-            if (attribute == nested.collection() && isNoColumn(attribute.name(), names, assigned)) {
+            if (attribute == collection && isNoColumn(attribute.name(), names, assigned)) {
                 return attribute;
             }
-            Dereferenced dereferenced = dereference(attribute, names, assigned, aliases);
+            Dereferenced dereferenced;
+            if (collection == null) {
+                dereferenced = dereference(attribute, names, assigned, aliases);
+            } else if (argument != null) {
+                dereferenced = dereferenceUnder(attribute, argument, names, assigned, aliases);
+            } else {
+                // The collection and the names under it were bound together; a name left can only be a mapped field of it.
+                dereferenced = new Dereferenced(attribute, false);
+            }
             Attribute field = nestedField(dereferenced.attribute(), names, assigned, dereferenced.viaColumn());
             return field == null ? attribute : field;
         });
@@ -148,19 +159,57 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private static Dereferenced dereference(UnresolvedAttribute attribute, Names names, Set<String> assigned, Map<String, String> aliases) {
         String name = attribute.name();
         for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
-            String prefix = name.substring(0, end);
-            String path = aliases.get(prefix);
-            if (path == null && assigned.contains(prefix) == false) {
-                path = names.collectionColumn(prefix);
-            }
-            if (path != null) {
-                return new Dereferenced(
-                    path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end)),
-                    true
-                );
+            Dereferenced dereferenced = dereference(attribute, end, names, assigned, aliases);
+            if (dereferenced != null) {
+                return dereferenced;
             }
         }
         return new Dereferenced(attribute, false);
+    }
+
+    /**
+     * Replaces the collection argument {@code argument} at the start of a name by the collection it stands for. A name that is
+     * not the argument or under it is left as it is: it can only be the mapped name of a field of the collection.
+     */
+    private static Dereferenced dereferenceUnder(
+        UnresolvedAttribute attribute,
+        String argument,
+        Names names,
+        Set<String> assigned,
+        Map<String, String> aliases
+    ) {
+        String name = attribute.name();
+        if (name.equals(argument) || name.startsWith(argument + ".")) {
+            Dereferenced dereferenced = dereference(attribute, argument.length(), names, assigned, aliases);
+            if (dereferenced != null) {
+                return dereferenced;
+            }
+        }
+        return new Dereferenced(attribute, false);
+    }
+
+    /** The name with its first {@code end} characters replaced by the collection that column stands for, or {@code null} if none. */
+    @Nullable
+    private static Dereferenced dereference(
+        UnresolvedAttribute attribute,
+        int end,
+        Names names,
+        Set<String> assigned,
+        Map<String, String> aliases
+    ) {
+        String name = attribute.name();
+        String prefix = name.substring(0, end);
+        String path = aliases.get(prefix);
+        if (path == null && assigned.contains(prefix) == false) {
+            path = names.collectionColumn(prefix);
+        }
+        if (path == null) {
+            return null;
+        }
+        return new Dereferenced(
+            path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end)),
+            true
+        );
     }
 
     /** Whether an earlier assignment of the same {@code EVAL} defines {@code name} or a column it is the parent of. */

@@ -142,6 +142,16 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         assertThat(onlyPredicate(plan).path(), equalTo("items"));
     }
 
+    public void testAnExplicitCollectionReadsOnlyItsOwnFields() {
+        for (String query : List.of(
+            "FROM ne | EVAL items.extra = items | WHERE NESTED_ANY(items, items.extra.qty > 4)",
+            "FROM ne | EVAL o = items, o.extra = items | WHERE NESTED_ANY(o, o.extra.qty > 4)",
+            "FROM ne | EVAL items.extra = items, hit = NESTED_ANY(items, items.extra.qty > 4)"
+        )) {
+            nestedAnalyzer().error(query, containsString("extra.qty"));
+        }
+    }
+
     public void testAnyWithOnlyTheCollectionAndTrue() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL o = items | EVAL hit = NESTED_ANY(o, true) | KEEP id, hit");
         assertThat(onlyPredicate(plan).path(), equalTo("items"));

@@ -32,6 +32,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -453,6 +454,60 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
         assertThat(names(plan.output()), contains("id", "hit", "items.qty"));
         assertThat(plan.output().get(2).dataType(), is(DataType.LONG));
+    }
+
+    public void testAColumnNamedLikeAnObjectOfTheCollectionDoesNotStopTheCallFromMoving() {
+        for (String query : List.of(
+            "FROM ne_obj | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL items.attrs = 100 "
+                + "| WHERE NESTED_ANY(items, items.attrs.color == \"red\") | KEEP id",
+            "FROM ne_obj | EVAL items.attrs = 100 | FORK (WHERE id == \"1\") (WHERE id == \"2\") "
+                + "| WHERE NESTED_ANY(items, items.attrs.color == \"red\") | KEEP id",
+            "FROM ne_obj | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL items.attrs = 100, "
+                + "hit = NESTED_ANY(items, items.attrs.color == \"red\") | KEEP id, hit"
+        )) {
+            LogicalPlan plan = withAnObjectUnderTheCollection().statement(query);
+            assertThat(query, predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+        }
+    }
+
+    public void testAnExplicitCollectionIsTheColumnOfExactlyThatName() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | EVAL a.b = events | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL a = items "
+                + "| WHERE NESTED_ANY(a.b, a.b.start > 20) | KEEP id"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("events", "events"));
+    }
+
+    public void testAnEvalWithNestedAnyAfterAMergeKeepsTheOrderOfItsColumns() {
+        for (String tail : List.of(
+            "EVAL marker = 1, hit = NESTED_ANY(items.qty > 4)",
+            "EVAL marker = 1 | EVAL hit = NESTED_ANY(items.qty > 4), after = 2",
+            "EVAL o = items, marker = 1, hit = NESTED_ANY(o, o.qty > 4)"
+        )) {
+            List<String> withoutMerge = names(nestedAnalyzer().statement("FROM ne | " + tail).output());
+            List<String> afterFork = names(
+                nestedAnalyzer().statement("FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | " + tail).output()
+            ).stream().filter(name -> name.equals("_fork") == false).toList();
+            assertThat(tail, afterFork, equalTo(withoutMerge));
+        }
+    }
+
+    private TestAnalyzer withAnObjectUnderTheCollection() {
+        return nestedAnalyzer().addIndex(
+            "ne_obj",
+            resolution(
+                "ne_obj",
+                index(
+                    "ne_obj",
+                    IndexMode.STANDARD,
+                    field("id", "keyword"),
+                    field("items", "nested"),
+                    field("items.qty", "long"),
+                    field("items.attrs", "object"),
+                    field("items.attrs.color", "keyword")
+                )
+            )
+        );
     }
 
     private TestAnalyzer withColumnOnlyInOneBranch() {

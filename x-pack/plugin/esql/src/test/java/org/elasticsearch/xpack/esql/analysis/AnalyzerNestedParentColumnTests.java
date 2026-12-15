@@ -241,8 +241,9 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testDescribeLeavesOutACollectionAlias() {
         for (String query : List.of(
             "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o, o.sku | DESCRIBE",
-            "FROM ne | EVAL o = items | KEEP id, o | DESCRIBE",
-            "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, o | DESCRIBE"
+            "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o | DESCRIBE",
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") "
+                + "| WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o | DESCRIBE"
         )) {
             LogicalPlan plan = nestedAnalyzer().statement(query);
             assertThat(query, describedColumns(plan.collect(LocalRelation.class).getFirst()), not(hasItem("o")));
@@ -252,8 +253,9 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testDedupLeavesOutACollectionAlias() {
         for (String query : List.of(
             "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o, o.sku | DEDUP",
-            "FROM ne | EVAL o = items | KEEP id, o | DEDUP",
-            "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, o | DEDUP"
+            "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o | DEDUP",
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") "
+                + "| WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o | DEDUP"
         )) {
             LogicalPlan plan = nestedAnalyzer().statement(query);
             List<String> keys = new ArrayList<>();

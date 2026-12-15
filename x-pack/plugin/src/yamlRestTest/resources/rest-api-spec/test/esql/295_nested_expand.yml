@@ -731,6 +731,20 @@ setup:
         body:
           query: 'FROM ne_flattened_alias | RENAME items AS i | WHERE NESTED_ANY(i.attrs.color == "red" AND i.qty == 2) | STATS c = COUNT(*)'
   - match: { values.0: [0] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_flattened_alias | EVAL items.attrs = 100 | WHERE NESTED_ANY(items, items.attrs.color == "red") | STATS c = COUNT(*)'
+  - match: { values.0: [1] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM ne_flattened_alias | FORK (EVAL branch = 1) (EVAL branch = 2) | EVAL items.attrs = 100 | WHERE NESTED_ANY(items, items.attrs.color == "red") | STATS c = COUNT(*)'
+  - match: { values.0: [2] }
 
 ---
 "A column of the query named _doc does not replace the document NESTED_EXPAND reads":

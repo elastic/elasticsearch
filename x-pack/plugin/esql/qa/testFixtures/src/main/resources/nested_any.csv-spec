@@ -946,6 +946,39 @@ id:keyword
 1
 ;
 
+anyReadsTheCollectionOfExactlyItsArgumentAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| EVAL a.b = events
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL a = items
+| WHERE NESTED_ANY(a.b, a.b.start > 20)
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+evalWithAnyAfterForkKeepsTheOrderOfItsColumns
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL marker = 1, hit = NESTED_ANY(items.qty > 4)
+| SORT id
+;
+
+id:keyword | _fork:keyword | marker:integer | hit:boolean
+1          | fork1         | 1              | false
+3          | fork2         | 1              | true
+;
+
 anyReadsTheAliasOfTheSameEvalNotAnEarlierAliasOfTheNameAfterFork
 required_capability: fn_nested_any
 required_capability: nested_collection_column

@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 170208
+pr: 170216
+summary: Reject `_terms_enum` on slice-enabled indices
+type: bug

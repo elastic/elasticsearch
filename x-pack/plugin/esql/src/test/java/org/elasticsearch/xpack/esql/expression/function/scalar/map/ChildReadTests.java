@@ -15,6 +15,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -32,12 +33,15 @@ import static org.elasticsearch.compute.data.BlockUtils.toJavaObject;
 import static org.elasticsearch.compute.expression.ConstantEvaluators.CONSTANT_NULL_FACTORY;
 import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.driverContext;
 import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.evaluator;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
-public class MapValueReadTests extends ESTestCase {
+public class ChildReadTests extends ESTestCase {
 
     public void testReadsAKeyOfAFlattenedValue() {
         assertThat(read(flattened("{\"host\":\"a\",\"host.name\":\"b\"}"), "host").fold(FoldContext.small()), equalTo(new BytesRef("a")));
@@ -85,6 +89,42 @@ public class MapValueReadTests extends ESTestCase {
             "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
             "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
         );
+    }
+
+    /**
+     * A value is only read up to the key. What follows the key is not parsed, so it cannot fail the row, while the same value
+     * fails the row for a key that it does not hold before its end.
+     */
+    public void testInvalidJsonAfterTheKeyGoesUnnoticed() {
+        String json = "{\"host\":\"a\", !!garbage";
+        assertThat(read(flattened(json), "host").fold(FoldContext.small()), equalTo(new BytesRef("a")));
+        assertThat(read(flattened(json), "port").fold(FoldContext.small()), nullValue());
+        assertWarnings(
+            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
+            "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
+        );
+    }
+
+    /**
+     * A value that one map holds twice is in the result twice: the value is parsed and not read from the index, which would
+     * hold it once.
+     */
+    public void testAValueThatAMapHoldsTwiceIsKeptTwice() {
+        assertThat(
+            read(flattened("{\"host\":[\"b\",\"a\",\"a\"]}"), "host").fold(FoldContext.small()),
+            equalTo(List.of(new BytesRef("b"), new BytesRef("a"), new BytesRef("a")))
+        );
+    }
+
+    /**
+     * A map that holds the key without a value of its own adds nothing to what the other maps of the row hold.
+     */
+    public void testAMapWithoutAValueForTheKeyNextToOneWithAValue() {
+        assertThat(
+            read(flattened("{\"host\":null}", "{\"host\":\"a\"}", "{\"host\":{\"name\":\"b\"}}"), "host").fold(FoldContext.small()),
+            equalTo(new BytesRef("a"))
+        );
+        assertThat(read(flattened("{\"host\":null}", "{\"host\":{}}", "{\"host\":[]}"), "host").fold(FoldContext.small()), nullValue());
     }
 
     /**
@@ -138,18 +178,58 @@ public class MapValueReadTests extends ESTestCase {
                 page.releaseBlocks();
             }
         }
+        context.finish();
+        assertThat(context.warnings(), empty());
         for (CircuitBreaker breaker : breakers) {
             assertThat(breaker.getUsed(), equalTo(0L));
         }
     }
 
     /**
-     * A map of the null type, as a {@code null} literal is, has a child of the null type and needs no evaluator of its own.
+     * A map that cannot be parsed fails its row only: the rows after it are read, and nothing of the maps before it in the same
+     * row is left in the result.
+     */
+    public void testAnInvalidMapFailsItsRowOnly() {
+        List<CircuitBreaker> breakers = new ArrayList<>();
+        DriverContext context = driverContext(breakers);
+        ExpressionEvaluator.Factory factory = evaluator(read(field("attrs"), "host"));
+        try (BytesRefBlock.Builder maps = context.blockFactory().newBytesRefBlockBuilder(4)) {
+            maps.appendBytesRef(new BytesRef("{\"host\":\"a\"}"));
+            maps.beginPositionEntry();
+            maps.appendBytesRef(new BytesRef("{\"host\":\"b\"}"));
+            maps.appendBytesRef(new BytesRef("{\"host\":"));
+            maps.endPositionEntry();
+            maps.appendBytesRef(new BytesRef("{\"host\":\"c\"}"));
+            maps.appendBytesRef(new BytesRef("{\"port\":\"1\"}"));
+            Page page = new Page(maps.build());
+            try (ExpressionEvaluator evaluator = factory.get(context); Block block = evaluator.eval(page)) {
+                assertThat(block.getPositionCount(), equalTo(4));
+                assertThat(toJavaObject(block, 0), equalTo(new BytesRef("a")));
+                assertThat(block.isNull(1), equalTo(true));
+                assertThat(toJavaObject(block, 2), equalTo(new BytesRef("c")));
+                assertThat(block.isNull(3), equalTo(true));
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        // An evaluator that runs in a driver gives its warnings to the driver, which has them once it is finished
+        context.finish();
+        assertThat(
+            context.warnings(),
+            contains(containsString("evaluation of [] failed, treating result as null"), containsString("invalid JSON input"))
+        );
+        for (CircuitBreaker breaker : breakers) {
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
+     * A map of the null type, as a {@code null} literal is, keeps the type of its child and needs no evaluator of its own.
      */
     public void testAMapOfTheNullTypeHasANullChild() {
-        MapValueRead read = read(Literal.NULL, "host");
+        ChildRead read = read(Literal.NULL, "host");
         assertThat(read.typeResolved().resolved(), equalTo(true));
-        assertThat(read.dataType(), equalTo(DataType.NULL));
+        assertThat(read.dataType(), equalTo(DataType.KEYWORD));
         // The map is not evaluated, so there is nothing to make its evaluator with
         assertThat(read.toEvaluator(null), sameInstance(CONSTANT_NULL_FACTORY));
     }
@@ -170,15 +250,30 @@ public class MapValueReadTests extends ESTestCase {
         assertThat(read(flattened("{}"), "").typeResolved().resolved(), equalTo(false));
     }
 
+    /**
+     * The type check is what keeps a read off a value without children. An expression that skipped it fails when it is turned
+     * into an evaluator, and does not read something else.
+     */
+    public void testNoEvaluatorForAValueWithoutChildren() {
+        ChildRead read = read(Literal.keyword(Source.EMPTY, "x"), "host");
+        EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> read.toEvaluator(null));
+        assertThat(e.getMessage(), equalTo("cannot read [host] from a value of type [keyword]"));
+    }
+
     public void testReadsOfDifferentChildrenAreDifferent() {
         Expression map = field("attrs");
         assertThat(read(map, "host"), equalTo(read(map, "host")));
         assertThat(read(map, "host"), not(equalTo(read(map, "port"))));
         assertThat(read(map, "host").hashCode(), not(equalTo(read(map, "port").hashCode())));
+        assertThat(read(map, "host"), not(equalTo(new ChildRead(Source.EMPTY, map, "host", DataType.LONG))));
     }
 
-    private static MapValueRead read(Expression map, String path) {
-        return new MapValueRead(Source.EMPTY, map, path);
+    public void testNamesTheMapAndTheChild() {
+        assertThat(read(field("attrs"), "host.name").nodeString(), containsString("host.name"));
+    }
+
+    private static ChildRead read(Expression map, String path) {
+        return new ChildRead(Source.EMPTY, map, path, DataType.KEYWORD);
     }
 
     private static Literal flattened(String json) {

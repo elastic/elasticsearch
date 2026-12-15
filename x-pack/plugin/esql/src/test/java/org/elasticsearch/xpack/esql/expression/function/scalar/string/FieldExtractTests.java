@@ -82,6 +82,20 @@ public class FieldExtractTests extends AbstractScalarFunctionTestCase {
                 .withWarning("Line 1:1: java.lang.IllegalArgumentException: path [missing] does not exist");
         }));
 
+        suppliers.add(new TestCaseSupplier("value that is no object", types(DataType.FLATTENED, DataType.KEYWORD), () -> {
+            assumeTrue("Requires FIELD_EXTRACT_FUNCTION capability", EsqlCapabilities.Cap.FIELD_EXTRACT_FUNCTION.isEnabled());
+            return new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(new BytesRef(randomFrom("\"abc\"", "42", "[1]")), DataType.FLATTENED, "field"),
+                    new TestCaseSupplier.TypedData(new BytesRef("a"), DataType.KEYWORD, "path")
+                ),
+                "FieldExtractEvaluator[flattenedJson=Attribute[channel=0], path=Attribute[channel=1]]",
+                DataType.KEYWORD,
+                nullValue()
+            ).withWarning("Line 1:1: evaluation of [source] failed, treating result as null. Only first 20 failures recorded.")
+                .withWarning("Line 1:1: java.lang.IllegalArgumentException: path [a] does not exist");
+        }));
+
         addRandomizedMissingPathSuppliers(suppliers);
 
         addRandomizedMatchingPathSuppliers(suppliers);

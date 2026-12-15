@@ -250,6 +250,21 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(match.isRuntimeSearch(), is(false));
     }
 
+    /** The filter reads a column the join adds, so it stays above the join, where the child documents of the rows are not read. */
+    public void testSearchOfAChildInAFilterLeftAboveALookupJoinIsRefusedBeforeDispatch() {
+        assertThat(
+            error(
+                "FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup_rt ON id "
+                    + "| WHERE MATCH(items.sku, \"a\") OR items.calc == 1 | KEEP id, items.sku"
+            ),
+            containsString("only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched")
+        );
+    }
+
+    public void testSearchOfAChildInAFilterAboveAnEvalItReadsIsAccepted() {
+        nestedPlan("FROM ne | NESTED_EXPAND items | EVAL n = items.qty + 1 | WHERE MATCH(items.sku, \"a\") OR n == 1" + KEEP);
+    }
+
     private Filter filterAboveExpansion(String query) {
         LogicalPlan plan = nestedPlan(query);
         var limit = asLimit(as(plan, Project.class).child(), 1000, false);

@@ -334,6 +334,35 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    public void testParentDocumentsOfAnotherIndexWithAFieldOfTheChildsNameAreNotSearched() {
+        assertAcked(prepareCreate("nested_idx").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "outer": {"properties": {
+              "items": {"type": "nested", "properties": {"note": {"type": "text"}}}}}}}
+            """));
+        assertAcked(prepareCreate("flat_idx").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "outer": {"type": "object", "subobjects": false, "properties": {
+              "items.note": {"type": "text"}}}}}
+            """));
+        prepareIndex("nested_idx").setId("1").setSource("""
+            {"id": "a", "outer": {"items": [{"note": "hello"}]}}""", XContentType.JSON).get();
+        prepareIndex("flat_idx").setId("1").setSource("""
+            {"id": "b", "outer": {"items.note": "hello"}}""", XContentType.JSON).get();
+        refresh("nested_idx", "flat_idx");
+        String from = "FROM nested_idx, flat_idx METADATA _score | NESTED_EXPAND outer.items | WHERE ";
+        String keep = " | KEEP id, outer.items.note | SORT id";
+        try (EsqlQueryResponse response = run(from + "MATCH(outer.items.note, \"hello\")" + keep)) {
+            assertThat(getValuesList(response), equalTo(List.of(row("a", "hello"))));
+        }
+        try (EsqlQueryResponse response = run(from + "NOT MATCH(outer.items.note, \"hello\")" + keep)) {
+            assertThat(getValuesList(response), equalTo(List.of(row("b", null))));
+        }
+        try (EsqlQueryResponse response = run(from + "MATCH(outer.items.note, \"hello\") | KEEP id, _score | SORT id")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.stream().map(r -> r.get(0)).toList(), equalTo(List.of("a")));
+            assertThat((Double) rows.get(0).get(1), greaterThan(0.0));
+        }
+    }
+
     public void testMatchAfterALimitIsRefused() {
         assertRefused("FROM notes | NESTED_EXPAND items | LIMIT 100 | WHERE MATCH(items.searched, \"Hello\") | KEEP id");
     }

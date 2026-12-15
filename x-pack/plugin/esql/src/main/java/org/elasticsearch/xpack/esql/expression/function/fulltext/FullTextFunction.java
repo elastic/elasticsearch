@@ -59,6 +59,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
@@ -757,6 +758,40 @@ public abstract class FullTextFunction extends Function
             return null;
         }
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
+    }
+
+    /**
+     * After optimization, a search of an expanded child must sit where the physical plan can read the child documents of the rows
+     * it filters: directly over its expansion, with at most evaluations between them. The analyzer accepts more, as a filter over
+     * a join or another expansion that the optimizer moves below it is fine, so a filter left above one is refused here.
+     */
+    final void verifyExpandedChildReachable(LogicalPlan plan, Expression field, Failures failures) {
+        if (plan instanceof Filter == false
+            || (this instanceof Match == false && this instanceof MatchPhrase == false)
+            || isRuntimeSearch()
+            || isInCurrentNode(plan, this) == false) {
+            return;
+        }
+        FieldAttribute child = resolveSearchedColumn(plan, field).field();
+        if (child == null || NestedExpand.expands(plan, child) == false) {
+            return;
+        }
+        LogicalPlan below = plan.children().get(0);
+        while (below instanceof Eval) {
+            below = below.children().get(0);
+        }
+        if (below instanceof NestedExpand expand && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))) {
+            return;
+        }
+        failures.add(
+            fail(
+                field,
+                "[{}] {} cannot search [{}]: only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched",
+                functionName(),
+                functionType(),
+                field.sourceText()
+            )
+        );
     }
 
     /**

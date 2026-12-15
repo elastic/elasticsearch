@@ -2963,7 +2963,7 @@ public class LocalExecutionPlanner {
      * The full-text functions of a filter that read the expansion search the child documents of its rows, which the expansion
      * gives in {@code channel}, rather than the values in the rows.
      */
-    private record ChildSearch(Set<NameId> columns, int channel) {}
+    private record ChildSearch(Set<NameId> columns, int channel, String path) {}
 
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
         if (filter.condition().anyMatch(LocalExecutionPlanner::searchesIndex) == false) {
@@ -2975,7 +2975,7 @@ public class LocalExecutionPlanner {
         if (NestedChildSearch.searchesChildren(filter.condition(), columns)) {
             ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
             PhysicalOperation source = planWithChildDocs(filter.child(), expand, childDocs, context);
-            ChildSearch childSearch = new ChildSearch(columns, source.layout.get(childDocs.id()).channel());
+            ChildSearch childSearch = new ChildSearch(columns, source.layout.get(childDocs.id()).channel(), expand.path());
             PhysicalOperation filtered = planFilter(filter, source, childSearch, context);
             List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
             return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
@@ -3069,7 +3069,14 @@ public class LocalExecutionPlanner {
         );
         ExpressionEvaluator.Factory scorer = childSearch == null
             ? ScoreMapper.toScorer(condition, context.shardContexts, toEvaluator)
-            : NestedChildSearch.scorer(condition, childSearch.columns(), childSearch.channel(), filterOperation.layout, toEvaluator);
+            : NestedChildSearch.scorer(
+                condition,
+                childSearch.columns(),
+                childSearch.channel(),
+                childSearch.path(),
+                filterOperation.layout,
+                toEvaluator
+            );
         return filterOperation.with(new ScoreOperator.ScoreOperatorFactory(scorer, scoreBlock), filterOperation.layout);
     }
 
@@ -3148,7 +3155,14 @@ public class LocalExecutionPlanner {
             );
             return source.with(
                 new FilterOperatorFactory(
-                    NestedChildSearch.evaluator(condition, childSearch.columns(), childSearch.channel(), source.layout, parents)
+                    NestedChildSearch.evaluator(
+                        condition,
+                        childSearch.columns(),
+                        childSearch.channel(),
+                        childSearch.path(),
+                        source.layout,
+                        parents
+                    )
                 ),
                 source.layout
             );

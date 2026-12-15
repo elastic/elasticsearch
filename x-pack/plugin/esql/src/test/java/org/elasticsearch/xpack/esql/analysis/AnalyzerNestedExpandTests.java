@@ -366,6 +366,13 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testMatchOnExpandedChildAfterAnMvExpandIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | MV_EXPAND items.qty | WHERE MATCH(items.sku, \"a\") OR items.qty == 1 | KEEP id",
+            containsString("[MATCH] function cannot be used after MV_EXPAND")
+        );
+    }
+
     public void testMatchOnExpandedChildAfterAStatsIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) BY items.sku | WHERE MATCH(items.sku, \"a\")",

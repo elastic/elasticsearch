@@ -344,8 +344,17 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * the shards build it as a query of those documents rather than of the parents.
      */
     static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents) {
+        return onChildDocuments(parents, null);
+    }
+
+    /** As above, and a query only matches the child documents of the nested field at {@code path} when it is not {@code null}. */
+    static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents, @Nullable String path) {
         IndexedByShardId<EsPhysicalOperationProviders.ShardContext> children = parents.shardContexts()
-            .map(shard -> shard instanceof EsPhysicalOperationProviders.DefaultShardContext context ? context.childDocuments() : shard);
+            .map(
+                shard -> shard instanceof EsPhysicalOperationProviders.DefaultShardContext context
+                    ? (path == null ? context.childDocuments() : context.childDocuments(path))
+                    : shard
+            );
         return new EvaluatorMapper.ToEvaluator() {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {

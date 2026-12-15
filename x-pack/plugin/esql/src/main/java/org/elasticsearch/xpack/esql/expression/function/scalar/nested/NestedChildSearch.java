@@ -81,11 +81,12 @@ public final class NestedChildSearch {
         Expression condition,
         Set<NameId> columns,
         int childDocChannel,
+        String path,
         Layout layout,
         EvaluatorMapper.ToEvaluator parents
     ) {
         checkSearchesIndexedChildren(condition, columns, parents);
-        return childAware(columns, childDocChannel, layout, parents).apply(condition);
+        return childAware(columns, childDocChannel, path, layout, parents).apply(condition);
     }
 
     /**
@@ -96,23 +97,25 @@ public final class NestedChildSearch {
         Expression condition,
         Set<NameId> columns,
         int childDocChannel,
+        String path,
         Layout layout,
         EvaluatorMapper.ToEvaluator parents
     ) {
         checkSearchesIndexedChildren(condition, columns, parents);
-        return scorer(condition, columns, childDocChannel, childAware(columns, childDocChannel, layout, parents), parents);
+        return scorer(condition, columns, childDocChannel, path, childAware(columns, childDocChannel, path, layout, parents), parents);
     }
 
     private static ExpressionEvaluator.Factory scorer(
         Expression expression,
         Set<NameId> columns,
         int childDocChannel,
+        String path,
         EvaluatorMapper.ToEvaluator childAware,
         EvaluatorMapper.ToEvaluator parents
     ) {
         if (searchesChild(expression, columns)) {
             ExpressionScoreMapper function = (ExpressionScoreMapper) expression;
-            EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents);
+            EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents, path);
             return searchingChildDocs(function.toScorer(new ExpressionScoreMapper.ToScorer() {
                 @Override
                 public ExpressionEvaluator.Factory toScorer(Expression expression) {
@@ -134,7 +137,7 @@ public final class NestedChildSearch {
             return mapper.toScorer(new ExpressionScoreMapper.ToScorer() {
                 @Override
                 public ExpressionEvaluator.Factory toScorer(Expression nested) {
-                    return scorer(nested, columns, childDocChannel, childAware, parents);
+                    return scorer(nested, columns, childDocChannel, path, childAware, parents);
                 }
 
                 @Override
@@ -176,11 +179,12 @@ public final class NestedChildSearch {
     private static EvaluatorMapper.ToEvaluator childAware(
         Set<NameId> columns,
         int childDocChannel,
+        String path,
         Layout layout,
         EvaluatorMapper.ToEvaluator parents
     ) {
         EvaluatorMapper.ToEvaluator onPage = EvalMapper.toEvaluatorContext(layout, parents);
-        EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents);
+        EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents, path);
         return new EvaluatorMapper.ToEvaluator() {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {

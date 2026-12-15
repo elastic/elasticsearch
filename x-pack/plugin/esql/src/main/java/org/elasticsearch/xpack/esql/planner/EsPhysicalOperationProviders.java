@@ -51,6 +51,7 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.mapper.NestedLookup;
+import org.elasticsearch.index.mapper.NestedPathFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.UnmappedFields;
@@ -888,6 +889,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         private final LongAdder rowsEmitted;
         /** Whether this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
         private final boolean childDocuments;
+        /** The nested path whose child documents a query of {@link #childDocuments} is kept to, or {@code null} for every one. */
+        @Nullable
+        private final String childPath;
 
         public DefaultShardContext(int index, Releasable releasable, SearchExecutionContext ctx, AliasFilter aliasFilter) {
             this(index, releasable, ctx, aliasFilter, new LongAdder());
@@ -910,9 +914,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
             this.childDocuments = false;
+            this.childPath = null;
         }
 
-        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk, boolean childDocuments) {
+        private DefaultShardContext(
+            DefaultShardContext context,
+            UnmappedFields.Walk sourceWalk,
+            boolean childDocuments,
+            @Nullable String childPath
+        ) {
             this.index = context.index;
             this.releasable = context.releasable;
             this.ctx = context.ctx;
@@ -922,11 +932,12 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
             this.childDocuments = childDocuments;
+            this.childPath = childPath;
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
         DefaultShardContext withSourceWalk(@Nullable UnmappedFields.Walk sourceWalk) {
-            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, childDocuments);
+            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, childDocuments, childPath);
         }
 
         /**
@@ -935,7 +946,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * match the children of parents that were already selected.
          */
         public DefaultShardContext childDocuments() {
-            return childDocuments ? this : new DefaultShardContext(this, sourceWalk, true);
+            return childDocuments && childPath == null ? this : new DefaultShardContext(this, sourceWalk, true, null);
+        }
+
+        /**
+         * As {@link #childDocuments()}, and a query only matches the child documents of the nested field at {@code path}: a
+         * document that is not one of them, such as a parent that indexes a field of the same name, does not match.
+         */
+        public DefaultShardContext childDocuments(String path) {
+            return new DefaultShardContext(this, sourceWalk, true, path);
         }
 
         /** The context this shard resolves field names with. */
@@ -1104,7 +1123,12 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         public Query toQuery(QueryBuilder queryBuilder) {
             Query query = ctx.toQuery(queryBuilder).query();
             if (childDocuments) {
-                return query;
+                if (childPath == null) {
+                    return query;
+                }
+                return new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)
+                    .add(NestedPathFieldMapper.filter(ctx.indexVersionCreated(), childPath), BooleanClause.Occur.FILTER)
+                    .build();
             }
             if (ctx.nestedLookup() != NestedLookup.EMPTY && NestedHelper.mightMatchNestedDocs(query, ctx)) {
                 // filter out nested documents

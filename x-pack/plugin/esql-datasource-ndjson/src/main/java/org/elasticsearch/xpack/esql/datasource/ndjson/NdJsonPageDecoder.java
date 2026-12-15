@@ -1922,7 +1922,7 @@ public class NdJsonPageDecoder implements Closeable {
                 }
             }
             if (overflowStamp == stamp) {
-                overflowNames.releaseIfLarge();
+                overflowNames.reset();
             }
             if (names > widestObject) {
                 widestObject = names;
@@ -2923,9 +2923,8 @@ public class NdJsonPageDecoder implements Closeable {
      * does not decode must still be checked, or whether a record drops would depend on what the query projects.
      * <p>
      * The names of each open object are held in {@link #skipScopes}, one {@link NameScope} per nesting depth, reused
-     * for every skipped value this decoder reads. A scope is reset when an object opens at its depth, not when one
-     * closes, so a walk abandoned by an exception leaves nothing for the next one to trip over. Closing only lets
-     * go of a set too large to keep.
+     * for every skipped value this decoder reads. A scope is emptied when its object closes and again when an object
+     * opens at its depth, so a walk abandoned by an exception leaves nothing for the next one to trip over.
      * <p>
      * Every skip in this class goes through here, including the ones that today are only ever handed a scalar, so no
      * call site has to prove what it can be given.
@@ -2956,7 +2955,7 @@ public class NdJsonPageDecoder implements Closeable {
                 // An array takes a depth of its own so the object it sits in keeps its scope, and holds no names.
                 case START_ARRAY -> depth++;
                 case END_OBJECT -> {
-                    skipScopes[depth].releaseIfLarge();
+                    skipScopes[depth].reset();
                     if (depth-- == 0) {
                         return;
                     }
@@ -2988,15 +2987,15 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * The names read so far in one JSON object, kept for reuse by the next object checked in the same place. The
-     * first two names sit in fields, so an object of one or two members never touches the set, and the set is
-     * cleared for the next object rather than allocated again.
+     * The names read so far in one JSON object. The first two sit in fields, so an object of one or two members
+     * never touches the set. The set's table is kept for the next object checked in the same place, unless it grew
+     * past {@link #MAX_RETAINED_NAMES}; the names are not.
      */
     private static final class NameScope {
         /**
          * A set that held more names than this is dropped rather than cleared: clearing walks the whole table, so
-         * one very wide object would otherwise tax every later object checked here. Below it the set is kept, since
-         * building a set again for every object of a few hundred names costs more than clearing one.
+         * one very wide object would otherwise tax every later object checked here. Up to it the set is kept, since
+         * building a set again for every object of a hundred or so names costs more than clearing one.
          */
         static final int MAX_RETAINED_NAMES = 256;
 
@@ -3032,16 +3031,10 @@ public class NdJsonPageDecoder implements Closeable {
         }
 
         /**
-         * Called when the object closes normally, so a very wide one does not hold its names until the next
-         * object arrives here. A set small enough to keep is left for {@link #reset} to clear.
+         * Forgets the object's names and keeps the emptied set unless it grew too large. Called when an object
+         * closes normally, so its names do not outlive it, and again before the next object's first name, which
+         * is what cleans up after an object an exception abandoned.
          */
-        void releaseIfLarge() {
-            if (restInUse && rest.size() > MAX_RETAINED_NAMES) {
-                rest = null;
-                restInUse = false;
-            }
-        }
-
         void reset() {
             first = null;
             second = null;

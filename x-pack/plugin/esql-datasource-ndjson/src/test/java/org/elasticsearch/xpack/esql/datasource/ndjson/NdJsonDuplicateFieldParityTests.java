@@ -289,8 +289,9 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
                 names.add(NUMBER);
             }
             if (rarely()) {
-                // More distinct names than a node keeps slots for, or a skipped object's scope keeps a set for.
-                int count = between(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 1, NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 3);
+                // More distinct names than a node keeps slots for before it has seen a wide object, and (two more, for
+                // the names a scope keeps in fields) than a skipped object's scope keeps a set for; both limits are 256.
+                int count = between(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 3, NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 3);
                 int offset = between(0, 2000);
                 for (int i = 0; i < count; i++) {
                     names.add("k" + (offset + i));

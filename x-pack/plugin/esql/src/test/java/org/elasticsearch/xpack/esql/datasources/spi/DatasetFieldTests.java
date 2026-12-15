@@ -181,4 +181,117 @@ public class DatasetFieldTests extends ESTestCase {
             equalTo(shell + HeapEstimates.stringBytes("items") + HeapEstimates.mapShapeBytes(items.children()) + elementBytes)
         );
     }
+
+    private static final DatasetField LONG_VALUE = DatasetField.value("n", DataType.LONG, true);
+
+    /** A value holds no fields, and is not an object, which is what a struct is. */
+    public void testValueHasNoChildrenAndIsNotAnObject() {
+        Map<String, DatasetField> child = Map.of("n", LONG_VALUE);
+        IllegalArgumentException withChildren = expectThrows(
+            IllegalArgumentException.class,
+            () -> new DatasetField("v", DatasetField.Kind.VALUE, DataType.KEYWORD, true, child)
+        );
+        assertEquals("value [v] has children", withChildren.getMessage());
+        IllegalArgumentException object = expectThrows(
+            IllegalArgumentException.class,
+            () -> new DatasetField("v", DatasetField.Kind.VALUE, DataType.OBJECT, true, Map.of())
+        );
+        assertEquals("value [v] is [OBJECT], which is a struct's type", object.getMessage());
+    }
+
+    public void testStructIsAnObject() {
+        assertEquals(DataType.OBJECT, DatasetField.struct("s", true, Map.of("n", LONG_VALUE)).dataType());
+        // A struct may hold no fields.
+        assertTrue(DatasetField.struct("s", true, Map.of()).children().isEmpty());
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new DatasetField("s", DatasetField.Kind.STRUCT, DataType.UNSUPPORTED, true, Map.of("n", LONG_VALUE))
+        );
+        assertEquals("struct [s] must be [OBJECT], got [UNSUPPORTED]", e.getMessage());
+    }
+
+    public void testListHasItsElementAsItsOneChild() {
+        DatasetField list = DatasetField.list("l", true, LONG_VALUE);
+        assertEquals(DatasetField.Kind.LIST, list.kind());
+        assertEquals(DataType.UNSUPPORTED, list.dataType());
+        assertEquals(1, list.children().size());
+        assertEquals(LONG_VALUE.withName(list.element().name()), list.element());
+
+        DatasetField element = list.element();
+        for (Map<String, DatasetField> children : List.<Map<String, DatasetField>>of(
+            Map.of(),
+            Map.of("n", LONG_VALUE),
+            Map.of(element.name(), element, "n", LONG_VALUE)
+        )) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> new DatasetField("l", DatasetField.Kind.LIST, DataType.UNSUPPORTED, true, children)
+            );
+            assertThat(e.getMessage(), equalTo("list [l] must have its element as its one child, got " + children.keySet()));
+        }
+        IllegalArgumentException typed = expectThrows(
+            IllegalArgumentException.class,
+            () -> new DatasetField("l", DatasetField.Kind.LIST, DataType.KEYWORD, true, list.children())
+        );
+        assertEquals("list [l] must be [UNSUPPORTED], got [KEYWORD]", typed.getMessage());
+    }
+
+    public void testMapHasItsKeyAndItsValueAsItsChildren() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, true);
+        DatasetField map = DatasetField.map("m", true, key, LONG_VALUE);
+        assertEquals(DatasetField.Kind.MAP, map.kind());
+        assertEquals(DataType.UNSUPPORTED, map.dataType());
+        assertEquals(2, map.children().size());
+        assertEquals(DataType.KEYWORD, map.key().dataType());
+        assertEquals(DataType.LONG, map.value().dataType());
+
+        Map<String, DatasetField> keyOnly = Map.of(map.key().name(), map.key());
+        Map<String, DatasetField> withAnother = Map.of(map.key().name(), map.key(), map.value().name(), map.value(), "n", LONG_VALUE);
+        Map<String, DatasetField> otherNames = Map.of(map.key().name(), map.key(), "n", LONG_VALUE);
+        for (Map<String, DatasetField> children : List.of(keyOnly, withAnother, otherNames)) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> new DatasetField("m", DatasetField.Kind.MAP, DataType.UNSUPPORTED, true, children)
+            );
+            assertThat(e.getMessage(), equalTo("map [m] must have its key and its value as its children, got " + children.keySet()));
+        }
+        // A map a source can serve is flattened; until then it is unsupported, and nothing else.
+        assertEquals(DataType.FLATTENED, new DatasetField("m", DatasetField.Kind.MAP, DataType.FLATTENED, true, map.children()).dataType());
+        IllegalArgumentException typed = expectThrows(
+            IllegalArgumentException.class,
+            () -> new DatasetField("m", DatasetField.Kind.MAP, DataType.KEYWORD, true, map.children())
+        );
+        assertEquals("map [m] must be [UNSUPPORTED] or [FLATTENED], got [KEYWORD]", typed.getMessage());
+    }
+
+    /** A struct may hold a field named as a list's element is. The kind tells the struct from the list. */
+    public void testStructFieldNamedAsAListsElementIsNotAList() {
+        DatasetField list = DatasetField.list("x", true, LONG_VALUE);
+        String elementName = list.element().name();
+        DatasetField struct = DatasetField.struct("x", true, Map.of(elementName, list.element()));
+        assertEquals(DatasetField.Kind.STRUCT, struct.kind());
+        assertEquals(list.children(), struct.children());
+        assertNotEquals(list, struct);
+        expectThrows(IllegalStateException.class, struct::element);
+    }
+
+    public void testElementKeyAndValueAreOnlyThoseOfAListAndAMap() {
+        DatasetField list = DatasetField.list("l", true, LONG_VALUE);
+        DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), LONG_VALUE);
+        assertEquals(
+            "field [n] is a VALUE, which has no element",
+            expectThrows(IllegalStateException.class, LONG_VALUE::element).getMessage()
+        );
+        assertEquals("field [m] is a MAP, which has no element", expectThrows(IllegalStateException.class, map::element).getMessage());
+        assertEquals("field [l] is a LIST, which has no key", expectThrows(IllegalStateException.class, list::key).getMessage());
+        assertEquals("field [l] is a LIST, which has no value", expectThrows(IllegalStateException.class, list::value).getMessage());
+    }
+
+    public void testRenamingAndNullabilityKeepTheKind() {
+        DatasetField list = DatasetField.list("l", true, LONG_VALUE);
+        assertEquals(DatasetField.list("renamed", true, LONG_VALUE), list.withName("renamed"));
+        assertEquals(DatasetField.list("l", false, LONG_VALUE), list.withNullability(false));
+        DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), LONG_VALUE);
+        assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
+    }
 }

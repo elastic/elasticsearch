@@ -1804,7 +1804,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(undescribedListColumnSchema(), pinned.get(unlisted).fileSchema());
     }
 
-    /** Only the list column the listed files describe differently is left a column nothing is said about; one they agree on keeps its description. */
+    /** Only the list column the listed files describe differently is left with nothing said of it; one they agree on is kept. */
     public void testOnlyDisagreedElementFieldsAreLeftOutOfThePin() {
         StoragePath first = StoragePath.of("s3://b/a.parquet");
         StoragePath second = StoragePath.of("s3://b/b.parquet");
@@ -1868,6 +1868,68 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
 
         assertEquals(undescribedListColumnSchema(), pinned.get(unlisted).fileSchema());
+    }
+
+    /**
+     * Merging a dataset's files looks at each column's name and type, as before, so files that hold lists and maps merge
+     * into the columns they always merged into: one unsupported column for each.
+     */
+    public void testUnionOfFilesWithListsAndMapsHasTheColumnsItAlwaysHad() {
+        DatasetField list = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("a", DatasetField.value("a", DataType.LONG, true)))
+        );
+        DatasetField otherList = DatasetField.list("items", true, DatasetField.value("e", DataType.KEYWORD, true));
+        DatasetField map = DatasetField.map(
+            "attrs",
+            true,
+            DatasetField.value("k", DataType.KEYWORD, true),
+            DatasetField.value("v", DataType.LONG, true)
+        );
+        Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+        metadata.put(StoragePath.of("s3://b/a.parquet"), meta(List.of(DatasetField.value("id", DataType.INTEGER, false), list, map)));
+        metadata.put(StoragePath.of("s3://b/b.parquet"), meta(List.of(DatasetField.value("id", DataType.LONG, false), otherList)));
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        assertEquals(
+            new ExternalSchema(
+                List.of(
+                    DatasetField.value("id", DataType.LONG, false),
+                    DatasetField.value("items", DataType.UNSUPPORTED, true),
+                    DatasetField.value("attrs", DataType.UNSUPPORTED, true)
+                )
+            ),
+            result.unifiedSchema()
+        );
+    }
+
+    /** A column that is a list in one listed file and a map in another is pinned with nothing said of it. */
+    public void testAListInOneFileAndAMapInAnotherIsPinnedWithNothingSaidOfIt() {
+        StoragePath first = StoragePath.of("s3://b/a.parquet");
+        StoragePath second = StoragePath.of("s3://b/b.parquet");
+        StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
+        DatasetField list = DatasetField.list("x", true, DatasetField.value("e", DataType.LONG, true));
+        DatasetField map = DatasetField.map(
+            "x",
+            true,
+            DatasetField.value("k", DataType.KEYWORD, true),
+            DatasetField.value("v", DataType.LONG, true)
+        );
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
+            first,
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(list)), null, null),
+            second,
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(map)), null, null)
+        );
+
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(
+            known,
+            threeFiles(first, second, unlisted)
+        );
+
+        assertEquals(new ExternalSchema(List.of(DatasetField.value("x", DataType.UNSUPPORTED, true))), pinned.get(unlisted).fileSchema());
     }
 
     /** Where every listed file describes the element alike, a file resolution did not list reads under that description. */

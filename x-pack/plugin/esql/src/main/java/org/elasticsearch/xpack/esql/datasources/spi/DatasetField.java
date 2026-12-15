@@ -45,7 +45,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         MAP
     }
 
-    /** How many levels of fields a column may have below it. */
+    /** How deep a field may sit in what a source holds, counting a field at the top as one. */
     public static final int MAX_DEPTH = 64;
 
     private static final String ELEMENT = "_element";

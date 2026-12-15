@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -19,11 +20,26 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class ExternalSchemaTests extends ESTestCase {
+
+    /** A struct is not a column: a source gives its fields as columns, so a schema with one at the top is refused. */
+    public void testStructColumnIsRefused() {
+        DatasetField struct = DatasetField.struct("addr", true, Map.of("city", DatasetField.value("city", DataType.KEYWORD, true)));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new ExternalSchema(List.of(struct)));
+        assertEquals("column [addr] is a struct: a source gives a struct's fields as columns", e.getMessage());
+        IllegalStateException asAttribute = expectThrows(
+            IllegalStateException.class,
+            () -> Analyzer.datasetFieldAsAttribute(Source.EMPTY, struct)
+        );
+        assertEquals("field [addr] is a struct, which is not a column", asAttribute.getMessage());
+        // A list holding that struct is a column.
+        assertEquals(1, new ExternalSchema(List.of(DatasetField.list("addrs", true, struct))).size());
+    }
 
     public void testNamesCacheMirrorsAttributes() {
         ExternalSchema s = schema("name", "age", "city");

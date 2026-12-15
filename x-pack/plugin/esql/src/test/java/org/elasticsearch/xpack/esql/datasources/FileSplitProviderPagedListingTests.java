@@ -30,8 +30,10 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -64,7 +66,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 
 import java.io.ByteArrayInputStream;
@@ -1544,6 +1548,202 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         } finally {
             terminate(io);
         }
+    }
+
+    public void testFileMetadataSizeAndModifiedHintsPageAndMatchEager() throws Exception {
+        Instant oldTime = Instant.parse("2024-01-01T00:00:00Z");
+        Instant newTime = Instant.parse("2025-01-01T00:00:00Z");
+        List<StorageEntry> files = List.of(
+            new StorageEntry(StoragePath.of("s3://bucket/logs/a_small_new.csv"), 50L, newTime),
+            new StorageEntry(StoragePath.of("s3://bucket/logs/b_big_old.csv"), 200L, oldTime),
+            new StorageEntry(StoragePath.of("s3://bucket/logs/c_big_new_1.csv"), 200L, newTime),
+            new StorageEntry(StoragePath.of("s3://bucket/logs/d_big_new_2.csv"), 300L, newTime),
+            new StorageEntry(StoragePath.of("s3://bucket/logs/e_exact_100.csv"), 100L, newTime)
+        );
+        List<Expression> hints = List.of(
+            new GreaterThan(
+                Source.EMPTY,
+                new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.SIZE, DataType.LONG),
+                new Literal(Source.EMPTY, 100L, DataType.LONG),
+                null
+            ),
+            new GreaterThanOrEqual(
+                Source.EMPTY,
+                new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.MODIFIED, DataType.DATETIME),
+                new Literal(Source.EMPTY, Instant.parse("2024-06-01T00:00:00Z").toEpochMilli(), DataType.DATETIME),
+                null
+            )
+        );
+        try (StorageProviderRegistry registry = registry(new ListingWalkHarness(files, 2))) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = fileMetaContext(
+                PATTERN,
+                GlobExpander.truncatedFileListOf(List.of(files.get(0)), PATTERN),
+                FFW,
+                hints,
+                Set.of(FileMetadataColumns.SIZE, FileMetadataColumns.MODIFIED),
+                false
+            ).withPagedListing(true);
+            assertTrue(provider.listingShapeAllowsPaging(ctx));
+            SplitDiscoveryResult r = provider.discoverSplits(ctx);
+            assertNotNull(r.resume());
+            List<String> paged = new ArrayList<>();
+            collectPaths(r, paged);
+            while (r.resume() != null) {
+                r = provider.discoverSplits(ctx.withResume(r.resume()));
+                collectPaths(r, paged);
+            }
+            assertEquals(drainAll(provider.discoverSplits(ctx.withPagedListing(false))), paged);
+            assertEquals(List.of("s3://bucket/logs/c_big_new_1.csv", "s3://bucket/logs/d_big_new_2.csv"), paged);
+        }
+    }
+
+    public void testFileMetadataHintEmptyPageOneContinuesToPageTwo() throws Exception {
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/a_skip_0.csv"),
+            entry("s3://bucket/logs/a_skip_1.csv"),
+            entry("s3://bucket/logs/match_0.csv"),
+            entry("s3://bucket/logs/match_1.csv")
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = fileMetaContext(
+                PATTERN,
+                GlobExpander.truncatedFileListOf(List.of(files.get(0)), PATTERN),
+                FFW,
+                List.of(fileNameLike("match_*")),
+                Set.of(FileMetadataColumns.NAME),
+                false
+            ).withPagedListing(true);
+            SplitDiscoveryResult first = provider.discoverSplits(ctx);
+            assertTrue(first.splits().isEmpty());
+            assertNotNull(first.resume());
+            SplitDiscoveryResult second = provider.discoverSplits(ctx.withResume(first.resume()));
+            assertNull(second.resume());
+            assertEquals(2, harness.listObjectPages());
+            assertEquals(List.of("s3://bucket/logs/match_0.csv", "s3://bucket/logs/match_1.csv"), drainAll(second));
+        }
+    }
+
+    public void testHintedRecursiveGlobsStayEagerWhileUnhintedKeepBasePaging() throws Exception {
+        String shardQuestion = "s3://bucket/logs/shard-?/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/shard-0archive/early-0.csv"),
+            entry("s3://bucket/logs/shard-0/hit-0.csv"),
+            entry("s3://bucket/logs/shard-1/hit-1.csv")
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(harness, settings)) {
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            FileList truncatedQuestion = GlobExpander.truncatedFileListOf(List.of(files.get(1)), shardQuestion);
+            SplitDiscoveryContext hintedQuestion = fileMetaContext(
+                shardQuestion,
+                truncatedQuestion,
+                FFW,
+                List.of(fileNameLike("hit-*")),
+                Set.of(FileMetadataColumns.NAME),
+                false
+            ).withPagedListing(true);
+            assertFalse("hinted shard-?/*.csv must stay eager", provider.listingShapeAllowsPaging(hintedQuestion));
+            PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(hintedQuestion, io, future);
+            SplitDiscoveryResult eagerResult = future.actionGet(10, TimeUnit.SECONDS);
+            assertNull(eagerResult.resume());
+            assertEquals(List.of("s3://bucket/logs/shard-0/hit-0.csv", "s3://bucket/logs/shard-1/hit-1.csv"), drainAll(eagerResult));
+            assertTrue(harness.listChildrenRequests() > 0);
+            assertFalse(harness.enumeratedFiles().contains("s3://bucket/logs/shard-0archive/early-0.csv"));
+
+            String shardStarData = "s3://bucket/logs/shard-*/data-*.csv";
+            List<StorageEntry> dataFiles = List.of(
+                entry("s3://bucket/logs/shard-0/data-0.csv"),
+                entry("s3://bucket/logs/shard-1/data-0.csv")
+            );
+            FileList truncatedData = GlobExpander.truncatedFileListOf(List.of(dataFiles.get(0)), shardStarData);
+            SplitDiscoveryContext hintedData = fileMetaContext(
+                shardStarData,
+                truncatedData,
+                FFW,
+                List.of(fileNameLike("data-*")),
+                Set.of(FileMetadataColumns.NAME),
+                false
+            ).withPagedListing(true);
+            assertFalse("hinted shard-*/data-*.csv must stay eager", provider.listingShapeAllowsPaging(hintedData));
+
+            SplitDiscoveryContext unhintedQuestion = fileMetaContext(shardQuestion, truncatedQuestion, FFW, List.of(), Set.of(), false)
+                .withPagedListing(true);
+            assertTrue("unhinted shard-?/*.csv preserves base paging", provider.listingShapeAllowsPaging(unhintedQuestion));
+
+            SplitDiscoveryContext unhintedData = fileMetaContext(shardStarData, truncatedData, FFW, List.of(), Set.of(), false)
+                .withPagedListing(true);
+            assertTrue("unhinted shard-*/data-*.csv preserves base paging", provider.listingShapeAllowsPaging(unhintedData));
+            try (StorageProviderRegistry unhintedReg = registry(new ListingWalkHarness(dataFiles, 1))) {
+                SplitDiscoveryResult page1 = provider(unhintedReg).discoverSplits(unhintedData);
+                assertNotNull("unhinted shard-*/data-*.csv keeps one-page early stop", page1.resume());
+                assertEquals(List.of("s3://bucket/logs/shard-0/data-0.csv"), drainAll(page1));
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testFileMetadataHintWithParquetStaysEager() {
+        String pattern = "s3://bucket/logs/*.parquet";
+        SplitDiscoveryContext ctx = fileMetaContext(
+            pattern,
+            GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/a0.parquet")), pattern),
+            FFW,
+            List.of(fileNameLike("a*")),
+            Set.of(FileMetadataColumns.NAME),
+            true
+        ).withPagedListing(true);
+        assertFalse(new FileSplitProvider().listingShapeAllowsPaging(ctx));
+    }
+
+    private static List<String> drainAll(SplitDiscoveryResult result) {
+        List<String> paths = new ArrayList<>();
+        collectPaths(result, paths);
+        return paths;
+    }
+
+    private static Expression fileNameLike(String glob) {
+        return new WildcardLike(
+            Source.EMPTY,
+            new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.NAME, DataType.KEYWORD),
+            new WildcardPattern(glob)
+        );
+    }
+
+    private static SplitDiscoveryContext fileMetaContext(
+        String pattern,
+        FileList fileList,
+        Map<String, Object> config,
+        List<Expression> filterHints,
+        Set<String> metadataColumnNames,
+        boolean filteredLimit
+    ) {
+        return new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "file", pattern),
+            fileList,
+            Map.of(),
+            config,
+            PartitionMetadata.EMPTY,
+            filterHints,
+            ExternalSchema.EMPTY,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE,
+            metadataColumnNames,
+            null,
+            FormatReader.NO_LIMIT,
+            null,
+            1,
+            TransportVersion.current(),
+            filteredLimit
+        );
     }
 
     private static void collectPaths(SplitDiscoveryResult result, List<String> into) {
@@ -3591,7 +3791,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals("repeat after multi-page EOF must pay 0 LISTs", pagesBefore, multiHarness.listObjectPages());
         });
 
-        // 3. G2: non-empty narrowing (_file.name hint or non-default file_order) must never promote.
+        // 3. G2: non-default file_order and partition-pruning hints must not promote, while pure _file.*
+        // hints on flat globs promote on EOF (matching eager listing cache keys) so repeats pay 0 LISTs.
         ListingWalkHarness narrowHarness = new ListingWalkHarness(csvFiles(2), 5);
         withCachedEnv(CACHE_SETTINGS, narrowHarness, (cache, reg, fsp) -> {
             Map<String, Object> orderedCfg = Map.of("schema_resolution", "first_file_wins", "file_sort_by", "mtime", "file_order", "desc");
@@ -3616,7 +3817,44 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             );
             assertNull("non-default file_order must not promote", cache.getListingIfPresent(orderedKey));
 
-            // Simulate #3012 opening paging for _file.* hints: list+plan with _file.name hint must not promote.
+            // Partition-pruning hint must never promote even if listed via listListingPage.
+            String hivePattern = "s3://bucket/logs/" + "*/*.csv";
+            List<StorageEntry> hiveFiles = List.of(entry("s3://bucket/logs/year=2024/a.csv"), entry("s3://bucket/logs/year=2025/b.csv"));
+            ListingWalkHarness hiveHarness = new ListingWalkHarness(hiveFiles, 5);
+            withCachedEnv(CACHE_SETTINGS, hiveHarness, (hiveCache, hiveReg, hiveFsp) -> {
+                Expression yearEq = new Equals(
+                    Source.EMPTY,
+                    new FieldAttribute(
+                        Source.EMPTY,
+                        "year",
+                        new EsField("year", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+                    ),
+                    new Literal(Source.EMPTY, new BytesRef("2024"), DataType.KEYWORD)
+                );
+                PartitionMetadata yearPart = new PartitionMetadata(Map.of("year", DataType.KEYWORD), Map.of());
+                SplitDiscoveryContext hiveHintedCtx = new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "file", hivePattern),
+                    FileList.EMPTY,
+                    Map.of(),
+                    FFW,
+                    yearPart,
+                    List.of(yearEq),
+                    ExternalSchema.EMPTY,
+                    Set.of()
+                ).withPagedListing(true);
+                FileSplitProvider.ListedPage hiveListed = hiveFsp.listListingPage(hiveHintedCtx);
+                try {
+                    SplitDiscoveryResult hiveRes = hiveFsp.planListedPage(hiveHintedCtx, hiveListed);
+                    assertNull(hiveRes.resume());
+                    Releasables.close(hiveRes.planningReservation());
+                } finally {
+                    Releasables.close(hiveListed.listingReservation());
+                }
+                assertNotNull(hiveListed.prefixKey());
+                assertNull("G2: partition-pruning hint must not promote", hiveCache.getListingIfPresent(hiveListed.prefixKey()));
+            });
+
+            // Pure _file.* hint on a flat glob promotes on terminal page 1; repeat switches to eager cache hit.
             Expression fileNameEq = new Equals(
                 Source.EMPTY,
                 new FieldAttribute(
@@ -3624,11 +3862,12 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     "_file.name",
                     new EsField("_file.name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
                 ),
-                new Literal(Source.EMPTY, new BytesRef("file-0.csv"), DataType.KEYWORD)
+                new Literal(Source.EMPTY, new BytesRef("part-0.csv"), DataType.KEYWORD)
             );
+            FileList truncated = GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/part-0.csv")), PATTERN);
             SplitDiscoveryContext hintedCtx = new SplitDiscoveryContext(
                 metadata(),
-                FileList.EMPTY,
+                truncated,
                 Map.of(),
                 FFW,
                 PartitionMetadata.EMPTY,
@@ -3640,12 +3879,53 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             try {
                 SplitDiscoveryResult hintedRes = fsp.planListedPage(hintedCtx, listed);
                 assertNull(hintedRes.resume());
+                assertEquals(1, hintedRes.splits().size());
                 Releasables.close(hintedRes.planningReservation());
             } finally {
                 Releasables.close(listed.listingReservation());
             }
             assertNotNull(listed.prefixKey());
-            assertNull("G2: _file.* hinted page must not promote", cache.getListingIfPresent(listed.prefixKey()));
+            FileList promotedHinted = cache.getListingIfPresent(listed.prefixKey());
+            assertNotNull("pure _file.* hinted terminal page must promote", promotedHinted);
+            assertEquals(1, promotedHinted.fileCount());
+            assertTrue("warm hinted listing must trigger cached eager fallback", fsp.hasCachedUnboundedListing(hintedCtx));
+            int pagesBeforeHintedRepeat = narrowHarness.listObjectPages();
+            SplitDiscoveryResult repeatHinted = fsp.discoverSplits(hintedCtx);
+            assertNull(repeatHinted.resume());
+            assertEquals(1, repeatHinted.splits().size());
+            assertEquals(pagesBeforeHintedRepeat, narrowHarness.listObjectPages());
+        });
+
+        // 3b. Pure _file.* hint multi-page full drain promotes on EOF so repeat pays 0 LISTs.
+        ListingWalkHarness hintedDrainHarness = new ListingWalkHarness(csvFiles(5), 2);
+        withCachedEnv(CACHE_SETTINGS, hintedDrainHarness, (cache, reg, fsp) -> {
+            Expression fileNameEq = new Equals(
+                Source.EMPTY,
+                new FieldAttribute(
+                    Source.EMPTY,
+                    "_file.name",
+                    new EsField("_file.name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+                ),
+                new Literal(Source.EMPTY, new BytesRef("part-4.csv"), DataType.KEYWORD)
+            );
+            FileList truncated = GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/part-0.csv")), PATTERN);
+            SplitDiscoveryContext hintedCtx = new SplitDiscoveryContext(
+                metadata(),
+                truncated,
+                Map.of(),
+                FFW,
+                PartitionMetadata.EMPTY,
+                List.of(fileNameEq),
+                ExternalSchema.EMPTY,
+                Set.of("_file.name")
+            ).withPagedListing(true);
+            assertWalksAllUnique(fsp, hintedCtx, 1);
+            assertEquals(3, hintedDrainHarness.listObjectPages());
+            assertTrue(fsp.hasCachedUnboundedListing(hintedCtx));
+            SplitDiscoveryResult repeat = fsp.discoverSplits(hintedCtx);
+            assertNull(repeat.resume());
+            assertEquals(1, repeat.splits().size());
+            assertEquals("repeat after hinted multi-page EOF must pay 0 LISTs", 3, hintedDrainHarness.listObjectPages());
         });
 
         // 4. G3: streamed reducer draining > max_discovered_files across pages must not promote.
@@ -4080,6 +4360,76 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertFalse(factoryThreads.isEmpty());
             for (Thread t : factoryThreads) {
                 assertNotSame("warm cache probe must not acquire provider on calling thread", callerThread, t);
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    /**
+     * P2-7 / P3 pin: pure {@code _file.*} hinted {@link FileSplitProvider#discoverSplitsAsync} must
+     * run the provider-backed cache probe on the discovery executor rather than on the calling
+     * ({@code SEARCH}) thread.
+     */
+    public void testHintedCacheProbeRunsOffCallingThread() throws Exception {
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles(3), 5);
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/part-0.csv")), PATTERN);
+        Expression fileNameEq = new Equals(
+            Source.EMPTY,
+            new FieldAttribute(
+                Source.EMPTY,
+                "_file.name",
+                new EsField("_file.name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+            ),
+            new Literal(Source.EMPTY, new BytesRef("part-1.csv"), DataType.KEYWORD)
+        );
+        Thread callerThread = Thread.currentThread();
+        List<Thread> factoryThreads = Collections.synchronizedList(new ArrayList<>());
+        ExecutorService io = Executors.newSingleThreadExecutor();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry coldReg = new StorageProviderRegistry(Settings.EMPTY);
+            StorageProviderRegistry warmReg = new StorageProviderRegistry(Settings.EMPTY)
+        ) {
+            StorageProviderFactory factory = StorageProviderFactory.noConfigKeys(() -> {
+                factoryThreads.add(Thread.currentThread());
+                return harness;
+            });
+            coldReg.registerFactory("s3", factory);
+            warmReg.registerFactory("s3", factory);
+            FileSplitProvider coldFsp = cachedProvider(coldReg, cache);
+            FileSplitProvider warmFsp = cachedProvider(warmReg, cache);
+            SplitDiscoveryContext hintedCtx = new SplitDiscoveryContext(
+                metadata(),
+                sample,
+                Map.of(),
+                FFW,
+                PartitionMetadata.EMPTY,
+                List.of(fileNameEq),
+                ExternalSchema.EMPTY,
+                Set.of("_file.name")
+            ).withPagedListing(true);
+
+            // Cold run: probe and page-1 listing run off caller thread and promote on EOF.
+            SplitDiscoveryResult cold = discoverAsync(coldFsp, hintedCtx, io);
+            assertNull(cold.resume());
+            assertEquals(1, cold.splits().size());
+            assertEquals(1, harness.listObjectPages());
+            assertFalse(factoryThreads.isEmpty());
+            for (Thread t : factoryThreads) {
+                assertNotSame("hinted storage provider must not be created on calling thread", callerThread, t);
+            }
+
+            // Warm run on a fresh registry (provider miss + cache hit): probe runs off caller thread
+            // and routes to eager cache hit with 0 additional LISTs.
+            factoryThreads.clear();
+            SplitDiscoveryResult warm = discoverAsync(warmFsp, hintedCtx, io);
+            assertNull(warm.resume());
+            assertEquals(1, warm.splits().size());
+            assertEquals(1, harness.listObjectPages());
+            assertFalse(factoryThreads.isEmpty());
+            for (Thread t : factoryThreads) {
+                assertNotSame("warm hinted cache probe must not acquire provider on calling thread", callerThread, t);
             }
         } finally {
             terminate(io);

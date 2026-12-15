@@ -1229,8 +1229,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. Hive, template, and globstar-with-literal-prefix layouts page; listing hints, a closed
-     * folder range, partition walks, and brace fan-out stay eager. A DEBUG line names the rule that declined.
+     * class. Hive, template, globstar-with-literal-prefix, and pure {@code _file.*} hints on text globs
+     * page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks/fan-out stay eager.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1266,8 +1266,9 @@ public class FileSplitProvider implements SplitProvider {
             context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
             PartitionSpec.fromConfig(config)
         );
-        if (hints.isEmpty() == false) {
-            LOGGER.debug("paged listing declined: listing hints");
+        if (GlobExpander.partitionPruningHints(hints).isEmpty() == false
+            || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
+            LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
             return false;
         }
         FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
@@ -1279,18 +1280,32 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
+        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(glob)) {
+            LOGGER.debug("paged listing declined: hinted recursive glob");
+            return false;
+        }
+        if (hints.isEmpty() == false && hasCompleteListing(context, "hinted")) {
+            return false;
+        }
         if (isRangeAwareShape(context)) {
-            if (context.reducingScan() || context.filteredLimit() == false) {
-                LOGGER.debug("paged listing declined: range-aware format without non-reducing filtered LIMIT");
+            if (hints.isEmpty() == false || context.reducingScan() || context.filteredLimit() == false) {
+                LOGGER.debug("paged listing declined: range-aware format with hints, reducing scan, or without filtered LIMIT");
                 return false;
             }
-            FileList files = context.fileList();
-            if (files != null && files.isResolved() && DatasetDiscovery.shared(files).schemaListingIsComplete()) {
-                LOGGER.debug("paged listing declined: range-aware listing already complete");
+            if (hasCompleteListing(context, "range-aware")) {
                 return false;
             }
         }
         return true;
+    }
+
+    private boolean hasCompleteListing(SplitDiscoveryContext context, String reason) {
+        FileList files = context.fileList();
+        if (files != null && files.isResolved() && DatasetDiscovery.shared(files).schemaListingIsComplete()) {
+            LOGGER.debug("paged listing declined: {} listing already complete", reason);
+            return true;
+        }
+        return false;
     }
 
     private boolean isRangeAwareShape(SplitDiscoveryContext context) {
@@ -1308,9 +1323,18 @@ public class FileSplitProvider implements SplitProvider {
             || rangeAwareReader(context) instanceof RangeAwareFormatReader;
     }
 
+    private boolean hasListingHints(SplitDiscoveryContext context) {
+        return listingHintsForQuery(
+            context.filterHints(),
+            context.metadataColumnNames(),
+            context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(context.config())
+        ).isEmpty() == false;
+    }
+
     private boolean shouldFallbackToCachedEager(SplitDiscoveryContext context) {
-        if (isRangeAwareShape(context) && hasCachedUnboundedListing(context)) {
-            LOGGER.debug("paged listing declined: range-aware listing cached");
+        if ((isRangeAwareShape(context) || hasListingHints(context)) && hasCachedUnboundedListing(context)) {
+            LOGGER.debug("paged listing declined: unbounded listing cached");
             return true;
         }
         return false;
@@ -1696,10 +1720,14 @@ public class FileSplitProvider implements SplitProvider {
                 ? null
                 : new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), ListingResume.NO_SLOT, null, chainId);
             boolean eligibleRoute = (resume == null && startGen >= 0) || (resume != null && token != null && chainId > 0);
+            boolean eofNarrowingAllowed = listing.narrowing() == null
+                || (recursive == false
+                    && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty()
+                    && GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig).equals(pattern));
             ExternalSliceQueue.EofPromotion eof = filtered.nextToken() == null
                 && prefixKey != null
                 && eligibleRoute
-                && listing.narrowing() == null
+                && eofNarrowingAllowed
                 && listing.folderRange() == null
                 && FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT)
                     ? new ExternalSliceQueue.EofPromotion(prefixKey, filtered.listed(), startGen, token, chainId)

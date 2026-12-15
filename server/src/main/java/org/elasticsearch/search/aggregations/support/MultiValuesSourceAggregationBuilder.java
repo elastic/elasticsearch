@@ -120,6 +120,11 @@ public abstract class MultiValuesSourceAggregationBuilder<AB extends MultiValues
         return (AB) this;
     }
 
+    @Nullable
+    protected final MultiValuesSourceFieldConfig getFieldConfig(String propertyName) {
+        return fields.get(propertyName);
+    }
+
     /**
      * Sets the {@link ValueType} for the value produced by this aggregation
      */

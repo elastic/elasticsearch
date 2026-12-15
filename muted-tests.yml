@@ -415,3 +415,8 @@ tests:
   - :x-pack:qa:rolling-upgrade:v9.1.9#bwcTest
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043
+- class: org.elasticsearch.xpack.esql.action.FileSourceSecretDecryptionAcrossNodesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testJoinedDataNodeDecryptsTheSecret
+  issue: https://github.com/elastic/elasticsearch/issues/170285

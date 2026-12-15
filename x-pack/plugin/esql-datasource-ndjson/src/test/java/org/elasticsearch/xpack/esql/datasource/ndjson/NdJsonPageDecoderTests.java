@@ -1183,13 +1183,14 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Under STRICT, every shape of the repeat fails the query: a plain name, a dotted name spelled flat, and a
-     * name repeated inside a nested object. The message names the row and the kind, "duplicate field name" rather
+     * name repeated inside a nested object, projected or skipped. The message names the row and the kind, "duplicate field name" rather
      * than "malformed JSON" because the JSON parses; the "Duplicate field" text Jackson uses stays on the cause only.
      */
     public void testRepeatedLiteralKeyIsRejected() {
         assertRepeatedKeyRejectedUnderStrict("{\"b\":1,\"b\":2,\"id\":10}\n", "b", List.of(attribute("b", DataType.LONG)));
         assertRepeatedKeyRejectedUnderStrict("{\"a.b\":1,\"a.b\":2,\"id\":10}\n", "a.b", List.of(attribute("a.b", DataType.LONG)));
         assertRepeatedKeyRejectedUnderStrict("{\"a\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("a.b", DataType.LONG)));
+        assertRepeatedKeyRejectedUnderStrict("{\"id\":10,\"x\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("id", DataType.LONG)));
     }
 
     private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<DatasetField> projection) {
@@ -1305,8 +1306,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             wide.append(",\"k").append(i).append("\":").append(i);
         }
         wide.append("}}\n");
-        String wideInside = wide.substring(0, wide.length() - 2).replace("\"v\":1,\"x\":{", "\"v\":7,\"x\":{\"n\":{")
-            + ",\"p\":1,\"q\":2,\"r\":3,\"q\":4}}\n";
+        // A wide object inside a wide object: the inner one closing must leave the outer one's names in place, so a
+        // name the outer one already read is still a repeat and a name only the inner one read is not.
+        String names = wide.substring("{\"v\":1,\"x\":{".length(), wide.length() - "}}\n".length());
+        String wideInsideRepeat = "{\"v\":7,\"x\":{" + names + ",\"n\":{" + names + ",\"inner\":1},\"k5\":1}}\n";
+        String wideInsideNoRepeat = "{\"v\":8,\"x\":{" + names + ",\"n\":{" + names + ",\"inner\":1},\"inner\":1}}\n";
         String four = "\"x\":{\"y\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"z\":[{\"a\":1,\"b\":2,\"c\":3,\"d\":4}]}";
         String ndjson = "{\"v\":2,"
             + four
@@ -1318,14 +1322,16 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             + wide
             + "{\"v\":5,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k2999\":3}}\n"
             + "{\"v\":6,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k1\":3}}\n"
-            + wideInside;
+            + wideInsideRepeat
+            + wideInsideNoRepeat;
         try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
             LongBlock v = page.getBlock(0);
-            assertEquals("only the three records that repeat a name drop", 4, v.getPositionCount());
+            assertEquals("only the three records that repeat a name drop", 5, v.getPositionCount());
             assertEquals(2L, v.getLong(0));
             assertEquals(4L, v.getLong(1));
             assertEquals(1L, v.getLong(2));
             assertEquals(5L, v.getLong(3));
+            assertEquals(8L, v.getLong(4));
         }
         assertDroppedOnlyForARepeatedName();
     }

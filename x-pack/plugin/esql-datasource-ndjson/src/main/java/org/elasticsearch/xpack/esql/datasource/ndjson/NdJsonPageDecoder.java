@@ -1115,10 +1115,10 @@ public class NdJsonPageDecoder implements Closeable {
     /**
      * Whether a {@link JsonParseException} is Jackson's own duplicate-field rejection rather than a syntax error.
      * <p>
-     * The decoder's rejection has a type ({@link NdJsonDuplicateFieldException}). A caller can still hand the
-     * decoder a factory with {@code STRICT_DUPLICATE_DETECTION} on, and Jackson's rejection is a bare
-     * {@link JsonParseException} with no type to tell it from a syntax error, so that one is recognised by its
-     * message. Only the label depends on the match.
+     * The decoder's rejection has a type ({@link NdJsonDuplicateFieldException}). The test-only constructors can
+     * still hand the decoder a factory with {@code STRICT_DUPLICATE_DETECTION} on, and Jackson's rejection is a
+     * bare {@link JsonParseException} with no type to tell it from a syntax error, so that one is recognised by
+     * its message. Only the label depends on the match.
      */
     private static boolean isJacksonDuplicateFieldFailure(JsonParseException e) {
         String message = e.getOriginalMessage();
@@ -2988,8 +2988,8 @@ public class NdJsonPageDecoder implements Closeable {
         }
 
         /**
-         * Called when the object closes, so a very wide one does not hold its names until the next object arrives
-         * here. A set small enough to keep is left for {@link #reset} to clear.
+         * Called when the object closes normally, so a very wide one does not hold its names until the next
+         * object arrives here. A set small enough to keep is left for {@link #reset} to clear.
          */
         void releaseIfLarge() {
             if (restInUse && rest.size() > MAX_RETAINED_NAMES) {

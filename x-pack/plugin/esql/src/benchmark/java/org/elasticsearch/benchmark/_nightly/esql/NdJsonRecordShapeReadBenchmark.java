@@ -52,7 +52,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@code nestedSkipped}: small objects, arrays of numbers and arrays of objects, none of them projected.</li>
  *   <li>{@code nestedProjected}: the same records with columns read from inside the nested objects.</li>
  *   <li>{@code wideNestedSkipped}: the hundred members of {@code wideFlat} inside one nested object that is not
- *       projected, so the decoder walks past them all.</li>
+ *       projected, so the decoder walks past them all. An object this wide is past the size at which the decoder
+ *       keeps a set of names for reuse, so each record builds its set again.</li>
  *   <li>{@code manyNames}: forty members per record drawn from thousands of distinct names, as a file keyed by
  *       tenant or event id has.</li>
  * </ul>

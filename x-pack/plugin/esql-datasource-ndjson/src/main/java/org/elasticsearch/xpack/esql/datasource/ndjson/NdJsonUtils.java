@@ -81,8 +81,8 @@ class NdJsonUtils {
     /**
      * The factory {@link NdJsonPageDecoder} reads records with: {@link #JSON_FACTORY} without Jackson's
      * {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}. The decoder enforces the same rule itself, on every name it
-     * reads, including the names inside subtrees it skips undecoded, and raises a {@code JsonParseException} with the
-     * same message, so a record is rejected exactly when {@link #JSON_FACTORY} would reject it. Jackson's detector
+     * reads, including the names inside subtrees it skips undecoded, and raises a {@link NdJsonDuplicateFieldException} with
+     * the same message, so a record is rejected exactly when {@link #JSON_FACTORY} would reject it. Jackson's detector
      * allocates and fills a fresh {@code HashSet} for every object holding more than two names; the decoder already
      * resolves each name of an object it decodes to a per-node slot, so it can check repeats there with one field read
      * per name.

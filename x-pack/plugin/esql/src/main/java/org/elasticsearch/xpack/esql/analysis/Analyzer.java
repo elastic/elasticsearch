@@ -95,6 +95,7 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.DatasetNestedField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -2085,24 +2086,34 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return resolveExpressions(expand, childrenOutput);
             }
             NestedField scope = NestedField.of(root);
+            String path = scope.path();
+            // A dataset's elements are read from its visible list column; an index's through the parent _doc
+            NameId columnId = scope instanceof DatasetNestedField dataset ? dataset.column() : null;
+            Attribute column = null;
+            if (columnId != null) {
+                column = childrenOutput.stream().filter(a -> a.id().equals(columnId)).findFirst().orElse(null);
+                if (column == null) {
+                    // The list column is gone, so nothing the scope says about it applies. Dropped or renamed, the name is left
+                    // unresolved, an unknown column as for an index; computed again, the name is that other column's
+                    if (replacesTheCollection(childrenOutput, path, columnId) == false) {
+                        return resolveExpressions(expand, childrenOutput);
+                    }
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
+                }
+            }
             if (scope.conflict() != null) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
             }
-            // Only an index's nested field is carried by a FieldAttribute; reading a dataset's list column is not built yet
-            if (root instanceof FieldAttribute == false) {
-                throw nestedExpandError(
-                    target,
-                    "NESTED_EXPAND cannot read [" + name + "]: nested fields of a dataset are not supported yet"
-                );
+            if (columnId != null && NestedExpand.supportsCollection(context.minimumVersion()) == false) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
-            String path = scope.path();
             if (NestedRowChecks.fromLookupIndex(expand.child(), root.id())) {
                 throw nestedExpandError(
                     target,
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))) {
+            if (replacesTheCollection(childrenOutput, path, columnId)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
@@ -2135,14 +2146,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 String relative = child.name().substring(NestedField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                // An index's child becomes the column ordinary resolution makes of its leaf
-                FieldAttribute expandedChild = fieldAttribute(
-                    expand.source(),
-                    parentName,
-                    childName,
-                    ((NestedScopeField) ((FieldAttribute) child).field()).leaf(),
-                    false
-                );
+                // An index's child becomes the column ordinary resolution makes of its leaf, a dataset's a column of its element type
+                Attribute expandedChild = child instanceof FieldAttribute field
+                    ? fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) field.field()).leaf(), false)
+                    : datasetFieldAsAttribute(expand.source(), DatasetField.value(childName, child.dataType(), true));
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(childName);
                 if (parentField == null) {
@@ -2160,7 +2167,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, null);
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, column);
+        }
+
+        /**
+         * Whether a column of {@code output} named like the collection at {@code path} replaces it. A dataset's own list column,
+         * {@code columnId}, has that name and is not a replacement; an index has no such column, so {@code columnId} is null.
+         */
+        private static boolean replacesTheCollection(List<Attribute> output, String path, @Nullable NameId columnId) {
+            return output.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path) && a.id().equals(columnId) == false);
         }
 
         /**

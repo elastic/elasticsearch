@@ -136,7 +136,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
 
     @Override
     public List<Attribute> output() {
-        return mergeOutputAttributes(expanded, child().output());
+        return mergeOutputAttributes(expanded, NestedExpand.withoutCollection(child().output(), collection));
     }
 
     @Override

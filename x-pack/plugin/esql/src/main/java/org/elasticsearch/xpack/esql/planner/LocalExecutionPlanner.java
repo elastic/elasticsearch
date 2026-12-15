@@ -3754,8 +3754,8 @@ public class LocalExecutionPlanner {
             types[i] = PlannerUtils.toElementType(expand.expanded().get(i).dataType());
         }
         int collectionChannel = source.layout.get(expand.collection().id()).channel();
-        Layout layout = source.layout.builder().append(expand.expanded()).build();
-        return source.with(
+        Layout expandedLayout = source.layout.builder().append(expand.expanded()).build();
+        PhysicalOperation expanded = source.with(
             new NestedExpandOperator.DatasetFactory(
                 collectionChannel,
                 expand.path(),
@@ -3763,8 +3763,16 @@ public class LocalExecutionPlanner {
                 types,
                 context.pageSize(expand, expand.estimatedRowSize())
             ),
-            layout
+            expandedLayout
         );
+        // The collection column is not in the output, so the pages are cut to the output's columns, found by id
+        List<Integer> channels = new ArrayList<>();
+        Layout.Builder layout = new Layout.Builder();
+        for (Attribute attribute : expand.output()) {
+            channels.add(expandedLayout.get(attribute.id()).channel());
+            layout.append(attribute);
+        }
+        return expanded.with(new ProjectOperatorFactory(channels), layout.build());
     }
 
     private PhysicalOperation planTimeSeriesCollapse(TimeSeriesCollapseExec collapse, LocalExecutionPlannerContext context) {

@@ -79,7 +79,7 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
         assertThat(get.offset(), equalTo(0L));
         assertThat("no max_rows means no limit", get.hasRowLimit(), equalTo(false));
         assertThat("no max_bytes means no limit", get.hasByteLimit(), equalTo(false));
-        assertThat("no wait_timeout means no wait", get.waitTimeout().millis(), lessThanOrEqualTo(0L));
+        assertThat(get.waitTimeout(), equalTo(GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT));
     }
 
     public void testValues() {

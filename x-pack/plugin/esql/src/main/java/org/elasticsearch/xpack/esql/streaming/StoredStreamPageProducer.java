@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * Publishes the stored result of a stream to a {@link PageStreamPublisher}, which the REST layer writes the response from, for
@@ -48,8 +49,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, when
  * everything is handed to the publisher, or earlier if the subscriber cancels, and never before the reads under way end.
  * <p>
- * A response without rows waits up to {@code wait_timeout} for the stream to store pages. Once it has rows, it does not wait for more:
- * a read that finds no more pages of a running stream ends the response, and the client comes back with {@code next_offset}.
+ * The reads wait for pages of a running stream until {@code wait_timeout} has passed since the start. After that, they return only the
+ * pages that are already visible, and the first read that finds none ends the response. The client comes back with {@code next_offset}.
+ * Only the first read, and the reads before the deadline, refresh the shard when they find nothing.
  */
 public class StoredStreamPageProducer {
 
@@ -60,6 +62,8 @@ public class StoredStreamPageProducer {
     private final ActionListener<ActionResponse.Empty> actionListener;
     private final int maxBatchRows;
     private final long maxBatchBytes;
+    private final LongSupplier relativeTimeInMillis;
+    private final long waitDeadlineMillis;
 
     private final PageStreamPublisher publisher = new PageStreamPublisher();
     private final PageStreamPublisher.Producer producer = publisher.registerProducer();
@@ -87,6 +91,7 @@ public class StoredStreamPageProducer {
     private long rowsLeft;
     /** Whether {@code max_rows} was reached before the last row of the pages of the last read, so rows of that read were not returned. */
     private boolean limitLeftRows;
+    private boolean firstRead = true;
 
     /**
      * @param metadata the metadata of the stream, already checked: the stream exists, has not expired and belongs to the caller
@@ -101,10 +106,13 @@ public class StoredStreamPageProducer {
         BlockFactory blockFactory,
         ActionListener<ActionResponse.Empty> actionListener,
         int maxBatchRows,
-        long maxBatchBytes
+        long maxBatchBytes,
+        LongSupplier relativeTimeInMillis
     ) {
         this.maxBatchRows = maxBatchRows;
         this.maxBatchBytes = maxBatchBytes;
+        this.relativeTimeInMillis = relativeTimeInMillis;
+        this.waitDeadlineMillis = relativeTimeInMillis.getAsLong() + Math.max(0, request.waitTimeout().millis());
         this.task = task;
         this.request = request;
         this.latest = metadata;
@@ -195,18 +203,20 @@ public class StoredStreamPageProducer {
 
     /**
      * Reads the next batch: from the page that holds {@code nextRow} the first time, and from the page after the last one read after
-     * that. Only a response without rows waits for pages that are not stored yet.
+     * that.
      */
     private void readPages() {
         String id = request.streamId();
-        // the transport action rejects the negative value that carries an unset wait
-        TimeValue waitTimeout = request.waitTimeout().millis() > 0 ? request.waitTimeout() : TimeValue.ZERO;
+        long remainingWait = remainingWaitMillis();
+        TimeValue waitTimeout = TimeValue.timeValueMillis(remainingWait);
+        boolean refreshIfEmpty = firstRead || remainingWait > 0;
         TransportReadStreamPagesAction.Request read = nextSeq < 0
-            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, maxBatchRows, maxBatchBytes, waitTimeout)
-            : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq, maxBatchRows, maxBatchBytes);
+            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, maxBatchRows, maxBatchBytes, waitTimeout, refreshIfEmpty)
+            : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq, maxBatchRows, maxBatchBytes, waitTimeout, refreshIfEmpty);
         if (pendingWork.tryIncRef() == false) {
             return;
         }
+        firstRead = false;
         reader.getStreamPages(
             read,
             ActionListener.releaseAfter(ActionListener.wrap(this::onPages, this::failRequest), pendingWork::decRef)
@@ -236,11 +246,15 @@ public class StoredStreamPageProducer {
             finish(false, false);
         } else if (resultEnded) {
             finishEndedResult();
-        } else if (hasPages) {
+        } else if (hasPages || remainingWaitMillis() > 0) {
             readWhenRequested();
         } else {
             finish(false, false);
         }
+    }
+
+    private long remainingWaitMillis() {
+        return Math.max(0, waitDeadlineMillis - relativeTimeInMillis.getAsLong());
     }
 
     /**

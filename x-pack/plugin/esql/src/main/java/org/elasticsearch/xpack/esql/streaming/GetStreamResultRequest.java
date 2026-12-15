@@ -48,6 +48,8 @@ public class GetStreamResultRequest extends UntypedActionRequest {
      */
     public static final TimeValue MAX_WAIT_TIMEOUT = TimeValue.timeValueMinutes(5);
 
+    public static final TimeValue DEFAULT_WAIT_TIMEOUT = TimeValue.timeValueMinutes(1);
+
     private final String streamId;
     private final long offset;
     private final long maxRows;
@@ -61,9 +63,9 @@ public class GetStreamResultRequest extends UntypedActionRequest {
      * @param offset      first row to return, {@code >= 0}
      * @param maxRows     stop after this many rows, {@code >= 0}, or {@link #NO_LIMIT}. {@code 0} returns the status only.
      * @param maxBytes    stop after about this many bytes of rows, {@code >= 0}, or {@link #NO_LIMIT}. {@code 0} returns the status only.
-     * @param waitTimeout how long to wait for rows when there are none yet.
-     *                    {@code null}, zero or negative means do not wait, as an unset {@code wait_for_completion_timeout} does for the
-     *                    async API. Over REST the only negative value that can be sent is {@code -1}, with or without a unit such as
+     * @param waitTimeout how long to wait for rows that are not stored yet, until {@code maxRows} or {@code maxBytes} is reached.
+     *                    {@code null} means {@link #DEFAULT_WAIT_TIMEOUT}. Zero or negative means do not wait.
+     *                    Over REST the only negative value that can be sent is {@code -1}, with or without a unit such as
      *                    {@code -1s}, because the time parser rejects every other negative duration. Must not exceed
      *                    {@link #MAX_WAIT_TIMEOUT}.
      */
@@ -101,7 +103,7 @@ public class GetStreamResultRequest extends UntypedActionRequest {
         this.offset = offset;
         this.maxRows = maxRows;
         this.maxBytes = maxBytes;
-        this.waitTimeout = waitTimeout == null ? TimeValue.MINUS_ONE : waitTimeout;
+        this.waitTimeout = waitTimeout == null ? DEFAULT_WAIT_TIMEOUT : waitTimeout;
     }
 
     public String streamId() {

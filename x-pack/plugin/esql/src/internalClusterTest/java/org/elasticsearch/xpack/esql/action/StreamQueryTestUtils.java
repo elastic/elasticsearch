@@ -321,7 +321,8 @@ public final class StreamQueryTestUtils {
             blockFactory,
             listener,
             DEFAULT_MAX_BATCH_ROWS,
-            DEFAULT_MAX_BATCH_BYTES
+            DEFAULT_MAX_BATCH_BYTES,
+            client.threadPool()::relativeTimeInMillis
         ).start();
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             List<String> lines = response.isChunked() ? drain(response) : response.content().utf8ToString().lines().toList();

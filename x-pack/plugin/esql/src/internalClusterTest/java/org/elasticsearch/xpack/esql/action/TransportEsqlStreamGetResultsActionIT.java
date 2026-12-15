@@ -98,9 +98,6 @@ import static org.hamcrest.Matchers.startsWith;
  *   <li>{@link #createStream}: a {@link SystemIndexStreamWriter} that the test drives.</li>
  * </ul>
  * The cluster has three data nodes, so that a stream can be read from a node that did not run it.
- * <p>
- * TODO (follow-up): {@code wait_timeout} is accepted but not honored, so a read never waits for rows. When it is honored, test rows
- *  that arrive and a stream that completes during a wait, and a client that disconnects while it waits.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
 public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTestCase {
@@ -162,11 +159,11 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(empty.values(), equalTo(List.of()));
         assertThat(empty.last().get("complete"), equalTo(false));
         assertThat(empty.last().get("next_offset"), equalTo(0));
-        // Rows are stored while the stream is still running: they come back at once, even with a long wait_timeout. Nothing else
-        // would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
+        // Rows are stored while the stream is still running: they come back at once when they reach max_rows, even with a long
+        // wait_timeout. Nothing else would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
         writer.append(4).append(3);
         long start = System.nanoTime();
-        Read running = get("basic", "wait_timeout", "60s");
+        Read running = get("basic", "wait_timeout", "60s", "max_rows", "7");
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start), lessThan(30L));
         assertThat(running.values(), equalTo(range(0, 7)));
         assertThat(running.last().get("complete"), equalTo(false));

@@ -98,8 +98,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * indexing shard, others from any copy.
  * <p>
  * The stream index is not refreshed while a stream runs, so the pages of a running stream are not visible to a search. When a read
- * finds no page and the result has not ended, the shard is refreshed and read again. If that read is still empty, a request with a
- * wait timeout waits for a write of the stream and refreshes again, see {@link WaitingPageReader}.
+ * finds no page and the result has not ended, a request that allows it refreshes the shard and reads again. If that read is still
+ * empty, a request with a wait timeout waits for a write of the stream and refreshes again, see {@link WaitingPageReader}.
  * <p>
  * A page read must follow a consistent (realtime) read of the stream metadata, see
  * {@code SystemIndexStreamReader#getStreamMetadata}. Without it a read cannot tell a missing stream, a running stream and a finished
@@ -205,6 +205,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             shardId,
             request.streamId,
             request.waitTimeout,
+            request.refreshIfEmpty,
             () -> shard.state() == IndexShardState.CLOSED,
             () -> shardOperation(request, shardId),
             listener
@@ -577,16 +578,39 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         private final int maxRows;
         private final long maxBytes;
         private final TimeValue waitTimeout;
+        private final boolean refreshIfEmpty;
 
-        public static Request fromSeq(String streamId, int fromSeq, int maxRows, long maxBytes) {
-            return new Request(streamId, fromSeq, -1, maxRows, maxBytes, TimeValue.ZERO);
+        public static Request fromSeq(
+            String streamId,
+            int fromSeq,
+            int maxRows,
+            long maxBytes,
+            TimeValue waitTimeout,
+            boolean refreshIfEmpty
+        ) {
+            return new Request(streamId, fromSeq, -1, maxRows, maxBytes, waitTimeout, refreshIfEmpty);
         }
 
-        public static Request fromRow(String streamId, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
-            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes, waitTimeout);
+        public static Request fromRow(
+            String streamId,
+            long fromRow,
+            int maxRows,
+            long maxBytes,
+            TimeValue waitTimeout,
+            boolean refreshIfEmpty
+        ) {
+            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes, waitTimeout, refreshIfEmpty);
         }
 
-        private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
+        private Request(
+            String streamId,
+            int fromSeq,
+            long fromRow,
+            int maxRows,
+            long maxBytes,
+            TimeValue waitTimeout,
+            boolean refreshIfEmpty
+        ) {
             super(EsqlStreamResultsIndexDescriptor.INDEX);
             this.streamId = streamId;
             this.fromSeq = fromSeq;
@@ -594,6 +618,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             this.maxRows = maxRows;
             this.maxBytes = maxBytes;
             this.waitTimeout = waitTimeout;
+            this.refreshIfEmpty = refreshIfEmpty;
         }
 
         Request(StreamInput in) throws IOException {
@@ -603,7 +628,13 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             this.fromRow = in.readZLong();
             this.maxRows = in.readVInt();
             this.maxBytes = in.readVLong();
-            this.waitTimeout = in.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT) ? in.readTimeValue() : TimeValue.ZERO;
+            if (in.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT)) {
+                this.waitTimeout = in.readTimeValue();
+                this.refreshIfEmpty = in.readBoolean();
+            } else {
+                this.waitTimeout = TimeValue.ZERO;
+                this.refreshIfEmpty = false;
+            }
         }
 
         @Override
@@ -616,6 +647,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             out.writeVLong(maxBytes);
             if (out.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT)) {
                 out.writeTimeValue(waitTimeout);
+                out.writeBoolean(refreshIfEmpty);
             }
         }
 
@@ -626,6 +658,10 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
 
         TimeValue waitTimeout() {
             return waitTimeout;
+        }
+
+        boolean refreshIfEmpty() {
+            return refreshIfEmpty;
         }
 
         String streamId() {
@@ -668,6 +704,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             }
             if (waitTimeout.millis() < 0 || waitTimeout.compareTo(MAX_WAIT_TIMEOUT) > 0) {
                 e = addValidationError("[waitTimeout] must be between 0 and [" + MAX_WAIT_TIMEOUT + "], got [" + waitTimeout + "]", e);
+            }
+            if (waitTimeout.millis() > 0 && refreshIfEmpty == false) {
+                e = addValidationError("[refreshIfEmpty] must be set with a [waitTimeout], got [" + waitTimeout + "]", e);
             }
             return e;
         }

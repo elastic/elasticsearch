@@ -52,14 +52,37 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
         assertInvalid(fromRow("r", 0, TimeValue.MINUS_ONE), "[waitTimeout]");
     }
 
+    public void testWaitRequiresRefresh() {
+        TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, Request.MAX_WAIT_TIMEOUT.millis()));
+        assertInvalid(Request.fromRow("r", 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, wait, false), "[refreshIfEmpty]");
+        assertInvalid(Request.fromSeq("r", 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, wait, false), "[refreshIfEmpty]");
+        assertThat(Request.fromSeq("r", 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, false).validate(), nullValue());
+    }
+
     public void testRequestRoundTrip() throws IOException {
         String streamId = randomAlphaOfLength(8);
         TimeValue waitTimeout = TimeValue.timeValueMillis(randomLongBetween(0, Request.MAX_WAIT_TIMEOUT.millis()));
+        boolean refreshIfEmpty = randomBoolean();
         Request request = randomBoolean()
-            ? fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
-            : fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE), waitTimeout);
+            ? Request.fromSeq(
+                streamId,
+                randomIntBetween(-1, Integer.MAX_VALUE),
+                DEFAULT_MAX_BATCH_ROWS,
+                DEFAULT_MAX_BATCH_BYTES,
+                waitTimeout,
+                refreshIfEmpty
+            )
+            : Request.fromRow(
+                streamId,
+                randomLongBetween(-1, Long.MAX_VALUE),
+                DEFAULT_MAX_BATCH_ROWS,
+                DEFAULT_MAX_BATCH_BYTES,
+                waitTimeout,
+                refreshIfEmpty
+            );
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
         assertThat(copy.waitTimeout(), equalTo(request.waitTimeout()));
+        assertThat(copy.refreshIfEmpty(), equalTo(refreshIfEmpty));
         assertThat(copy.streamId(), equalTo(request.streamId()));
         assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
         assertThat(copy.fromRow(), equalTo(request.fromRow()));
@@ -80,6 +103,7 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
             TransportVersionUtils.randomVersionNotSupporting(Request.ESQL_STREAM_READ_WAIT_TIMEOUT)
         );
         assertThat(copy.waitTimeout(), equalTo(TimeValue.ZERO));
+        assertThat(copy.refreshIfEmpty(), equalTo(false));
         assertThat(copy.streamId(), equalTo(request.streamId()));
         assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
         assertThat(copy.fromRow(), equalTo(request.fromRow()));
@@ -165,10 +189,10 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
     ).getBytes();
 
     public static Request fromSeq(String streamId, int fromSeq) {
-        return Request.fromSeq(streamId, fromSeq, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES);
+        return Request.fromSeq(streamId, fromSeq, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, true);
     }
 
     public static Request fromRow(String streamId, long fromRow, TimeValue waitTimeout) {
-        return Request.fromRow(streamId, fromRow, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, waitTimeout);
+        return Request.fromRow(streamId, fromRow, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, waitTimeout, true);
     }
 }

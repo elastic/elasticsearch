@@ -120,6 +120,15 @@ public class WaitingPageReaderTests extends ESTestCase {
         assertThat(source.reads.get(), equalTo(2));
     }
 
+    public void testZeroWaitWithoutRefreshAnswersTheCurrentView() {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.PAGE);
+        PlainActionFuture<Response> future = new PlainActionFuture<>();
+        reader.read(newTask(), shardId, streamId, TimeValue.ZERO, false, () -> false, source, future);
+        assertThat(answer(future), equalTo(Answer.NOTHING));
+        assertThat(refreshes.get(), equalTo(0));
+        assertThat(source.reads.get(), equalTo(1));
+    }
+
     public void testRefreshBeforeWaitFindsUnrefreshedPages() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.PAGE);
         assertThat(answer(read(source, LONG_WAIT)), equalTo(Answer.PAGE));
@@ -202,7 +211,7 @@ public class WaitingPageReaderTests extends ESTestCase {
     public void testShardClosedBeforeTheWaitFailsWaitingRead() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
         PlainActionFuture<Response> future = new PlainActionFuture<>();
-        reader.read(newTask(), shardId, streamId, LONG_WAIT, () -> true, source, future);
+        reader.read(newTask(), shardId, streamId, LONG_WAIT, true, () -> true, source, future);
         expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
     }
 
@@ -274,7 +283,7 @@ public class WaitingPageReaderTests extends ESTestCase {
 
     private PlainActionFuture<Response> read(WaitingPageReader.Source source, TimeValue wait, CancellableTask task) {
         PlainActionFuture<Response> future = new PlainActionFuture<>();
-        reader.read(task, shardId, streamId, wait, () -> false, source, future);
+        reader.read(task, shardId, streamId, wait, true, () -> false, source, future);
         return future;
     }
 

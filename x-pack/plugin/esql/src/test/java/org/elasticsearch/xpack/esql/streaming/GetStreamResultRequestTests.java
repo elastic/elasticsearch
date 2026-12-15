@@ -13,11 +13,11 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 
+import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -40,8 +40,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(request.hasRowLimit(), equalTo(false));
         assertThat(request.hasByteLimit(), equalTo(false));
         assertThat(request.statusOnly(), equalTo(false));
-        // an unset wait_timeout means no wait, as an unset wait_for_completion_timeout does in the async API
-        assertThat(request.waitTimeout().millis(), lessThanOrEqualTo(0L));
+        assertThat(request.waitTimeout(), equalTo(DEFAULT_WAIT_TIMEOUT));
     }
 
     public void testValidValues() {

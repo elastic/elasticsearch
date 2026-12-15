@@ -88,6 +88,7 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
     }
 
     private final TransportService transportService;
+    private final ThreadPool threadPool;
     private final Client client;
     private final ProjectResolver projectResolver;
     private final BlockFactory blockFactory;
@@ -108,6 +109,7 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
     ) {
         super(EsqlStreamGetResultAction.NAME, actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.transportService = transportService;
+        this.threadPool = threadPool;
         this.client = client;
         this.projectResolver = projectResolver;
         this.blockFactory = blockFactoryProvider.blockFactory();
@@ -135,8 +137,17 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         );
         // the limits only apply to reads of data pages, not to the lookup of the stream: they are fixed once the producer is created
         findStream(reader, request.streamId(), listener.delegateFailureAndWrap((l, metadata) -> {
-            new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l, maxBatchRows, maxBatchBytes)
-                .start();
+            new StoredStreamPageProducer(
+                (CancellableTask) task,
+                request,
+                metadata,
+                reader,
+                blockFactory,
+                l,
+                maxBatchRows,
+                maxBatchBytes,
+                threadPool::relativeTimeInMillis
+            ).start();
         }));
     }
 

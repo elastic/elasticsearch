@@ -69,21 +69,22 @@ final class WaitingPageReader {
     }
 
     /**
-     * Answers with the pages found, waiting up to {@code waitTimeout} for them. An empty read refreshes the shard and reads once more
-     * before any wait.
+     * Answers with the pages found, waiting up to {@code waitTimeout} for them. If {@code refreshIfEmpty}, an empty read refreshes the
+     * shard and reads once more before any wait.
      */
     void read(
         CancellableTask task,
         ShardId shardId,
         String streamId,
         TimeValue waitTimeout,
+        boolean refreshIfEmpty,
         BooleanSupplier shardClosed,
         Source source,
         ActionListener<Response> listener
     ) {
         readExecutor.execute(ActionRunnable.wrap(listener, l -> {
             Response response = source.read();
-            if (isAnswer(response)) {
+            if (isAnswer(response) || refreshIfEmpty == false) {
                 ActionListener.respondAndRelease(l, response);
                 return;
             }

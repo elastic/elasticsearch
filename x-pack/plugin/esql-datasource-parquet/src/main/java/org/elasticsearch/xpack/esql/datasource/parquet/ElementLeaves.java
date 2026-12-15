@@ -14,6 +14,8 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
@@ -36,9 +38,12 @@ import java.util.function.Consumer;
  * an element, and the leaf whose levels say where rows and elements start.
  * <p>
  * A child follows the rules of a top-level column. One the file does not have is null. One the file holds at a type that
- * does not widen to the requested type is null, with a warning. A column that is not a list of structs fails the read.
+ * does not widen to the requested type is null, with a warning. A file that holds the column as anything but a list of
+ * structs has no elements, with the same warning.
  */
 final class ElementLeaves {
+
+    private static final Logger logger = LogManager.getLogger(ElementLeaves.class);
 
     private ElementLeaves() {}
 
@@ -109,9 +114,8 @@ final class ElementLeaves {
 
     /**
      * @param requested the list column, pruned to the children to read
-     * @return {@code null} when the file does not have the column, so no row has elements
-     * @throws IllegalArgumentException when the file holds the column as something other than a list of structs, or the
-     *                                  request cannot be read from any file
+     * @return {@code null} when the file does not have the column as a list of structs, so no row has elements
+     * @throws IllegalArgumentException when the request cannot be read from any file
      */
     @Nullable
     static Plan resolve(MessageType fileSchema, DatasetField requested, String fileLocation, @Nullable Consumer<String> warningSink) {
@@ -124,12 +128,12 @@ final class ElementLeaves {
         Type collection = fileSchema.getType(colPath);
         GroupType element = collection.isPrimitive() ? null : structElement(collection.asGroupType(), colPath.length);
         if (element == null) {
-            throw refusal(column, fileLocation, "the file holds it as [" + describe(collection) + "], not a list of structs");
+            return noElements(column, describe(collection), fileLocation, warningSink);
         }
         Type repeated = collection.asGroupType().getType(0);
         String[] repeatedPath = append(colPath, repeated.getName());
         if (fileSchema.getMaxRepetitionLevel(repeatedPath) != 1) {
-            throw refusal(column, fileLocation, "it is inside another repeated field");
+            return noElements(column, "a list inside a repeated field", fileLocation, warningSink);
         }
         // Two-level lists use the repeated group itself as the element.
         String[] elementPath = element == repeated ? repeatedPath : append(repeatedPath, element.getName());
@@ -146,6 +150,7 @@ final class ElementLeaves {
         if (mismatches.isEmpty() == false) {
             SkipWarnings warnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
             mismatches.forEach(warnings::add);
+            logger.warn("Children in [{}] have a type the query cannot read; returning null: {}", fileLocation, mismatches);
         }
         ColumnInfo reference = fields.stream()
             .map(Field::info)
@@ -362,6 +367,20 @@ final class ElementLeaves {
             return "a variant";
         }
         return "a struct";
+    }
+
+    @Nullable
+    private static Plan noElements(String column, String inFile, String fileLocation, @Nullable Consumer<String> warningSink) {
+        logger.warn(
+            "Column [{}] in [{}] is [{}] in the file, [a list of structs] in the query; returning null",
+            column,
+            fileLocation,
+            inFile
+        );
+        new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink).add(
+            "column [" + column + "]: [" + inFile + "] in the file, [a list of structs] in the query"
+        );
+        return null;
     }
 
     private static IllegalArgumentException refusal(String column, String fileLocation, String why) {

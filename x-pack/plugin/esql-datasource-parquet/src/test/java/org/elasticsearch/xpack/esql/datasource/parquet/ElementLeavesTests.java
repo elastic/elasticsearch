@@ -176,7 +176,7 @@ public class ElementLeavesTests extends ESTestCase {
 
         String inElement = collection("standard", "optional int64 x; optional int64 x;", false);
         assertEquals(DataType.UNSUPPORTED, inferred(MessageTypeParser.parseMessageType(inElement), "items").element().dataType());
-        assertShapeRefused(inElement, "[a list whose elements are not structs]");
+        assertNoElements(inElement, "[a list whose elements are not structs]");
     }
 
     /** {@code elementFields} for {@code column}'s element, in the form inference describes its children. */
@@ -254,33 +254,33 @@ public class ElementLeavesTests extends ESTestCase {
         assertNull(resolve(collection("standard", "optional int64 x;", true), "s.other", value("x", DataType.LONG)));
     }
 
-    public void testListOfScalarsIsRefusedNamingFileAndColumn() {
-        assertShapeRefused("message m { optional group items (LIST) { repeated group list { optional int32 element; } } }", "[integer]");
+    public void testListOfScalarsHasNoElements() {
+        assertNoElements("message m { optional group items (LIST) { repeated group list { optional int32 element; } } }", "[integer]");
     }
 
-    public void testStructIsRefused() {
-        assertShapeRefused("message m { optional group items { optional int32 x; } }", "[a struct]");
-        assertShapeRefused("message m { " + MAP.replace("%s", "items") + " }", "[a map]");
+    public void testStructHasNoElements() {
+        assertNoElements("message m { optional group items { optional int32 x; } }", "[a struct]");
+        assertNoElements("message m { " + MAP.replace("%s", "items") + " }", "[a map]");
     }
 
-    public void testScalarIsRefused() {
-        assertShapeRefused("message m { optional binary items (STRING); }", "[keyword]");
+    public void testScalarHasNoElements() {
+        assertNoElements("message m { optional binary items (STRING); }", "[keyword]");
     }
 
-    public void testListOfListsIsRefused() {
-        assertShapeRefused(
+    public void testListOfListsHasNoElements() {
+        assertNoElements(
             "message m { optional group items (LIST) { repeated group list { " + TAGS.replace("%s", "element") + " } } }",
             "[a list whose elements are not structs]"
         );
     }
 
-    private static void assertShapeRefused(String text, String holds) {
-        String message = expectThrows(IllegalArgumentException.class, () -> resolve(text, "items", value("x", DataType.LONG))).getMessage();
-        assertEquals("Cannot expand [items] in [" + FILE + "]: the file holds it as " + holds + ", not a list of structs", message);
-        assertNoInternalNames(message);
+    private static void assertNoElements(String text, String holds) {
+        List<String> warnings = new ArrayList<>();
+        assertNull(resolve(text, warnings, value("x", DataType.LONG)));
+        assertWarnings(warnings, "column [items]: " + holds + " in the file, [a list of structs] in the query");
     }
 
-    public void testCollectionInsideRepeatedGroupIsRefused() {
+    public void testListInsideRepeatedGroupHasNoElements() {
         // Inference flattens a repeated struct into the names of its fields and leaves a list below it unsupported.
         String text = """
             message m {
@@ -288,9 +288,10 @@ public class ElementLeavesTests extends ESTestCase {
                 optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } }
               }
             }""";
-        String message = expectThrows(IllegalArgumentException.class, () -> resolve(text, "outer.items", value("x", DataType.LONG)))
-            .getMessage();
-        assertEquals("Cannot expand [outer.items] in [" + FILE + "]: it is inside another repeated field", message);
+        List<String> warnings = new ArrayList<>();
+        MessageType schema = MessageTypeParser.parseMessageType(text);
+        assertNull(ElementLeaves.resolve(schema, request("outer.items", value("x", DataType.LONG)), FILE, warnings::add));
+        assertWarnings(warnings, "column [outer.items]: [a list inside a repeated field] in the file, [a list of structs] in the query");
     }
 
     public void testMissingChildIsNull() {
@@ -299,6 +300,10 @@ public class ElementLeavesTests extends ESTestCase {
         Plan plan = resolve(text, warnings, value("x", DataType.LONG), value("y", DataType.KEYWORD), value("addr.city", DataType.KEYWORD));
         assertEquals(List.of("x"), readChildren(plan));
         assertEquals(List.of(), warnings);
+        assertTrue(plan.isInFile("items.x"));
+        assertFalse(plan.isInFile("items.y"));
+        assertFalse(plan.isInFile("items.addr.city"));
+        assertFalse("a column outside the list", plan.isInFile("x"));
     }
 
     public void testUnsupportedRequestIsNull() {
@@ -338,6 +343,7 @@ public class ElementLeavesTests extends ESTestCase {
         Plan plan = resolve(text, warnings, value("addr", DataType.LONG), value("address", DataType.LONG));
         assertEquals(List.of("address"), readChildren(plan));
         assertWarnings(warnings, "column [items.addr]: [unsupported] in the file, [long] in the query");
+        assertTrue("the file has it, at another type", plan.isInFile("items.addr"));
     }
 
     public void testListAtARequestedNameIsUnread() {

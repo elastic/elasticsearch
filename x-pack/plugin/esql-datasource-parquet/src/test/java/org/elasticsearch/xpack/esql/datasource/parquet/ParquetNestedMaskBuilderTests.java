@@ -138,6 +138,26 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         assertThat(survivors(rows(), anyOf(shortTtl), false), equalTo(rows("TFFTFFFT")));
     }
 
+    public void testMultivaluedFieldIsUnknownAndNeverMatches() {
+        ParquetNestedFilter filter = translated(anyOf(new Equals(Source.EMPTY, type, keyword("CNAME"), null)), false);
+        try (
+            ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext);
+            BytesRefBlock.Builder types = blockFactory.newBytesRefBlockBuilder(3)
+        ) {
+            types.beginPositionEntry().appendBytesRef(new BytesRef("CNAME")).appendBytesRef(new BytesRef("A")).endPositionEntry();
+            types.appendBytesRef(new BytesRef("A"));
+            types.appendBytesRef(new BytesRef("CNAME"));
+            try (Block block = types.build()) {
+                ParquetNestedMaskBuilder.Answers answers = builder.answers(new int[] { 0, 1, 2, 3 }, new Block[] { block });
+                assertTrue(answers.isNull(0));
+                assertTrue(answers.isFalse(1));
+                assertTrue(answers.isTrue(2));
+            }
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), not(empty()));
+    }
+
     public void testNotInsideTheBodyIsThreeValued() {
         Expression body = new Not(Source.EMPTY, new Equals(Source.EMPTY, type, keyword("A"), null));
         assertThat(survivors(rows(), anyOf(body), false), equalTo(rows("TFFTFFTT")));

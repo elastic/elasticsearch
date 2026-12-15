@@ -27,8 +27,8 @@ If you need time to optimize a slow pattern, the available mitigation depends on
 | Deployment type | Mitigation |
 | --- | --- |
 | Self-managed or {{eck}} | Temporarily increase `ingest.grok.watchdog.max_execution_time` in the {{es}} node configuration on every node that runs ingest pipelines. This is a static setting and requires a node restart. Follow the [configuration procedure for your deployment](docs-content://deploy-manage/stack-settings.md). |
-| {{ech}} | Optimize the patterns. If you need a temporary timeout increase, contact Elastic Support; the setting is not available through the deployment's user settings. |
-| {{ece}} | Optimize the patterns. If you need a temporary timeout increase, contact your platform administrator; the setting is not available through the deployment's user settings. |
+| {{ech}} | Optimize the patterns. If you need a temporary timeout increase, contact Elastic Support. The setting is not available through the deployment's user settings. |
+| {{ece}} | Optimize the patterns. If you need a temporary timeout increase, contact your platform administrator. The setting is not available through the deployment's user settings. |
 | {{serverless-full}} | Optimize the patterns. Elastic manages the timeout, and you cannot change `ingest.grok.watchdog.max_execution_time`. |
 
 Increasing the timeout also allows [Grok processors](/reference/ingest-processor/grok-processor.md#grok-watchdog) to run longer. Restore the previous timeout after optimizing the patterns so that slow expressions are interrupted promptly.

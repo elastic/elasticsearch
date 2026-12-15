@@ -52,9 +52,8 @@ public class EsqlFlags {
     );
 
     /**
-     * Builds where a query that reads its indices in more than one execution reads them through one snapshot, see
-     * {@link QuerySnapshots}. It is on in snapshot builds and off in release builds unless the
-     * {@code es.esql_query_snapshot_feature_flag_enabled} system property turns it on.
+     * Whether a query that reads its indices in more than one execution reads them through one snapshot, see
+     * {@link QuerySnapshots}. On in snapshot builds.
      */
     public static final FeatureFlag QUERY_SNAPSHOT_FEATURE_FLAG = new FeatureFlag("esql_query_snapshot");
 

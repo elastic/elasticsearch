@@ -140,7 +140,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     // Project routing telemetry — coordinator-only, not serialized
     private transient ProjectRoutingRequestInfo projectRoutingInfo;
-    // The snapshot every execution of the query reads, if any — coordinator-only, not serialized
+    // coordinator only, not serialized
     private transient volatile QuerySnapshot querySnapshot;
     /**
      * Request-breaker reservation for external-datasource planning. Coordinator-only, like the other transient

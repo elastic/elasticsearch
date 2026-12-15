@@ -110,7 +110,7 @@ public final class QuerySnapshots {
      * {@code FROM} resolves them. can_match skips shards with {@code filter}.
      *
      * @param allowPartialResults whether it opens without the shards that fail
-     * @param keepAlive           how long a reader lives without being used
+     * @param keepAlive           how long a reader lives without a renewal
      */
     static OpenPointInTimeRequest openRequest(
         String[] indices,

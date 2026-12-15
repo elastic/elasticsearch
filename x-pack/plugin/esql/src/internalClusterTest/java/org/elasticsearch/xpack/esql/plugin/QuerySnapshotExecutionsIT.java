@@ -334,7 +334,6 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
                 "FROM " + INDEX + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
             ).allowPartialResults(true);
             try (var response = run(request)) {
-                // the new copy reopens the snapshot's reader if it can, otherwise the shard fails: it never reads the latest version
                 if (response.isPartial() == false) {
                     assertThat(EsqlTestUtils.getValuesList(response).getFirst(), equalTo(List.of((long) DOCS, (long) DOCS)));
                 }

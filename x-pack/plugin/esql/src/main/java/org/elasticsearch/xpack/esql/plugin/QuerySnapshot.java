@@ -34,7 +34,7 @@ public final class QuerySnapshot {
     /**
      * @param pointInTimeId the id of the point in time
      * @param shards          the reader of each shard it holds, and the cluster and node that hold it
-     * @param skippedClusters the clusters it skipped because they were unavailable, with why
+     * @param skippedClusters the clusters it skipped because they were unavailable, and why
      * @param owner           the thread context of the user who runs the query, who renews and closes it
      */
     QuerySnapshot(
@@ -62,7 +62,7 @@ public final class QuerySnapshot {
     }
 
     /**
-     * The clusters it skipped because they were unavailable, with why. The query skips them too, see
+     * The clusters it skipped because they were unavailable, and why. The query skips them too, see
      * {@link org.elasticsearch.xpack.esql.session.EsqlSession}.
      */
     public Map<String, Exception> skippedClusters() {

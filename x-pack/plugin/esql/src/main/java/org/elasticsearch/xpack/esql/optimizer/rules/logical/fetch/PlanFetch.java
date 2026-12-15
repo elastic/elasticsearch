@@ -113,7 +113,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return declined(plan, "a node of the cluster can't read fetch requests");
         }
         if (QuerySnapshots.needed(plan, context.minimumVersion())) {
-            // the fetch phase reads the reader contexts it keeps, not the readers of the query's snapshot
+            // the fetch phase keeps reader contexts of its own
             return declined(plan, "the query reads a snapshot");
         }
         Shape shape = shape(plan);

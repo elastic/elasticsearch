@@ -15,6 +15,7 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Nullable;
@@ -31,6 +32,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -172,13 +174,20 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
         if (mapLike == null) {
             throw new EsqlIllegalArgumentException("cannot read [" + path + "] from a value of type [" + type.typeName() + "]");
         }
-        return new ChildReadEvaluator.Factory(
-            source(),
-            toEvaluator.apply(map),
-            mapLike.childReader(path),
-            context -> new BytesRef(),
-            context -> new ArrayList<>()
-        );
+        ElementType childValues = PlannerUtils.toElementType(dataType);
+        return switch (childValues) {
+            case BYTES_REF -> new ChildReadEvaluator.Factory(
+                source(),
+                toEvaluator.apply(map),
+                mapLike.bytesChildReader(path),
+                context -> new BytesRef(),
+                context -> new ArrayList<>()
+            );
+            // A child with other values needs a reader for them, see MapLike, and an evaluator like the one for bytes
+            default -> throw new EsqlIllegalArgumentException(
+                "cannot read [" + path + "] as [" + dataType.typeName() + "] from a value of type [" + type.typeName() + "]"
+            );
+        };
     }
 
     /**
@@ -194,7 +203,7 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
         BytesRefBlock.Builder builder,
         @Position int position,
         BytesRefBlock maps,
-        @Fixed MapLike.ChildReader reader,
+        @Fixed MapLike.BytesChildReader reader,
         @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch,
         @Fixed(includeInToString = false, scope = THREAD_LOCAL) List<BytesRef> children
     ) {
@@ -202,7 +211,9 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
         int first = maps.getFirstValueIndex(position);
         int end = first + maps.getValueCount(position);
         for (int i = first; i < end; i++) {
+            int before = children.size();
             reader.read(maps.getBytesRef(i, scratch), children);
+            assert children.size() >= before : "a reader only adds children";
         }
         if (children.isEmpty()) {
             builder.appendNull();

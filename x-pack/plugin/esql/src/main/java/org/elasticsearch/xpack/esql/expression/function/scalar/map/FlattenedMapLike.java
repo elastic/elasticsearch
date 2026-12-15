@@ -33,7 +33,7 @@ final class FlattenedMapLike implements MapLike {
     }
 
     @Override
-    public ChildReader childReader(String path) {
+    public BytesChildReader bytesChildReader(String path) {
         return new KeyReader(path);
     }
 
@@ -57,7 +57,7 @@ final class FlattenedMapLike implements MapLike {
      * value is read up to the key: JSON that cannot be parsed on the way there is a failure, and what follows the key is not
      * looked at.
      */
-    private record KeyReader(String key) implements ChildReader {
+    private record KeyReader(String key) implements BytesChildReader {
         @Override
         public void read(BytesRef map, List<BytesRef> children) {
             collectKey(map, key, children);
@@ -66,9 +66,8 @@ final class FlattenedMapLike implements MapLike {
 
     /**
      * Adds the values that the JSON object {@code map} holds under {@code key} to {@code values}, in the order of the document.
-     * They are the values that {@code FIELD_EXTRACT} gives for the key, and the search for the key and the reading of an array
-     * are its code: one value for a scalar, with a number or a boolean as its text, the scalar leaves of an array, and nothing
-     * for a JSON {@code null} or a JSON object, whose leaves are the values of the keys below {@code key}.
+     * They are the values that {@code FIELD_EXTRACT} gives for the key: the search for the key and the reading of its value
+     * are its code, see {@link FieldExtract#collectValueAtCurrentToken}.
      * <p>
      * Unlike {@code FIELD_EXTRACT}, this adds nothing, and does not fail, when {@code map} does not hold {@code key}.
      *
@@ -82,17 +81,7 @@ final class FlattenedMapLike implements MapLike {
             if (FieldExtract.advanceToTopLevelKey(parser, key) == false) {
                 return;
             }
-            XContentParser.Token token = parser.currentToken();
-            switch (token) {
-                case VALUE_STRING, VALUE_NUMBER -> values.add(new BytesRef(parser.text()));
-                case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? FieldExtract.TRUE_BYTES : FieldExtract.FALSE_BYTES);
-                case VALUE_NULL -> {
-                    // no value
-                }
-                case START_OBJECT -> parser.skipChildren();
-                case START_ARRAY -> FieldExtract.collectScalarLeavesFromCurrentArray(parser, values, key);
-                default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
-            }
+            FieldExtract.collectValueAtCurrentToken(parser, values, key);
         } catch (IOException | XContentParseException e) {
             throw new IllegalArgumentException("invalid JSON input");
         }

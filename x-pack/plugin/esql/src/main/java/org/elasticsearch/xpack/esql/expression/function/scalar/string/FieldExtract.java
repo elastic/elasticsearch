@@ -64,11 +64,8 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * </p>
  */
 public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
-    /**
-     * What a JSON {@code true} and {@code false} are read as. Shared, so never to be changed.
-     */
-    public static final BytesRef TRUE_BYTES = new BytesRef("true");
-    public static final BytesRef FALSE_BYTES = new BytesRef("false");
+    private static final BytesRef TRUE_BYTES = new BytesRef("true");
+    private static final BytesRef FALSE_BYTES = new BytesRef("false");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
@@ -299,6 +296,27 @@ public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpr
     }
 
     /**
+     * Adds the values that {@link #appendValueAtCurrentToken} emits for the JSON value at the parser's current token to
+     * {@code values} instead, in the order of the document: one for a scalar, the scalar leaves of an array, and none for a
+     * JSON {@code null} or a JSON object. For a caller that makes one position of the values of several documents.
+     * <p>
+     * The two are apart so that {@code FIELD_EXTRACT} appends a scalar, the common value, without a list.
+     */
+    public static void collectValueAtCurrentToken(XContentParser parser, List<BytesRef> values, String key) throws IOException {
+        XContentParser.Token token = parser.currentToken();
+        switch (token) {
+            case VALUE_STRING, VALUE_NUMBER -> values.add(new BytesRef(parser.text()));
+            case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
+            case VALUE_NULL -> {
+                // no value
+            }
+            case START_OBJECT -> parser.skipChildren();
+            case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, values, key);
+            default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
+        }
+    }
+
+    /**
      * Walks the current JSON array and emits the scalar leaves at the requested key as a
      * single block-builder position. Mirrors how the flattened mapper iterates leaf-array
      * elements without extending the storage key: nested arrays are walked recursively
@@ -346,7 +364,7 @@ public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpr
      * ({@code key.a}, {@code key.a.b}, ...) and are never indexed at {@code key} itself.
      * Drops JSON nulls, as the caller's multi-value position cannot represent them.
      */
-    public static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
+    private static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
         XContentParser.Token elem;
         while ((elem = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
             switch (elem) {

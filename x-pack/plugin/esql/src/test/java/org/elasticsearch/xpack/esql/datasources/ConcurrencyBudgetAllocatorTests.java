@@ -670,13 +670,30 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
     /** Sync GETs on one source cannot exceed the per-source share even when node limiter slots remain idle. */
     public void testTiebreakerGetOnlySyncAcquireWithIdleNodeSlots() throws Exception {
         int totalSlots = 9;
-        long timeoutMs = 150L;
+        long timeoutMs = 5_000L;
+        CountDownLatch extraParked = new CountDownLatch(1);
+        CountDownLatch extraGranted = new CountDownLatch(1);
+        AdmissionTracker tracker = new AdmissionTracker() {
+            @Override
+            public Wait waitStarted(String gate, String waiter) {
+                extraParked.countDown();
+                return new Wait() {
+                    @Override
+                    public void granted() {
+                        extraGranted.countDown();
+                    }
+
+                    @Override
+                    public void finished() {}
+                };
+            }
+        };
         ConcurrencyLimiter limiter = new ConcurrencyLimiter(
             "s3",
             new ExternalSourceSettings.BlobStoreConcurrency(totalSlots, false),
             timeoutMs
         );
-        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(totalSlots, timeoutMs);
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(totalSlots, timeoutMs, tracker, "s3");
 
         TaskId q1 = new TaskId("coord", 1);
         TaskId q2 = new TaskId("coord", 2);
@@ -691,18 +708,26 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
 
         CountDownLatch heldStarted = new CountDownLatch(4);
         CountDownLatch releaseHeld = new CountDownLatch(1);
-        GatedStorageObject gatedDelegate = new GatedStorageObject(true, heldStarted, releaseHeld);
+        CountDownLatch releaseOneB = new CountDownLatch(1);
+        GatedStorageObject gatedHeld = new GatedStorageObject(true, heldStarted, releaseHeld);
+        GatedStorageObject gatedOneB = new GatedStorageObject(true, heldStarted, releaseOneB);
+        GatedStorageObject fastB = new GatedStorageObject(false, null, new CountDownLatch(1));
 
-        StorageObject objA = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedDelegate, limiter), budgetA);
-        StorageObject objB = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedDelegate, limiter), budgetB);
+        StorageObject objA = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedHeld, limiter), budgetA);
+        StorageObject objB = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedHeld, limiter), budgetB);
+        StorageObject objBOne = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedOneB, limiter), budgetB);
+        StorageObject objBFast = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(fastB, limiter), budgetB);
 
         List<Thread> holders = new ArrayList<>(4);
         AtomicReference<Throwable> holderFailure = new AtomicReference<>();
         for (int i = 0; i < 4; i++) {
-            final boolean isA = i < 3;
+            final RowGroupIo lease = i == 0 ? leaseA : leaseB;
+            final StorageObject obj = switch (i) {
+                case 0 -> objA;
+                case 1 -> objBOne;
+                default -> objB;
+            };
             Thread t = new Thread(() -> {
-                RowGroupIo lease = isA ? leaseA : leaseB;
-                StorageObject obj = isA ? objA : objB;
                 try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
                     assertEquals(4, obj.readBytes(0, ByteBuffer.allocate(4)));
                 } catch (Throwable err) {
@@ -713,20 +738,48 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
             holders.add(t);
         }
 
-        int bytesRead = 0;
+        CountDownLatch extraDone = new CountDownLatch(1);
+        AtomicInteger extraBytesRead = new AtomicInteger();
+        AtomicReference<Throwable> extraFailure = new AtomicReference<>();
+        Thread extraThread = null;
         try {
             assertTrue("expected 4 held GETs inside delegate", heldStarted.await(5, TimeUnit.SECONDS));
             assertEquals(3, budgetB.maxPermits());
-            assertEquals(1, budgetB.inFlight());
+            assertEquals(3, budgetB.inFlight());
             assertEquals(4, limiter.holders());
             assertEquals(5, limiter.availablePermits());
 
-            gatedDelegate.gateReads.set(false);
-            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(leaseB, true)) {
-                bytesRead = objB.readBytes(0, ByteBuffer.allocate(4));
-            }
+            extraThread = new Thread(() -> {
+                try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(leaseB, true)) {
+                    extraBytesRead.set(objBFast.readBytes(0, ByteBuffer.allocate(4)));
+                } catch (Throwable err) {
+                    extraFailure.compareAndSet(null, err);
+                } finally {
+                    extraDone.countDown();
+                }
+            }, "extra-b-get");
+            extraThread.start();
+
+            assertTrue("4th sync GET on B must wait at per-source share", extraParked.await(5, TimeUnit.SECONDS));
+            assertEquals(1, budgetB.waiterCount());
+            assertEquals(1, extraDone.getCount());
+            assertEquals(5, limiter.availablePermits());
+
+            releaseOneB.countDown();
+            assertTrue("4th sync GET on B must be granted after one held read releases", extraGranted.await(5, TimeUnit.SECONDS));
+            assertTrue("4th sync GET on B must complete after one held read releases", extraDone.await(5, TimeUnit.SECONDS));
+            extraThread.join(5_000);
+            assertFalse("extra thread still alive", extraThread.isAlive());
+            assertEquals(0, budgetB.waiterCount());
+            assertEquals(2, budgetB.inFlight());
+            assertEquals(3, limiter.holders());
         } finally {
+            releaseOneB.countDown();
             releaseHeld.countDown();
+            if (extraThread != null) {
+                extraThread.join(5_000);
+                assertFalse("extra thread still alive", extraThread.isAlive());
+            }
             for (Thread t : holders) {
                 t.join(5_000);
                 assertFalse("holder thread still alive", t.isAlive());
@@ -736,7 +789,8 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
             budgetC.close();
         }
         assertNull("holder thread failed", holderFailure.get());
-        assertEquals(4, bytesRead);
+        assertNull("extra thread failed", extraFailure.get());
+        assertEquals(4, extraBytesRead.get());
     }
 
     /** Mixed sync and async readers in one query do not starve synchronous streams on the shared node limiter. */

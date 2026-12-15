@@ -899,6 +899,57 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     }
 
     /**
+     * A good fit needs just the sample. A marginal miss can still pass the full check, whereas a large shift
+     * to orthogonal directions must replace W.
+     */
+    public void testReuseIfFitsSamplesBeforeRefining() throws IOException {
+        var quantizer = reuseTestQuantizer();
+        int dim = 128;
+        int nDims = quantizer.nDims(dim);
+        int count = dim * 10; // a full training sample for this quantizer
+        float[] centroid = new float[dim];
+        float[][] axes = new float[dim][dim];
+        float[] wT = new float[nDims * dim];
+        for (int i = 0; i < dim; i++) {
+            axes[i][i] = 1;
+            if (i < nDims) {
+                wT[i * dim + i] = 1;
+            }
+        }
+        // W keeps the first nDims axes exactly, and none of the others.
+        var candidate = AshProjectionMatrix.of(wT, dim, nDims, UUID.randomUUID(), count, 1f);
+        // With this quantizer's seed the fit sample includes 54 of the first 60 vectors: just over 5% of the
+        // 1024 sampled vectors, while 60 is just under 5% of the full 1280. Only the full check will keep W.
+        for (int shifted : new int[] { 0, 60, count / 2 }) {
+            AtomicInteger reads = new AtomicInteger();
+            CheckedIntFunction<float[], IOException> vectors = ord -> {
+                reads.incrementAndGet();
+                return axes[ord % nDims + (ord < shifted ? nDims : 0)];
+            };
+            var result = quantizer.reuseIfFits(
+                vectors,
+                count,
+                dim,
+                ord -> centroid,
+                candidate,
+                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            );
+            if (shifted == 0) {
+                assertThat(reads.get(), equalTo(AsymmetricHashingQuantizer.FIT_CHECK_SAMPLE_SIZE));
+            } else {
+                assertThat(reads.get(), greaterThan(AsymmetricHashingQuantizer.FIT_CHECK_SAMPLE_SIZE));
+            }
+            if (shifted == count / 2) {
+                assertThat(result.matrix().id(), not(equalTo(candidate.id())));
+            } else {
+                assertThat(result.matrix(), sameInstance(candidate));
+            }
+        }
+    }
+
+    /**
      * A shift to directions orthogonal to W's subspace leaves the subspace refined from W where it is, so comparing with the
      * refinement alone would reuse W; comparing with what W retained of its own training sample replaces it.
      */

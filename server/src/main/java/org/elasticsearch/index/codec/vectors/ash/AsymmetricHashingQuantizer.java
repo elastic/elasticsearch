@@ -228,7 +228,7 @@ public final class AsymmetricHashingQuantizer {
         return withW(matrix);
     }
 
-    /** The most vectors of a segment on which {@link #useSharedIfFits} estimates the energy a W retains. */
+    /** The most vectors on which a flush or merge estimates the energy a W retains. */
     static final int FIT_CHECK_SAMPLE_SIZE = 1024;
 
     /**
@@ -457,15 +457,17 @@ public final class AsymmetricHashingQuantizer {
         int refineIterations
     ) throws IOException {
         // #160522: unlike reuseIfFits, no check of how well the refined W fits
-        Refinement refinement = refine(vectors, count, originalDim, centroids, inherited, refineIterations);
+        int trainingSize = refinementSampleSize(count, originalDim, inherited, refineIterations);
+        Refinement refinement = refine(vectors, count, trainingSize, centroids, inherited, refineIterations);
         return refinement == null ? unchangedProjection(inherited) : warmStarted(refinement, vectors, count, centroids, originalDim);
     }
 
     /**
-     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
-     * segment's training sample that the subspace refined from it does, and at least {@code 1 - retainedEnergyTolerance}
-     * of the fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}); otherwise a new
-     * W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why both.
+     * For a large training sample, first try to keep {@code candidate} with the same sampled check as a flush. If the
+     * estimate falls short, check the full training sample before replacing a matrix that may still fit. On that sample
+     * the candidate must retain at least {@code 1 - tolerance} of the refined subspace's energy and at least
+     * {@code 1 - retainedEnergyTolerance} of its recorded retained energy. Otherwise learn a new W from the sample.
+     * See {@link AshProjectionMatrix}.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -477,11 +479,26 @@ public final class AsymmetricHashingQuantizer {
         double tolerance,
         double retainedEnergyTolerance
     ) throws IOException {
-        Refinement refinement = refine(vectors, count, originalDim, centroids, candidate, refineIterations);
-        if (refinement == null) {
-            return unchangedProjection(candidate);
-        }
+        int trainingSize = refinementSampleSize(count, originalDim, candidate, refineIterations);
         int nDims = nDims(originalDim);
+        TrainedProjection unchanged = unchangedProjection(candidate);
+        if (trainingSize > FIT_CHECK_SAMPLE_SIZE && nDims < originalDim && candidate.retainedEnergy() > 0) {
+            double estimate = sampledRetainedEnergy(vectors, count, centroids, originalDim, unchanged.w(), nDims);
+            boolean reuse = estimate >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
+            logger.debug(
+                "ASH sampled merge check: candidate [{}] retains [{}] of what it retained when learned, [{}]",
+                candidate.id(),
+                estimate / candidate.retainedEnergy(),
+                reuse ? "reused" : "checking full sample"
+            );
+            if (reuse) {
+                return unchanged;
+            }
+        }
+        Refinement refinement = refine(vectors, count, trainingSize, centroids, candidate, refineIterations);
+        if (refinement == null) {
+            return unchanged;
+        }
         double candidateEnergy = refinement.inheritedEnergy();
         double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
         double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
@@ -495,9 +512,7 @@ public final class AsymmetricHashingQuantizer {
             retained / candidate.retainedEnergy(),
             fits ? "reused" : "replaced"
         );
-        return fits
-            ? unchangedProjection(candidate)
-            : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);
+        return fits ? unchanged : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);
     }
 
     /**
@@ -506,18 +521,8 @@ public final class AsymmetricHashingQuantizer {
      */
     private record Refinement(float[] secondMoment, float[] refinedT, double inheritedEnergy, int trainingSize) {}
 
-    /**
-     * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
-     * {@code null} if there is nothing to refine it with: too few vectors, or no variance in them.
-     */
-    private Refinement refine(
-        CheckedIntFunction<float[], IOException> vectors,
-        int count,
-        int originalDim,
-        CheckedIntFunction<float[], IOException> centroids,
-        AshProjectionMatrix inherited,
-        int refineIterations
-    ) throws IOException {
+    /** Validate the inherited matrix before either fit check. A zero sample size leaves it unchanged. */
+    private int refinementSampleSize(int count, int originalDim, AshProjectionMatrix inherited, int refineIterations) {
         assert inherited != null : "refining requires a non-null inherited matrix to fall back to";
         int nDims = nDims(originalDim);
 
@@ -529,10 +534,28 @@ public final class AsymmetricHashingQuantizer {
             );
         }
         if (method != Method.LEARNED || count < nDims * 2 || refineIterations <= 0) {
+            return 0;
+        }
+        return Math.min(originalDim * trainingFactor, count);
+    }
+
+    /**
+     * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
+     * {@code null} if there is nothing to refine it with: too few vectors, or no variance in them.
+     */
+    private Refinement refine(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int trainingSize,
+        CheckedIntFunction<float[], IOException> centroids,
+        AshProjectionMatrix inherited,
+        int refineIterations
+    ) throws IOException {
+        if (trainingSize == 0) {
             return null;
         }
-
-        int trainingSize = Math.min(originalDim * trainingFactor, count);
+        int originalDim = inherited.originalDim();
+        int nDims = inherited.nDims();
         float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
         if (trace(secondMoment, originalDim) <= 0) {
             return null;

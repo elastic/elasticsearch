@@ -359,7 +359,7 @@ public class CsvFillNullIT extends CsvIT {
             }
         }
 
-        /** Whether an explicit value could still fill a column of this type even though it has no default, mirroring the production rule. */
+        /** Whether an explicit value could still fill this type even without a default, mirroring the production rule. */
         private static boolean acceptsExplicitValue(String rawType) {
             return rawType.equals("date")
                 || rawType.equals("datetime")

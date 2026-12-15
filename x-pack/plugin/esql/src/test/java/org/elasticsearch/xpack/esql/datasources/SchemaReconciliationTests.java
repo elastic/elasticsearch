@@ -2022,6 +2022,31 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /** A struct field only one file has is nullable in the merged struct, and one both have is nullable if either is. */
+    public void testUnionMakesAFieldOnlyOneFileHasNullable() {
+        DatasetField first = listOfStructs(
+            "x",
+            DatasetField.value("both", DataType.LONG, false),
+            DatasetField.value("onlyFirst", DataType.LONG, false),
+            DatasetField.value("either", DataType.LONG, false)
+        );
+        DatasetField second = listOfStructs(
+            "x",
+            DatasetField.value("both", DataType.LONG, false),
+            DatasetField.value("onlySecond", DataType.LONG, false),
+            DatasetField.value("either", DataType.LONG, true)
+        );
+        DatasetField merged = listOfStructs(
+            "x",
+            DatasetField.value("both", DataType.LONG, false),
+            DatasetField.value("onlyFirst", DataType.LONG, true),
+            DatasetField.value("onlySecond", DataType.LONG, true),
+            DatasetField.value("either", DataType.LONG, true)
+        );
+        assertEquals(new ExternalSchema(List.of(merged)), unionOf(List.of(first), List.of(second)));
+        assertEquals(new ExternalSchema(List.of(merged)), unionOf(List.of(second), List.of(first)));
+    }
+
     /** A list or a map only one file has is kept as that file describes it. */
     public void testUnionKeepsAColumnOnlyOneFileHas() {
         DatasetField list = listOfStructs("items", below("a", DataType.LONG));
@@ -2125,6 +2150,25 @@ public class SchemaReconciliationTests extends ESTestCase {
             () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(map))))
         );
         assertEquals("[f2.parquet]: column [answers] is [map], in [f1.parquet] it is [list]" + fix, e.getMessage());
+        // A map's key and value and a list's element have no name, so the message says which of them differs.
+        DatasetField intKeys = DatasetField.map("answers", true, below("k", DataType.INTEGER), below("v", DataType.LONG));
+        DatasetField intValues = DatasetField.map("answers", true, below("k", DataType.KEYWORD), below("v", DataType.INTEGER));
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(map)), f2, meta(List.of(intKeys))))
+        );
+        assertEquals("[f2.parquet]: column [answers] key is [integer], in [f1.parquet] it is [keyword]" + fix, e.getMessage());
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(map)), f2, meta(List.of(intValues))))
+        );
+        assertEquals("[f2.parquet]: column [answers] value is [integer], in [f1.parquet] it is [long]" + fix, e.getMessage());
+        DatasetField listOfMaps = DatasetField.list("answers", true, map);
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(listOfMaps))))
+        );
+        assertEquals("[f2.parquet]: column [answers] element is [map], in [f1.parquet] it is [struct]" + fix, e.getMessage());
         // Of several fields that differ, the first by name is the one reported.
         DatasetField several = listOfStructs(
             "answers",

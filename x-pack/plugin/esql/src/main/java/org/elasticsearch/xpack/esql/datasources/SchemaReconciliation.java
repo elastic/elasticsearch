@@ -372,7 +372,7 @@ public final class SchemaReconciliation {
                         + STRICT_MISMATCH_FIX
                 );
             }
-            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), label);
+            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), "", label);
         }
     }
 
@@ -401,7 +401,7 @@ public final class SchemaReconciliation {
                         + STRICT_MISMATCH_FIX
                 );
             }
-            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), label);
+            validateStrictTypeMatch(refPath, refAttr, filePath, fileAttr, fileAttr.name(), "", label);
         }
     }
 
@@ -445,8 +445,9 @@ public final class SchemaReconciliation {
 
     /**
      * Compares one field and what is below it, and names the first field that differs by its path below the column
-     * ({@code answers.ttl}), so the message stays short however much the column holds. Nullability is tolerated
-     * below a column as it is for one.
+     * ({@code answers.ttl}), so the message stays short however much the column holds. A list's element and a map's key
+     * and value have no name of their own, so {@code role} says which it is. Nullability is tolerated below a column as
+     * it is for one.
      */
     private static void validateStrictTypeMatch(
         StoragePath refPath,
@@ -454,6 +455,7 @@ public final class SchemaReconciliation {
         StoragePath filePath,
         DatasetField fileAttr,
         String name,
+        String role,
         Function<StoragePath, String> label
     ) {
         if (refAttr.kind() != fileAttr.kind() || refAttr.dataType() != fileAttr.dataType()) {
@@ -462,7 +464,9 @@ public final class SchemaReconciliation {
                     + label.apply(filePath)
                     + "]: column ["
                     + name
-                    + "] is ["
+                    + "]"
+                    + role
+                    + " is ["
                     + typeName(fileAttr)
                     + "], in ["
                     + label.apply(refPath)
@@ -481,14 +485,24 @@ public final class SchemaReconciliation {
         for (String childName : childNames) {
             DatasetField refChild = refAttr.children().get(childName);
             DatasetField fileChild = fileAttr.children().get(childName);
+            // Only a struct's fields have names of their own, and only a struct can have a field the other lacks.
+            String childPath = refAttr.kind() == DatasetField.Kind.STRUCT ? name + "." + childName : name;
             if (fileChild == null) {
-                throw strictMissingField(filePath, refPath, nameBelow(refAttr, name, refChild), label);
+                throw strictMissingField(filePath, refPath, childPath, label);
             }
             if (refChild == null) {
-                throw strictMissingField(refPath, filePath, nameBelow(fileAttr, name, fileChild), label);
+                throw strictMissingField(refPath, filePath, childPath, label);
             }
-            validateStrictTypeMatch(refPath, refChild, filePath, fileChild, nameBelow(refAttr, name, refChild), label);
+            validateStrictTypeMatch(refPath, refChild, filePath, fileChild, childPath, roleBelow(refAttr, childName), label);
         }
+    }
+
+    private static String roleBelow(DatasetField parent, String childName) {
+        return switch (parent.kind()) {
+            case VALUE, STRUCT -> "";
+            case LIST -> " element";
+            case MAP -> childName.equals(DatasetField.KEY_NAME) ? " key" : " value";
+        };
     }
 
     private static IllegalArgumentException strictMissingField(
@@ -500,11 +514,6 @@ public final class SchemaReconciliation {
         return new IllegalArgumentException(
             "[" + label.apply(without) + "] has no column [" + name + "], which [" + label.apply(with) + "] has" + STRICT_MISMATCH_FIX
         );
-    }
-
-    /** The name of a field below {@code parent}: a struct's field adds its name, a list's element or a map's key or value does not. */
-    private static String nameBelow(DatasetField parent, String parentName, DatasetField child) {
-        return parent.kind() == DatasetField.Kind.STRUCT ? parentName + "." + child.name() : parentName;
     }
 
     /** A value's type, or the kind of a struct, list or map: what it holds is not printed. */

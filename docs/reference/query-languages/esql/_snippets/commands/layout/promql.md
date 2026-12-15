@@ -80,7 +80,7 @@ The `PROMQL` command takes standard {{promql}} parameters and a {{promql}} expre
 results as regular {{esql}} columns. You can continue to process the columns with other {{esql}} commands.
 
 As in {{prom}}, a selector that matches no series (for example, a metric name that doesn't exist in the index pattern)
-returns no rows and no error. If no series has a label in `by (...)`, `PROMQL` ignores it and returns the same result as omitting it from the `by` clause.
+returns no rows and no error. If a label in `by (...)` isn't in the index mapping, `PROMQL` ignores it and returns the same result as omitting it from the `by` clause. If the label is mapped but absent from the matched series, `PROMQL` still includes its column with `null` values.
 
 ### Time range [esql-promql-time-range]
 

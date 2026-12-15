@@ -1368,6 +1368,10 @@ public enum DataType implements Writeable {
             return this;
         }
 
+        /**
+         * Marks a type that is not supported in production yet, but is supported in snapshot builds
+         * starting with the given version.
+         */
         Builder underConstruction(TransportVersion createdVersion) {
             this.supportedVersion = SupportedVersion.underConstruction(createdVersion);
             return this;

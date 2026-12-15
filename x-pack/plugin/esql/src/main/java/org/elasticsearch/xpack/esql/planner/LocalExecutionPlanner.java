@@ -4154,28 +4154,30 @@ public class LocalExecutionPlanner {
             }
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
-            } else {
-                return plannedPageSize(
+            } else if (node instanceof EsQueryExec) {
+                return sourcePageSize(
                     estimatedRowSize,
                     plannerSettings.valuesLoadingJumboSize().getBytes(),
-                    plannerSettings.minPlannedPageSize()
+                    plannerSettings.minSourcePageSize()
                 );
+            } else {
+                return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
             }
         }
     }
 
     /**
-     * Rows per page: enough for {@link SourceOperator#TARGET_PAGE_SIZE} bytes, but at least
-     * {@code minPlannedPageSize} rows while the page stays below {@code maxPageSizeInBytes},
+     * Rows per Lucene source page: enough for {@link SourceOperator#TARGET_PAGE_SIZE} bytes, but at least
+     * {@code minSourcePageSize} rows while the page stays below {@code maxPageSizeInBytes},
      * and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. Uses estimated sizes.
      */
-    static int plannedPageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int minPlannedPageSize) {
+    static int sourcePageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int minSourcePageSize) {
         int byTarget = Math.toIntExact(SourceOperator.TARGET_PAGE_SIZE / estimateRowSizeInBytes);
         long byMaxPageSize = maxPageSizeInBytes / estimateRowSizeInBytes;
         int floor = Math.clamp(
             byMaxPageSize,
             SourceOperator.MIN_TARGET_PAGE_SIZE,
-            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minPlannedPageSize)
+            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minSourcePageSize)
         );
         return Math.max(byTarget, floor);
     }

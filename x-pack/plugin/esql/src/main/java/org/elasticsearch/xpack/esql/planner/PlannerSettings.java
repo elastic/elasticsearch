@@ -208,11 +208,11 @@ public class PlannerSettings {
     );
 
     /**
-     * The fewest rows the planner puts in a page while the estimated page size stays below
-     * {@link #VALUES_LOADING_JUMBO_SIZE}. Set to {@code 0} to disable.
+     * The fewest rows the planner puts in a Lucene source page while the estimated page size stays
+     * below {@link #VALUES_LOADING_JUMBO_SIZE}. Other operators don't use it. Set to {@code 0} to disable.
      */
-    public static final Setting<Integer> MIN_PLANNED_PAGE_SIZE = Setting.intSetting(
-        "esql.min_planned_page_size",
+    public static final Setting<Integer> MIN_SOURCE_PAGE_SIZE = Setting.intSetting(
+        "esql.min_source_page_size",
         256,
         0,
         Setting.Property.NodeScope,
@@ -439,7 +439,7 @@ public class PlannerSettings {
             TS_INFO_SAMPLE_MIN_ROWS,
             TS_INFO_SAMPLE_LIMIT_MULTIPLIER,
             TS_INFO_PARTIAL_EMIT_THRESHOLD,
-            MIN_PLANNED_PAGE_SIZE
+            MIN_SOURCE_PAGE_SIZE
         );
     }
 
@@ -529,7 +529,7 @@ public class PlannerSettings {
                 TS_INFO_PARTIAL_EMIT_THRESHOLD,
                 v -> settings.updateAndGet(s -> s.tsInfoPartialEmitThreshold(v))
             );
-            clusterSettings.initializeAndWatch(MIN_PLANNED_PAGE_SIZE, v -> settings.updateAndGet(s -> s.minPlannedPageSize(v)));
+            clusterSettings.initializeAndWatch(MIN_SOURCE_PAGE_SIZE, v -> settings.updateAndGet(s -> s.minSourcePageSize(v)));
         }
 
         public PlannerSettings get() {
@@ -564,7 +564,7 @@ public class PlannerSettings {
     private final int tsInfoSampleMinRows;
     private final int tsInfoSampleLimitMultiplier;
     private final ByteSizeValue tsInfoPartialEmitThreshold;
-    private final int minPlannedPageSize;
+    private final int minSourcePageSize;
 
     /**
      * Defaults.
@@ -597,7 +597,7 @@ public class PlannerSettings {
         TS_INFO_SAMPLE_MIN_ROWS.getDefault(Settings.EMPTY),
         TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getDefault(Settings.EMPTY),
         TS_INFO_PARTIAL_EMIT_THRESHOLD.getDefault(Settings.EMPTY),
-        MIN_PLANNED_PAGE_SIZE.getDefault(Settings.EMPTY)
+        MIN_SOURCE_PAGE_SIZE.getDefault(Settings.EMPTY)
     );
 
     /**
@@ -631,7 +631,7 @@ public class PlannerSettings {
         int tsInfoSampleMinRows,
         int tsInfoSampleLimitMultiplier,
         ByteSizeValue tsInfoPartialEmitThreshold,
-        int minPlannedPageSize
+        int minSourcePageSize
     ) {
         this.defaultDataPartitioning = defaultDataPartitioning;
         this.docsThresholdForAutoPartitioning = docsThresholdForAutoPartitioning;
@@ -660,7 +660,7 @@ public class PlannerSettings {
         this.tsInfoSampleMinRows = tsInfoSampleMinRows;
         this.tsInfoSampleLimitMultiplier = tsInfoSampleLimitMultiplier;
         this.tsInfoPartialEmitThreshold = tsInfoPartialEmitThreshold;
-        this.minPlannedPageSize = minPlannedPageSize;
+        this.minSourcePageSize = minSourcePageSize;
     }
 
     public PlannerSettings defaultDataPartitioning(DataPartitioning defaultDataPartitioning) {
@@ -692,7 +692,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -729,7 +729,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -766,7 +766,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -817,7 +817,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -854,7 +854,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -891,7 +891,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -928,7 +928,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -965,7 +965,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1009,7 +1009,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1049,7 +1049,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1089,7 +1089,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1126,7 +1126,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1163,7 +1163,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1200,7 +1200,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1237,7 +1237,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1274,7 +1274,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1311,7 +1311,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1348,7 +1348,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1385,7 +1385,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1422,7 +1422,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1459,7 +1459,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1496,7 +1496,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1533,7 +1533,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1574,7 +1574,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1615,7 +1615,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1652,7 +1652,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1689,7 +1689,7 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
@@ -1697,7 +1697,7 @@ public class PlannerSettings {
         return tsInfoPartialEmitThreshold;
     }
 
-    public PlannerSettings minPlannedPageSize(int minPlannedPageSize) {
+    public PlannerSettings minSourcePageSize(int minSourcePageSize) {
         return new PlannerSettings(
             defaultDataPartitioning,
             docsThresholdForAutoPartitioning,
@@ -1726,14 +1726,14 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            minPlannedPageSize
+            minSourcePageSize
         );
     }
 
     /**
-     * See {@link #MIN_PLANNED_PAGE_SIZE}.
+     * See {@link #MIN_SOURCE_PAGE_SIZE}.
      */
-    public int minPlannedPageSize() {
-        return minPlannedPageSize;
+    public int minSourcePageSize() {
+        return minSourcePageSize;
     }
 }

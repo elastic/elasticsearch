@@ -60,29 +60,29 @@ public class PlannerSettingsTests extends ESTestCase {
         assertThat("the time-series chunk rows updates independently", updated.timeSeriesTargetChunkRows(), equalTo(999));
     }
 
-    public void testMinPlannedPageSizeUpdates() {
+    public void testMinSourcePageSizeUpdates() {
         int initial = between(0, 10_000);
         ClusterSettings clusterSettings = new ClusterSettings(
-            Settings.builder().put(PlannerSettings.MIN_PLANNED_PAGE_SIZE.getKey(), initial).build(),
+            Settings.builder().put(PlannerSettings.MIN_SOURCE_PAGE_SIZE.getKey(), initial).build(),
             new HashSet<>(PlannerSettings.settings())
         );
         // ClusterService is mocked because the Holder only reads getClusterSettings().
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
         PlannerSettings.Holder holder = new PlannerSettings.Holder(clusterService);
-        assertThat(holder.get().minPlannedPageSize(), equalTo(initial));
+        assertThat(holder.get().minSourcePageSize(), equalTo(initial));
 
-        clusterSettings.applySettings(Settings.builder().put(PlannerSettings.MIN_PLANNED_PAGE_SIZE.getKey(), 0).build());
-        assertThat(holder.get().minPlannedPageSize(), equalTo(0));
+        clusterSettings.applySettings(Settings.builder().put(PlannerSettings.MIN_SOURCE_PAGE_SIZE.getKey(), 0).build());
+        assertThat(holder.get().minSourcePageSize(), equalTo(0));
 
         clusterSettings.applySettings(
             Settings.builder()
-                .put(PlannerSettings.MIN_PLANNED_PAGE_SIZE.getKey(), 0)
+                .put(PlannerSettings.MIN_SOURCE_PAGE_SIZE.getKey(), 0)
                 .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 12_345)
                 .build()
         );
         assertThat(holder.get().partialEmitKeysThreshold(), equalTo(12_345));
-        assertThat("other settings keep the value", holder.get().minPlannedPageSize(), equalTo(0));
+        assertThat("other settings keep the value", holder.get().minSourcePageSize(), equalTo(0));
     }
 
     public void testValuesLoadingJumboSizeRejectsNonPositive() {

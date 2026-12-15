@@ -19,7 +19,6 @@ import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.test.MockLog;
 import org.hamcrest.Matchers;
 
-import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -173,7 +172,7 @@ public class CompositeIndexEventListenerTests extends IndexShardTestCase {
     public void testOnRecoveryCancellationRequestedNotifiesAllListenersInOrder() throws Exception {
         final var shard = newShard(randomBoolean());
         try {
-            final var notifiedListenerIndexes = new ArrayList<Integer>();
+            final var notifiedListenerCount = new AtomicInteger();
             final var listenerCount = between(0, 20);
             final var indexEventListener = new CompositeIndexEventListener(
                 shard.indexSettings(),
@@ -181,14 +180,15 @@ public class CompositeIndexEventListenerTests extends IndexShardTestCase {
                     @Override
                     public void onRecoveryCancellationRequested(IndexShard indexShard) {
                         assertThat(indexShard, Matchers.sameInstance(shard));
-                        notifiedListenerIndexes.add(index);
+                        // each listener must be notified exactly once, after all the listeners before it
+                        assertTrue(notifiedListenerCount.compareAndSet(index, index + 1));
                     }
                 }).toList()
             );
 
             indexEventListener.onRecoveryCancellationRequested(shard);
 
-            assertThat(notifiedListenerIndexes, equalTo(IntStream.range(0, listenerCount).boxed().toList()));
+            assertThat(notifiedListenerCount.get(), equalTo(listenerCount));
         } finally {
             closeShards(shard);
         }
@@ -200,13 +200,14 @@ public class CompositeIndexEventListenerTests extends IndexShardTestCase {
         try (var mockLog = MockLog.capture(CompositeIndexEventListener.class)) {
             final var listenerCount = between(1, 20);
             final var failAtIndex = between(0, listenerCount - 1);
-            final var notifiedListenerIndexes = new ArrayList<Integer>();
+            final var notifiedListenerCount = new AtomicInteger();
             final var indexEventListener = new CompositeIndexEventListener(
                 shard.indexSettings(),
                 IntStream.range(0, listenerCount).<IndexEventListener>mapToObj(index -> new IndexEventListener() {
                     @Override
                     public void onRecoveryCancellationRequested(IndexShard indexShard) {
-                        notifiedListenerIndexes.add(index);
+                        // each listener must be notified exactly once, after all the listeners before it
+                        assertTrue(notifiedListenerCount.compareAndSet(index, index + 1));
                         if (index == failAtIndex) {
                             throw new ElasticsearchException("simulated failure at listener " + index);
                         }
@@ -224,7 +225,7 @@ public class CompositeIndexEventListenerTests extends IndexShardTestCase {
 
             indexEventListener.onRecoveryCancellationRequested(shard);
 
-            assertThat(notifiedListenerIndexes, equalTo(IntStream.range(0, listenerCount).boxed().toList()));
+            assertThat(notifiedListenerCount.get(), equalTo(listenerCount));
             mockLog.assertAllExpectationsMatched();
         } finally {
             closeShards(shard);

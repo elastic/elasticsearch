@@ -227,7 +227,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
      * the VBCC immediately and effectively restores the previous behavior.
      * <p>
      * Note: translog file release is <em>not</em> deferred by this setting — it happens immediately when the BCC upload completes,
-     * via {@link ShardCommitState#markBccUploaded}.
+     * via {@link ShardCommitState#markBccUploadedDeferringNextUpload}.
      */
     public static final Setting<TimeValue> STATELESS_UPLOAD_RELEASE_FILES_AFTER_NOTIFICATION_TIMEOUT = Setting.timeSetting(
         "stateless.upload.release_files_after_notification_timeout",
@@ -1006,18 +1006,18 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 final long translogReleaseEndFile = virtualBcc.getLastPendingCompoundCommit().getTranslogReleaseEndFile();
                 final long ccGeneration = uploadedBcc.lastCompoundCommit().generation();
                 // getSplitTargets() is a live view. Decide once whether this upload has targets and use that
-                // decision for both deferring the next upload and queueing the copy. A second read can disagree.
+                // decision for both queueing the copy and running afterCopies inline. A second read can disagree.
                 final Set<ShardId> splitTargets = commitState.getSplitTargets();
                 final boolean hasSplitTargets = splitTargets.isEmpty() == false;
+                // Every upload takes the same three steps, with or without split targets:
+                // 1. Publish the commit (latestUploadedBcc) without releasing the next upload.
+                // 2. Queue this generation's copy to the split targets, if there are any.
+                // 3. Release the next upload.
+                // Releasing only after the copy is queued means a later generation cannot enter the FIFO copy
+                // runner first. The next upload still runs concurrently with the copy.
                 try {
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
-                    // Publishing latestUploadedBcc here does not start the next upload when a copy will be queued:
-                    // that release happens after the copy is in the FIFO runner.
-                    if (hasSplitTargets) {
-                        commitState.markBccUploadedDeferringNextUpload(uploadedBcc, translogReleaseEndFile);
-                    } else {
-                        commitState.markBccUploaded(uploadedBcc, translogReleaseEndFile);
-                    }
+                    commitState.markBccUploadedDeferringNextUpload(uploadedBcc, translogReleaseEndFile);
                 } catch (Exception e) {
                     // TODO: we should assert false here once we fix ES-8336
                     logger.warn(
@@ -1028,118 +1028,124 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         ),
                         e
                     );
-                    // handleUploadedBcc throws only after the commit has been published. Release the next upload
-                    // so a deferred generation cannot stall every later upload on this shard.
-                    if (hasSplitTargets) {
-                        commitState.releaseNextUpload(ccGeneration);
-                    }
-                    cleanup(hasSplitTargets);
+                    cleanup(false);
                     return;
                 }
                 // Copies to split targets and search-node notification are dispatched after the commit is published
-                // so that relocation and notification cleanup observe latestUploadedBcc. The next upload is released
-                // only after this generation's copy has been queued, so a later copy cannot enter the FIFO runner
-                // first. The next upload still runs concurrently with the copy. Fully-uploaded listeners (flush)
-                // and sendNewUploadedCommitNotification stay gated on copy completion.
+                // so that relocation and notification cleanup observe latestUploadedBcc. Fully-uploaded listeners
+                // (flush) and sendNewUploadedCommitNotification stay gated on copy completion.
                 // We use the upload thread pool rather than the copy pool to avoid depleting it, since this
                 // is conceptually upload work spread across multiple locations. (ES-12456)
-                if (hasSplitTargets == false) {
-                    afterCopies(commitState, blobReference, uploadedBcc, ccGeneration);
-                } else {
-                    // Acquire a permit so that objectStoreService.doClose() waits for in-flight copies before
-                    // closing the blob store, mirroring the implicit drain the old synchronous copy code provided.
-                    final Releasable copyPermit;
-                    try {
-                        copyPermit = objectStoreService.acquireCopyPermit();
-                    } catch (Exception e) {
-                        // Service is already shutting down; treat the same as a closed shard. The commit is
-                        // already published, so still release the next upload before dropping this generation.
-                        commitState.releaseNextUpload(ccGeneration);
-                        cleanup(true);
-                        return;
+                try {
+                    if (hasSplitTargets) {
+                        enqueueCopyToSplitTargets(commitState, blobReference, uploadedBcc, ccGeneration, splitTargets);
                     }
-                    // Serialise copies via a per-shard single-slot runner so that
-                    // fireUploadedGenerationListeners is always called in generation order.
-                    // (ES-12456)
-                    logger.debug(
-                        "{} enqueueing copy of BCC [{}] (last cc generation [{}]) to split targets {}",
-                        virtualBcc.getShardId(),
-                        virtualBcc.getPrimaryTermAndGeneration().generation(),
-                        ccGeneration,
-                        splitTargets
-                    );
-                    boolean copyQueued = false;
-                    try {
-                        commitState.splitTargetCopyExecutor.execute(() -> {
-                            try {
-                                for (ShardId targetShardId : splitTargets) {
-                                    long retryDelayMs = 10L;
-                                    while (commitState.isClosed() == false) {
-                                        try {
-                                            objectStoreService.copyCommit(virtualBcc, targetShardId);
-                                            logger.debug(
-                                                "{} copied BCC [{}] (last cc generation [{}]) to split target [{}]",
+                } finally {
+                    // Release even when the copy could not be queued: the commit is already published, and
+                    // leaving the release generation behind would stall every later upload on this shard.
+                    commitState.releaseNextUpload(ccGeneration);
+                }
+                if (hasSplitTargets == false) {
+                    // Nothing to copy. This runs after the release so that the next upload does not wait for the
+                    // fully-uploaded listeners and the search-node notification.
+                    afterCopies(commitState, blobReference, uploadedBcc, ccGeneration);
+                }
+            }
+
+            /**
+             * Queues the copy of this BCC to the split targets on the shard's single-slot FIFO copy runner. The copy
+             * task calls {@link #afterCopies} once every target has the blob. The caller releases the next upload only
+             * after this method returns, so copies are queued, and therefore run and complete, in generation order.
+             */
+            private void enqueueCopyToSplitTargets(
+                ShardCommitState commitState,
+                BlobReference blobReference,
+                BatchedCompoundCommit uploadedBcc,
+                long ccGeneration,
+                Set<ShardId> splitTargets
+            ) {
+                // Acquire a permit so that objectStoreService.doClose() waits for in-flight copies before
+                // closing the blob store, mirroring the implicit drain the old synchronous copy code provided.
+                final Releasable copyPermit;
+                try {
+                    copyPermit = objectStoreService.acquireCopyPermit();
+                } catch (Exception e) {
+                    // Service is already shutting down; treat the same as a closed shard.
+                    cleanup(true);
+                    return;
+                }
+                // Serialise copies via a per-shard single-slot runner so that
+                // fireUploadedGenerationListeners is always called in generation order.
+                // (ES-12456)
+                logger.debug(
+                    "{} enqueueing copy of BCC [{}] (last cc generation [{}]) to split targets {}",
+                    virtualBcc.getShardId(),
+                    virtualBcc.getPrimaryTermAndGeneration().generation(),
+                    ccGeneration,
+                    splitTargets
+                );
+                try {
+                    commitState.splitTargetCopyExecutor.execute(() -> {
+                        try {
+                            for (ShardId targetShardId : splitTargets) {
+                                long retryDelayMs = 10L;
+                                while (commitState.isClosed() == false) {
+                                    try {
+                                        objectStoreService.copyCommit(virtualBcc, targetShardId);
+                                        logger.debug(
+                                            "{} copied BCC [{}] (last cc generation [{}]) to split target [{}]",
+                                            virtualBcc.getShardId(),
+                                            virtualBcc.getPrimaryTermAndGeneration().generation(),
+                                            ccGeneration,
+                                            targetShardId
+                                        );
+                                        break;
+                                    } catch (Exception e) {
+                                        if (commitState.isClosed()) {
+                                            cleanup(true);
+                                            return;
+                                        }
+                                        final long delayMs = retryDelayMs;
+                                        logger.warn(
+                                            () -> format(
+                                                "%s failed to copy commit [%s] to split target [%s], retrying in [%s]",
                                                 virtualBcc.getShardId(),
                                                 virtualBcc.getPrimaryTermAndGeneration().generation(),
-                                                ccGeneration,
-                                                targetShardId
-                                            );
-                                            break;
-                                        } catch (Exception e) {
-                                            if (commitState.isClosed()) {
-                                                cleanup(true);
-                                                return;
-                                            }
-                                            final long delayMs = retryDelayMs;
-                                            logger.warn(
-                                                () -> format(
-                                                    "%s failed to copy commit [%s] to split target [%s], retrying in [%s]",
-                                                    virtualBcc.getShardId(),
-                                                    virtualBcc.getPrimaryTermAndGeneration().generation(),
-                                                    targetShardId,
-                                                    TimeValue.timeValueMillis(delayMs)
-                                                ),
-                                                e
-                                            );
-                                            try {
-                                                Thread.sleep(delayMs);
-                                            } catch (InterruptedException ie) {
-                                                Thread.currentThread().interrupt();
-                                            }
-                                            retryDelayMs = Math.min(30_000L, retryDelayMs * 2);
+                                                targetShardId,
+                                                TimeValue.timeValueMillis(delayMs)
+                                            ),
+                                            e
+                                        );
+                                        try {
+                                            Thread.sleep(delayMs);
+                                        } catch (InterruptedException ie) {
+                                            Thread.currentThread().interrupt();
                                         }
-                                    }
-                                    if (commitState.isClosed()) {
-                                        cleanup(true);
-                                        return;
+                                        retryDelayMs = Math.min(30_000L, retryDelayMs * 2);
                                     }
                                 }
-                                afterCopies(commitState, blobReference, uploadedBcc, ccGeneration);
-                            } finally {
-                                copyPermit.close();
+                                if (commitState.isClosed()) {
+                                    cleanup(true);
+                                    return;
+                                }
                             }
-                        });
-                        copyQueued = true;
-                    } catch (Exception e) {
-                        copyPermit.close();
-                        logger.warn(
-                            () -> format(
-                                "%s failed to enqueue copy of BCC [%s] to split targets %s",
-                                virtualBcc.getShardId(),
-                                virtualBcc.getPrimaryTermAndGeneration().generation(),
-                                splitTargets
-                            ),
-                            e
-                        );
-                    } finally {
-                        // The copy task is in the FIFO runner before this returns, so generation N+1 cannot
-                        // queue its own copy ahead of this one. Invoke even when enqueue failed: the commit is
-                        // already published, and leaving the release generation behind would stall later uploads.
-                        commitState.releaseNextUpload(ccGeneration);
-                    }
-                    if (copyQueued == false) {
-                        cleanup(true);
-                    }
+                            afterCopies(commitState, blobReference, uploadedBcc, ccGeneration);
+                        } finally {
+                            copyPermit.close();
+                        }
+                    });
+                } catch (Exception e) {
+                    copyPermit.close();
+                    logger.warn(
+                        () -> format(
+                            "%s failed to enqueue copy of BCC [%s] to split targets %s",
+                            virtualBcc.getShardId(),
+                            virtualBcc.getPrimaryTermAndGeneration().generation(),
+                            splitTargets
+                        ),
+                        e
+                    );
+                    cleanup(true);
                 }
             }
 
@@ -1650,8 +1656,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         /**
          * The highest compound-commit generation for which the next upload has been released. Advanced
          * with {@link #localUploadedGenerationListeners} after this generation's split-target copy is queued,
-         * or immediately when there is nothing to copy. This is not {@link #latestUploadedBcc}: that field is
-         * published earlier so relocation can observe the commit before the copy runs.
+         * or right after the commit is published when there is nothing to copy. This is not
+         * {@link #latestUploadedBcc}: that field is published earlier so relocation can observe the commit
+         * before the copy runs. Guarded by {@code this}.
          */
         private long latestReleasedForNextUploadCcGeneration = -1L;
         /**
@@ -2447,13 +2454,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             );
         }
 
-        public void markBccUploaded(BatchedCompoundCommit batchedCompoundCommit, final long translogReleaseEndFile) {
-            handleUploadedBcc(batchedCompoundCommit, true, translogReleaseEndFile, true);
-        }
-
         /**
          * Publishes the uploaded commit without releasing the next upload. The caller must queue this
-         * generation's split-target copy, then call {@link #releaseNextUpload(long)}.
+         * generation's split-target copy, if there is one, then call {@link #releaseNextUpload(long)}.
          */
         void markBccUploadedDeferringNextUpload(BatchedCompoundCommit batchedCompoundCommit, final long translogReleaseEndFile) {
             handleUploadedBcc(batchedCompoundCommit, true, translogReleaseEndFile, false);
@@ -2473,10 +2476,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // 1. Listeners are completed outside the synchronized blocks
             // 2. BCC upload consumers are triggered in generation order
             // 3. latestUploadedBcc and pendingUploadBccGenerations are updated in a single synchronized block
-            // When releaseNextUpload is true, latestReleasedForNextUploadCcGeneration and
-            // localUploadedGenerationListeners are updated in that same block. When false, the caller updates
-            // those two together after the split-target copy has been queued. A waiter must not observe the
-            // release generation and miss the listener drain.
+            // 4. latestReleasedForNextUploadCcGeneration and localUploadedGenerationListeners are always updated
+            // together under the lock, so a waiter cannot observe the release generation and miss the listener
+            // drain. Recovery (releaseNextUpload is true) does that in the same block as point 3. Uploads
+            // (releaseNextUpload is false) do it later in releaseNextUpload, once any split-target copy is queued.
 
             final List<ActionListener<UploadedBccInfo>> listenersToFire = new ArrayList<>();
             synchronized (this) {

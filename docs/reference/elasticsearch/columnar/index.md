@@ -26,7 +26,7 @@ You activate a set of changes that collectively align the {{es}} storage model w
 - {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` `null` values are dropped. After a field's `null_value` is applied, any remaining `null` is removed, whether it's the field's whole value or an element of an array. A field with only `null` values has no value, and `["a", null, "b"]` is stored as `["a", "b"]`.
 - Fields in mappings can be configured to reject documents that have no value for them.
 - Metadata fields like `_routing` and `_id` are stored using doc values as well.
-- An optimized doc values format is used by default, further reducing storage footprint, especially when combined with index sorting.
+- An optimized doc values format is used, further reducing storage footprint, especially when combined with index sorting. {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` This format is fixed: settings that select or tune the doc values format, such as [`index.use_time_series_doc_values_format`](/reference/elasticsearch/index-settings/index-modules.md#index-use_time_series_doc_values_format), are rejected if you set them explicitly on a columnar index.
 
 Together with index sorting, columnar mode brings Elasticsearch's storage footprint and columnar access in line with dedicated columnar stores while retaining its full search and aggregation capabilities.
 

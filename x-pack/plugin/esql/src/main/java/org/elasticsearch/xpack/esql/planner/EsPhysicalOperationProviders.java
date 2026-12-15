@@ -886,6 +886,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Nullable
         private final UnmappedFields.Walk sourceWalk;
         private final LongAdder rowsEmitted;
+        /** Whether this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
+        private final boolean childDocuments;
 
         public DefaultShardContext(int index, Releasable releasable, SearchExecutionContext ctx, AliasFilter aliasFilter) {
             this(index, releasable, ctx, aliasFilter, new LongAdder());
@@ -907,9 +909,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = ctx.stats();
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
+            this.childDocuments = false;
         }
 
-        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk) {
+        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk, boolean childDocuments) {
             this.index = context.index;
             this.releasable = context.releasable;
             this.ctx = context.ctx;
@@ -918,11 +921,21 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = context.shardSearchStats;
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
+            this.childDocuments = childDocuments;
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
         DefaultShardContext withSourceWalk(@Nullable UnmappedFields.Walk sourceWalk) {
-            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk);
+            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, childDocuments);
+        }
+
+        /**
+         * This context, with queries that select the child documents of nested objects. {@link #toQuery} keeps a query to the
+         * top-level documents and applies the alias filter, which both select parents; a query here does neither, so it can
+         * match the children of parents that were already selected.
+         */
+        public DefaultShardContext childDocuments() {
+            return childDocuments ? this : new DefaultShardContext(this, sourceWalk, true);
         }
 
         /** The context this shard resolves field names with. */
@@ -1090,6 +1103,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Query toQuery(QueryBuilder queryBuilder) {
             Query query = ctx.toQuery(queryBuilder).query();
+            if (childDocuments) {
+                return query;
+            }
             if (ctx.nestedLookup() != NestedLookup.EMPTY && NestedHelper.mightMatchNestedDocs(query, ctx)) {
                 // filter out nested documents
                 query = new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)

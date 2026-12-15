@@ -18,7 +18,7 @@ call = partial(request, os.environ["ES_URL"], headers={
 # adaptive_search(call, 'docs', {'query': {'match_all': {}}}, {'query': {'match': {'content': 'Kafka'}}}, min_results=5)
 ```
 
-Runs at most two sequential search requests. Fallback replaces primary results when there are too few hits. Shared timeout is best effort; external inference calls, provider retries, hard cancellation, and cluster resource budgets are not controlled. Recoverable inference-error fallback is not implemented.
+Runs at most two sequential search requests with a configurable stage cap and caller-declared logical inference costs. Fallback replaces primary results when there are too few hits, or when the caller explicitly classifies an eligible timeout/502/503/504 as recoverable. Authentication, authorization and invalid queries are never fallback conditions. A cooperative cancellation callback stops new stages and discards late responses; it cannot abort an in-flight HTTP request. Shared timeout and declared inference costs are best effort and do not constrain provider retries, actual inference usage, hard cancellation or cluster resources. Diagnostics include stage outcomes and logical budget use.
 
 ## Tests
 

@@ -1988,80 +1988,13 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(1, result.perFileInfo().get(lists).mapping().localIndex(1));
     }
 
-    /** Below a column the same holds field by field: the rest of the description is kept, and the warning names the field. */
+    /** Below a column the same holds field by field: the rest of the description is kept. Nothing warns about it. */
     public void testUnionOfDifferentKindsBelowAColumnIsUnsupportedThere() {
         DatasetField first = listOfStructs("x", below("a", DataType.LONG), below("b", DataType.LONG));
-        DatasetField second = listOfStructs("x", listOfStructs("a", below("n", DataType.LONG)), below("b", DataType.LONG));
-        for (boolean firstFirst : new boolean[] { true, false }) {
-            List<String> warnings = new ArrayList<>();
-            assertEquals(
-                new ExternalSchema(List.of(listOfStructs("x", below("a", DataType.UNSUPPORTED), below("b", DataType.LONG)))),
-                firstFirst ? unionOf(warnings, first, second) : unionOf(warnings, second, first)
-            );
-            assertEquals(
-                List.of(
-                    UNSUPPORTED_SUMMARY,
-                    firstFirst
-                        ? "column [x.a]: a.parquet (long), b.parquet (list); types [long, list]"
-                        : "column [x.a]: a.parquet (list), b.parquet (long); types [list, long]"
-                ),
-                warnings
-            );
-        }
-    }
-
-    /**
-     * A field below a column that the files type differently gets the warning a column would, under its path: keyword
-     * for types with nothing closer, double for long with double. A list's element and a map's value add nothing to the
-     * path. A lossless widening and a field only one file has stay silent.
-     */
-    public void testFieldsBelowAColumnWarnAsColumnsDo() {
-        DatasetField key = below("k", DataType.KEYWORD);
-        DatasetField first = listOfStructs(
-            "orders",
-            below("id", DataType.INTEGER),
-            below("price", DataType.LONG),
-            below("code", DataType.INTEGER),
-            DatasetField.struct("buyer", true, Map.of("zip", below("zip", DataType.INTEGER))),
-            DatasetField.map("tags", true, key, below("v", DataType.BOOLEAN))
-        );
-        DatasetField second = listOfStructs(
-            "orders",
-            below("id", DataType.LONG),
-            below("price", DataType.DOUBLE),
-            below("code", DataType.KEYWORD),
-            below("note", DataType.KEYWORD),
-            DatasetField.struct("buyer", true, Map.of("zip", below("zip", DataType.KEYWORD))),
-            DatasetField.map("tags", true, key, below("v", DataType.KEYWORD))
-        );
-        List<String> warnings = new ArrayList<>();
+        DatasetField second = listOfStructs("x", listOfStructs("a", below("n", DataType.LONG)), below("b", DataType.INTEGER));
         assertEquals(
-            new ExternalSchema(
-                List.of(
-                    listOfStructs(
-                        "orders",
-                        below("id", DataType.LONG),
-                        below("price", DataType.DOUBLE),
-                        below("code", DataType.KEYWORD),
-                        below("note", DataType.KEYWORD),
-                        DatasetField.struct("buyer", true, Map.of("zip", below("zip", DataType.KEYWORD))),
-                        DatasetField.map("tags", true, key, below("v", DataType.KEYWORD))
-                    )
-                )
-            ),
-            unionOf(warnings, first, second)
-        );
-        assertEquals(
-            List.of(
-                "Columns whose type differs between files are read as [keyword]; set [schema_resolution] to [strict] to fail instead",
-                "column [orders.buyer.zip]: a.parquet (integer), b.parquet (keyword); types [integer, keyword]",
-                "column [orders.code]: a.parquet (integer), b.parquet (keyword); types [integer, keyword]",
-                "column [orders.tags]: a.parquet (boolean), b.parquet (keyword); types [boolean, keyword]",
-                "Columns mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
-                    + "set [schema_resolution] to [strict] to fail instead",
-                "column [orders.price]: a.parquet (long), b.parquet (double); types [long, double]"
-            ),
-            warnings
+            new ExternalSchema(List.of(listOfStructs("x", below("a", DataType.UNSUPPORTED), below("b", DataType.LONG)))),
+            unionOf(List.of(first), List.of(second))
         );
     }
 

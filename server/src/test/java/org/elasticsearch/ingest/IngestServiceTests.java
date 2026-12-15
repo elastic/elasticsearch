@@ -1978,6 +1978,66 @@ public class IngestServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * The bytes that a pipeline is said to have produced come from the size that the writer returns, like the memory that is
+     * charged for the document does. A writer may keep the source elsewhere and leave the request as it was, and the size of the
+     * request would then only say how large the document was before its pipelines ran.
+     */
+    public void testStatsCountTheSizeThatTheSourceWriterReturns() {
+        IngestService ingestService = createWithProcessors(
+            Map.of(
+                "set",
+                (factories, tag, description, config, projectId) -> new FakeProcessor(
+                    "set",
+                    tag,
+                    description,
+                    ingestDocument -> ingestDocument.setFieldValue("added", "b")
+                )
+            )
+        );
+        var projectId = randomProjectIdOrDefault();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).build())
+            .build();
+        ClusterState previousClusterState = clusterState;
+        clusterState = executePut(projectId, putJsonPipelineRequest("_id", "{\"processors\": [{\"set\" : {}}]}"), clusterState);
+        ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, previousClusterState));
+        final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
+            .source(Map.of("original", "a"))
+            .setPipeline("_id")
+            .setFinalPipeline("_none");
+        final long ingested = indexRequest.ramBytesUsed();
+        final long originalLength = indexRequest.indexSource().byteLength();
+        final long reported = randomFrom(0L, originalLength - 1, originalLength + 1234);
+        @SuppressWarnings("unchecked")
+        final ActionListener<Void> listener = mock(ActionListener.class);
+        ingestService.executeBulkRequest(
+            projectId,
+            1,
+            List.of(indexRequest),
+            indexReq -> fail("Should not be dropping documents"),
+            (s) -> false,
+            (slot, targetIndex, e) -> fail("Should not be redirecting failures"),
+            (slot, e, status) -> fail("Should not be failing documents"),
+            bytes -> {},
+            // keeps the source elsewhere, as a writer that encodes it into a batch does
+            (request, source) -> reported,
+            listener
+        );
+        verify(listener, times(1)).onResponse(null);
+        assertEquals(originalLength, indexRequest.indexSource().byteLength());
+        assertPipelineStats(
+            ingestService.stats().pipelineStats(),
+            projectId,
+            "_id",
+            1,
+            0,
+            0,
+            ingested,
+            ingested - originalLength + reported
+        );
+    }
+
     public void testExecuteSelfReferenceFailures() {
         Processor.Factory selfRefProcessor = (factories, tag, description, config, projectId) -> {
             boolean ingestMetadata = Boolean.TRUE.equals(config.remove("ingest_metadata"));

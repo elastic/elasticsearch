@@ -1052,35 +1052,44 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         ExceptionsHelper.rethrowAndSuppress(exceptions);
     }
 
+    /**
+     * @param writtenSourceLength the size that the source writer returned for a document that succeeded and is kept, otherwise zero
+     */
     private record IngestPipelinesExecutionResult(
         boolean success,
         boolean shouldKeep,
         Exception exception,
         String failedIndex,
-        IndexDocFailureStoreStatus failureStoreStatus
+        IndexDocFailureStoreStatus failureStoreStatus,
+        long writtenSourceLength
     ) {
 
-        private static final IngestPipelinesExecutionResult SUCCESSFUL_RESULT = new IngestPipelinesExecutionResult(
-            true,
-            true,
-            null,
-            null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
-        );
         private static final IngestPipelinesExecutionResult DISCARD_RESULT = new IngestPipelinesExecutionResult(
             true,
             false,
             null,
             null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
+            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+            0
         );
 
+        private static IngestPipelinesExecutionResult successful(long writtenSourceLength) {
+            return new IngestPipelinesExecutionResult(
+                true,
+                true,
+                null,
+                null,
+                IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+                writtenSourceLength
+            );
+        }
+
         private static IngestPipelinesExecutionResult failAndStoreFor(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED, 0);
         }
 
         private static IngestPipelinesExecutionResult failWithoutStoringIn(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED, 0);
         }
     }
 
@@ -1212,7 +1221,11 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                                             onDropped.accept(slot);
                                         } else {
                                             assert firstPipeline != null;
-                                            firstPipeline.getMetrics().postIngestBytes(indexRequest.ramBytesUsed());
+                                            // The size that the source writer returned rather than the size of the source of
+                                            // the request, which a writer that keeps the source in a form of its own leaves as
+                                            // it was before the pipelines ran.
+                                            final long requestBytes = indexRequest.ramBytesUsed() - indexRequest.indexSource().byteLength();
+                                            firstPipeline.getMetrics().postIngestBytes(requestBytes + result.writtenSourceLength);
                                         }
                                     } else {
                                         totalMetrics.ingestFailed();
@@ -1614,7 +1627,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                         }
                     }
                     cacheRawTimestamp(indexRequest, ingestDocument);
-                    listener.onResponse(IngestPipelinesExecutionResult.SUCCESSFUL_RESULT); // document succeeded!
+                    listener.onResponse(IngestPipelinesExecutionResult.successful(writtenSourceLength)); // document succeeded!
                 }
             });
         } catch (Exception e) {

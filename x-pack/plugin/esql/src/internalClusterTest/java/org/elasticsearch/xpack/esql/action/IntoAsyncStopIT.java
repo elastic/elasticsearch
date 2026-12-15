@@ -89,10 +89,10 @@ public class IntoAsyncStopIT extends AbstractPausableIntegTestCase {
     }
 
     /**
-     * Rows that are not aggregated are written by the nodes that read them. A stop ends those writes with the reads, and the
-     * destination keeps what was written by then.
+     * Rows that are not aggregated are written by the nodes that read them. A stop reaches those nodes without closing the exchange
+     * that their statistics come back through: they send nothing more, and report what they wrote.
      */
-    public void testStopWritesNothingFurther() throws Exception {
+    public void testStopWritesNothingFurtherAndReportsWhatWasWritten() throws Exception {
         createDestination("foo", "pause_me");
         scriptPermits.drainPermits();
         // The rows of one page get through, so that they reach the destination before the stop.
@@ -106,8 +106,7 @@ public class IntoAsyncStopIT extends AbstractPausableIntegTestCase {
             try (EsqlQueryResponse stopped = stop(asyncId)) {
                 assertThat(stopped.isRunning(), is(false));
                 assertThat("a stopped write is a partial result", stopped.isPartial(), is(true));
-                // TODO: the statistics of the rows written before the stop do not get to the coordinator, as the stop closes the
-                // exchange that carries them, so they are not asserted on here.
+                assertThat(stats(stopped), equalTo(Arrays.asList((long) pageSize(), (long) pageSize(), 0L, 0L, 0L, null)));
             }
         } finally {
             scriptPermits.release(numberOfDocs());

@@ -846,6 +846,9 @@ public class EsqlSession {
             listener.onFailure(e);
             return;
         }
+        if (hasInto) {
+            executionInfo.markWritesInto();
+        }
         if (hasInto && request.allowPartialResultsRequested()) {
             HeaderWarning.addWarning("INTO does not return partial results, so [allow_partial_results] is ignored");
         }

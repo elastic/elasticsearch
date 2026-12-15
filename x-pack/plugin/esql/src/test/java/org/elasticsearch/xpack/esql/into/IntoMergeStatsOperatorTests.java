@@ -117,6 +117,23 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
         assertThat(client.refreshes, empty());
     }
 
+    /** A stopped query answers as soon as it can, so it does not wait for a refresh, and says so. */
+    public void testStoppedQuerySkipsRefreshWithAWarning() {
+        IntoMergeStatsOperator op = operator(REFRESH, INDEX);
+        op.addInput(noFailures(2L, 2L).toPage(blockFactory));
+        assertFalse("the refresh is not a write that the stop cuts", driverContext.runStopHooks());
+        op.finish();
+        assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(2L, 2L)));
+        assertThat(client.refreshes, empty());
+        assertThat(
+            warnings(),
+            equalTo(
+                List.of("INTO [" + DEST + "] was stopped, so the destination was not refreshed and the documents may not be searchable yet")
+            )
+        );
+    }
+
     public void testNothingWrittenSkipsRefresh() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
         op.addInput(noFailures(0L, 0L).toPage(blockFactory));

@@ -52,6 +52,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.Transports;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 /**
  * {@link ExchangeService} is responsible for exchanging pages between exchange sinks and sources on the same or different nodes.
@@ -82,6 +84,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private static final String OPEN_EXCHANGE_ACTION_NAME_FOR_CCS = "cluster:internal:data/read/esql/open_exchange";
 
     public static final String BATCH_EXCHANGE_STATUS_ACTION_NAME = "internal:data/read/esql/batch_exchange_status";
+    public static final String STOP_SINK_INPUTS_ACTION_NAME = "internal:data/read/esql/exchange_stop_inputs";
 
     /**
      * The time interval for an exchange sink handler to be considered inactive and subsequently
@@ -149,6 +152,10 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private final Map<String, Long> fetchCancelledSinks = ConcurrentCollections.newConcurrentMap();
     private static final long SOURCES_FINISHED_REMEMBER_NANOS = TimeUnit.MINUTES.toNanos(5);
     private final Map<String, ExchangeSourceHandler> exchangeSources = ConcurrentCollections.newConcurrentMap();
+    /** The stop hooks of the drivers that fill a sink, by the id of its exchange, see {@link #addSinkStopHooks}. */
+    private final Map<String, List<BooleanSupplier>> sinkStopHooks = ConcurrentCollections.newConcurrentMap();
+    /** The exchanges whose sinks were asked to stop their inputs, until they finish. */
+    private final Set<String> stoppedSinks = ConcurrentCollections.newConcurrentSet();
     private final Map<String, LocalExchange> localExchanges = ConcurrentCollections.newConcurrentMap();
     // Registry for bidirectional batch exchange servers, keyed by serverToClientId
     private final Map<String, BidirectionalBatchExchangeServer> batchExchangeServers = ConcurrentCollections.newConcurrentMap();
@@ -226,6 +233,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             new OpenExchangeRequestHandler(transportService)
         );
 
+        transportService.registerRequestHandler(
+            STOP_SINK_INPUTS_ACTION_NAME,
+            this.executor,
+            StopSinkInputsRequest::new,
+            (request, channel, task) -> channel.sendResponse(new StopSinkInputsResponse(stopSinkInputs(request.exchangeId)))
+        );
         // Register batch exchange status handler once (singleton pattern)
         // This handler routes requests to the appropriate server based on exchangeId
         transportService.registerRequestHandler(
@@ -377,6 +390,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         if (unclaimedOpener != null) {
             logger.debug("removing exchange [{}]: the connection of its opener closed before it was claimed", exchangeId);
         }
+        stoppedSinks.remove(exchangeId);
         if (sinkHandler == null) {
             return;
         }
@@ -596,6 +610,100 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             return;
         }
         listener.onResponse(Boolean.FALSE);
+    }
+
+    /**
+     * Asks the nodes that feed the exchange source of {@code sessionId} to stop what feeds their sinks, and leaves the exchange
+     * open, so that the drivers which can stop on their own still deliver what they finish with, see {@link RemoteSink#stopInputs}.
+     *
+     * @param listener told whether any driver was stopped. If none was, the caller should {@link #finishSessionEarly}.
+     */
+    public void stopSessionInputs(String sessionId, ActionListener<Boolean> listener) {
+        ExchangeSourceHandler exchangeSource = exchangeSources.get(sessionId);
+        if (exchangeSource == null) {
+            listener.onResponse(false);
+            return;
+        }
+        exchangeSource.stopInputs(listener);
+    }
+
+    /**
+     * Registers the stop hooks of the drivers that fill the sink of {@code exchangeId} on this node, which run when the source of
+     * the exchange asks the sink to stop its inputs. If it already has, they run right away.
+     *
+     * @return removes the hooks, once their drivers are done
+     */
+    public Releasable addSinkStopHooks(String exchangeId, List<BooleanSupplier> hooks) {
+        sinkStopHooks.compute(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> all = registered == null ? new ArrayList<>() : new ArrayList<>(registered);
+            all.addAll(hooks);
+            return all;
+        });
+        if (stoppedSinks.contains(exchangeId)) {
+            runStopHooks(hooks);
+        }
+        return () -> sinkStopHooks.computeIfPresent(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> remaining = new ArrayList<>(registered);
+            remaining.removeAll(hooks);
+            return remaining.isEmpty() ? null : remaining;
+        });
+    }
+
+    /** Runs the stop hooks of the sink of {@code exchangeId}, and returns whether any of them stopped a driver. */
+    boolean stopSinkInputs(String exchangeId) {
+        if (sinks.containsKey(exchangeId)) {
+            // For the drivers that are not created yet. A sink that finished in between removes it again when its exchange is finished.
+            stoppedSinks.add(exchangeId);
+            if (sinks.containsKey(exchangeId) == false) {
+                stoppedSinks.remove(exchangeId);
+            }
+        }
+        List<BooleanSupplier> hooks = sinkStopHooks.get(exchangeId);
+        return hooks != null && runStopHooks(hooks);
+    }
+
+    private static boolean runStopHooks(List<BooleanSupplier> hooks) {
+        boolean stopped = false;
+        for (BooleanSupplier hook : hooks) {
+            stopped |= hook.getAsBoolean();
+        }
+        return stopped;
+    }
+
+    static final class StopSinkInputsRequest extends AbstractTransportRequest {
+        private final String exchangeId;
+
+        StopSinkInputsRequest(String exchangeId) {
+            this.exchangeId = exchangeId;
+        }
+
+        StopSinkInputsRequest(StreamInput in) throws IOException {
+            super(in);
+            this.exchangeId = in.readString();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeString(exchangeId);
+        }
+    }
+
+    static final class StopSinkInputsResponse extends ActionResponse {
+        private final boolean stopped;
+
+        StopSinkInputsResponse(boolean stopped) {
+            this.stopped = stopped;
+        }
+
+        StopSinkInputsResponse(StreamInput in) throws IOException {
+            this.stopped = in.readBoolean();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeBoolean(stopped);
+        }
     }
 
     static final class OpenExchangeRequest extends AbstractTransportRequest {
@@ -1013,6 +1121,22 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                         return Releasables.assertOnce(() -> blockFactory.breaker().addWithoutBreaking(-uncovered));
                     }
                 }
+            );
+        }
+
+        @Override
+        public void stopInputs(ActionListener<Boolean> listener) {
+            transportService.sendChildRequest(
+                connection,
+                STOP_SINK_INPUTS_ACTION_NAME,
+                new StopSinkInputsRequest(exchangeId),
+                parentTask,
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    listener.map(response -> response.stopped),
+                    StopSinkInputsResponse::new,
+                    responseExecutor
+                )
             );
         }
 

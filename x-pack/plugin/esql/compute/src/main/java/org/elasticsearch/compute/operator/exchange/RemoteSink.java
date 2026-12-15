@@ -14,6 +14,17 @@ public interface RemoteSink {
 
     void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> listener);
 
+    /**
+     * Asks the node of the sink to stop what feeds it, without closing it, so that the sink still takes what the drivers that
+     * fill it finish with. Only drivers with a stop hook can do that.
+     *
+     * @param listener told whether a driver was still running and has been stopped. If not, the sink goes on as before and the
+     *                 caller should {@link #close} it to end its drivers.
+     */
+    default void stopInputs(ActionListener<Boolean> listener) {
+        listener.onResponse(false);
+    }
+
     default void close(ActionListener<Void> listener) {
         fetchPageAsync(true, listener.delegateFailure((l, r) -> {
             final Page page = r.takePage();

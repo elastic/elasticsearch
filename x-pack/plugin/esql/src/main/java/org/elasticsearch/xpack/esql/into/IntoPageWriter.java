@@ -68,7 +68,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * silently lose data. A row whose {@code _id} already exists is handled by the {@linkplain IntoOptions#collisions() collisions
  * policy} and is never a refusal: {@code abort} fails the run, even when {@code keep_going} is set, {@code keep} leaves the
  * document and counts a version conflict, and {@code replace} overwrites it and counts an update.
- * An async {@code STOP} is only seen by the writers of the coordinator, which then drop the pages that they are offered.
+ * An async {@code STOP} sends nothing more: the rows not sent yet are dropped, the bulks in flight settle, and the run reports
+ * what they wrote.
  */
 public final class IntoPageWriter {
 
@@ -431,19 +432,29 @@ public final class IntoPageWriter {
     }
 
     /**
-     * An async {@code STOP}: the pages offered from now on are dropped and not written. A stopped query returns what it has, and
-     * what reaches this writer after the stop is the rest of that, such as an aggregation over the rows that were read by then,
-     * which the caller did not ask to have stored. The rows taken before the stop are written, and the query answers with their
-     * statistics once they settle.
+     * An async {@code STOP}: nothing more is sent to the destination. The pages offered from now on are dropped, and so are the
+     * rows that were taken but not sent yet, so that the query can answer as soon as the bulks already in flight settle, with the
+     * statistics of the rows those wrote. What reaches this writer after a stop is also not what the query was asked to store,
+     * such as an aggregation over the rows that were read by then.
      *
      * @return whether this cut a write that was still taking pages
      */
-    private synchronized boolean stop() {
-        if (stopped || finished) {
-            return false;
+    private boolean stop() {
+        synchronized (this) {
+            if (stopped || finished) {
+                return false;
+            }
+            stopped = true;
         }
-        stopped = true;
+        // The writer is shared by the drivers of the node, which are all stopped
+        sink.writer.stop();
+        wake();
         return true;
+    }
+
+    /** Whether an async {@code STOP} cut this write, which then has to be {@linkplain #finish() finished} without waiting for its input. */
+    boolean stopped() {
+        return stopped;
     }
 
     IntoStats stats() {
@@ -669,7 +680,7 @@ public final class IntoPageWriter {
         if (producer == null) {
             return true;
         }
-        return finished ? sink.settled : producer.hasCapacity();
+        return finished ? sink.settled : stopped || producer.hasCapacity();
     }
 
     public synchronized boolean isFinished() {

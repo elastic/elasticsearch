@@ -888,6 +888,16 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         });
     }
 
+    /** What the id of the session that a data node runs its drivers in adds to the id of the exchange that they fill. */
+    private static final String INTERNAL_SESSION_SUFFIX = "[n]";
+
+    /** The id of the exchange that the drivers of {@code sessionId} fill on a data node, which is what its coordinator knows it by. */
+    static String exchangeIdOf(String sessionId) {
+        return sessionId.endsWith(INTERNAL_SESSION_SUFFIX)
+            ? sessionId.substring(0, sessionId.length() - INTERNAL_SESSION_SUFFIX.length())
+            : sessionId;
+    }
+
     /**
      * Wraps the remote sink of a data node so that the first failure of a page fetch that is one of the node's own is recorded, as
      * the transport delivered it, before it goes on into the exchange source; {@link #nodeRequestListener} reads the result. The
@@ -904,6 +914,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     }
                     l.onFailure(e);
                 }));
+            }
+
+            @Override
+            public void stopInputs(ActionListener<Boolean> listener) {
+                remoteSink.stopInputs(listener);
             }
 
             @Override
@@ -2257,7 +2272,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
         final String sessionId = request.sessionId();
         request = new DataNodeRequest(
-            sessionId + "[n]", // internal session
+            sessionId + INTERNAL_SESSION_SUFFIX, // internal session
             queryId(request, task),
             request.configuration(),
             request.clusterAlias(),
@@ -2776,7 +2791,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 computeListener.acquireCompute()
             );
             try {
-                String internalSessionId = sessionId + "[n]";
+                String internalSessionId = sessionId + INTERNAL_SESSION_SUFFIX;
                 var computeContext = new ComputeContext(
                     internalSessionId,
                     queryId(request, task),

@@ -21,6 +21,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
@@ -148,6 +149,31 @@ public class TransportEsqlAsyncStopAction extends HandledTransportAction<AsyncSt
                 getResults.run();
             }
         };
+        Runnable finishEarly = () -> finishSessionEarly(sessionId, asyncIdStr, esqlExecutionInfo, stopHookCutSomething, awaitAndGet);
+        if (esqlExecutionInfo != null && esqlExecutionInfo.writesInto()) {
+            // The nodes that write the rows of an INTO report what they wrote through the exchange, so it stays open while their
+            // writes stop on their own. Where no write was stopped, the rows are written by this node, whose stop hooks have run,
+            // or not at all, and the exchange is closed as for any query to end the reads.
+            exchangeService.stopSessionInputs(sessionId, ActionListener.wrap(stoppedWrites -> {
+                if (stoppedWrites) {
+                    esqlExecutionInfo.markPartial();
+                    awaitAndGet.run();
+                } else {
+                    finishEarly.run();
+                }
+            }, e -> finishEarly.run()));
+            return;
+        }
+        finishEarly.run();
+    }
+
+    private void finishSessionEarly(
+        String sessionId,
+        String asyncIdStr,
+        @Nullable EsqlExecutionInfo esqlExecutionInfo,
+        boolean stopHookCutSomething,
+        Runnable awaitAndGet
+    ) {
         exchangeService.finishSessionEarly(sessionId, ActionListener.wrap(interrupted -> {
             // Mark the response partial when {@code STOP} provably interrupted execution: either {@code
             // finishSessionEarly} closed an active exchange source (distributed plans, CCS, ES-index reads), or a

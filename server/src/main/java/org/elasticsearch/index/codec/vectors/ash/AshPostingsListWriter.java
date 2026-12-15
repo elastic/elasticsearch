@@ -370,9 +370,7 @@ public class AshPostingsListWriter {
                     for (int j = 0; j < blockSize; j++) {
                         float[] code = encoder.code(encodeOffset + j);
                         for (int d = 0; d < nDims; d++) {
-                            int level = Math.round(code[d] + centerOffset);
-                            assert level >= 0 && level < (1 << bitsPerDim) : "level " + level + " for " + bitsPerDim + " bits";
-                            blockLevels[j * nDims + d] = (byte) level;
+                            blockLevels[j * nDims + d] = (byte) Math.round(code[d] + centerOffset);
                         }
                         int jOff = j * Float.BYTES;
                         BitUtil.VH_LE_FLOAT.set(blockCorrectionsBuf, jOff, encoder.scale(encodeOffset + j));

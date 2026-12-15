@@ -13,7 +13,6 @@ import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.common.CheckedIntFunction;
@@ -47,7 +46,7 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
  * </pre>
  * The codes of 1 and 2 bit vectors are in the {@link AshFastScan} block layout, those of 4 bit vectors in the
  * {@link AshD4Q8} layout. Corrections are little-endian floats in SoA (Structure of Arrays) layout: each correction field
- * is stored contiguously for all vectors in the block, matching the OSQ correction format.
+ * is stored contiguously for all vectors in the block, like the OSQ corrections.
  * <p>
  * The projected query is prepared once per query and projection matrix, as {@link AshFastScan} lookup tables or an
  * {@link AshD4Q8} int8 query, and an {@link AshBlockScorer} scores the codes of a block against it, reading directly from the
@@ -158,7 +157,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     /**
      * Key of a prepared query in a query's {@link QueryTransformCache}. It leaves out the query vector, as the cache holds
      * those of a single vector: two segments whose projections have the same id have the same W, so they project the query
-     * the same way, and with the same document bits they prepare it the same way.
+     * the same way, and with the same layout they prepare it the same way.
      */
     record ProjectedQueryKey(UUID matrixId, AshCodeLayout layout) {}
 
@@ -172,7 +171,8 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     final IndexInput indexInput;
     final Bits acceptDocs;
     final int packedCodeBytes;
-    final int correctionBytes;
+    // bytes of a vector's codes and corrections
+    final int bytesPerVector;
     final VectorSimilarityFunction similarityFunction;
 
     // Raw query vector — retained for exact centroid dot products at query time
@@ -189,8 +189,11 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     final DocIdsWriter idsWriter = new DocIdsWriter();
     final int[] docIdsScratch = new int[BULK_SIZE];
     private final float[] scores = new float[BULK_SIZE];
-    // Per-vector corrections in SoA layout: [scales][offsets][vecCentroidDots][vecCentroidSqDists]
-    private final byte[] bulkCorrectionsBuf;
+    // Per-vector corrections of a block, read field by field
+    private final float[] scales = new float[BULK_SIZE];
+    private final float[] offsets = new float[BULK_SIZE];
+    private final float[] vecCentroidDots = new float[BULK_SIZE];
+    private final float[] vecCentroidSqDists = new float[BULK_SIZE];
 
     // Per-posting-list state
     int vectors;
@@ -224,8 +227,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         this.indexInput = indexInput;
         this.acceptDocs = acceptDocs;
         this.packedCodeBytes = packedCodeBytes;
-        this.correctionBytes = correctionBytes(similarityFunction);
-        this.bulkCorrectionsBuf = new byte[BULK_SIZE * correctionBytes];
+        this.bytesPerVector = packedCodeBytes + correctionBytes(similarityFunction);
         this.similarityFunction = similarityFunction;
         this.query = query;
         this.centroidReader = centroidReader;
@@ -281,12 +283,11 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         int docsToScore = Integer.bitCount(mask);
         if (docsToScore == 0) {
             // Skip the entire block: codes + corrections
-            long bytesToSkip = (long) blockSize * packedCodeBytes + (long) blockSize * correctionBytes;
-            indexInput.skipBytes(bytesToSkip);
+            indexInput.skipBytes((long) blockSize * bytesPerVector);
             return 0;
         }
 
-        // Step 1: Read packed codes via the scorer (produces raw dot products).
+        // Step 1: Read packed codes via the scorer, which gives raw scores; the prepared query maps them to dot products
         ScoringQuery scorerQuery = preparedQuery.query();
         if (docsToScore < blockSize) {
             scorer.scoreBulkMasked(scorerQuery, mask, scores, blockSize);
@@ -295,20 +296,19 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         }
 
         // Step 2: Read corrections in SoA order (IndexInput is now past the codes, at the corrections)
-        indexInput.readBytes(bulkCorrectionsBuf, 0, blockSize * correctionBytes);
-
-        // SoA base offset of the offsets for this block (depends on blockSize for tail blocks); scales are at 0
-        int corrOffsetBase = blockSize * Float.BYTES;
+        indexInput.readFloats(scales, 0, blockSize);
+        indexInput.readFloats(offsets, 0, blockSize);
+        if (similarityFunction == VectorSimilarityFunction.EUCLIDEAN) {
+            indexInput.readFloats(vecCentroidDots, 0, blockSize);
+            indexInput.readFloats(vecCentroidSqDists, 0, blockSize);
+        }
 
         // Step 3: Apply per-vector corrections and similarity conversion
         float maxScore = Float.NEGATIVE_INFINITY;
         for (int j = 0; j < blockSize; j++) {
             if (docIdsScratch[j] != -1) {
-                int jOff = j * Float.BYTES;
-                float scale = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, jOff);
-                float offset = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, corrOffsetBase + jOff);
-                float approxDotProduct = Math.fma(preparedQuery.dotProduct(scores[j]), scale, currentQueryDotCentroid + offset);
-                scores[j] = score(approxDotProduct, j, blockSize);
+                float approxDotProduct = Math.fma(preparedQuery.dotProduct(scores[j]), scales[j], currentQueryDotCentroid + offsets[j]);
+                scores[j] = score(approxDotProduct, j);
                 if (scores[j] > maxScore) {
                     maxScore = scores[j];
                 }
@@ -321,17 +321,14 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         return docsToScore;
     }
 
-    /** Converts the approximate dot product of vector {@code j} of a block of {@code blockSize} vectors to its score. */
-    private float score(float dotProduct, int j, int blockSize) {
+    /** Converts the approximate dot product of vector {@code j} of the block to its score. */
+    private float score(float dotProduct, int j) {
         return switch (similarityFunction) {
             case EUCLIDEAN -> {
-                int jOff = j * Float.BYTES;
-                float vecCentroidDot = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, 2 * blockSize * Float.BYTES + jOff);
-                float vecCentroidSqDist = (float) BitUtil.VH_LE_FLOAT.get(bulkCorrectionsBuf, 3 * blockSize * Float.BYTES + jOff);
                 float sqDist = Math.fma(
                     -2,
-                    dotProduct - vecCentroidDot - currentQueryDotCentroid + currentCentroidNormSq,
-                    currentQueryCentroidSqDist + vecCentroidSqDist
+                    dotProduct - vecCentroidDots[j] - currentQueryDotCentroid + currentCentroidNormSq,
+                    currentQueryCentroidSqDist + vecCentroidSqDists[j]
                 );
                 yield 1 / (1 + Math.max(0, sqDist));
             }
@@ -431,8 +428,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
             int totalVectors = super.resetPostingsScorer(metadata);
             // The docEncoding byte is consumed by super.resetPostingsScorer() but is unused
             // in the sliced path since no doc IDs are stored on disk.
-            long perVectorBytes = packedCodeBytes + correctionBytes;
-            SlicedBlockRange range = SlicedBlockRange.compute(vectorValues, startDocId, endDocId, totalVectors, BULK_SIZE, perVectorBytes);
+            SlicedBlockRange range = SlicedBlockRange.compute(vectorValues, startDocId, endDocId, totalVectors, BULK_SIZE, bytesPerVector);
             this.vectors = range.vectors();
             docBase = range.docBase();
             indexInput.skipBytes(range.skipBytes());

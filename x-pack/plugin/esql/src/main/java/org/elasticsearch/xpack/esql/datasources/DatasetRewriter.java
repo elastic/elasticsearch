@@ -669,8 +669,25 @@ public final class DatasetRewriter {
                 "dataset [" + name + "] references unknown data source [" + dataset.dataSource().getName() + "]"
             );
         }
+        return datasetRelation(source, parent, dataset, name, metadataFields);
+    }
+
+    /**
+     * The relation a dataset is read through, whether it was registered or written in the query: its resource as the
+     * path, the config {@link #datasetConfig(DataSource, Dataset, String)} builds, and its declared mapping.
+     *
+     * @param datasetName the registered dataset's name, or {@code null} for a read with no dataset name
+     */
+    public static UnresolvedExternalRelation datasetRelation(
+        Source source,
+        DataSource parent,
+        Dataset dataset,
+        @Nullable String datasetName,
+        List<NamedExpression> metadataFields
+    ) {
         Literal path = Literal.keyword(source, dataset.resource());
-        return new UnresolvedExternalRelation(source, path, datasetConfig(parent, dataset), metadataFields, name, dataset.mapping());
+        Map<String, Object> config = datasetConfig(parent, dataset, datasetName);
+        return new UnresolvedExternalRelation(source, path, config, metadataFields, datasetName, dataset.mapping());
     }
 
     /**

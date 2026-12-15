@@ -333,7 +333,14 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         try (
             var listeners = new RefCountingListener(
                 ActionListener.runAfter(
-                    ActionListener.wrap(unused -> {}, e -> logger.warn("re-encryption failed; will retry on next tick", e)),
+                    ActionListener.wrap(
+                        unused -> {},
+                        e -> logger.log(
+                            MasterService.isPublishFailureException(e) ? Level.DEBUG : Level.WARN,
+                            "re-encryption failed; will retry on next tick",
+                            e
+                        )
+                    ),
                     () -> reEncrypting.set(false)
                 )
             )

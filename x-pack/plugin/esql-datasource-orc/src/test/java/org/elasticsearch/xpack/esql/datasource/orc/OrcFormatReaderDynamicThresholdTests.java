@@ -246,6 +246,61 @@ public class OrcFormatReaderDynamicThresholdTests extends ESTestCase {
         assertThat(rows.size(), equalTo(200));
     }
 
+    public void testNumericSharedMinCompetitiveSkipsDominatedStripesAndPreservesTies() throws Exception {
+        byte[] data = createMultiStripeOrcFile(3, (stripeIndex, batch) -> {
+            batch.size = 100;
+            LongColumnVector id = (LongColumnVector) batch.cols[0];
+            long base = stripeIndex * 1_000L;
+            for (int i = 0; i < batch.size; i++) {
+                id.vector[i] = base + i;
+            }
+        });
+
+        // Multi-key [id ASC, tiebreaker DESC] with bound id=99: stripes 1 and 2 (min>=1000) are skipped;
+        // stripe 0 (0..99) survives including the tie boundary 99.
+        SharedMinCompetitive.KeyConfig key0 = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive.KeyConfig key1 = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, false, false);
+        SharedMinCompetitive ascChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(key0, key1)).get();
+        TopNEncoder defaultSortable = TopNEncoder.DEFAULT_SORTABLE;
+        TopNEncoder utf8 = TopNEncoder.UTF8;
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "asc")) {
+            buf.append((byte) 0x01); // nullsLast -> nonNul = SMALL_NULL (0x01)
+            defaultSortable.toSortable(true).encodeLong(99L, buf);
+            buf.append((byte) 0x01);
+            utf8.toSortable(false).encodeBytesRef(new BytesRef("z"), buf);
+            ascChannel.offer(buf.bytesRefView());
+        }
+        List<Long> ascRows = readIdsWithThreshold(data, new DynamicThreshold("id", ElementType.LONG, true, false, ascChannel));
+        assertThat(ascRows.size(), equalTo(100));
+        assertTrue(ascRows.contains(0L));
+        assertTrue(ascRows.contains(99L));
+        assertFalse(ascRows.contains(1_000L));
+
+        // DESC bound id=2000: stripes 0 and 1 (max<=1099) are skipped; stripe 2 (2000..2099) survives.
+        SharedMinCompetitive.KeyConfig descKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            false,
+            false
+        );
+        SharedMinCompetitive descChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(descKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "desc")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(false).encodeLong(2_000L, buf);
+            descChannel.offer(buf.bytesRefView());
+        }
+        List<Long> descRows = readIdsWithThreshold(data, new DynamicThreshold("id", ElementType.LONG, false, false, descChannel));
+        assertThat(descRows.size(), equalTo(100));
+        assertTrue(descRows.contains(2_000L));
+        assertTrue(descRows.contains(2_099L));
+        assertFalse(descRows.contains(0L));
+    }
+
     private DynamicThreshold threshold(long value, boolean ascending, boolean nullsFirst) {
         SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(ascending, nullsFirst);
         SharedNumericThreshold channel = supplier.get();

@@ -1674,7 +1674,7 @@ public class EsqlSession {
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
             // The same subquery in other joins does not run again. Each of those joins gets a page of its own on the blocks of the
             // result, so that what one join does with its page leaves the others alone. The blocks go with the last page.
-            List<AtomicReference<Page>> sharedPages = next.sharedWith().stream().map(shared -> new AtomicReference<Page>()).toList();
+            List<AtomicReference<Page>> sharedPages = next.sharedWith().stream().map(id -> new AtomicReference<Page>()).toList();
             subPlanAndCallback = new SubPlanAndCallback(next.id(), next.plan(), result -> {
                 // A join that may run on the data nodes sends its build side's data along with it.
                 LocalRelation resultWrapper = resultToPlan(
@@ -1689,14 +1689,10 @@ public class EsqlSession {
                 Page resultPage = resultWrapper.supplier().get();
                 localRelationPage.set(resultPage);
                 // Every page is referenced before the first join sees the result, so that a failure in between releases them all
-                List<LocalRelation> sharedResults = new ArrayList<>(sharedPages.size());
-                for (int i = 0; i < sharedPages.size(); i++) {
-                    Page sharedPage = resultPage.shallowCopy();
-                    sharedPage.allowPassingToDifferentDriver();
-                    sharedPages.get(i).set(sharedPage);
-                    sharedResults.add(
-                        new LocalRelation(resultWrapper.source(), next.sharedWith().get(i).output(), LocalSupplier.of(sharedPage))
-                    );
+                for (AtomicReference<Page> sharedPage : sharedPages) {
+                    Page page = resultPage.shallowCopy();
+                    page.allowPassingToDifferentDriver();
+                    sharedPage.set(page);
                 }
                 subPlans.complete(
                     next.id(),
@@ -1708,12 +1704,17 @@ public class EsqlSession {
                         localRelationPage
                     )
                 );
+                // The other joins get the result when their turn comes, see SubPlans#shareResult
                 for (int i = 0; i < sharedPages.size(); i++) {
-                    int sharedId = next.sharedWith().get(i).id();
-                    LOGGER.debug("Sub-plan [{}] takes the result of sub-plan [{}], which is the same query", sharedId, next.id());
-                    subPlans.complete(
-                        sharedId,
-                        sharedResults.get(i),
+                    LOGGER.debug(
+                        "Sub-plan [{}] will take the result of sub-plan [{}], which is the same query",
+                        next.sharedWith().get(i),
+                        next.id()
+                    );
+                    subPlans.shareResult(
+                        next.sharedWith().get(i),
+                        next.plan(),
+                        resultWrapper.source(),
                         new SubPlanJoin.ResultContext(
                             resolveInSubqueryHashJoinThreshold(configuration),
                             this::maxIndexedInSubqueryValues,
@@ -1808,15 +1809,16 @@ public class EsqlSession {
                 try {
                     var releasingNext = ActionListener.runAfter(next, subPlan.cleanup);
                     subPlan.onResult.accept(result);
-                    LogicalPlan newMainPlan = subPlans.mainPlan();
-                    LOGGER.debug("New main plan after subplan execution:\n{}", newMainPlan);
 
                     // Pins for this subplan are only consumed at the final reconcile. Collect after
                     // execution so they are not live through this subplan's discovery.
                     collectPinnedReads(subPlan.subPlan, pinnedReads);
 
-                    // look for the next inlinejoin plan
+                    // look for the next inlinejoin plan. This may hand results that were shared to their joins, which changes the main
+                    // plan.
                     var newSubPlan = firstSubPlan(subPlans, configuration, approximation);
+                    LogicalPlan newMainPlan = subPlans.mainPlan();
+                    LOGGER.debug("New main plan after subplan execution:\n{}", newMainPlan);
                     LOGGER.debug("Next subplan: {}", newSubPlan != null ? newSubPlan.subPlan() : "null");
 
                     if (newSubPlan == null) {

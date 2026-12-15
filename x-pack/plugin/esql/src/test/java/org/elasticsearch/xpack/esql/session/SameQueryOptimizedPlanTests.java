@@ -66,6 +66,26 @@ public class SameQueryOptimizedPlanTests extends AbstractLogicalPlanOptimizerTes
         assertThat(sharedWithFirst(subquery, subquery), empty());
     }
 
+    /**
+     * The optimizer adds a node for the empty buckets, whose properties are not all expressions.
+     */
+    public void testSubqueryWithEmptyBuckets() {
+        assertShared("""
+            FROM test | STATS c = COUNT(*) BY languages, b = BUCKET(emp_no, 10, 10000, 10100, {"include_empty_buckets": true})
+            | EVAL c = c::integer | KEEP c""");
+    }
+
+    /**
+     * Two {@code FUSE} that differ only in their options are different queries. Those options are a property of the plan node,
+     * which its {@code equals} does not compare.
+     */
+    public void testFuseWithOtherOptionsIsNotShared() {
+        String fuse = "FROM test | EVAL s = emp_no::double, k = emp_no::keyword, g = languages::keyword | SORT emp_no | LIMIT 10"
+            + " | FUSE RRF SCORE BY s KEY BY k GROUP BY g WITH {\"rank_constant\": %s} | WHERE s > 0.1 | KEEP emp_no";
+        assertShared(fuse.formatted(1));
+        assertThat(sharedWithFirst(fuse.formatted(1), fuse.formatted(100)), empty());
+    }
+
     public void testSubqueriesThatDiffer() {
         assertThat(
             sharedWithFirst("FROM test | WHERE emp_no < 10005 | KEEP emp_no", "FROM test | WHERE emp_no < 10006 | KEEP emp_no"),
@@ -78,15 +98,13 @@ public class SameQueryOptimizedPlanTests extends AbstractLogicalPlanOptimizerTes
     }
 
     private void assertShared(String subquery) {
-        List<SubPlans.SharedResult> shared = sharedWithFirst(subquery, subquery);
-        assertThat(shared, hasSize(1));
-        assertThat(shared.getFirst().id(), equalTo(1));
+        assertThat(sharedWithFirst(subquery, subquery), equalTo(List.of(1)));
     }
 
     /**
      * The sub-plans that take the result of the first sub-plan of a query that filters on both subqueries.
      */
-    private List<SubPlans.SharedResult> sharedWithFirst(String first, String second) {
+    private List<Integer> sharedWithFirst(String first, String second) {
         LogicalPlan plan = optimize(
             analyzer().addEmployees("test")
                 .query("FROM test | WHERE emp_no IN (" + first + ") | WHERE languages NOT IN (" + second + ") | KEEP emp_no")

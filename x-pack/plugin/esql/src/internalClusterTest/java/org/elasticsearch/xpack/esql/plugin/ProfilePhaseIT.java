@@ -7,12 +7,16 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.PlanProfile;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.session.SubPlans;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -36,6 +40,9 @@ import static org.hamcrest.Matchers.nullValue;
  * their phase, so a client does not have to guess where one phase ends and the next one begins.
  */
 public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
+
+    /** A constant, as {@code @TestLogging} needs; it is {@link SubPlans}'s logger. */
+    private static final String SUB_PLANS_LOGGER = "org.elasticsearch.xpack.esql.session.SubPlans";
 
     public void testQueryWithOnePhaseHasNoPhases() {
         createIndex();
@@ -121,19 +128,24 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * The same subquery in two filters runs in one phase, and both filters get its result. The second one would have been
-     * {@code subplan-1}.
+     * The same subquery in two filters runs in one phase, and both filters get its result. That no other phase ran shows in the
+     * drivers and in the plans, and the second filter logs that it took the result.
      */
+    @TestLogging(value = SUB_PLANS_LOGGER + ":DEBUG", reason = "asserts that a sub-plan takes the result of another one")
     public void testSameSubqueryRunsInOnePhase() {
         createIndex();
+        String subquery = "(FROM emps | WHERE id < 5 | KEEP id)";
         String query = """
             FROM emps
-            | WHERE id IN (FROM emps | WHERE id < 5 | KEEP id)
-            | WHERE lang NOT IN (FROM emps | WHERE id < 5 | KEEP id)
+            | WHERE id IN %s
+            | WHERE lang NOT IN %s
             | KEEP id
             | SORT id
-            """;
-        assertThat(phases(profile(query)), contains("subplan-0", "main"));
+            """.formatted(subquery, subquery);
+        EsqlQueryResponse.Profile twice = profileTakingAResult(query, 1);
+        // The second filter's own phase would have been subplan-1
+        assertThat(phases(twice), contains("subplan-0", "main"));
+        assertThat(planPhases(twice), contains("subplan-0", "main"));
         // lang is id % 3, so only the multiple of 3 has a lang that is not one of the ids below 5
         try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
@@ -141,7 +153,8 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Subqueries that differ each run in a phase of their own.
+     * Subqueries that differ each run in a phase of their own, which also shows what {@link #testSameSubqueryRunsInOnePhase} would
+     * see if the subquery ran twice.
      */
     public void testDifferentSubqueriesRunInTheirOwnPhases() {
         createIndex();
@@ -152,24 +165,125 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
             | KEEP id
             """);
         assertThat(phases(profile), contains("subplan-0", "subplan-1", "main"));
+        assertThat(planPhases(profile), contains("subplan-0", "subplan-1", "main"));
     }
 
     /**
      * The branches of a {@code FORK} that filter on the same subquery share its result.
      */
+    @TestLogging(value = SUB_PLANS_LOGGER + ":DEBUG", reason = "asserts that a sub-plan takes the result of another one")
     public void testSameSubqueryInForkBranchesRunsInOnePhase() {
         createIndex();
+        String subquery = "(FROM emps | WHERE id < 5 | KEEP id)";
         String query = """
             FROM emps
-            | FORK (WHERE id IN (FROM emps | WHERE id < 5 | KEEP id))
-                   (WHERE id NOT IN (FROM emps | WHERE id < 5 | KEEP id) | EVAL lang = -1)
+            | FORK (WHERE id IN %s)
+                   (WHERE id NOT IN %s | EVAL lang = -1)
             | STATS c = COUNT(*) BY lang
             | SORT lang
-            """;
-        assertThat(phases(profile(query)), contains("subplan-0", "main"));
+            """.formatted(subquery, subquery);
+        EsqlQueryResponse.Profile twice = profileTakingAResult(query, 1);
+        assertThat(phases(twice), contains("subplan-0", "main"));
+        assertThat(planPhases(twice), contains("subplan-0", "main"));
         try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(6L, -1), List.of(1L, 0), List.of(2L, 1), List.of(1L, 2))));
         }
+    }
+
+    /**
+     * A histogram with empty buckets is planned with a node whose properties are a set and maps of attributes. Its two uses are
+     * compared, and the query returns what it did when each of them ran.
+     */
+    public void testSameSubqueryWithEmptyBuckets() {
+        createIndex();
+        String subquery = """
+            (FROM emps | STATS c = COUNT(*) BY lang, b = BUCKET(id, 10, 0, 10, {"include_empty_buckets": true}) | KEEP c)""";
+        String query = """
+            FROM emps
+            | EVAL a = id::long, z = lang::long
+            | WHERE a IN %s
+            | WHERE z IN %s
+            | STATS n = COUNT(*)
+            """.formatted(subquery, subquery);
+        // Every count is 1, or 0 for an empty bucket. Only id 1 is one of them, and its lang, 1, is too.
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1L))));
+        }
+    }
+
+    /**
+     * Two {@code FUSE} that differ only in their options are two queries. The {@code rank_constant} of the first keeps every score
+     * above the filter, that of the second none, so the {@code IN} keeps every row and the {@code NOT IN} removes none.
+     */
+    public void testFuseWithOtherOptionsRunsTwice() {
+        createIndex();
+        String fuse = "(FROM emps | EVAL s = id::double, k = id::keyword, g = lang::keyword | SORT id | LIMIT 10"
+            + " | FUSE RRF SCORE BY s KEY BY k GROUP BY g WITH {\"rank_constant\": %s} | WHERE s > 0.1 | KEEP id)";
+        String query = "FROM emps | WHERE id IN "
+            + fuse.formatted(1)
+            + " | WHERE id NOT IN "
+            + fuse.formatted(100)
+            + " | STATS n = COUNT(*)";
+        assertThat(phases(profile(query)), contains("subplan-0", "subplan-1", "main"));
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(10L))));
+        }
+    }
+
+    /**
+     * A full-text function holds a query builder, which is compared like any other property.
+     */
+    @TestLogging(value = SUB_PLANS_LOGGER + ":DEBUG", reason = "asserts that a sub-plan takes the result of another one")
+    public void testSameSubqueryWithMatchRunsInOnePhase() {
+        assertAcked(client().admin().indices().prepareCreate("docs").setMapping("id", "type=integer", "title", "type=text"));
+        for (int i = 1; i <= 6; i++) {
+            prepareIndex("docs").setSource(Map.of("id", i, "title", "Document " + i)).get();
+        }
+        client().admin().indices().prepareRefresh("docs").get();
+        String query = """
+            FROM docs
+            | EVAL k = id + 1
+            | WHERE id IN (FROM docs | WHERE MATCH(title, "Document") | KEEP id)
+            | WHERE k NOT IN (FROM docs | WHERE MATCH(title, "Document") | KEEP id)
+            | KEEP id
+            """;
+        assertThat(phases(profileTakingAResult(query, 1)), contains("subplan-0", "main"));
+        // Every document matches, and only the last one is not followed by another
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(6))));
+        }
+    }
+
+    /**
+     * Profiles a query in which the sub-plan with the given id takes the result of another one instead of running.
+     */
+    private EsqlQueryResponse.Profile profileTakingAResult(String query, int id) {
+        try (var mockLog = MockLog.capture(SubPlans.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "sub-plan [" + id + "] takes a result",
+                    SUB_PLANS_LOGGER,
+                    Level.DEBUG,
+                    "Sub-plan [" + id + "] takes the result of a sub-plan that ran before*"
+                )
+            );
+            EsqlQueryResponse.Profile profile = profile(query);
+            mockLog.assertAllExpectationsMatched();
+            return profile;
+        }
+    }
+
+    /**
+     * The phases of the plans, in the order the phases ran.
+     */
+    private static List<String> planPhases(EsqlQueryResponse.Profile profile) {
+        List<String> phases = new ArrayList<>();
+        for (PlanProfile plan : profile.plans()) {
+            if (phases.contains(plan.phase()) == false) {
+                phases.add(plan.phase());
+            }
+        }
+        return phases;
     }
 
     /**

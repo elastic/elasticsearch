@@ -40,10 +40,13 @@ import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.junit.After;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
@@ -68,6 +71,29 @@ public class SubPlansTests extends ESTestCase {
         TestBlockFactory.getNonBreakingInstance(),
         null
     );
+
+    /**
+     * The pages that the sharing tests hand to joins, each in a holder of its own as the session does. Whatever a join leaves in its
+     * holder is released after the test.
+     */
+    private final List<AtomicReference<Page>> pageHolders = new ArrayList<>();
+    /**
+     * The blocks of the results that the sharing tests make, which must have no reference left once every holder is released.
+     */
+    private final List<Block> sharedBlocks = new ArrayList<>();
+
+    @After
+    public void releasePages() {
+        for (AtomicReference<Page> holder : pageHolders) {
+            Page page = holder.getAndSet(null);
+            if (page != null) {
+                page.close();
+            }
+        }
+        for (Block block : sharedBlocks) {
+            assertThat("a block of a shared result is still referenced", block.hasReferences(), is(false));
+        }
+    }
 
     public void testPlanWithoutSubPlans() {
         LogicalPlan plan = new Limit(Source.EMPTY, Literal.integer(Source.EMPTY, 10), relation(getFieldAttribute("k", DataType.INTEGER)));
@@ -292,11 +318,8 @@ public class SubPlansTests extends ESTestCase {
         SubPlans.SubPlan subPlan = subPlans.next();
         assertThat(subPlan.id(), equalTo(0));
         assertThat(subPlan.plan(), sameInstance(firstRight));
-        assertThat(subPlan.sharedWith(), equalTo(List.of(new SubPlans.SharedResult(1, secondRight.output()))));
-
-        LocalRelation result = result(firstRight, 1);
-        subPlans.complete(0, result, CONTEXT);
-        subPlans.complete(1, sharedResult(result, subPlan.sharedWith().getFirst()), CONTEXT);
+        assertThat(subPlan.sharedWith(), equalTo(List.of(1)));
+        runShared(subPlans, subPlan, 1);
 
         assertThat(subPlans.next(), nullValue());
         Filter outerFilter = as(subPlans.mainPlan(), Filter.class);
@@ -367,20 +390,78 @@ public class SubPlansTests extends ESTestCase {
 
         SubPlans.SubPlan inner = subPlans.next();
         assertThat(inner.id(), equalTo(0));
-        assertThat(inner.sharedWith(), equalTo(List.of(new SubPlans.SharedResult(2, secondInner.output()))));
-        LocalRelation innerResult = result(firstInner, 1);
-        subPlans.complete(0, innerResult, CONTEXT);
-        subPlans.complete(2, sharedResult(innerResult, inner.sharedWith().getFirst()), CONTEXT);
+        assertThat(inner.sharedWith(), equalTo(List.of(2)));
+        runShared(subPlans, inner, 1);
 
+        // The second inner one took its result before its turn, because the left side of its join has no holder
         SubPlans.SubPlan outer = subPlans.next();
         assertThat(outer.id(), equalTo(1));
-        assertThat(outer.sharedWith(), equalTo(List.of(new SubPlans.SharedResult(3, secondOuter.output()))));
-        LocalRelation outerResult = result(firstOuter, 2);
-        subPlans.complete(1, outerResult, CONTEXT);
-        subPlans.complete(3, sharedResult(outerResult, outer.sharedWith().getFirst()), CONTEXT);
+        assertThat(outer.sharedWith(), equalTo(List.of(3)));
+        runShared(subPlans, outer, 2);
 
         assertThat(subPlans.next(), nullValue());
         assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof SubPlanHolder), is(false));
+    }
+
+    /**
+     * A shared result reaches its join only once the left side of that join has no holder. Here the left side of the second
+     * {@code IN} holds a join whose sub-plan has not run, and whose result can still change what that {@code IN} becomes: the
+     * {@code IN} decides between a filter and a hash join from what its left side reads.
+     */
+    public void testSharedResultWaitsForTheHoldersOnTheLeft() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        FieldAttribute middleKey = getFieldAttribute("c", DataType.INTEGER);
+        LogicalPlan firstCopy = relation(getFieldAttribute("b", DataType.INTEGER));
+        LogicalPlan secondCopy = relation(getFieldAttribute("b", DataType.INTEGER));
+        // The first copy is inside the subquery of the middle join, which is on the left of the join that reads the second copy
+        LogicalPlan middleRight = semiJoin(relation(middleKey), firstCopy, middleKey);
+        SubPlans subPlans = SubPlans.of(semiJoin(semiJoin(relation(key), middleRight, key), secondCopy, key));
+        assertThat(subPlans.dependencies(), equalTo(Map.of(0, Set.of(), 1, Set.of(0), 2, Set.of())));
+
+        SubPlans.SubPlan first = subPlans.next();
+        assertThat(first.id(), equalTo(0));
+        assertThat(first.sharedWith(), equalTo(List.of(2)));
+        runShared(subPlans, first, 1);
+
+        SubPlans.SubPlan middle = subPlans.next();
+        assertThat(middle.id(), equalTo(1));
+        assertThat("the second copy is still waiting", holderIds(subPlans.mainPlan()), equalTo(List.of(1, 2)));
+        runShared(subPlans, middle, 1);
+
+        assertThat(subPlans.next(), nullValue());
+        assertThat(holderIds(subPlans.mainPlan()), empty());
+    }
+
+    /**
+     * A shared result is kept for a sub-plan that a rewrite changes before its turn. It is the same query no more, so it runs, and
+     * the page it was kept is released.
+     */
+    public void testSharedResultOfASubPlanChangedSinceIsNotUsed() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        FieldAttribute middleKey = getFieldAttribute("c", DataType.INTEGER);
+        LogicalPlan firstCopy = relation(getFieldAttribute("b", DataType.INTEGER));
+        LogicalPlan secondCopy = relation(getFieldAttribute("b", DataType.INTEGER));
+        LogicalPlan middleRight = semiJoin(relation(middleKey), firstCopy, middleKey);
+        SubPlans subPlans = SubPlans.of(semiJoin(semiJoin(relation(key), middleRight, key), secondCopy, key));
+
+        runShared(subPlans, subPlans.next(), 1);
+        // A rewrite between phases limits the second copy
+        subPlans.rewrite(
+            plan -> plan.transformUp(
+                LogicalPlan.class,
+                p -> p instanceof PendingSubPlan pendingSubPlan && pendingSubPlan.id() == 2
+                    ? pendingSubPlan.replaceChild(new Limit(Source.EMPTY, Literal.integer(Source.EMPTY, 1), pendingSubPlan.child()))
+                    : p
+            )
+        );
+        runShared(subPlans, subPlans.next(), 1);
+
+        SubPlans.SubPlan second = subPlans.next();
+        assertThat(second.id(), equalTo(2));
+        assertThat(second.plan(), instanceOf(Limit.class));
+        assertThat("the page kept for it is released", pageHolders.get(1).get(), nullValue());
+        runShared(subPlans, second, 1);
+        assertThat(subPlans.next(), nullValue());
     }
 
     /**
@@ -456,10 +537,38 @@ public class SubPlansTests extends ESTestCase {
     }
 
     /**
-     * The result of a sub-plan for another one that shares it: the same blocks under the columns of that sub-plan.
+     * Runs a sub-plan as the session does: its result goes to its own join, and each sub-plan that shares it gets a page of its own
+     * on the same blocks. Every page is made before the first join sees the result, which it may release.
      */
-    private static LocalRelation sharedResult(LocalRelation result, SubPlans.SharedResult shared) {
-        return new LocalRelation(Source.EMPTY, shared.output(), LocalSupplier.of(result.supplier().get().shallowCopy()));
+    private void runShared(SubPlans subPlans, SubPlans.SubPlan subPlan, int value) {
+        LocalRelation result = result(subPlan.plan(), value);
+        Page page = result.supplier().get();
+        for (int b = 0; b < page.getBlockCount(); b++) {
+            sharedBlocks.add(page.getBlock(b));
+        }
+        List<Page> copies = new ArrayList<>();
+        for (int i = 0; i < subPlan.sharedWith().size(); i++) {
+            copies.add(page.shallowCopy());
+        }
+        subPlans.complete(subPlan.id(), result, context(page));
+        for (int i = 0; i < copies.size(); i++) {
+            subPlans.shareResult(subPlan.sharedWith().get(i), subPlan.plan(), Source.EMPTY, context(copies.get(i)));
+        }
+    }
+
+    private SubPlanJoin.ResultContext context(Page page) {
+        AtomicReference<Page> holder = new AtomicReference<>(page);
+        pageHolders.add(holder);
+        return new SubPlanJoin.ResultContext(10, relation -> 0, TestBlockFactory.getNonBreakingInstance(), holder);
+    }
+
+    /**
+     * The ids of the holders left in a plan, from the top.
+     */
+    private static List<Integer> holderIds(LogicalPlan plan) {
+        List<Integer> ids = new ArrayList<>();
+        plan.forEachDown(SubPlanHolder.class, holder -> ids.add(holder.id()));
+        return ids;
     }
 
     /**

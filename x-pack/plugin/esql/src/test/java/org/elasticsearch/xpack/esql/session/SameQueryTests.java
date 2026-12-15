@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Random;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -186,6 +187,33 @@ public class SameQueryTests extends ESTestCase {
         LogicalPlan sampled = sampledBelowLimit();
         assertThat(SameQuery.runsOnceForAll(sampled), is(false));
         assertThat(SameQuery.exceptIds(sampled, sampledBelowLimit()), is(true));
+    }
+
+    /**
+     * A plan that computes a random value gives other rows each time, as one that samples does.
+     */
+    public void testPlanWithNonDeterministicExpressionDoesNotRunOnceForAll() {
+        Alias random = new Alias(Source.EMPTY, "r", new Random(Source.EMPTY, Literal.integer(Source.EMPTY, 10)));
+        LogicalPlan plan = new Eval(Source.EMPTY, relation(getFieldAttribute("a", DataType.INTEGER)), List.of(random));
+        assertThat(SameQuery.runsOnceForAll(plan), is(false));
+    }
+
+    /**
+     * The key leaves out what {@link SameQuery#exceptIds} maps, so plans that are the same query have the same key.
+     */
+    public void testSameQueriesHaveTheSameKey() {
+        assertThat(SameQuery.key(filterOnFirstColumn()), equalTo(SameQuery.key(filterOnFirstColumn())));
+        assertThat(SameQuery.key(projectedAlias("x", 1)), equalTo(SameQuery.key(projectedAlias("x", 1))));
+        assertThat(SameQuery.key(sampledBelowLimit()), equalTo(SameQuery.key(sampledBelowLimit())));
+    }
+
+    /**
+     * The key looks at the values in a plan, so that plans that differ only in a literal, the common case of subqueries that are
+     * not the same, need no full comparison.
+     */
+    public void testPlansThatDifferInALiteralHaveOtherKeys() {
+        assertThat(SameQuery.key(projectedAlias("x", 1)), not(equalTo(SameQuery.key(projectedAlias("x", 2)))));
+        assertThat(SameQuery.key(projectedAlias("x", 1)), not(equalTo(SameQuery.key(projectedAlias("y", 1)))));
     }
 
     private static LogicalPlan filterOnFirstColumn() {

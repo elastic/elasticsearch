@@ -46,6 +46,7 @@ public class Metrics {
 
     protected static final String QUERIES_PREFIX = "queries.";
     protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
+    protected static final String SOURCE_COMMANDS_PREFIX = "source_commands.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
     protected static final String RESOLVED_SETTINGS_PREFIX = "resolved_settings.";
@@ -53,12 +54,16 @@ public class Metrics {
     protected static final String VIEW_RESOLVED_SETTINGS_PREFIX = "view_resolved_settings.";
     protected static final String FUNC_PREFIX = "functions.";
     protected static final String TOOK_PREFIX = "took.";
+    protected static final String FILLNULL_PREFIX = "fillnull.";
 
     // map that holds total/failed counters for each client type (rest, kibana)
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
     private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
+    private final Map<QuerySourceCommand, Map<OperationType, CounterMetric>> sourceCommandMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
+    // map that holds one counter per FILLNULL usage detail (target form, fill value, cap rejection)
+    private final Map<FillNullMetric, CounterMetric> fillNullMetrics;
     // map that holds one counter per esql query setting (unmapped_fields, time_zone, etc.)
     private final Map<String, CounterMetric> settingsMetrics;
     // map that holds one counter per esql query setting's resolved value (e.g. unmapped_fields.nullify, approximation.true)
@@ -96,12 +101,19 @@ public class Metrics {
         this.classToFunctionName = initClassToFunctionType();
         opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
         restOriginMetrics = initOperationMetrics(RestOrigin.values());
+        sourceCommandMetrics = initOperationMetrics(QuerySourceCommand.values());
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
         for (FeatureMetric featureMetric : FeatureMetric.values()) {
             fMap.put(featureMetric, new CounterMetric());
         }
         featuresMetrics = Collections.unmodifiableMap(fMap);
+
+        Map<FillNullMetric, CounterMetric> fnMap = Maps.newLinkedHashMapWithExpectedSize(FillNullMetric.values().length);
+        for (FillNullMetric fillNullMetric : FillNullMetric.values()) {
+            fnMap.put(fillNullMetric, new CounterMetric());
+        }
+        fillNullMetrics = Collections.unmodifiableMap(fnMap);
 
         this.applicableQuerySettings = QuerySettings.applicableIn(isSnapshot, isServerless);
         settingsMetrics = initSettingsMetrics(applicableQuerySettings);
@@ -184,8 +196,31 @@ public class Metrics {
         this.restOriginMetrics.get(origin).get(op).inc();
     }
 
+    /**
+     * Counts a succeeded query under the source command it reads.
+     */
+    public void incSourceCommandSucceeded(QuerySourceCommand sourceCommand) {
+        sourceCommandMetrics.get(sourceCommand).get(OperationType.TOTAL).inc();
+    }
+
+    /**
+     * Counts a failed query under the source command it reads.
+     */
+    public void incSourceCommandFailed(QuerySourceCommand sourceCommand) {
+        sourceCommandMetrics.get(sourceCommand).get(OperationType.TOTAL).inc();
+        sourceCommandMetrics.get(sourceCommand).get(OperationType.FAILED).inc();
+    }
+
     public void inc(FeatureMetric metric) {
         this.featuresMetrics.get(metric).inc();
+    }
+
+    /**
+     * Counts, at most once per query and label, a FILLNULL usage detail: a target form or fill value from a successfully
+     * verified query, or a {@link FillNullMetric#REJECTED} for a query the field-count cap turned away.
+     */
+    public void incFillNull(FillNullMetric metric) {
+        this.fillNullMetrics.get(metric).inc();
     }
 
     public void incSetting(String settingName) {
@@ -260,9 +295,21 @@ public class Metrics {
             }
         }
 
+        for (Entry<QuerySourceCommand, Map<OperationType, CounterMetric>> entry : sourceCommandMetrics.entrySet()) {
+            String sourceCommand = entry.getKey().name().toLowerCase(Locale.ROOT);
+            for (OperationType type : OperationType.values()) {
+                counters.inc(SOURCE_COMMANDS_PREFIX + sourceCommand + "." + type, entry.getValue().get(type).count());
+            }
+        }
+
         // features metrics
         for (Entry<FeatureMetric, CounterMetric> entry : featuresMetrics.entrySet()) {
             counters.inc(FEATURES_PREFIX + entry.getKey().toString(), entry.getValue().count());
+        }
+
+        // FILLNULL usage detail
+        for (Entry<FillNullMetric, CounterMetric> entry : fillNullMetrics.entrySet()) {
+            counters.inc(FILLNULL_PREFIX + entry.getKey().label(), entry.getValue().count());
         }
 
         settingsCounters(counters, SETTINGS_PREFIX, settingsMetrics);

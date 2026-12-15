@@ -21,7 +21,6 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.index.mapper.SourceFieldMapper.Mode;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -298,7 +297,7 @@ public class MapperServiceTests extends MapperServiceTestCase {
                 b.startObject("resource.attributes").field("type", "passthrough").field("priority", 10);
                 b.startObject("properties").startObject("host.name").field("type", "keyword").endObject().endObject();
                 b.endObject();
-                b.startObject("plain").field("dynamic", false);
+                b.startObject("plain").field("dynamic", "strict");
                 b.startObject("properties").startObject("field").field("type", "keyword").endObject().endObject();
                 b.endObject();
                 b.endObject();
@@ -478,7 +477,6 @@ public class MapperServiceTests extends MapperServiceTestCase {
     }
 
     public void testSliceEnabledRequiresRouting() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder()
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
 

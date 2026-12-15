@@ -19,6 +19,7 @@ dependencies {
   api project(":libs:native")
   api project(":libs:cli")
   api project(":libs:entitlement:bridge")
+  implementation project(":libs:simdvec")
 
   api project(":test:vintage-randomized-runner")
   api("org.apache.lucene:lucene-test-framework:${versions.lucene}") {
@@ -30,10 +31,9 @@ dependencies {
   api "commons-codec:commons-codec:${versions.commonscodec}"
 
   // mockito
-  api 'org.mockito:mockito-core:5.23.0'
-  api 'org.mockito:mockito-subclass:5.23.0'
-  api 'net.bytebuddy:byte-buddy:1.18.12'
-  api 'org.objenesis:objenesis:3.3'
+  api 'org.mockito:mockito-core:5.25.0'
+  api 'org.mockito:mockito-subclass:5.25.0'
+  api 'net.bytebuddy:byte-buddy:1.18.17'
 
   api "org.elasticsearch:mocksocket:${versions.mocksocket}"
 
@@ -110,8 +110,7 @@ tasks.named("thirdPartyAudit").configure {
   )
 
   ignoreViolations(
-    'org.objenesis.instantiator.sun.UnsafeFactoryInstantiator',
-    'org.objenesis.instantiator.util.UnsafeUtils'
+    'org.mockito.internal.creation.instance.UnsafeInstantiator'
   )
 }
 

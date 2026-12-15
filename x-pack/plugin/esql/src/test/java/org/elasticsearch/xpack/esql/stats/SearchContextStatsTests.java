@@ -68,6 +68,7 @@ import java.util.Set;
 import static org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateNanosToLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeToLong;
+import static org.hamcrest.Matchers.is;
 
 public class SearchContextStatsTests extends MapperServiceTestCase {
     private final Directory directory = newDirectory();
@@ -942,6 +943,31 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
+    public void testRuntimeFieldNamedUnderANestedFieldIsExtractable() throws IOException {
+        final MapperService mapper = createMapperService("""
+            { "doc": {
+                "runtime": { "item.calc": { "type": "long" } },
+                "properties": {
+                    "id": { "type": "keyword" },
+                    "item": { "type": "nested", "properties": { "value": { "type": "integer" } } }
+                }
+            }}""");
+        final Directory dir = newDirectory();
+        final IndexReader reader;
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            writer.addDocument(List.of(new StringField("id", "a", Field.Store.NO)));
+            reader = writer.getReader();
+        }
+        try {
+            SearchExecutionContext context = createSearchExecutionContext(mapper, newSearcher(reader));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.calc"), is(true));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.value"), is(false));
+            assertThat(SearchContextStats.from(List.of(context)).exists(new FieldAttribute.FieldName("item.calc")), is(true));
+        } finally {
+            IOUtils.close(reader, mapper, dir);
+        }
+    }
+
     /**
      * A single-valued numeric field with a point index must be reported as single-valued via the
      * {@code PointValues.size() == PointValues.getDocCount()} check. Covers the points branch of
@@ -1410,6 +1436,19 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
                 SearchStats stats = exactStats(List.of(shard.context(this)));
                 assertEquals(type.name, new SearchStats.ExactMinMax(true, min(docs), max(docs), type.dataType), stats.exactMinMax(F));
             }
+        }
+    }
+
+    /** A segment with the field but no skipper gives no exact bounds and isn't known to be single-valued. */
+    public void testNothingKnownWithoutTheSkipperOfTheMapping() throws IOException {
+        List<List<IndexableField>> docs = List.of(
+            List.of(new SortedNumericDocValuesField("f", 1), new SortedNumericDocValuesField("f", 2))
+        );
+        try (Shard shard = shard(SKIPPER_SETTINGS, mapping("long", false), docs, false)) {
+            assertNull(shard.reader.leaves().get(0).reader().getDocValuesSkipper("f"));
+            SearchStats stats = exactStats(List.of(shard.context(this)));
+            assertFalse(stats.isSingleValue(F));
+            assertNull(stats.exactMinMax(F));
         }
     }
 

@@ -12,10 +12,12 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.RelationClass;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InSubquery;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -26,11 +28,13 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.Collections;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -55,6 +59,16 @@ public class LetResolverTests extends ESTestCase {
     private static LogicalPlan parseAndResolveLet(String query) {
         var statement = EsqlTestUtils.TEST_PARSER.createStatement(query);
         return LetResolver.resolve(statement.plan(), statement.letBindings(), ViewResolver.DEFAULT_MAX_PLAN_NODES_COUNT);
+    }
+
+    private static LetResolver.Resolution resolveLet(String query) {
+        var statement = EsqlTestUtils.TEST_PARSER.createStatement(query);
+        return LetResolver.resolve(
+            statement.plan(),
+            statement.letBindings(),
+            ViewResolver.DEFAULT_MAX_PLAN_NODES_COUNT,
+            PlanSize.CLUSTER_SETTING_SOURCE
+        );
     }
 
     /** Creates a bare UnresolvedRelation for the given pattern string. */
@@ -136,28 +150,44 @@ public class LetResolverTests extends ESTestCase {
     // Unreferenced named subqueries
     // -----------------------------------------------------------------------
 
-    public void testUnreferencedNamedSubqueryRejected() {
-        expectThrows(
-            ParsingException.class,
-            containsString("line 1:5: LET subquery [unused] is declared but never referenced"),
-            () -> parseAndResolveLet("LET unused = (FROM no_such_index | EVAL x = no_such_fn(y)); ROW a = 1")
+    /** An unreferenced named subquery is left out of the plan and reported, for the caller to analyze and to warn about. */
+    public void testUnreferencedNamedSubqueryReported() {
+        LetResolver.Resolution resolution = resolveLet("LET unused = (FROM no_such_index | EVAL x = no_such_fn(y)); ROW a = 1");
+        assertThat(resolution.plan().collect(UnresolvedRelation.class), hasSize(0));
+        assertThat(resolution.unreferenced(), hasSize(1));
+        LetBinding unused = resolution.unreferenced().get(0);
+        assertThat(unused.name(), equalTo("unused"));
+        assertThat(
+            unused.plan().collect(UnresolvedRelation.class).stream().map(ur -> ur.indexPattern().indexPattern()).toList(),
+            contains("no_such_index")
         );
+        assertThat(LetResolver.unreferencedWarning(unused), equalTo("Line 1:5: LET subquery [unused] is declared but never referenced"));
     }
 
-    public void testSeveralUnreferencedNamedSubqueriesRejected() {
-        expectThrows(
-            ParsingException.class,
-            containsString("LET subqueries [a, c] are declared but never referenced"),
-            () -> parseAndResolveLet("LET a = (FROM idx); LET b = (FROM idx); LET c = (FROM idx); FROM b")
-        );
+    public void testSeveralUnreferencedNamedSubqueriesReported() {
+        LetResolver.Resolution resolution = resolveLet("LET a = (FROM idx); LET b = (FROM idx); LET c = (FROM idx); FROM b");
+        assertThat(resolution.unreferenced().stream().map(LetBinding::name).toList(), contains("a", "c"));
     }
 
-    /** A reference from a named subquery that is itself never referenced still counts: only the outer one is reported. */
-    public void testNamedSubqueryReferencedOnlyByUnreferencedOneRejected() {
-        expectThrows(
-            ParsingException.class,
-            containsString("LET subquery [b] is declared but never referenced"),
-            () -> parseAndResolveLet("LET a = (FROM idx); LET b = (FROM a); FROM idx")
+    /**
+     * A reference from a named subquery that is itself never referenced still counts: only the outer one is reported, and its
+     * body has the inner one substituted, so analyzing it covers both.
+     */
+    public void testNamedSubqueryReferencedOnlyByUnreferencedOneIsPartOfIt() {
+        LetResolver.Resolution resolution = resolveLet("LET a = (FROM idx | LIMIT 5); LET b = (FROM a | LIMIT 3); FROM other");
+        assertThat(resolution.unreferenced().stream().map(LetBinding::name).toList(), contains("b"));
+        LogicalPlan bBody = resolution.unreferenced().get(0).plan();
+        assertThat(bBody, instanceOf(Limit.class));
+        assertLimitOver(binding(((Limit) bBody).child(), "a"), "idx");
+    }
+
+    public void testUnreferencedWarningNamesTheView() {
+        var statement = EsqlTestUtils.TEST_PARSER.createStatement("LET unused = (FROM idx); FROM other");
+        LetBinding declared = statement.letBindings().get(0);
+        LetBinding inView = new LetBinding(declared.source().withViewName("my_view"), declared.name(), declared.plan());
+        assertThat(
+            LetResolver.unreferencedWarning(inView),
+            equalTo("Line 1:5 (in view [my_view]): LET subquery [unused] is declared but never referenced")
         );
     }
 
@@ -284,7 +314,6 @@ public class LetResolverTests extends ESTestCase {
      * inlined into the parser's union for the {@code FROM}, rather than nested inside it as one opaque branch.
      */
     public void testMixedFromBindingBesideLiteralSubqueryIsFlat() {
-        assumeTrue("requires SUBQUERY_IN_FROM_COMMAND capability", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         LogicalPlan result = parseAndResolveLet("LET top3 = (FROM logs | LIMIT 3); FROM real_index, top3, (FROM other)");
 
         assertThat(result, instanceOf(UnionAll.class));
@@ -384,7 +413,7 @@ public class LetResolverTests extends ESTestCase {
         assertThat(((Limit) body).child(), instanceOf(UnresolvedMetadata.class));
         UnresolvedMetadata metadata = (UnresolvedMetadata) ((Limit) body).child();
         assertThat(metadata.metadataFields(), hasSize(1));
-        assertThat(metadata.metadataFields().get(0).name(), is("_index"));
+        assertThat(MetadataAttribute.metadataName(metadata.metadataFields().get(0)), is("_index"));
         assertUnresolvedRelation(metadata.child(), "employees,languages*,-languages_lookup");
     }
 
@@ -580,6 +609,36 @@ public class LetResolverTests extends ESTestCase {
         assertThat(relations, hasSize(2));
         assertThat(relations.get(1).indexMode(), is(IndexMode.LOOKUP));
         assertThat(relations.get(1).indexPattern().indexPattern(), is("lookup_idx"));
+    }
+
+    // -----------------------------------------------------------------------
+    // JOIN on a subquery: a bare name is short for FROM name
+    // -----------------------------------------------------------------------
+
+    /**
+     * {@code JOIN x} is short for {@code JOIN (FROM x)}, so a named subquery can be joined by its name.
+     */
+    public void testBindingAsSubqueryJoinTarget() {
+        assumeTrue("requires JOIN_ON_SUBQUERY_SHORT_FORMS capability", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_SHORT_FORMS.isEnabled());
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM base | LIMIT 3); FROM main | JOIN x ON key");
+        SubqueryJoin subqueryJoin = as(result, SubqueryJoin.class);
+        assertUnresolvedRelation(subqueryJoin.left(), "main");
+        assertLimitOver(binding(subqueryJoin.right(), "x"), "base");
+    }
+
+    /**
+     * The bare target of {@code JOIN} is a {@code FROM} relation, so a named subquery shadows an index of the same name there
+     * too, and a name that isn't one is left for index resolution.
+     */
+    public void testSubqueryJoinTargetResolvesLikeFrom() {
+        assumeTrue("requires JOIN_ON_SUBQUERY_SHORT_FORMS capability", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_SHORT_FORMS.isEnabled());
+        LogicalPlan result = parseAndResolveLet("LET languages = (FROM base | LIMIT 3); FROM main | LEFT JOIN languages ON key");
+        assertLimitOver(binding(as(result, SubqueryJoin.class).right(), "languages"), "base");
+
+        result = parseAndResolveLet("LET x = (FROM base | LIMIT 3); FROM x | JOIN other ON key");
+        SubqueryJoin subqueryJoin = as(result, SubqueryJoin.class);
+        assertLimitOver(binding(subqueryJoin.left(), "x"), "base");
+        assertUnresolvedRelation(subqueryJoin.right(), "other");
     }
 
     // -----------------------------------------------------------------------

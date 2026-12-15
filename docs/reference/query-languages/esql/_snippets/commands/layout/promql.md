@@ -141,6 +141,20 @@ A fixed window is only useful when you need exactly that window, such as the rat
 A duration, such as in a range selector, can be the difference of two RFC 3339 timestamp parameters. For example,
 `[?_tend - ?_tstart]` spans the time range of the date picker in Kibana.
 
+### Label parameters [esql-promql-label-parameters]
+
+{applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
+
+A label name in a label list, such as `by (...)` or `on (...)`, can be a named or positional
+[identifier parameter](/reference/query-languages/esql/esql-rest.md#esql-rest-identifier-params), such as `??label` or `??1`.
+For example, with `"params": [{"label": "instance"}]`, this query returns request rates per `instance`:
+
+```esql
+PROMQL index=metrics-* step=1m http_rate=(sum by (??label) (rate(http_requests_total[5m])))
+```
+
+Each parameter holds one label name. Anonymous `??` parameters aren't supported in a label list.
+
 ## Best practices [esql-promql-best-practices]
 
 % This section serves both human readers and AI agents that write PROMQL queries.

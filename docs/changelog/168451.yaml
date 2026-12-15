@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168451
+summary: Correctly match fuzzy transpositions against wildcard fields
+type: bug

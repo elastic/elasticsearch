@@ -110,6 +110,10 @@ public class PrometheusSeriesRestAction extends BaseRestHandler {
             matchSelectors
         );
 
-        return channel -> client.execute(EsqlQueryAction.INSTANCE, esqlRequest, new PrometheusSeriesResponseListener(channel, limit));
+        return channel -> client.execute(
+            EsqlQueryAction.INSTANCE,
+            esqlRequest,
+            new PrometheusSeriesResponseListener(channel, limit, client.threadPool().getThreadContext())
+        );
     }
 }

@@ -253,7 +253,8 @@ public class DatafeedManager {
                     }
                 });
                 if (request.getDatafeed().getEsqlQuery() != null) {
-                    // Rollup caps are keyed off the DSL indices list; ES|QL sources are validated in #160858.
+                    // The sources are inside the query, so there are no indices for rollup caps or a privilege check.
+                    // ES|QL reports an unreadable source as "Unknown index". PUT defers it like a missing one, and start fails.
                     getRollupIndexCapsActionHandler.onResponse(new GetRollupIndexCapsAction.Response());
                 } else if (RemoteClusterLicenseChecker.containsRemoteIndex(request.getDatafeed().getIndices())) {
                     getRollupIndexCapsActionHandler.onResponse(new GetRollupIndexCapsAction.Response());

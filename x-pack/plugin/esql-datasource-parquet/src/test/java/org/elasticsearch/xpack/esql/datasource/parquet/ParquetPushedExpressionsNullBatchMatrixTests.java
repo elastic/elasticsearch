@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -147,6 +148,7 @@ public class ParquetPushedExpressionsNullBatchMatrixTests extends ESTestCase {
             case LONG, UNSIGNED_LONG, DATETIME, DATE_NANOS -> 42L;
             case DOUBLE -> 42.0d;
             case KEYWORD -> new BytesRef("US");
+            case IP -> StringUtils.parseIP("10.0.0.1");
             case BOOLEAN -> Boolean.TRUE;
             default -> throw new AssertionError(
                 "No sample literal for ["
@@ -164,6 +166,7 @@ public class ParquetPushedExpressionsNullBatchMatrixTests extends ESTestCase {
             case LONG, UNSIGNED_LONG, DATETIME, DATE_NANOS -> 99L;
             case DOUBLE -> 99.0d;
             case KEYWORD -> new BytesRef("ZZ");
+            case IP -> StringUtils.parseIP("10.0.0.2");
             case BOOLEAN -> Boolean.FALSE;
             default -> throw new AssertionError("No second sample literal for [" + type + "]; extend this matrix.");
         };
@@ -205,7 +208,7 @@ public class ParquetPushedExpressionsNullBatchMatrixTests extends ESTestCase {
             case INTEGER -> ElementType.INT;
             case LONG, UNSIGNED_LONG, DATETIME, DATE_NANOS -> ElementType.LONG;
             case DOUBLE -> ElementType.DOUBLE;
-            case KEYWORD -> ElementType.BYTES_REF;
+            case KEYWORD, IP -> ElementType.BYTES_REF;
             case BOOLEAN -> ElementType.BOOLEAN;
             default -> throw new AssertionError("No element type for [" + type + "]; extend this matrix.");
         };

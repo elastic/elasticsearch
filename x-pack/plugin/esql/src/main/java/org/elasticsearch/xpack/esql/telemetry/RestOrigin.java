@@ -9,8 +9,6 @@ package org.elasticsearch.xpack.esql.telemetry;
 
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.logging.LogManager;
-import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.Task;
 
 import java.util.Locale;
@@ -29,8 +27,6 @@ public enum RestOrigin {
     NO_ORIGIN("no_origin", null),
     UNKNOWN_ORIGIN("unknown_origin", null);
 
-    private static final Logger logger = LogManager.getLogger(RestOrigin.class);
-
     private final String label;
     @Nullable
     private final String product;
@@ -40,6 +36,10 @@ public enum RestOrigin {
         this.product = product;
     }
 
+    /**
+     * The origin of the request whose context is {@code threadContext}. A {@code null} context, which some callers and mocks
+     * supply, has no origin header and so maps to {@link #NO_ORIGIN}.
+     */
     public static RestOrigin of(@Nullable ThreadContext threadContext) {
         return fromHeader(threadContext == null ? null : threadContext.getHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER));
     }
@@ -57,7 +57,6 @@ public enum RestOrigin {
                 return origin;
             }
         }
-        logger.debug("ES|QL query with unknown product origin [{}]", header);
         return UNKNOWN_ORIGIN;
     }
 

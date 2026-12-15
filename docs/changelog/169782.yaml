@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169776
+pr: 169782
+summary: "[Nested] Hide nested scope from Projects and FORK output"
+type: bug

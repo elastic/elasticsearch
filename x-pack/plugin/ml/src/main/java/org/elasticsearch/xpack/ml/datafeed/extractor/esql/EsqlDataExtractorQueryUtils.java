@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 
 /**
@@ -35,6 +37,19 @@ final class EsqlDataExtractorQueryUtils {
     }
 
     /**
+     * The request filter of an extraction query: the time range, and also {@code extraFilters} when given. Combined as the DSL
+     * extractors combine them, with both as {@code filter} clauses of a {@code bool} query.
+     * <p>
+     * Known limitation: ES|QL applies a request filter to the output of a view, not to its backing indices. A view that does not
+     * expose {@code _tier} is not affected by a tier exclusion, so a preview through such a view can still read cold and frozen
+     * data. Excluding the tiers at the source would need ML to rewrite the user query, which it does not do.
+     */
+    static QueryBuilder requestFilter(String timeField, long start, long end, @Nullable QueryBuilder extraFilters) {
+        QueryBuilder range = timeRangeFilter(timeField, start, end);
+        return extraFilters == null ? range : QueryBuilders.boolQuery().filter(range).filter(extraFilters);
+    }
+
+    /**
      * Appends a pipe to a user query. The newline ends a trailing {@code //} comment, so the appended command is never swallowed
      * by it. ML does not parse the user query; it only appends to it.
      */
@@ -53,6 +68,11 @@ final class EsqlDataExtractorQueryUtils {
      */
     static String buildOrderedQuery(String query) {
         return appendPipe(appendPipe(query, TIME_SORT), ROW_LIMIT);
+    }
+
+    /** Appends only {@link #INJECTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not matter. */
+    static String buildWindowQuery(String query) {
+        return appendPipe(query, ROW_LIMIT);
     }
 
     /** One-row MIN/MAX/COUNT over the output of the user query; {@code ??timeField} is the emitted time column. */

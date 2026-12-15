@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
@@ -34,12 +35,14 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.createFirstBackingIndex;
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.newInstance;
 import static org.elasticsearch.common.settings.Settings.EMPTY;
 import static org.elasticsearch.common.settings.Settings.builder;
 import static org.elasticsearch.datastreams.DataStreamsPlugin.LOOK_AHEAD_TIME_DEFAULT;
+import static org.elasticsearch.datastreams.DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL_DEFAULT;
 import static org.elasticsearch.datastreams.TimeSeriesIndexSettingsProvider.FORMATTER;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
@@ -50,6 +53,7 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
 
     private static final TimeValue DEFAULT_LOOK_BACK_TIME = TimeValue.timeValueHours(2);
     private static final TimeValue DEFAULT_LOOK_AHEAD_TIME = TimeValue.timeValueMinutes(LOOK_AHEAD_TIME_DEFAULT);
+    private static final TimeValue DEFAULT_POLL_INTERVAL = TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT);
 
     TimeSeriesIndexSettingsProvider provider;
     private boolean indexDimensionsTsidStrategyEnabledSetting;
@@ -61,8 +65,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
 
     @Before
     public void setup() {
-        provider = new TimeSeriesIndexSettingsProvider(
-            im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName())
+        provider = TimeSeriesIndexSettingsProvider.create(
+            im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
+            EMPTY,
+            newClusterSettings(Settings.EMPTY)
         );
         if (randomBoolean()) {
             indexVersion = IndexVersion.current();
@@ -153,7 +159,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedIndexDimensionsTsidOptimizationEnabled) {
             assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), containsInAnyOrder("field3", "field4", "field5", "field6"));
             assertThat(IndexMetadata.INDEX_ROUTING_PATH.get(result), empty());
@@ -212,7 +221,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(3)));
         assertThat(result.get(IndexSettings.MODE.getKey()), equalTo("time_series"));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedDisabledSequenceNumbers) {
             assertThat(IndexSettings.DISABLE_SEQUENCE_NUMBERS.get(result), equalTo(true));
         }
@@ -292,7 +304,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedIndexDimensionsTsidOptimizationEnabled) {
             assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), containsInAnyOrder("field1", "field3"));
             assertThat(IndexMetadata.INDEX_ROUTING_PATH.get(result), empty());
@@ -331,7 +346,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(3)));
         assertThat(result.get(IndexSettings.MODE.getKey()), equalTo("time_series"));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedDisabledSequenceNumbers) {
             assertThat(IndexSettings.DISABLE_SEQUENCE_NUMBERS.get(result), equalTo(true));
         }
@@ -364,10 +382,121 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(3)));
         assertThat(result.get(IndexSettings.MODE.getKey()), equalTo("time_series"));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(lookAheadTime.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(lookAheadTime.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedDisabledSequenceNumbers) {
             assertThat(IndexSettings.DISABLE_SEQUENCE_NUMBERS.get(result), equalTo(true));
         }
+    }
+
+    /**
+     * The poll interval setting is registered by {@link DataStreamsPlugin}, so it is not part of the built-in cluster settings.
+     */
+    private static ClusterSettings newClusterSettings(Settings nodeSettings) {
+        return new ClusterSettings(nodeSettings, Set.of(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL));
+    }
+
+    public void testPollIntervalFromNodeSettings() throws Exception {
+        TimeValue pollInterval = TimeValue.timeValueMinutes(7);
+        Settings nodeSettings = Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), pollInterval).build();
+        var providerWithPollInterval = TimeSeriesIndexSettingsProvider.create(
+            im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
+            nodeSettings,
+            newClusterSettings(nodeSettings)
+        );
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        assertThat(
+            endTimeOfFirstBackingIndex(providerWithPollInterval, now),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + pollInterval.getMillis()))
+        );
+    }
+
+    public void testPollIntervalIsUpdatedDynamically() throws Exception {
+        ClusterSettings clusterSettings = newClusterSettings(Settings.EMPTY);
+        var watchingProvider = TimeSeriesIndexSettingsProvider.create(
+            im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
+            Settings.EMPTY,
+            clusterSettings
+        );
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        assertThat(
+            endTimeOfFirstBackingIndex(watchingProvider, now),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
+
+        for (TimeValue updated : List.of(TimeValue.timeValueMinutes(1), TimeValue.timeValueMinutes(10))) {
+            clusterSettings.applySettings(Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), updated).build());
+            assertThat(
+                endTimeOfFirstBackingIndex(watchingProvider, now),
+                equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + updated.getMillis()))
+            );
+        }
+
+        // Removing the dynamic value falls back to the default
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertThat(
+            endTimeOfFirstBackingIndex(watchingProvider, now),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
+    }
+
+    public void testUpdatedPollIntervalAppliesToRollover() throws Exception {
+        ClusterSettings clusterSettings = newClusterSettings(Settings.EMPTY);
+        var watchingProvider = TimeSeriesIndexSettingsProvider.create(
+            im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
+            Settings.EMPTY,
+            clusterSettings
+        );
+        TimeValue updated = TimeValue.timeValueMinutes(randomIntBetween(4, 10));
+        clusterSettings.applySettings(Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), updated).build());
+
+        String dataStreamName = "logs-app1";
+        Instant sixHoursAgo = Instant.now().minus(6, ChronoUnit.HOURS).truncatedTo(ChronoUnit.SECONDS);
+        Instant currentEnd = sixHoursAgo.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis());
+        ProjectMetadata projectMetadata = DataStreamTestHelper.getProjectWithDataStream(
+            randomProjectIdOrDefault(),
+            dataStreamName,
+            List.of(new Tuple<>(sixHoursAgo, currentEnd))
+        );
+        Instant now = sixHoursAgo.plus(6, ChronoUnit.HOURS);
+        Settings.Builder additionalSettings = builder();
+        watchingProvider.provideAdditionalSettings(
+            DataStream.getDefaultBackingIndexName(dataStreamName, 1),
+            dataStreamName,
+            IndexMode.TIME_SERIES,
+            false,
+            projectMetadata,
+            now,
+            Settings.EMPTY,
+            List.of(new CompressedXContent("{}")),
+            indexVersion,
+            additionalSettings
+        );
+        assertThat(
+            additionalSettings.build().get(IndexSettings.TIME_SERIES_END_TIME.getKey()),
+            equalTo(FORMATTER.format(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + updated.getMillis())))
+        );
+    }
+
+    private Instant endTimeOfFirstBackingIndex(TimeSeriesIndexSettingsProvider tsdbProvider, Instant now) throws IOException {
+        String dataStreamName = "logs-app1";
+        Settings.Builder additionalSettings = builder();
+        tsdbProvider.provideAdditionalSettings(
+            DataStream.getDefaultBackingIndexName(dataStreamName, 1),
+            dataStreamName,
+            IndexMode.TIME_SERIES,
+            false,
+            emptyProject(),
+            now,
+            Settings.EMPTY,
+            List.of(new CompressedXContent("{}")),
+            indexVersion,
+            additionalSettings
+        );
+        // The index.time_series.end_time setting requires index.mode to be set to time_series to be read
+        return IndexSettings.TIME_SERIES_END_TIME.get(builder().put(additionalSettings.build()).put("index.mode", "time_series").build());
     }
 
     public void testGetAdditionalIndexSettingsLookBackTime() throws Exception {
@@ -397,7 +526,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(3)));
         assertThat(result.get(IndexSettings.MODE.getKey()), equalTo("time_series"));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(lookBackTime.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedDisabledSequenceNumbers) {
             assertThat(IndexSettings.DISABLE_SEQUENCE_NUMBERS.get(result), equalTo(true));
         }
@@ -434,7 +566,7 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.get(IndexSettings.TIME_SERIES_START_TIME.getKey()), equalTo(FORMATTER.format(currentEnd)));
         assertThat(
             result.get(IndexSettings.TIME_SERIES_END_TIME.getKey()),
-            equalTo(FORMATTER.format(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())))
+            equalTo(FORMATTER.format(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis())))
         );
         if (expectedDisabledSequenceNumbers) {
             assertThat(IndexSettings.DISABLE_SEQUENCE_NUMBERS.get(result), equalTo(true));
@@ -537,7 +669,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(3)));
         assertThat(result.get(IndexSettings.MODE.getKey()), equalTo("time_series"));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedDisabledSequenceNumbers) {
             assertThat(IndexSettings.DISABLE_SEQUENCE_NUMBERS.get(result), equalTo(true));
         }
@@ -640,7 +775,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         assertThat(IndexMetadata.INDEX_ROUTING_PATH.get(result), containsInAnyOrder("host.id", "prometheus.labels.*"));
         assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), empty());
         if (expectedDisabledSequenceNumbers) {
@@ -684,7 +822,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         assertThat(
             IndexMetadata.INDEX_ROUTING_PATH.get(result),
             containsInAnyOrder("host.id", "xprometheus.labels.*", "yprometheus.labels.*")
@@ -736,7 +877,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         assertThat(
             IndexMetadata.INDEX_ROUTING_PATH.get(result),
             containsInAnyOrder("host.id", "xprometheus.labels.*", "yprometheus.labels.*")
@@ -792,7 +936,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         assertThat(IndexMetadata.INDEX_ROUTING_PATH.get(result), containsInAnyOrder("host.id", "prometheus.labels.*"));
         assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), empty());
         if (expectedDisabledSequenceNumbers) {
@@ -833,7 +980,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedIndexDimensionsTsidOptimizationEnabled) {
             assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), containsInAnyOrder("host.id"));
             assertThat(IndexMetadata.INDEX_ROUTING_PATH.get(result), empty());
@@ -889,7 +1039,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
             """;
         Settings result = generateTsdbSettings(mapping, now);
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), empty());
     }
 
@@ -924,7 +1077,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         if (expectedIndexDimensionsTsidOptimizationEnabled) {
             assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), containsInAnyOrder("labels.*"));
             assertThat(IndexMetadata.INDEX_ROUTING_PATH.get(result), empty());
@@ -968,7 +1124,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(result.size(), equalTo(maybeAdjustIndexSettingCount(4)));
         assertThat(IndexSettings.MODE.get(result), equalTo(IndexMode.TIME_SERIES));
         assertThat(IndexSettings.TIME_SERIES_START_TIME.get(result), equalTo(now.minusMillis(DEFAULT_LOOK_BACK_TIME.getMillis())));
-        assertThat(IndexSettings.TIME_SERIES_END_TIME.get(result), equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis())));
+        assertThat(
+            IndexSettings.TIME_SERIES_END_TIME.get(result),
+            equalTo(now.plusMillis(DEFAULT_LOOK_AHEAD_TIME.getMillis() + DEFAULT_POLL_INTERVAL.getMillis()))
+        );
         // labels.host_ip is not a dimension because it matches the first template which does not have time_series_dimension:true
         // we can't use index.dimensions as it would add non-dimension fields to the tsid
         assertThat(IndexMetadata.INDEX_DIMENSIONS.get(result), empty());
@@ -1162,9 +1321,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         String dataStreamName = "metrics-app1";
 
         // With seq_no_disabled=false, the provider must NOT set index.disable_sequence_numbers
-        TimeSeriesIndexSettingsProvider providerWithSeqNoEnabled = new TimeSeriesIndexSettingsProvider(
+        TimeSeriesIndexSettingsProvider providerWithSeqNoEnabled = TimeSeriesIndexSettingsProvider.create(
             im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
-            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED.getKey(), false).build()
+            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED.getKey(), false).build(),
+            newClusterSettings(Settings.EMPTY)
         );
         Settings.Builder additionalSettings = builder();
         providerWithSeqNoEnabled.provideAdditionalSettings(
@@ -1182,9 +1342,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertFalse(additionalSettings.build().hasValue(IndexSettings.DISABLE_SEQUENCE_NUMBERS.getKey()));
 
         // With seq_no_disabled=true (default), the provider must set index.disable_sequence_numbers=true
-        TimeSeriesIndexSettingsProvider providerWithSeqNoDisabled = new TimeSeriesIndexSettingsProvider(
+        TimeSeriesIndexSettingsProvider providerWithSeqNoDisabled = TimeSeriesIndexSettingsProvider.create(
             im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
-            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED.getKey(), true).build()
+            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED.getKey(), true).build(),
+            newClusterSettings(Settings.EMPTY)
         );
         additionalSettings = builder();
         providerWithSeqNoDisabled.provideAdditionalSettings(
@@ -1227,9 +1388,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         String dataStreamName = "metrics-app1";
 
         // With synthetic_id_enabled=false, the provider must set index.mapping.synthetic_id=false
-        TimeSeriesIndexSettingsProvider providerWithSyntheticIdDisabled = new TimeSeriesIndexSettingsProvider(
+        TimeSeriesIndexSettingsProvider providerWithSyntheticIdDisabled = TimeSeriesIndexSettingsProvider.create(
             im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
-            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SYNTHETIC_ID.getKey(), false).build()
+            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SYNTHETIC_ID.getKey(), false).build(),
+            newClusterSettings(Settings.EMPTY)
         );
         Settings.Builder additionalSettings = builder();
         providerWithSyntheticIdDisabled.provideAdditionalSettings(
@@ -1247,9 +1409,10 @@ public class TimeSeriesIndexSettingsProviderTests extends ESTestCase {
         assertThat(additionalSettings.build().getAsBoolean(IndexSettings.SYNTHETIC_ID.getKey(), true), equalTo(false));
 
         // With synthetic_id_enabled=true (default), the provider must set index.mapping.synthetic_id=true
-        TimeSeriesIndexSettingsProvider providerWithSyntheticIdEnabled = new TimeSeriesIndexSettingsProvider(
+        TimeSeriesIndexSettingsProvider providerWithSyntheticIdEnabled = TimeSeriesIndexSettingsProvider.create(
             im -> MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), im.getSettings(), im.getIndex().getName()),
-            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SYNTHETIC_ID.getKey(), true).build()
+            Settings.builder().put(TimeSeriesIndexSettingsProvider.SUPPORT_SYNTHETIC_ID.getKey(), true).build(),
+            newClusterSettings(Settings.EMPTY)
         );
         additionalSettings = builder();
         providerWithSyntheticIdEnabled.provideAdditionalSettings(

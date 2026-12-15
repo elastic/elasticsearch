@@ -54,6 +54,8 @@ public class Clusters {
         // PUT type=local unless the flag is forced on; .feature() is a no-op on snapshots and on versions
         // before the flag existed (9.5.0).
         cluster.feature(FeatureFlag.ESQL_EXTERNAL_DATASOURCES_LOCAL);
+        // Release builds default nested off. The feature carries a 9.7 floor, so it is a no-op on older BWC nodes.
+        cluster.feature(FeatureFlag.ESQL_NESTED);
         if (knowsFederationSetting(remoteClusterVersion())) {
             cluster.setting(Federation.FEDERATION_ENABLED.getKey(), "true");
         }
@@ -140,6 +142,8 @@ public class Clusters {
         // Released 9.5 builds default the local datasource off. The feature carries a 9.5 floor, so applying it
         // unconditionally is also safe for older BWC nodes.
         cluster.feature(FeatureFlag.ESQL_EXTERNAL_DATASOURCES_LOCAL);
+        // Release builds default nested off. The feature carries a 9.7 floor, so it is a no-op on older BWC nodes.
+        cluster.feature(FeatureFlag.ESQL_NESTED);
         if (knowsFederationSetting(localClusterVersion())) {
             cluster.setting(Federation.FEDERATION_ENABLED.getKey(), "true");
         }

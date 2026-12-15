@@ -61,8 +61,8 @@ import static org.hamcrest.Matchers.equalTo;
  * when the {@code batch_indexing} feature flag is off). On the batch path a dense DOUBLE column keeps a scalar floating-point
  * number's spelling next to its value whenever the spelling is not the canonical {@code Double.toString} rendering, so the keyword
  * terms match the sequential path, and a rebuilt JSON source keeps it too. Known limitations of the batch path are skipped rather
- * than failed: a binary-format source is rebuilt from the value, so a float32 comes back at double width; an integer larger than
- * a long comes back as a string; and array elements do not carry their spelling yet.
+ * than failed: a binary-format source is rebuilt from the value, so a float32 comes back at double width, and an integer larger
+ * than a long comes back as a string.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1)
 public class NumberTokenFidelityIT extends ESIntegTestCase {
@@ -125,6 +125,27 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
                 throw new AssertionError(e);
             }
         }
+
+        /**
+         * A document in a binary format with a float32 and a float64 in one array of the float field {@code f}, or in an array
+         * nested in it.
+         */
+        static Scenario float32AndDouble(XContentType contentType, boolean nested) {
+            try (XContentBuilder builder = XContentBuilder.builder(contentType.xContent())) {
+                builder.startObject().startArray("f");
+                if (nested) {
+                    builder.startArray();
+                }
+                builder.value(1.1f).value(2.5d);
+                if (nested) {
+                    builder.endArray();
+                }
+                builder.endArray().endObject();
+                return new Scenario("f", contentType, BytesReference.bytes(builder), List.of("1.1", "2.5"));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
     }
 
     private static final Map<String, Scenario> SCENARIOS = new LinkedHashMap<>();
@@ -147,6 +168,11 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
         SCENARIOS.put("cbor_float32", Scenario.float32(XContentType.CBOR, 123.42f));
         SCENARIOS.put("smile_float32_array", Scenario.float32(XContentType.SMILE, 1.1f, 2.2f));
         SCENARIOS.put("cbor_float32_array", Scenario.float32(XContentType.CBOR, 1.1f, 2.2f));
+        // A float32 next to a float64 in one array, at the top level and nested: the float32 should keep its own text.
+        SCENARIOS.put("smile_float32_and_double_array", Scenario.float32AndDouble(XContentType.SMILE, false));
+        SCENARIOS.put("cbor_float32_and_double_array", Scenario.float32AndDouble(XContentType.CBOR, false));
+        SCENARIOS.put("smile_nested_float32_and_double_array", Scenario.float32AndDouble(XContentType.SMILE, true));
+        SCENARIOS.put("cbor_nested_float32_and_double_array", Scenario.float32AndDouble(XContentType.CBOR, true));
     }
 
     @ParametersFactory
@@ -198,10 +224,6 @@ public class NumberTokenFidelityIT extends ESIntegTestCase {
                 "batch indexing rebuilds a binary-format source from the value, and an integer larger than a long as a string",
                 check == Check.SOURCE
                     && (scenario.contentType() != XContentType.JSON || scenarioName.equals("json_integer_larger_than_a_long"))
-            );
-            assumeFalse(
-                "array elements do not carry their spelling yet",
-                check == Check.KEYWORD_TERMS && scenario.expectedTerms().size() > 1
             );
             settings.put("index.batch_indexing", true);
         }

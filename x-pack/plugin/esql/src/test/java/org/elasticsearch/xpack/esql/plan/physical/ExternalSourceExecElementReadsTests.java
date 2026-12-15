@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -58,6 +59,7 @@ public class ExternalSourceExecElementReadsTests extends ESTestCase {
         copies.put("withDatasetName", e -> e.withDatasetName("ds"));
         copies.put("withDeclaredReadSpec", e -> e.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("a", "b"))));
         copies.put("withEstimatedRowSize", e -> e.withEstimatedRowSize(99));
+        copies.put("withPruningConditions", e -> e.withPruningConditions(List.of(Literal.TRUE)));
         copies.put("withElementReads", e -> e.withElementReads(e.elementReads()));
         return copies;
     }

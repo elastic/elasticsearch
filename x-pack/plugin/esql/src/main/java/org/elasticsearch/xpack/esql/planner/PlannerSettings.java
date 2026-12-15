@@ -338,7 +338,7 @@ public class PlannerSettings {
      */
     public static final Setting<Boolean> HASH_COUNT_TOP_N_ENABLED = Setting.boolSetting(
         "esql.hash_count_top_n.enabled",
-        true,
+        false,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );

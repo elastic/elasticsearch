@@ -93,8 +93,9 @@ public class NdJsonPageDecoder implements Closeable {
     /**
      * Ceiling on the part of the bound that follows the width of the objects a node has decoded, so a file of
      * very wide objects keyed by names that never recur cannot grow a node's maps without limit. A slot keeps its
-     * name alive, and with {@link #IDENTITY_CACHE_MAX_NAME_CHARS} bounding the name a node at the ceiling holds a
-     * few megabytes at most.
+     * name alive, and with {@link #IDENTITY_CACHE_MAX_NAME_CHARS} bounding the name the slots this term allows hold
+     * under ten megabytes: 8192 names of 256 characters are 2.4 MB as Latin-1 and 4.5 MB as UTF-16, and the
+     * identity cache can hold a second instance of each.
      */
     static final int IDENTITY_CACHE_MAX_CAP = 8192;
 
@@ -1702,8 +1703,10 @@ public class NdJsonPageDecoder implements Closeable {
      * Total number of field names, across the decoder tree and this decoder's lifetime, that missed the
      * identity cache and were resolved by a hash lookup instead. Each {@link BlockDecoder#decodeObject} field
      * probes the per-node identity cache first; the miss path runs the first time a given canonicalised
-     * {@code String} instance is seen by that node, and for every name the cache does not hold once it is full. Once a name is
-     * cached, repeat occurrences across pages cost a single identity compare. Package-private for tests that
+     * {@code String} instance is seen by that node, and on every occurrence of a name the cache does not hold: one
+     * without a slot (the node's slots are full, or the name is longer than {@link #IDENTITY_CACHE_MAX_NAME_CHARS}),
+     * or a new instance of a slotted name once the cache is full. Once a name is cached, repeat occurrences across
+     * pages cost a single identity compare. Package-private for tests that
      * assert the cache is effective.
      */
     long hashMapFallbacks() {
@@ -1782,15 +1785,16 @@ public class NdJsonPageDecoder implements Closeable {
          * <em>same</em> {@code String} instance for repeat occurrences of a name, and on parsers from
          * {@link NdJsonUtils#DECODE_JSON_FACTORY} inheriting those instances from its shared root table. A new
          * instance of a known name misses here, finds its slot in {@link #slotsByName}, and is added only while
-         * this map has room, so a node whose names have all turned over more often than the bound leaves room
-         * for resolves every name through {@link #slotsByName} from then on.
+         * this map has room. Once it is full, an instance it does not hold resolves through {@link #slotsByName}
+         * on every occurrence.
          */
         @Nullable
         IdentityHashMap<String, FieldNameSlot> identityCache;
         /**
-         * Equality-keyed twin of {@link #identityCache}: the slot of every literal name this node has seen, so two
-         * distinct {@code String} instances of one name always share a slot, which the duplicate check depends on.
-         * Bounded by the same cap; a name past it has no slot and is checked through {@link #overflowNames}.
+         * Equality-keyed twin of {@link #identityCache}: the slot of every literal name this node keeps one for, so
+         * two distinct {@code String} instances of one name always share a slot, which the duplicate check depends on.
+         * Bounded by the same cap and by {@link #IDENTITY_CACHE_MAX_NAME_CHARS}; a name past either has no slot and is
+         * checked through {@link #overflowNames}.
          */
         @Nullable
         HashMap<String, FieldNameSlot> slotsByName;
@@ -1799,7 +1803,7 @@ public class NdJsonPageDecoder implements Closeable {
          * {@code long}, so it does not come round to a stamp a slot still carries.
          */
         long objectStamp;
-        /** Names without a slot (past the cap) read in the object stamped {@link #overflowStamp}. */
+        /** Names without a slot (past the cap, or too long for one) read in the object stamped {@link #overflowStamp}. */
         @Nullable
         NameScope overflowNames;
         long overflowStamp;
@@ -1975,7 +1979,7 @@ public class NdJsonPageDecoder implements Closeable {
          * Resolve {@code fieldName} to a projected child {@link BlockDecoder} or the {@link #unprojected} sentinel: a
          * direct child, else, for a dotted name, the node its path lands on. A slot keeps the answer, so the flat
          * spelling of a dotted column costs one walk of its segments the first time this node sees the name, and one on
-         * every occurrence of a name the node has no slot left for.
+         * every occurrence of a name that has no slot.
          */
         private BlockDecoder resolveChild(String fieldName) {
             if (children == null) {
@@ -1993,7 +1997,7 @@ public class NdJsonPageDecoder implements Closeable {
 
         /**
          * Rejects a name already read in the current object, as Jackson's {@code STRICT_DUPLICATE_DETECTION} does and
-         * with its message, so {@link #onNdjsonLineParseError} handles the line as it did Jackson's rejection. A node's
+         * with its message, so {@link #onNdjsonLineParseError} handles the line as it handles Jackson's own rejection. A node's
          * objects are decoded one after another, never one inside another, since a name only ever resolves to a node
          * further down the tree, so one stamp per node is enough.
          */
@@ -2051,8 +2055,8 @@ public class NdJsonPageDecoder implements Closeable {
         }
 
         /**
-         * Upper bound for the slots this node keeps, in {@link #slotsByName} and in {@link #identityCache}. Scaled by the size of this node's
-         * subtree, not its direct {@code children} fanout, because a flat dotted key resolves to any descendant
+         * Upper bound for the slots this node keeps, in {@link #slotsByName} and in {@link #identityCache}. Scaled by
+         * the size of this node's subtree, not its direct {@code children} fanout, because a flat dotted key resolves to any descendant
          * ({@link #resolveDottedPath}): a schema of a thousand {@code a.b.<n>} columns presents a thousand
          * distinct names at the root while the root has one child. Sizing by fanout there would cap the cache
          * below the set of names that recur on every record, which is the set worth caching. The hard floor

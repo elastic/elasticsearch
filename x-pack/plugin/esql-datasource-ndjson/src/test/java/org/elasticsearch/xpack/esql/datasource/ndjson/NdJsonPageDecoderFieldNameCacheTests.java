@@ -439,7 +439,9 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
             NdJsonSchemaInferrer.attribute(longName, DataType.INTEGER, false)
         );
-        String ndjson = "{\"id\":1,\"" + longName + "\":5}\n{\"id\":2}\n{\"id\":3,\"" + longName + "\":7}\n";
+        // One character shorter is short enough for a slot.
+        String atLimit = "m".repeat(NdJsonPageDecoder.IDENTITY_CACHE_MAX_NAME_CHARS);
+        String ndjson = "{\"id\":1,\"" + longName + "\":5}\n{\"id\":2,\"" + atLimit + "\":0}\n{\"id\":3,\"" + longName + "\":7}\n";
         try (NdJsonPageDecoder decoder = longNameDecoder(ndjson, schema, longName)) {
             Page page = decoder.decodePage();
             assertNotNull(page);
@@ -452,7 +454,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             } finally {
                 page.releaseBlocks();
             }
-            assertEquals("only id has a slot", 1, decoder.rootSlotCount());
+            assertEquals("id and the name at the limit have a slot", 2, decoder.rootSlotCount());
         }
         String repeat = "{\"id\":1,\"" + longName + "\":5,\"" + longName + "\":6}\n";
         try (NdJsonPageDecoder decoder = longNameDecoder(repeat, schema, longName)) {

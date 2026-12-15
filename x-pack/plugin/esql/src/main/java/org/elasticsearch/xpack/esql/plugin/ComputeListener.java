@@ -71,6 +71,14 @@ final class ComputeListener implements Releasable {
     }
 
     /**
+     * The execution CPU of the sub tasks that have completed so far, successfully or with the usage they reported when they failed,
+     * to add up the CPU of a query while it runs. A sub task that is still running is not in it.
+     */
+    long executionCpuNanosSoFar() {
+        return completionInfoAccumulator.executionCpuNanos();
+    }
+
+    /**
      * Acquires a new listener that doesn't collect result
      */
     ActionListener<Void> acquireAvoid() {

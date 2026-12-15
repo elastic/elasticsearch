@@ -20,12 +20,12 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DrainSimulatingStorageObject;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -384,7 +384,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
             }
         };
 
-        List<Attribute> schema = new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(budget).metadata(object).schema();
+        List<DatasetField> schema = new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(budget).metadata(object).schema();
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
         assertEquals("schema sampling must not open an unranged GET", 0, wholeOpens[0]);
         assertEquals(1, ranges.size());
@@ -602,7 +602,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     public void testFourDigitNumbersNotInferredAsDatetime() throws IOException {
         // JSON numeric values: 5327 and 4536 must be inferred as INTEGER, not DATETIME.
         byte[] numericBytes = "{\"code\":5327,\"id\":4536}\n".getBytes(StandardCharsets.UTF_8);
-        List<Attribute> numericSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(numericBytes)).schema();
+        List<DatasetField> numericSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(numericBytes)).schema();
         assertEquals(2, numericSchema.size());
         assertEquals("code", numericSchema.get(0).name());
         assertEquals(DataType.INTEGER, numericSchema.get(0).dataType());
@@ -612,7 +612,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         // JSON string values containing only digits must not be inferred as DATETIME by the
         // default strict_date_optional_time formatter — they must resolve to KEYWORD.
         byte[] stringBytes = "{\"code\":\"5327\",\"id\":\"4536\"}\n".getBytes(StandardCharsets.UTF_8);
-        List<Attribute> stringSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(stringBytes)).schema();
+        List<DatasetField> stringSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(stringBytes)).schema();
         assertEquals(2, stringSchema.size());
         assertEquals("code", stringSchema.get(0).name());
         assertEquals(DataType.KEYWORD, stringSchema.get(0).dataType());

@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -448,7 +449,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         // status = 200 for every row in our dataset). This was the trivially-passes shortcut
         // bug — the reader would skip late-mat for every row group on the strength of
         // status = 200's stats and silently leak rows that don't match LIKE. The fix relies
-        // on hasYesConjunctOutsideFilterPredicate to suppress the shortcut here.
+        // on TranslatedFilter#allConjunctsExact() to suppress the shortcut here.
         runDifferential(and(like(URL, "*google*"), eq(STATUS, 200L, DataType.LONG)));
     }
 
@@ -548,7 +549,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * Regression: {@code NOT(AND(LIKE, X))} where {@code LIKE} is YES-eligible but does not
      * translate to a {@link FilterPredicate} and {@code X} does. Without the
      * {@code isExactlyTranslatable} guard in
-     * {@link ParquetPushedExpressions#translateExpression}, the {@code AND} arm silently
+     * {@link ParquetPushedExpressions#toTranslatedFilter}, the {@code AND} arm silently
      * dropped the LIKE and produced just {@code translate(X)}; the outer {@code NOT} then
      * negated that, yielding a predicate {@code NOT(X)} that is STRICTER than the true
      * {@code NOT(AND(LIKE, X)) = NOT(LIKE) OR NOT(X)} (because the latter accepts every
@@ -955,19 +956,27 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         check(layout, iterationTag, filter, "production-vs-apacheMr", production, apacheMr);
     }
 
-    private static void check(Layout layout, String iterationTag, Expression filter, String pair, Collection<Long> a, Collection<Long> b) {
+    private static void check(
+        @Nullable Layout layout,
+        String iterationTag,
+        Expression filter,
+        String pair,
+        Collection<Long> a,
+        Collection<Long> b
+    ) {
         if (a.equals(b)) {
             return;
         }
         List<Long> aOnly = multisetDiff(a, b);
         List<Long> bOnly = multisetDiff(b, a);
+        String layoutPart = layout != null ? " on layout=" + layout : "";
         throw new AssertionError(
             String.format(
                 Locale.ROOT,
-                "Pair disagreement [%s] on layout=%s [%s]%n  filter: %s%n  left.size=%d, right.size=%d%n"
+                "Pair disagreement [%s]%s [%s]%n  filter: %s%n  left.size=%d, right.size=%d%n"
                     + "  in left only (sample 20): %s%n  in right only (sample 20): %s",
                 pair,
-                layout,
+                layoutPart,
                 iterationTag,
                 describe(filter),
                 a.size(),
@@ -1442,7 +1451,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * in one of our optimization layers shows up here as a disagreement.
      *
      * <p><b>Why "conservatively translated".</b> Our production
-     * {@code ParquetPushedExpressions#translateExpression} silently drops untranslatable
+     * {@code ParquetPushedExpressions} silently drops untranslatable
      * sub-expressions inside nested {@code AND}/{@code OR}/{@code NOT}, which can produce a
      * predicate that is <em>stricter</em> than the original ESQL filter (e.g.
      * {@code NOT(AND(LIKE, id<N))} translates to {@code NOT(id<N)} = {@code id>=N}, which
@@ -2713,7 +2722,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             remainder = result.remainder();
         }
         FormatReadContext ctx = FormatReadContext.builder()
-            .readSchema(readSchema)
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
             .errorPolicy(policy)
             .informationalWarningSink(w -> {})
             .batchSize(READ_BATCH_SIZE)
@@ -2755,7 +2764,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         Collection<Long> a,
         Collection<Long> b
     ) {
-        check(Layout.SINGLE_BIG_GROUP, layoutTag + "/" + policy.modeName(), filter, pair, a, b);
+        check(null, layoutTag + "/" + policy.modeName(), filter, pair, a, b);
     }
 
     @Nullable

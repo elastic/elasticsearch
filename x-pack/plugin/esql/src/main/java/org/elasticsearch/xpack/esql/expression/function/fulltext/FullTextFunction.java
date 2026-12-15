@@ -316,6 +316,9 @@ public abstract class FullTextFunction extends Function
         if (condition instanceof Score) {
             failures.add(fail(condition, "[SCORE] function can't be used in WHERE or LOOKUP JOIN ON conditions"));
         }
+        // A NESTED_ANY body searches the child documents of each row the predicate reads, so where a search of the index may
+        // run, and what may wrap it, only constrains the searches outside it.
+        Expression outsideNestedAny = condition.transformDown(NestedPredicate.class, predicate -> Literal.TRUE);
         // If the full text functions are used in WHERE command, defer the check to full text function's children commands to
         // post optimization plan verification, after the candidate predicates are pushed down into subqueries,
         // as the predicate can be pushed down into subqueries.
@@ -331,7 +334,7 @@ public abstract class FullTextFunction extends Function
                     checkCommandsBeforeExpression(
                         plan,
                         plan,
-                        condition,
+                        outsideNestedAny,
                         functionClass,
                         lp -> (lp instanceof Filter
                             || lp instanceof OrderBy
@@ -348,7 +351,7 @@ public abstract class FullTextFunction extends Function
             checkCommandsBeforeExpression(
                 plan,
                 plan,
-                condition,
+                outsideNestedAny,
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
@@ -357,7 +360,7 @@ public abstract class FullTextFunction extends Function
                 failures
             );
         }
-        checkFullTextFunctionsParents(condition, failures);
+        checkFullTextFunctionsParents(outsideNestedAny, failures);
     }
 
     /**
@@ -590,8 +593,7 @@ public abstract class FullTextFunction extends Function
             if ((parent instanceof FullTextFunction == false)
                 && (parent instanceof BinaryLogic == false)
                 && (parent instanceof EsqlBinaryComparison == false)
-                && (parent instanceof Not == false)
-                && (parent instanceof NestedPredicate == false)) {
+                && (parent instanceof Not == false)) {
                 failures.add(
                     fail(
                         condition,
@@ -997,10 +999,22 @@ public abstract class FullTextFunction extends Function
 
     /**
      * Whether {@code expression} holds a search that adds to {@code _score}. A filter adds its searches' scores after
-     * it has filtered, so a predicate on {@code _score} has to run after that to see them.
+     * it has filtered, so a predicate on {@code _score} has to run after that to see them. The searches in the body of a
+     * {@code NESTED_ANY} add nothing.
      */
     public static boolean containsScoringSearch(Expression expression) {
-        return expression.anyMatch(e -> e instanceof FullTextFunction ftf && ftf.contributesToScore());
+        if (expression instanceof NestedPredicate) {
+            return false;
+        }
+        if (expression instanceof FullTextFunction ftf && ftf.contributesToScore()) {
+            return true;
+        }
+        for (Expression child : expression.children()) {
+            if (containsScoringSearch(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {

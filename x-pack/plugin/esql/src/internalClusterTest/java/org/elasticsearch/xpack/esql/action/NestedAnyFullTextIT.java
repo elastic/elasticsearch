@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -20,6 +19,7 @@ import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -31,7 +31,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
     @Before
     public void createNotes() {
-        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         assertAcked(
             prepareCreate("notes").setSettings(
                 Settings.builder()
@@ -156,24 +156,21 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         assertSameParents("NESTED_ANY(MATCH(items.note, \"goodbye\") OR items.tag == \"q\")", "a", "e");
     }
 
-    public void testQueryStringOverANamedCollection() {
-        assertSameParents("NESTED_ANY(items, QSTR(\"items.note:hello\"))", "a", "b", "f", "g");
-    }
-
-    public void testQueryStringOnAKeywordChildIsExact() {
-        assertSameParents("NESTED_ANY(items, QSTR(\"items.tag:x1\"))", "a", "d");
-    }
-
-    public void testQueryStringAndAComparisonHoldForTheSameChild() {
-        assertSameParents("NESTED_ANY(QSTR(\"items.note:hello\") AND items.tag == \"x1\")", "a");
-    }
-
-    public void testQueryStringOnAFieldOutsideTheNestedObjectsMatchesNoChild() {
-        assertSameParents("NESTED_ANY(items, QSTR(\"id:a\"))");
-    }
-
-    public void testQueryStringWithoutAFieldSearchesTheFieldsOfEachChild() {
-        assertSameParents("NESTED_ANY(items, QSTR(\"goodbye\"))", "a");
+    public void testMatchOnARuntimeFieldUnderTheNestedPathIsRefused() {
+        assertAcked(prepareCreate("runtime_notes").setMapping("""
+            {"runtime": {"items.calc": {"type": "keyword"}},
+             "properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"qty": {"type": "long"}}}}}
+            """));
+        prepareIndex("runtime_notes").setId("a").setSource("""
+            {"id": "a", "items": [{"calc": "x", "qty": 1}]}""", XContentType.JSON).get();
+        refresh("runtime_notes");
+        for (String query : List.of(
+            "FROM runtime_notes | WHERE NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id",
+            "FROM runtime_notes | EVAL h = NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id, h"
+        )) {
+            Exception e = expectThrows(Exception.class, () -> run(query).close());
+            assertThat(query, e.getMessage(), containsString("Field [items.calc] is outside the nested scope"));
+        }
     }
 
     private void assertSameParents(String condition, String... expected) {

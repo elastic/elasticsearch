@@ -1733,6 +1733,20 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
+     * How many names the root {@code BlockDecoder}'s scope for slotless names and the skip scopes hold between
+     * objects. Package-private for the same tests.
+     */
+    int retainedNameCount() {
+        int names = decoder.overflowNames == null ? 0 : decoder.overflowNames.size();
+        for (NameScope scope : skipScopes) {
+            if (scope != null) {
+                names += scope.size();
+            }
+        }
+        return names;
+    }
+
+    /**
      * Sentinel returned by {@link BlockDecoder#resolveChild} for canonicalised field-name
      * {@code String} instances that have been resolved to "no matching projection". One per
      * decoder; only identity comparisons are performed against it (never any method calls), so
@@ -3032,9 +3046,14 @@ public class NdJsonPageDecoder implements Closeable {
 
         /**
          * Forgets the object's names and keeps the emptied set unless it grew too large. Called when an object
-         * closes normally, so its names do not outlive it, and again before the next object's first name, which
-         * is what cleans up after an object an exception abandoned.
+         * closes normally, so its names do not outlive it, and again before the next name recorded here for another
+         * object, which is what cleans up after an object an exception abandoned.
          */
+        /** How many names the scope holds. */
+        int size() {
+            return (first == null ? 0 : 1) + (second == null ? 0 : 1) + (rest == null ? 0 : rest.size());
+        }
+
         void reset() {
             first = null;
             second = null;

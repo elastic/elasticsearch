@@ -463,6 +463,37 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
         }
     }
 
+    /**
+     * Names checked without a slot are forgotten when their object closes: after the last record the decoder holds
+     * none of them, neither the slotless names of a decoded object nor the names of a skipped one.
+     */
+    public void testNamesWithoutASlotAreForgottenWhenTheirObjectCloses() throws IOException {
+        String longName = "n".repeat(NdJsonPageDecoder.IDENTITY_CACHE_MAX_NAME_CHARS + 1);
+        List<DatasetField> schema = List.of(
+            NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
+            NdJsonSchemaInferrer.attribute(longName, DataType.INTEGER, false)
+        );
+        var record = new StringBuilder("{\"id\":1,\"").append(longName).append("\":5");
+        for (int f = 0; f < 4; f++) {
+            record.append(",\"").append(longName).append(f).append("\":").append(f);
+        }
+        record.append(",\"skipped\":{");
+        for (int f = 0; f < 10; f++) {
+            record.append(f == 0 ? "" : ",").append("\"s").append(f).append("\":{\"x\":1,\"y\":2,\"z\":3}");
+        }
+        record.append("}}\n");
+        try (NdJsonPageDecoder decoder = longNameDecoder(record.toString().repeat(2), schema, longName)) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(0, decoder.retainedNameCount());
+        }
+    }
+
     private NdJsonPageDecoder longNameDecoder(String ndjson, List<DatasetField> schema, String longName) throws IOException {
         return new NdJsonPageDecoder(
             new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),

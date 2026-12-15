@@ -507,21 +507,25 @@ public class IngestModelMemoryServiceTests extends ESTestCase {
     }
 
     public void testConcurrentModelSizeUpdatesShouldReflectBothSizes() throws Exception {
-        stubModelConfig("model-a", 100L);
-        stubModelConfig("model-b", 200L);
+        List<ActionListener<TrainedModelConfig>> modelAListeners = new CopyOnWriteArrayList<>();
+        List<ActionListener<TrainedModelConfig>> modelBListeners = new CopyOnWriteArrayList<>();
+        captureListeners("model-a", modelAListeners);
+        captureListeners("model-b", modelBListeners);
         ClusterState current = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-a,model-b")));
         service.clusterChanged(new ClusterChangedEvent("test", current, masterClusterState(ClusterState.EMPTY_STATE.metadata())));
-
-        assertBusy(() -> assertThat(service.getRequiredHeapBytes().heapBytes(), equalTo(300L)));
+        assertBusy(() -> {
+            assertThat(modelAListeners.size(), equalTo(1));
+            assertThat(modelBListeners.size(), equalTo(1));
+        });
 
         CyclicBarrier barrier = new CyclicBarrier(2);
         Thread threadA = new Thread(() -> {
             safeAwait(barrier);
-            service.propagateModelSizeForTests("model-a", OptionalLong.of(150L));
+            modelAListeners.get(0).onResponse(configWithSize(150L));
         });
         Thread threadB = new Thread(() -> {
             safeAwait(barrier);
-            service.propagateModelSizeForTests("model-b", OptionalLong.of(250L));
+            modelBListeners.get(0).onResponse(configWithSize(250L));
         });
         threadA.start();
         threadB.start();
@@ -531,6 +535,42 @@ public class IngestModelMemoryServiceTests extends ESTestCase {
         IngestModelMemoryProvider.HeapRequirement requirement = service.getRequiredHeapBytes();
         assertThat(requirement.heapBytes(), equalTo(400L));
         assertThat(requirement.isExact(), is(true));
+    }
+
+    public void testFetchThrowingShouldReleaseFetchAndAllowRetry() throws Exception {
+        AtomicInteger fetchAttempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (fetchAttempts.incrementAndGet() == 1) {
+                throw new IllegalStateException("provider failure");
+            }
+            ActionListener<TrainedModelConfig> listener = invocation.getArgument(3);
+            listener.onResponse(configWithSize(100L));
+            return null;
+        }).when(trainedModelProvider).getTrainedModel(eq("model-a"), eq(GetTrainedModelsAction.Includes.empty()), any(), any());
+
+        ClusterState current = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-a")));
+        service.clusterChanged(new ClusterChangedEvent("test", current, masterClusterState(ClusterState.EMPTY_STATE.metadata())));
+        assertBusy(() -> {
+            assertThat(fetchAttempts.get(), equalTo(1));
+            assertThat(service.hasScheduledFetchesForTests(), is(false));
+        });
+        assertThat(service.getRequiredHeapBytes().isExact(), is(false));
+
+        ClusterState ingestChanged = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-a,model-b")));
+        stubModelConfig("model-b", 0L);
+        service.clusterChanged(new ClusterChangedEvent("test", ingestChanged, current));
+
+        assertBusy(() -> {
+            assertThat(service.getRequiredHeapBytes().heapBytes(), equalTo(100L));
+            assertThat(service.getRequiredHeapBytes().isExact(), is(true));
+        });
+    }
+
+    private void captureListeners(String modelId, List<ActionListener<TrainedModelConfig>> listeners) {
+        doAnswer(invocation -> {
+            listeners.add(invocation.getArgument(3));
+            return null;
+        }).when(trainedModelProvider).getTrainedModel(eq(modelId), eq(GetTrainedModelsAction.Includes.empty()), any(), any());
     }
 
     public void testResolvedModelSizeShouldPersistWithoutRevalidation() throws Exception {

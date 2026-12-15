@@ -53,10 +53,6 @@ It includes detailed steps, tooling, and resources to help you transition to sup
 * Added an **Attempt extraction for all file types** option to the Network Drive connector that skips file-extension filtering. The maximum file size limit still applies. [#4984](https://github.com/elastic/connectors/pull/4984)
 
 ### Fixes [connectors-9.5.8-fixes]
-* Fix the Google Cloud Storage connector completing a sync with a partial listing when listing a bucket's blobs failed. The sync now fails instead. [#5139](https://github.com/elastic/connectors/pull/5139)
-* Fix the Azure Blob Storage connector completing a sync with a partial listing when listing containers or blobs failed. The sync now fails instead. [#5140](https://github.com/elastic/connectors/pull/5140)
-* Fix the Dropbox connector reading only the first page of file and folder members when building document level security (DLS) permissions, so members past the first page were not granted access. Every page is now read. [#5137](https://github.com/elastic/connectors/pull/5137)
-* Fix Salesforce advanced sync rules that use `FIELDS()` skipping records when the query has its own `LIMIT` or `OFFSET`. Pages now follow the query's own `LIMIT`. [#5135](https://github.com/elastic/connectors/pull/5135)
 * Fix the Network Drive connector sending files again when a connection closed during a scan. Only the folder that failed is now retried, not the whole share. [#5124](https://github.com/elastic/connectors/pull/5124)
 * Fix the GitHub connector leaving files out of the index in large repositories when GitHub truncated the recursive file tree. The connector now walks the sub-trees. [#5111](https://github.com/elastic/connectors/pull/5111)
 * Fix the OneDrive connector missing groups of users who belong to more than 20 groups when DLS is on. The connector now pages through a user's groups. [#5101](https://github.com/elastic/connectors/pull/5101)

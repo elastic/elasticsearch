@@ -33,7 +33,7 @@ def separateLayers = ['jdk', 'modules/x-pack-ml/platform/*/lib'] %>
 # Extract Elasticsearch artifact
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base:latest@sha256:308da7c87e77be72d26120176c7994aa048e2e8baeb8b4d57b17544477773d0e AS builder
+FROM docker.elastic.co/wolfi/chainguard-base:latest@sha256:b2de4ffafd771d56cf1f49403b131d89efb8acf61cf99614a8e78751e5be95cf AS builder
 
 # Install required packages to extract the Elasticsearch distribution
 RUN <%= retry.loop(package_manager, "export DEBIAN_FRONTEND=noninteractive && ${package_manager} update && ${package_manager} update && ${package_manager} add --no-cache curl util-linux-misc") %>
@@ -104,7 +104,7 @@ RUN sed -i -e 's/ES_DISTRIBUTION_TYPE=tar/ES_DISTRIBUTION_TYPE=docker/' bin/elas
 # Add entrypoint
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base:latest@sha256:308da7c87e77be72d26120176c7994aa048e2e8baeb8b4d57b17544477773d0e
+FROM docker.elastic.co/wolfi/chainguard-base:latest@sha256:b2de4ffafd771d56cf1f49403b131d89efb8acf61cf99614a8e78751e5be95cf
 
 RUN <%= retry.loop(package_manager,
           "export DEBIAN_FRONTEND=noninteractive && \n" +

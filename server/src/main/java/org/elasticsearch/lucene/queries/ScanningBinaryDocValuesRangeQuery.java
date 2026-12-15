@@ -48,11 +48,27 @@ public final class ScanningBinaryDocValuesRangeQuery extends AbstractBinaryDocVa
         boolean includeUpper,
         BinaryDocValuesFormat binaryFormat
     ) {
-        super(fieldName, rangeMatcher(lower, upper, includeLower, includeUpper), binaryFormat);
-        this.lower = lower;
-        this.upper = upper;
+        this(copyOrNull(lower), copyOrNull(upper), fieldName, includeLower, includeUpper, binaryFormat);
+    }
+
+    /** Takes bounds this query owns, so the matcher and the fields share the same copies. */
+    private ScanningBinaryDocValuesRangeQuery(
+        BytesRef ownedLower,
+        BytesRef ownedUpper,
+        String fieldName,
+        boolean includeLower,
+        boolean includeUpper,
+        BinaryDocValuesFormat binaryFormat
+    ) {
+        super(fieldName, rangeMatcher(ownedLower, ownedUpper, includeLower, includeUpper), binaryFormat);
+        this.lower = ownedLower;
+        this.upper = ownedUpper;
         this.includeLower = includeLower;
         this.includeUpper = includeUpper;
+    }
+
+    private static BytesRef copyOrNull(BytesRef bytes) {
+        return bytes == null ? null : BytesRef.deepCopyOf(bytes);
     }
 
     private static Predicate<BytesRef> rangeMatcher(BytesRef lower, BytesRef upper, boolean includeLower, boolean includeUpper) {

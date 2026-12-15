@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromBase64;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToBase64;
+import org.elasticsearch.xpack.esql.expression.function.scalar.date.DateExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.DateTrunc;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundTo;
@@ -102,6 +103,8 @@ import org.openjdk.jmh.infra.Blackhole;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -208,6 +211,17 @@ public class EvalBenchmark {
             @Override
             void checkExpected(Page actual) {
                 checkCoalesceLazyExpected(this, actual);
+            }
+        },
+        DATE_EXTRACT_MINUTE_OF_HOUR("date_extract_minute_of_hour") {
+            @Override
+            ExpressionEvaluator evaluator() {
+                return dateExtractMinuteOfHourEvaluator();
+            }
+
+            @Override
+            void checkExpected(Page actual) {
+                checkDateExtractMinuteOfHourExpected(this, actual);
             }
         },
         DATE_TRUNC("date_trunc") {
@@ -1287,6 +1301,19 @@ public class EvalBenchmark {
         return new MapExpression(Source.EMPTY, List.of(Literal.keyword(Source.EMPTY, key), Literal.keyword(Source.EMPTY, value)));
     }
 
+    private static ExpressionEvaluator dateExtractMinuteOfHourEvaluator() {
+        FieldAttribute timestamp = new FieldAttribute(
+            Source.EMPTY,
+            "timestamp",
+            new EsField("timestamp", DataType.DATETIME, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        return EvalMapper.toEvaluator(
+            FOLD_CONTEXT,
+            new DateExtract(Source.EMPTY, Literal.keyword(Source.EMPTY, "minute_of_hour"), timestamp, configuration()),
+            layout(timestamp)
+        ).get(driverContext);
+    }
+
     private static ExpressionEvaluator dateTruncEvaluator() {
         FieldAttribute timestamp = new FieldAttribute(
             Source.EMPTY,
@@ -1854,6 +1881,16 @@ public class EvalBenchmark {
         }
     }
 
+    private static void checkDateExtractMinuteOfHourExpected(Operation operation, Page actual) {
+        LongVector v = actual.<LongBlock>getBlock(1).asVector();
+        for (int i = 0; i < BLOCK_LENGTH; i++) {
+            long expected = Instant.ofEpochMilli(i * 100_000L).atZone(ZoneOffset.UTC).getLong(ChronoField.MINUTE_OF_HOUR);
+            if (v.getLong(i) != expected) {
+                throw new AssertionError("[" + operation + "] expected [" + expected + "] but was [" + v.getLong(i) + "]");
+            }
+        }
+    }
+
     private static void checkDateTruncExpected(Operation operation, Page actual) {
         LongVector v = actual.<LongBlock>getBlock(1).asVector();
         long oneDay = TimeValue.timeValueHours(24).millis();
@@ -2207,8 +2244,8 @@ public class EvalBenchmark {
             case TSTEP_5_EQUAL, TSTEP_7_EQUAL, TBUCKET_5_EQUAL, TSTEP_99_EQUAL, TBUCKET_99_EQUAL, TSTEP_64_EQUAL, TBUCKET_64_EQUAL,
                 TSTEP_1024_EQUAL, TBUCKET_1024_EQUAL, TBUCKET_7_EQUAL, TBUCKET_5_NONEQUAL, TBUCKET_7_NONEQUAL, TBUCKET_99_NONEQUAL,
                 TBUCKET_1024_NONEQUAL -> bucketPage();
-            case ABS, ADD, DATE_TRUNC, EQUAL_TO_CONST, MOD_LONG_CONST_60, DIV_LONG_CONST_60, ROUND_TO_4_VIA_CASE, ROUND_TO_2, ROUND_TO_3,
-                ROUND_TO_4 -> {
+            case ABS, ADD, DATE_EXTRACT_MINUTE_OF_HOUR, DATE_TRUNC, EQUAL_TO_CONST, MOD_LONG_CONST_60, DIV_LONG_CONST_60,
+                ROUND_TO_4_VIA_CASE, ROUND_TO_2, ROUND_TO_3, ROUND_TO_4 -> {
                 var builder = blockFactory.newLongBlockBuilder(BLOCK_LENGTH);
                 for (int i = 0; i < BLOCK_LENGTH; i++) {
                     builder.appendLong(i * 100_000);

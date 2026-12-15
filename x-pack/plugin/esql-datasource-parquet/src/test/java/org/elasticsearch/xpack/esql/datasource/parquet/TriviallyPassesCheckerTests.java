@@ -8,15 +8,22 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.Encoding;
+import org.apache.parquet.column.statistics.BinaryStatistics;
+import org.apache.parquet.column.statistics.DoubleStatistics;
+import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.ColumnOrder;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
@@ -203,12 +210,177 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
     }
 
     public void testNestedNotReturnsFalseGracefully() {
-        // parquet-mr's StatisticsFilter throws IllegalArgumentException on nested Not (asks
-        // for LogicalInverseRewriter). The checker must degrade to false, not throw.
+        // StatisticsFilter throws IllegalArgumentException on nested Not (asks for
+        // LogicalInverseRewriter). The checker must degrade to false, not throw.
         BlockMetaData block = blockWithIntStats(50, 60, 0L, 100L);
         FilterPredicate inner = FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5));
         FilterPredicate nestedNot = FilterApi.not(inner);
         assertFalse(TriviallyPassesChecker.check(nestedNot, block));
+    }
+
+    public void testNotRequiresNullFreeColumnsForNonNullChecks() {
+        // Negated value predicate with nulls present: inner is droppable, but NOT is unknown on nulls.
+        BlockMetaData nullableBlock = blockWithIntStats(50, 60, 1L, 100L);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), nullableBlock));
+
+        BinaryStatistics nullableUrlStats = new BinaryStatistics();
+        nullableUrlStats.setMinMax(Binary.fromString("zzz"), Binary.fromString("zzz"));
+        nullableUrlStats.setNumNulls(1L);
+        BlockMetaData nullableUrlBlock = blockWithStats(nullableUrlStats, 100L);
+        FilterPredicate startsWith = FilterApi.and(
+            FilterApi.gtEq(FilterApi.binaryColumn(COL), Binary.fromString("abc")),
+            FilterApi.lt(FilterApi.binaryColumn(COL), Binary.fromString("abd"))
+        );
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(startsWith), nullableUrlBlock));
+
+        // Pure null checks under Not remain valid when null counts prove them.
+        assertTrue(
+            TriviallyPassesChecker.check(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), null)), blockWithIntStats(50, 60, 0L, 100L))
+        );
+        assertTrue(
+            TriviallyPassesChecker.check(FilterApi.not(FilterApi.notEq(FilterApi.intColumn(COL), null)), blockWithAllNullIntStats(100L))
+        );
+    }
+
+    public void testFloatingPointComparisonsAndTotalOrderSupport() {
+        DoubleStatistics doubleStats = new DoubleStatistics();
+        doubleStats.setMinMax(6.0d, 7.0d);
+        doubleStats.setNumNulls(0L);
+        PrimitiveType typeDefinedDouble = Types.required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .columnOrder(ColumnOrder.typeDefined())
+            .named(COL);
+        BlockMetaData typeOrderBlock = blockWithStats(doubleStats, 100L, typeDefinedDouble);
+        Operators.DoubleColumn dCol = FilterApi.doubleColumn(COL);
+        // TYPE_ORDER with explicit nan_count == 0 and non-NaN bounds keeps value comparisons.
+        assertTrue(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.gtEq(dCol, 6.0d), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.lt(dCol, 8.0d), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.ltEq(dCol, 7.0d), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(dCol, 5.0d), typeOrderBlock));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.in(dCol, Set.of(6.0d)), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notIn(dCol, Set.of(5.0d)), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(dCol, 5.0d)), typeOrderBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(dCol, null), typeOrderBlock));
+        // Zero and NaN literals still decline under TYPE_ORDER.
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 0.0d), typeOrderBlock));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.lt(dCol, Double.NaN), typeOrderBlock));
+
+        DoubleStatistics singletonDoubleStats = new DoubleStatistics();
+        singletonDoubleStats.setMinMax(6.0d, 6.0d);
+        singletonDoubleStats.setNumNulls(0L);
+        assertTrue(TriviallyPassesChecker.check(FilterApi.eq(dCol, 6.0d), blockWithStats(singletonDoubleStats, 100L, typeDefinedDouble)));
+        assertTrue(
+            TriviallyPassesChecker.check(FilterApi.in(dCol, Set.of(6.0d)), blockWithStats(singletonDoubleStats, 100L, typeDefinedDouble))
+        );
+
+        // Non-NaN infinite bounds with nan_count == 0 are allowed.
+        DoubleStatistics infiniteBounds = new DoubleStatistics();
+        infiniteBounds.setMinMax(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY);
+        infiniteBounds.setNumNulls(0L);
+        assertTrue(
+            TriviallyPassesChecker.check(
+                FilterApi.gtEq(dCol, Double.NEGATIVE_INFINITY),
+                blockWithStats(infiniteBounds, 100L, typeDefinedDouble)
+            )
+        );
+
+        // Absent or positive nan_count under TYPE_ORDER must decline value comparisons (while IS NOT NULL stays true).
+        DoubleStatistics typeOrderPositiveNan = new DoubleStatistics();
+        typeOrderPositiveNan.setMinMax(6.0d, 7.0d);
+        typeOrderPositiveNan.setNumNulls(0L);
+        typeOrderPositiveNan.incrementNanCount(1L);
+        BlockMetaData typeOrderPositiveNanBlock = blockWithStats(typeOrderPositiveNan, 100L, typeDefinedDouble);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), typeOrderPositiveNanBlock));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(dCol, 5.0d)), typeOrderPositiveNanBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(dCol, null), typeOrderPositiveNanBlock));
+
+        DoubleStatistics typeOrderUnsetNan = new DoubleStatistics();
+        typeOrderUnsetNan.setMinMax(6.0d, 7.0d);
+        typeOrderUnsetNan.setNumNulls(0L);
+        typeOrderUnsetNan.unsetNanCount();
+        BlockMetaData typeOrderUnsetNanBlock = blockWithStats(typeOrderUnsetNan, 100L, typeDefinedDouble);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), typeOrderUnsetNanBlock));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.eq(dCol, 6.0d), typeOrderUnsetNanBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(dCol, null), typeOrderUnsetNanBlock));
+
+        // IEEE_754_TOTAL_ORDER follows the exact same nan_count == 0 and non-NaN bounds rule.
+        PrimitiveType totalOrderDouble = Types.required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .columnOrder(ColumnOrder.ieee754TotalOrder())
+            .named(COL);
+        BlockMetaData totalOrderFinite = blockWithStats(doubleStats, 100L, totalOrderDouble);
+        assertTrue(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), totalOrderFinite));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.ltEq(dCol, 7.0d), totalOrderFinite));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(dCol, 5.0d)), totalOrderFinite));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.eq(dCol, 6.0d), blockWithStats(singletonDoubleStats, 100L, totalOrderDouble)));
+        assertTrue(
+            TriviallyPassesChecker.check(FilterApi.in(dCol, Set.of(6.0d)), blockWithStats(singletonDoubleStats, 100L, totalOrderDouble))
+        );
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 0.0d), totalOrderFinite));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.lt(dCol, Double.NaN), totalOrderFinite));
+
+        DoubleStatistics positiveNanCount = new DoubleStatistics();
+        positiveNanCount.setMinMax(6.0d, 7.0d);
+        positiveNanCount.setNumNulls(0L);
+        positiveNanCount.incrementNanCount(1L);
+        BlockMetaData totalOrderWithNanCount = blockWithStats(positiveNanCount, 100L, totalOrderDouble);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), totalOrderWithNanCount));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(dCol, 5.0d)), totalOrderWithNanCount));
+
+        DoubleStatistics unsetNanCount = new DoubleStatistics();
+        unsetNanCount.setMinMax(6.0d, 7.0d);
+        unsetNanCount.setNumNulls(0L);
+        unsetNanCount.unsetNanCount();
+        BlockMetaData totalOrderUnsetNanCount = blockWithStats(unsetNanCount, 100L, totalOrderDouble);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), totalOrderUnsetNanCount));
+
+        DoubleStatistics nanMaxStats = new DoubleStatistics();
+        nanMaxStats.setMinMax(6.0d, Double.NaN);
+        nanMaxStats.setNumNulls(0L);
+        BlockMetaData totalOrderWithNan = blockWithStats(nanMaxStats, 100L, totalOrderDouble);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(dCol, 5.0d), totalOrderWithNan));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(dCol, 5.0d)), totalOrderWithNan));
+
+        FloatStatistics floatStats = new FloatStatistics();
+        floatStats.setMinMax(6.0f, 6.0f);
+        floatStats.setNumNulls(0L);
+        PrimitiveType typeDefinedFloat = Types.required(PrimitiveType.PrimitiveTypeName.FLOAT)
+            .columnOrder(ColumnOrder.typeDefined())
+            .named(COL);
+        BlockMetaData floatBlock = blockWithStats(floatStats, 100L, typeDefinedFloat);
+        Operators.FloatColumn fCol = FilterApi.floatColumn(COL);
+        assertTrue(TriviallyPassesChecker.check(FilterApi.gt(fCol, 5.0f), floatBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.eq(fCol, 6.0f), floatBlock));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(fCol, null), floatBlock));
+
+        FloatStatistics floatUnsetNan = new FloatStatistics();
+        floatUnsetNan.setMinMax(6.0f, 6.0f);
+        floatUnsetNan.setNumNulls(0L);
+        floatUnsetNan.unsetNanCount();
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(fCol, 5.0f), blockWithStats(floatUnsetNan, 100L, typeDefinedFloat)));
+    }
+
+    public void testTemporalBoundsColumnsCheck() {
+        long baseMicros = 1_704_067_200_000_000L;
+        PrimitiveType tsType = Types.required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named(COL);
+        Operators.LongColumn tsCol = FilterApi.longColumn(COL);
+        Set<ColumnPath> temporalBounded = Set.of(ColumnPath.get(COL));
+
+        LongStatistics inRangeStats = new LongStatistics();
+        inRangeStats.setMinMax(baseMicros, baseMicros + 100L);
+        inRangeStats.setNumNulls(0L);
+        BlockMetaData inRangeBlock = blockWithStats(inRangeStats, 100L, tsType);
+        assertTrue(TriviallyPassesChecker.check(FilterApi.gtEq(tsCol, baseMicros), inRangeBlock, temporalBounded));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(tsCol, baseMicros)), inRangeBlock, temporalBounded));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notEq(tsCol, null), inRangeBlock, temporalBounded));
+
+        LongStatistics overflowMaxStats = new LongStatistics();
+        overflowMaxStats.setMinMax(baseMicros, Long.MAX_VALUE);
+        overflowMaxStats.setNumNulls(0L);
+        BlockMetaData overflowBlock = blockWithStats(overflowMaxStats, 100L, tsType);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gtEq(tsCol, baseMicros), overflowBlock, temporalBounded));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(FilterApi.lt(tsCol, baseMicros)), overflowBlock, temporalBounded));
     }
 
     // ----- Stats absent / missing column -----
@@ -261,6 +433,39 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
 
     // ----- helpers -----
 
+    public void testNonNegativeLongColumnsCheck() {
+        LongStatistics nonNegativeStats = new LongStatistics();
+        nonNegativeStats.setMinMax(0L, 10L);
+        nonNegativeStats.setNumNulls(0L);
+        BlockMetaData nonNegativeBlock = blockWithStats(nonNegativeStats, 100L);
+
+        LongStatistics negativeMinStats = new LongStatistics();
+        negativeMinStats.setMinMax(-1L, 10L);
+        negativeMinStats.setNumNulls(0L);
+        BlockMetaData negativeMinBlock = blockWithStats(negativeMinStats, 100L);
+
+        LongStatistics allNullStats = new LongStatistics();
+        allNullStats.setNumNulls(100L);
+        BlockMetaData allNullBlock = blockWithStats(allNullStats, 100L);
+
+        Operators.LongColumn col = FilterApi.longColumn(COL);
+        Set<ColumnPath> nonNegativeCols = Set.of(ColumnPath.get(COL));
+
+        assertTrue(TriviallyPassesChecker.check(FilterApi.gtEq(col, 0L), nonNegativeBlock, Set.of(), nonNegativeCols));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(col, null), nonNegativeBlock, Set.of(), nonNegativeCols));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.not(FilterApi.eq(col, null)), nonNegativeBlock, Set.of(), nonNegativeCols));
+
+        // Negative min must decline all value and IS NOT NULL checks when column requires non-negative values.
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(col, -2L), negativeMinBlock, Set.of(), nonNegativeCols));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notEq(col, null), negativeMinBlock, Set.of(), nonNegativeCols));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.not(FilterApi.eq(col, null)), negativeMinBlock, Set.of(), nonNegativeCols));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notEq(col, 11L), negativeMinBlock, Set.of(), nonNegativeCols));
+
+        // All-null row group has no non-null values to coerce, so IS NULL stays trivially true.
+        assertTrue(TriviallyPassesChecker.check(FilterApi.eq(col, null), allNullBlock, Set.of(), nonNegativeCols));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.not(FilterApi.notEq(col, null)), allNullBlock, Set.of(), nonNegativeCols));
+    }
+
     private static BlockMetaData blockWithIntStats(int min, int max, long numNulls, long valueCount) {
         IntStatistics stats = new IntStatistics();
         stats.setMinMax(min, max);
@@ -276,7 +481,10 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
     }
 
     private static BlockMetaData blockWithStats(Statistics<?> stats, long valueCount) {
-        PrimitiveType type = Types.required(stats.type().getPrimitiveTypeName()).named(COL);
+        return blockWithStats(stats, valueCount, Types.required(stats.type().getPrimitiveTypeName()).named(COL));
+    }
+
+    private static BlockMetaData blockWithStats(Statistics<?> stats, long valueCount, PrimitiveType type) {
         ColumnChunkMetaData ccm = ColumnChunkMetaData.get(
             ColumnPath.get(COL),
             type,

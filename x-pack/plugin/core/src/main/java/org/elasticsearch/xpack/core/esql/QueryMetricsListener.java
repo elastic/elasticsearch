@@ -122,6 +122,13 @@ public interface QueryMetricsListener {
     String BYTES_READ = "bytes_read";
 
     /**
+     * Present, with the value {@code 1}, only in the metrics of a query that was cancelled because it exceeded the cap on the CPU time
+     * of a single query ({@code esql.external.max_query_cpu_time}); such a query has the outcome {@link Outcome#CANCELLED}. A listener
+     * that does not know the key ignores it. Not billed, like any other query that did not succeed.
+     */
+    String QUOTA_TERMINATED = "quota_terminated";
+
+    /**
      * A query succeeded. Called by the default implementation of {@link #onQueryCompleted(Outcome, Map)}, and only for queries that
      * succeeded.
      */

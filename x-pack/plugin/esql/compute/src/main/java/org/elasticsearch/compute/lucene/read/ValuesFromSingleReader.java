@@ -162,10 +162,18 @@ class ValuesFromSingleReader extends ValuesReader {
         List<ColumnAtATimeWork> columnAtATimeReaders = new ArrayList<>(operator.fields.length);
         List<RowStrideReaderWork> rowStrideReaders = new ArrayList<>(operator.fields.length);
         try (ComputeBlockLoaderFactory loaderBlockFactory = new ComputeBlockLoaderFactory(operator.driverContext.blockFactory())) {
+            // Fields that load the same column as an earlier field, as {dup, first} pairs. They get a reference to the first's block.
+            List<int[]> sharedColumns = new ArrayList<>();
+            boolean[] isColumnAtATime = new boolean[operator.fields.length];
             for (int f = 0; f < operator.fields.length; f++) {
                 ValuesSourceReaderOperator.FieldWork field = operator.fields[f];
+                if (field.sharesWith >= 0 && isColumnAtATime[field.sharesWith]) {
+                    sharedColumns.add(new int[] { f, field.sharesWith });
+                    continue;
+                }
                 BlockLoader.ColumnAtATimeReader columnAtATime = field.columnAtATime(ctx);
                 if (columnAtATime != null) {
+                    isColumnAtATime[f] = true;
                     columnAtATimeReaders.add(new ColumnAtATimeWork(columnAtATime, field.converter, f));
                 } else {
                     rowStrideReaders.add(
@@ -189,6 +197,11 @@ class ValuesFromSingleReader extends ValuesReader {
                     (Block) r.reader.read(loaderBlockFactory, docs, offset, operator.fields[r.idx].info.nullsFiltered())
                 );
                 operator.sanityCheckBlock(r.reader, docs.count() - offset, target[r.idx], r.idx);
+            }
+            // Last, so a failure above never leaves a shared reference behind that nothing owns.
+            for (int[] shared : sharedColumns) {
+                target[shared[1]].incRef();
+                target[shared[0]] = target[shared[1]];
             }
             if (log.isDebugEnabled()) {
                 long total = 0;

@@ -4758,8 +4758,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * when the name has no match.
      */
     private static Type resolveFieldType(MessageType fullSchema, String name) {
+        String[] path = resolveFieldPath(fullSchema, name);
+        return path == null ? null : fullSchema.getType(path);
+    }
+
+    /**
+     * The schema path of a (possibly dotted) attribute name, under the rule of {@link #resolveFieldType}: a literal
+     * top-level match wins over dotted-path traversal, and a top-level name that itself contains a dot is one path
+     * component. Returns {@code null} when the name has no match.
+     */
+    @Nullable
+    static String[] resolveFieldPath(MessageType fullSchema, String name) {
         if (fullSchema.containsField(name)) {
-            return fullSchema.getType(name);
+            return new String[] { name };
         }
         String[] segments = name.split("\\.");
         int dotIdx = name.indexOf('.');
@@ -4767,6 +4778,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         while (dotIdx >= 0) {
             String topLevel = name.substring(0, dotIdx);
             if (fullSchema.containsField(topLevel)) {
+                // Sized by the segments walked: split drops trailing empty segments, so a top-level name ending in a
+                // dot can leave none to walk.
+                List<String> path = new ArrayList<>();
+                path.add(topLevel);
                 Type field = fullSchema.getType(topLevel);
                 for (int i = prefixLen; i < segments.length; i++) {
                     if (field.isPrimitive()) {
@@ -4777,8 +4792,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         return null;
                     }
                     field = group.getType(segments[i]);
+                    path.add(segments[i]);
                 }
-                return field;
+                return path.toArray(String[]::new);
             }
             dotIdx = name.indexOf('.', dotIdx + 1);
             prefixLen++;
@@ -5114,7 +5130,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
     }
 
-    private static boolean isListMapOrVariant(GroupType group) {
+    static boolean isListMapOrVariant(GroupType group) {
         return isList(group) || isMap(group) || isVariant(group);
     }
 
@@ -5123,7 +5139,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * is not a LIST with a single repeated field.
      */
     @Nullable
-    private static Type listElement(GroupType group) {
+    static Type listElement(GroupType group) {
         if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
             || group.getFieldCount() != 1) {
             return null;

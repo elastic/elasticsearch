@@ -73,6 +73,20 @@ public abstract class AbstractFederationUnavailableRestTestCase extends ESRestTe
     }
 
     /**
+     * DATASET is registered only where federation is available, so here a call is refused as a call to any unregistered
+     * source function is, before the query is analyzed, and the answer names neither lever.
+     */
+    public void testDatasetFunctionIsUnregistered() throws IOException {
+        Request query = new Request("POST", "/_query");
+        query.setJsonEntity("{\"query\": \"FROM DATASET(\\\"blocked_ds\\\", \\\"s3://b/k\\\")\"}");
+        ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(query));
+        String body = EntityUtils.toString(ex.getResponse().getEntity());
+        assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(body, containsString("no source functions are registered, so [DATASET] cannot be used here"));
+        assertNoLeverNamed(body);
+    }
+
+    /**
      * Asserts the given route behaves like an endpoint that was never registered: HTTP 400 with a
      * {@code no handler found for uri} body. The body must not name either lever, so the feature reads as absent
      * rather than merely disabled.

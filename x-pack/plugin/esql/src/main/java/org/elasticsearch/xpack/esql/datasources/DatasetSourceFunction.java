@@ -12,7 +12,6 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
-import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
@@ -21,7 +20,7 @@ import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature;
 
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 
 /**
  * {@code DATASET(<data source>, <definition>)}: a dataset read written where it is read, without registering the
@@ -34,7 +33,7 @@ import java.util.Map;
  * <p>
  * The second argument is a dataset definition in the shape a registration body has. A definition whose only field is
  * its resource may be written as that resource alone. It goes through the validator a registration goes through
- * ({@link DatasetDefinitionValidator}), so whatever a registration refuses this refuses in the same words.
+ * ({@link DatasetDefinitionValidator}), so a definition a registration refuses is refused here in the same words.
  * <p>
  * It checks no privilege of its own, and the facility checks none on its behalf. So a caller who may run the query
  * may describe a dataset against any data source registered in the project. That is why the function is registered
@@ -46,24 +45,33 @@ public final class DatasetSourceFunction implements SourceFunction {
     public static final String NAME = "dataset";
 
     /**
-     * Whether the function is registered: by default on a snapshot build, and on a release build only when
-     * {@code es.esql_dataset_function_feature_flag_enabled} is set.
+     * On by default on a snapshot build, and on a release build only when
+     * {@code es.esql_dataset_function_feature_flag_enabled} is set. One of the two conditions in {@link #ifRegistered}.
      */
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("esql_dataset_function");
-
-    /** The definition field the shorthand form supplies on its own. */
-    private static final String RESOURCE_FIELD = "resource";
 
     private final DatasetDefinitionValidator definitionValidator;
     private final FederationLicense federationLicense;
 
-    /**
-     * Constructed only where federation is available, so with federation switched off the function is not registered and a
-     * call is refused as a call to any unregistered function is.
-     */
     public DatasetSourceFunction(DatasetDefinitionValidator definitionValidator, FederationLicense federationLicense) {
         this.definitionValidator = definitionValidator;
         this.federationLicense = federationLicense;
+    }
+
+    /**
+     * The function to register, or none: only while {@link #FEATURE_FLAG} is enabled and federation is available on
+     * this node. Unregistered, a call is refused as a call to any unregistered function is, before the query is analyzed.
+     */
+    public static Optional<SourceFunction> ifRegistered(
+        boolean featureFlagEnabled,
+        boolean federationAvailable,
+        DatasetDefinitionValidator definitionValidator,
+        FederationLicense federationLicense
+    ) {
+        if (featureFlagEnabled && federationAvailable) {
+            return Optional.of(new DatasetSourceFunction(definitionValidator, federationLicense));
+        }
+        return Optional.empty();
     }
 
     @Override
@@ -79,19 +87,6 @@ public final class DatasetSourceFunction implements SourceFunction {
         );
     }
 
-    /**
-     * The data source is one registered name, not a way of asking for several: it is looked up exactly, so a pattern,
-     * comma list, remote prefix or exclusion would resolve to nothing at all rather than to the several sources it
-     * looks like it asks for. The definition itself is checked by the validator that holds a registration to it.
-     */
-    @Override
-    public void validate(SourceFunctionInvocation call) {
-        String dataSource = call.string(0);
-        if (isExactLocalName(dataSource) == false) {
-            throw new ParsingException(call.arguments().get(0).source(), "[{}] reads one data source, found [{}]", call.name(), dataSource);
-        }
-    }
-
     /** Nothing here needs I/O, so the listener completes on the caller's thread, which is the planning pool. */
     @Override
     public void toRelation(
@@ -100,7 +95,10 @@ public final class DatasetSourceFunction implements SourceFunction {
         ProjectMetadata projectMetadata,
         ActionListener<LeafPlan> listener
     ) {
-        InlineDataset inline = new InlineDataset(call.string(0), definitionOf(call));
+        String resource = call.string(1);
+        InlineDataset inline = resource != null
+            ? InlineDataset.ofResource(call.string(0), resource)
+            : new InlineDataset(call.string(0), call.namedValues(1));
         ActionListener.completeWith(listener, () -> bind(call, metadataFields, projectMetadata, inline));
     }
 
@@ -117,30 +115,10 @@ public final class DatasetSourceFunction implements SourceFunction {
         DatasetDefinitionValidator.BoundDataset bound = definitionValidator.validateInline(projectMetadata, inline);
         // A closed data source reads nothing, whether the dataset over it was registered or written here. Refused at
         // planning as a registered one is, so the query never reaches a node.
-        if (bound.dataSource().enabled() == false) {
+        if (DatasetRewriter.isClosed(bound.dataset(), bound.dataSource())) {
             throw DatasetClosedException.ofDataSource(inline.dataSource());
         }
         federationLicense.isAllowed(); // records feature usage, now that the query reads through an open data source
-        return DatasetRewriter.datasetRelation(call.source(), bound.dataSource(), bound.dataset(), null, metadataFields);
-    }
-
-    /**
-     * A name that can only mean one registered data source: non-empty, not an exclusion, no comma, no colon (a remote
-     * prefix or a selector), and nothing read as a pattern.
-     */
-    static boolean isExactLocalName(String name) {
-        return name.isEmpty() == false
-            && name.charAt(0) != '-'
-            && name.charAt(0) != '/'
-            && name.indexOf(',') < 0
-            && name.indexOf(':') < 0
-            && name.indexOf('*') < 0
-            && name.indexOf('?') < 0;
-    }
-
-    /** The definition the call supplied, with a resource written on its own expanded into the definition it means. */
-    private static Map<String, Object> definitionOf(SourceFunctionInvocation call) {
-        String resource = call.string(1);
-        return resource != null ? Map.of(RESOURCE_FIELD, resource) : call.namedValues(1);
+        return DatasetRewriter.inlineRelation(call.source(), bound, metadataFields);
     }
 }

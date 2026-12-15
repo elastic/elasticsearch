@@ -26,12 +26,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -78,23 +80,29 @@ public class DatasetSourceFunctionTests extends ESTestCase {
     }
 
     /**
-     * One data source, never a pattern, a list, an exclusion or a remote-prefixed name.
-     * <p>
-     * {@code ?} and a leading {@code /} are in the list because the predicate this shares with the dataset-name
-     * check treats both as patterns, while {@code Regex.isSimpleMatchPattern}, the obvious predicate to reach for
-     * here, tests {@code *} alone. Admitting one would leave the read singular by the reading node's later exact
-     * lookup rather than by this check, which is where the user-facing diagnostic is.
+     * The data source is looked up by its exact name, so a pattern, a list, an exclusion or a remote prefix names no
+     * data source, since a registered name can hold none of those characters, and is answered as an unknown one.
      */
-    public void testTheDataSourceIsOneRegisteredName() {
-        for (String plural : List.of("", "*", "logs-*", "d?1", "/d1/", "a,b", "-a", "remote:a")) {
-            SourceFunctionInvocation call = call(string(plural), string("s3://bucket/*.csv"));
-            ParsingException e = expectThrows(ParsingException.class, () -> FUNCTION.validate(call));
-            assertThat(e.getMessage(), containsString("[dataset] reads one data source, found [" + plural + "]"));
+    public void testADataSourceIsLookedUpByItsExactName() {
+        for (String notAName : List.of("", "*", "logs-*", "d?1", "a,b", "-a", "remote:a")) {
+            Exception e = expectThrows(Exception.class, () -> bind(FUNCTION, project(true), call(string(notAName), string(RESOURCE))));
+            assertThat(e.getMessage(), containsString("unknown data source [" + notAName + "]"));
         }
     }
 
-    public void testAPlainDataSourceNamePasses() {
-        FUNCTION.validate(call(string("s3_source"), string("s3://bucket/*.csv")));
+    /** Registered only while the feature flag is enabled and federation is available, and never otherwise. */
+    public void testTheFunctionIsRegisteredOnlyWithTheFlagAndFederation() {
+        DatasetDefinitionValidator validator = new DatasetDefinitionValidator(Map.of());
+        FederationLicense license = new FederationLicense(
+            () -> new XPackLicenseState(System::currentTimeMillis, new XPackLicenseStatus(License.OperationMode.ENTERPRISE, true, null))
+        );
+        assertThat(
+            DatasetSourceFunction.ifRegistered(true, true, validator, license).map(SourceFunction::name),
+            equalTo(Optional.of("dataset"))
+        );
+        assertThat(DatasetSourceFunction.ifRegistered(false, true, validator, license), equalTo(Optional.empty()));
+        assertThat(DatasetSourceFunction.ifRegistered(true, false, validator, license), equalTo(Optional.empty()));
+        assertThat(DatasetSourceFunction.ifRegistered(false, false, validator, license), equalTo(Optional.empty()));
     }
 
     /**

@@ -18,7 +18,6 @@ import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperator;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.datasource.CloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
-import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -62,12 +61,6 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(CsvDataSourcePlugin.class);
-    }
-
-    /** Deterministic planner shapes, so the external source operator is reliably present in the profile. */
-    @Override
-    protected QueryPragmas getPragmas() {
-        return QueryPragmas.EMPTY;
     }
 
     /** Every query goes through one node, so "a driver ran elsewhere" means what it says. */
@@ -170,6 +163,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
             () -> run(syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", " + definition + ")")).close()
         );
         assertThat(e.getMessage(), containsString("description"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     /** An inline read sits in a source list beside an index pattern, as a registered dataset does. */

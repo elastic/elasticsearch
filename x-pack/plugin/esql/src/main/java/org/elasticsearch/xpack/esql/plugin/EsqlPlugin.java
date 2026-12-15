@@ -751,9 +751,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
         // registry acquiring one on every function's behalf.
         List<SourceFunction> released = new ArrayList<>(sourceFunctions());
-        if (DatasetSourceFunction.FEATURE_FLAG.isEnabled() && Federation.isAvailable(settings)) {
-            released.add(new DatasetSourceFunction(datasetService.definitionValidator(), federationLicense));
-        }
+        DatasetSourceFunction.ifRegistered(
+            DatasetSourceFunction.FEATURE_FLAG.isEnabled(),
+            Federation.isAvailable(settings),
+            datasetService.definitionValidator(),
+            federationLicense
+        ).ifPresent(released::add);
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(released, snapshotSourceFunctions()),
             services.threadPool().executor(ThreadPool.Names.SEARCH),

@@ -11,4 +11,4 @@ issues:
 pr: 162786
 summary: "Enforce the Grok watchdog timeout for the Redact processor. Slow patterns\
   \ that previously completed can now time out. See the [upgrade guidance](/release-notes/breaking-changes/redact-watchdog.md)."
-type: "breaking, bug"
+type: "bug"

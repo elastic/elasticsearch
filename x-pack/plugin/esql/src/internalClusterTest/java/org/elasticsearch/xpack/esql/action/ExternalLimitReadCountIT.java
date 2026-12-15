@@ -749,12 +749,17 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
      * multiple pages promotes the hinted listing on EOF, so the repeat query pays zero backend LISTs.
      */
     public void testFileMetadataHintFullDrainPromotesAndRepeatPaysZeroLists() throws Exception {
-        String dataset = registerCsvNamedDataset("file_meta_full_drain", List.of("a0.csv", "a1.csv", "b0.csv", "b1.csv", "a2.csv"), 2, 2);
+        String dataset = registerCsvNamedDataset(
+            "file_meta_full_drain",
+            List.of("0-hit.csv", "1-hit.csv", "2-skip.csv", "3-skip.csv", "4-hit.csv"),
+            2,
+            2
+        );
         String coordinator = internalCluster().getNodeNames()[0];
-        // a0 + a1 saturate Phase-1 sample=2 (truncated); Phase-2 needs a2 on Page 3 (EOF) to reach LIMIT 5.
-        String q = "FROM " + dataset + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\" | LIMIT 5";
+        // 0-hit + 1-hit saturate Phase-1 sample=2 (truncated); Phase-2 needs 4-hit on Page 3 (EOF) to reach LIMIT 5.
+        String q = "FROM " + dataset + " METADATA _file.name | WHERE `_file.name` LIKE \"?-hit.csv\" | LIMIT 5";
 
-        // 5 files, listPageSize=2 -> Page 1 (a0, a1: 4 rows) + Page 2 (b0, b1: 0) + Page 3 (a2: 2 rows, EOF).
+        // 5 sorted files, listPageSize=2 -> Page 1 (0-hit, 1-hit: 4 rows) + Page 2 (2-skip, 3-skip: 0) + Page 3 (4-hit: 2 rows, EOF).
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
         try (EsqlQueryResponse response = query(coordinator, q)) {

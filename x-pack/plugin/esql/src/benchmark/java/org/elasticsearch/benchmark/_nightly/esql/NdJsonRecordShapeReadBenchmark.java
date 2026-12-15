@@ -49,6 +49,7 @@ import java.util.concurrent.TimeUnit;
  *       hash map does.</li>
  *   <li>{@code wideFlatOptional}: the same order with one member in ten left out of each record.</li>
  *   <li>{@code wideFlatOrderSwitch}: one order for the first half of the file and the reverse for the second.</li>
+ *   <li>{@code thousandFlat}: a thousand members in the same order on every record, in a tenth as many records.</li>
  *   <li>{@code nestedSkipped}: small objects, arrays of numbers and arrays of objects, none of them projected.</li>
  *   <li>{@code nestedProjected}: the same records with columns read from inside the nested objects.</li>
  *   <li>{@code wideNestedSkipped}: the hundred members of {@code wideFlat} inside one nested object that is not
@@ -76,6 +77,7 @@ public class NdJsonRecordShapeReadBenchmark {
 
     private static final int ROW_COUNT = 20_000;
     private static final int WIDE_MEMBERS = 100;
+    private static final int THOUSAND_MEMBERS = 1000;
     private static final int DISTINCT_NAMES = 4000;
 
     @Param(
@@ -85,6 +87,7 @@ public class NdJsonRecordShapeReadBenchmark {
             "wideFlatShuffled",
             "wideFlatOptional",
             "wideFlatOrderSwitch",
+            "thousandFlat",
             "nestedSkipped",
             "nestedProjected",
             "wideNestedSkipped",
@@ -104,7 +107,7 @@ public class NdJsonRecordShapeReadBenchmark {
     public void setup() throws IOException {
         BenchmarkLogging.configure();
         blockFactory = DatasourceBenchmarks.newBlockFactory();
-        byte[] bytes = generateFixture(shape, rowCount);
+        byte[] bytes = generateFixture(shape, rowsOf(shape, rowCount));
         fixtureBytes = bytes.length;
         storageObject = DatasourceBenchmarks.inMemoryStorageObject(bytes, "memory://shape.ndjson");
         // Inference refuses a file with thousands of distinct names, and the query a file like that gets names its
@@ -116,6 +119,7 @@ public class NdJsonRecordShapeReadBenchmark {
         projectedColumns = switch (shape) {
             case "wideFlat", "wideFlatShuffled", "wideFlatOptional", "wideFlatOrderSwitch" -> List.of("f000", "f041", "f042", "f099");
             case "wideFlatNoColumns" -> List.of();
+            case "thousandFlat" -> List.of("f000", "f410", "f420", "f999");
             case "nestedSkipped", "wideNestedSkipped", "manyNames" -> List.of("id");
             case "nestedProjected" -> List.of("id", "meta.a", "geo.lat");
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
@@ -146,9 +150,10 @@ public class NdJsonRecordShapeReadBenchmark {
             try {
                 bench.setup();
                 int actual = bench.readAll(new ReadMetrics());
-                if (actual != bench.rowCount) {
+                int expected = rowsOf(shape, bench.rowCount);
+                if (actual != expected) {
                     throw new AssertionError(
-                        "NdJsonRecordShapeReadBenchmark[" + shape + "] read " + actual + " rows, expected " + bench.rowCount
+                        "NdJsonRecordShapeReadBenchmark[" + shape + "] read " + actual + " rows, expected " + expected
                     );
                 }
             } catch (IOException e) {
@@ -157,17 +162,23 @@ public class NdJsonRecordShapeReadBenchmark {
         }
     }
 
+    /** The records a shape is given: the thousand-member one gets a tenth, so its file holds as many members. */
+    private static int rowsOf(String shape, int rowCount) {
+        return shape.equals("thousandFlat") ? Math.max(1, rowCount / 10) : rowCount;
+    }
+
     static byte[] generateFixture(String shape, int rowCount) {
         // Seeded, so every run and every build under comparison reads the same bytes.
         Random random = new Random(17);
-        List<Integer> order = new ArrayList<>(WIDE_MEMBERS);
-        for (int m = 0; m < WIDE_MEMBERS; m++) {
+        int members = shape.equals("thousandFlat") ? THOUSAND_MEMBERS : WIDE_MEMBERS;
+        List<Integer> order = new ArrayList<>(members);
+        for (int m = 0; m < members; m++) {
             order.add(m);
         }
         StringBuilder sb = new StringBuilder();
         for (int row = 0; row < rowCount; row++) {
             switch (shape) {
-                case "wideFlat", "wideFlatNoColumns" -> appendWide(sb, row, order, random, false);
+                case "wideFlat", "wideFlatNoColumns", "thousandFlat" -> appendWide(sb, row, order, random, false);
                 case "wideFlatShuffled" -> {
                     Collections.shuffle(order, random);
                     appendWide(sb, row, order, random, false);

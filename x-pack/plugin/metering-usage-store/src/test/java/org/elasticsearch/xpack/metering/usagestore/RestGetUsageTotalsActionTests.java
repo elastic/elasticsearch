@@ -14,14 +14,14 @@ import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.test.rest.RestActionTestCase;
 
-import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -54,42 +54,40 @@ public class RestGetUsageTotalsActionTests extends RestActionTestCase {
 
     public void testTheRangeIsPassedOnAndEchoed() throws Exception {
         answerWithEmptyTotals();
-        FakeRestChannel channel = handle(Map.of("since", "2027-01-01T00:00:00Z", "until", "2028-01-01T00:00:00Z"));
-        assertThat(read.get().since(), equalTo(Instant.parse("2027-01-01T00:00:00Z")));
-        assertThat(read.get().until(), equalTo(Instant.parse("2028-01-01T00:00:00Z")));
+        FakeRestChannel channel = handle(Map.of("since", "2027-01-01", "until", "2028-01-01"));
+        assertThat(read.get().since(), equalTo(LocalDate.of(2027, 1, 1)));
+        assertThat(read.get().until(), equalTo(LocalDate.of(2028, 1, 1)));
         assertThat(channel.capturedResponse().status(), equalTo(RestStatus.OK));
         assertThat(channel.capturedResponse().content().utf8ToString(), equalTo("""
-            {"cluster_uuid":"own-uuid","since":"2027-01-01T00:00:00Z","until":"2028-01-01T00:00:00Z","instance_groups":{}}"""));
+            {"cluster_uuid":"own-uuid","since":"2027-01-01","until":"2028-01-01","instance_groups":{}}"""));
     }
 
     public void testEitherEndOfTheRangeIsOptional() throws Exception {
         answerWithEmptyTotals();
-        handle(Map.of("since", "2027-01-01T00:00:00Z"));
-        assertThat(read.get().since(), equalTo(Instant.parse("2027-01-01T00:00:00Z")));
+        handle(Map.of("since", "2027-01-01"));
+        assertThat(read.get().since(), equalTo(LocalDate.of(2027, 1, 1)));
         assertThat(read.get().until(), nullValue());
 
-        handle(Map.of("until", "2028-01-01T00:00:00Z"));
+        handle(Map.of("until", "2028-02-29"));
         assertThat(read.get().since(), nullValue());
-        assertThat(read.get().until(), equalTo(Instant.parse("2028-01-01T00:00:00Z")));
+        assertThat(read.get().until(), equalTo(LocalDate.of(2028, 2, 29)));
     }
 
-    /** The range is echoed as the instants it names, not as it was written. */
-    public void testAnOffsetIsEchoedInUtc() throws Exception {
-        answerWithEmptyTotals();
-        FakeRestChannel channel = handle(Map.of("since", "2027-01-01T01:00:00+01:00", "until", "2027-12-31T22:30:00.5-01:30"));
-        assertThat(channel.capturedResponse().content().utf8ToString(), equalTo("""
-            {"cluster_uuid":"own-uuid","since":"2027-01-01T00:00:00Z","until":"2028-01-01T00:00:00.500Z","instance_groups":{}}"""));
-    }
-
-    /** Parsed like the timestamps of the write API. The client is not called: by default the verifying client fails any call. */
-    public void testAMalformedTimestampIsABadRequest() {
+    /** A day and nothing finer. The client is not called: by default the verifying client fails any call. */
+    public void testAMalformedDateIsABadRequest() {
         List<String> malformed = List.of(
             "",
-            "2027-01-01",
-            "2027-01-01T00:00:00",
-            "2027-01-01t00:00:00z",
-            "2027-01-01 00:00:00Z",
-            "2027-02-30T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            "2027-01-01Z",
+            "2027-1-1",
+            "27-01-01",
+            "+2027-01-01",
+            "20270101",
+            "2027/01/01",
+            "2027-01",
+            "2027-02-29",
+            "2027-13-01",
+            " 2027-01-01",
             "1798761600000",
             "now-1y"
         );
@@ -97,28 +95,18 @@ public class RestGetUsageTotalsActionTests extends RestActionTestCase {
             for (String value : malformed) {
                 Exception e = expectThrows(IllegalArgumentException.class, () -> handle(Map.of(param, value)));
                 assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
-                assertThat(e.getMessage(), containsString("[" + param + "] must be an RFC 3339 date-time"));
+                assertThat(e.getMessage(), equalTo("[" + param + "] must be an RFC 3339 full-date such as [2027-01-01]"));
             }
         }
     }
 
-    /** The range is {@code [since, until)}: an {@code until} at or before {@code since} names no usage at all. */
-    public void testUntilMustBeAfterSince() {
-        for (String until : List.of("2027-01-01T00:00:00Z", "2026-12-31T23:59:59.999999999Z", "2027-01-01T01:00:00+01:00")) {
-            Exception e = expectThrows(
-                IllegalArgumentException.class,
-                () -> handle(Map.of("since", "2027-01-01T00:00:00Z", "until", until))
-            );
-            assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
-            assertThat(e.getMessage(), equalTo("[until] must be after [since]"));
-        }
-    }
-
-    public void testTheSmallestRangeIsValid() throws Exception {
+    /** The request validates the range, not the handler: an empty range is passed on as it is. */
+    public void testTheRangeIsNotValidatedHere() throws Exception {
         answerWithEmptyTotals();
-        handle(Map.of("since", "2027-01-01T00:00:00Z", "until", "2027-01-01T00:00:00.000000001Z"));
-        assertThat(read.get().since(), equalTo(Instant.parse("2027-01-01T00:00:00Z")));
-        assertThat(read.get().until(), equalTo(Instant.parse("2027-01-01T00:00:00.000000001Z")));
+        handle(Map.of("since", "2027-01-02", "until", "2027-01-01"));
+        assertThat(read.get().since(), equalTo(LocalDate.of(2027, 1, 2)));
+        assertThat(read.get().until(), equalTo(LocalDate.of(2027, 1, 1)));
+        assertThat(read.get().validate(), notNullValue());
     }
 
     private FakeRestChannel handle(Map<String, String> params) throws Exception {

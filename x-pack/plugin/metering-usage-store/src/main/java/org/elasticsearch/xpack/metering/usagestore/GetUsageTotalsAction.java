@@ -11,6 +11,7 @@ import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.ValidateActions;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
@@ -18,7 +19,7 @@ import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
-import java.time.Instant;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
@@ -27,7 +28,7 @@ import java.util.TreeMap;
 
 /**
  * Reads the usage totals of the on-prem usage store, on the local node only: the total and the first usage per instance group
- * and usage type, of all time or of a range of usage timestamps.
+ * and usage type, of all time or of a range of days.
  */
 public class GetUsageTotalsAction extends ActionType<GetUsageTotalsAction.Response> {
 
@@ -39,33 +40,37 @@ public class GetUsageTotalsAction extends ActionType<GetUsageTotalsAction.Respon
     }
 
     /**
-     * The range of usage timestamps to total: {@code since} is inclusive and {@code until} is exclusive. Each end is optional.
+     * The range of UTC days to total: {@code since} is the first day, and {@code until} is the day after the last. Each end is
+     * optional. Days and nothing finer, so that usage can later be compacted per day.
      */
     public static class Request extends ActionRequest {
 
         @Nullable
-        private final Instant since;
+        private final LocalDate since;
         @Nullable
-        private final Instant until;
+        private final LocalDate until;
 
-        public Request(@Nullable Instant since, @Nullable Instant until) {
+        public Request(@Nullable LocalDate since, @Nullable LocalDate until) {
             this.since = since;
             this.until = until;
         }
 
         @Nullable
-        public Instant since() {
+        public LocalDate since() {
             return since;
         }
 
         @Nullable
-        public Instant until() {
+        public LocalDate until() {
             return until;
         }
 
-        /** The REST layer validates the range. */
+        /** An {@code until} at or before {@code since} names no day at all. */
         @Override
         public ActionRequestValidationException validate() {
+            if (since != null && until != null && until.isAfter(since) == false) {
+                return ValidateActions.addValidationError("[until] must be after [since]", null);
+            }
             return null;
         }
 
@@ -83,15 +88,15 @@ public class GetUsageTotalsAction extends ActionType<GetUsageTotalsAction.Respon
 
         private final String clusterUuid;
         @Nullable
-        private final Instant since;
+        private final LocalDate since;
         @Nullable
-        private final Instant until;
+        private final LocalDate until;
         private final SortedMap<String, SortedMap<String, UsageTotal>> instanceGroups;
 
         public Response(
             String clusterUuid,
-            @Nullable Instant since,
-            @Nullable Instant until,
+            @Nullable LocalDate since,
+            @Nullable LocalDate until,
             Map<String, Map<String, UsageTotal>> instanceGroups
         ) {
             this.clusterUuid = Objects.requireNonNull(clusterUuid, "clusterUuid");
@@ -110,12 +115,12 @@ public class GetUsageTotalsAction extends ActionType<GetUsageTotalsAction.Respon
         }
 
         @Nullable
-        public Instant since() {
+        public LocalDate since() {
             return since;
         }
 
         @Nullable
-        public Instant until() {
+        public LocalDate until() {
             return until;
         }
 

@@ -98,24 +98,23 @@ public class GetUsageTotalsRestIT extends ESRestTestCase {
         assertThat(e.getMessage(), containsString("cluster:admin/xpack/metering/usage/totals"));
     }
 
-    /** The range is echoed in UTC. The client has to encode the {@code +} of an offset, as this one does. */
     public void testTheRangeIsEchoed() throws IOException {
         Request request = totals(basicAuth("kibana_user"));
-        request.addParameter("since", "2027-01-01T01:00:00+01:00");
-        request.addParameter("until", "2028-01-01T00:00:00Z");
-        assertEmptyTotals(client().performRequest(request), "2027-01-01T00:00:00Z", "2028-01-01T00:00:00Z");
+        request.addParameter("since", "2027-01-01");
+        request.addParameter("until", "2028-01-01");
+        assertEmptyTotals(client().performRequest(request), "2027-01-01", "2028-01-01");
     }
 
     public void testAMalformedRangeIsABadRequest() {
         Request malformed = totals(basicAuth("kibana_user"));
-        malformed.addParameter("since", "2027-01-01");
+        malformed.addParameter("since", "2027-01-01T00:00:00Z");
         ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(malformed));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(e.getMessage(), containsString("[since] must be an RFC 3339 date-time"));
+        assertThat(e.getMessage(), containsString("[since] must be an RFC 3339 full-date"));
 
         Request empty = totals(basicAuth("kibana_user"));
-        empty.addParameter("since", "2027-01-01T00:00:00Z");
-        empty.addParameter("until", "2027-01-01T00:00:00Z");
+        empty.addParameter("since", "2027-01-01");
+        empty.addParameter("until", "2027-01-01");
         e = expectThrows(ResponseException.class, () -> client().performRequest(empty));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
         assertThat(e.getMessage(), containsString("[until] must be after [since]"));

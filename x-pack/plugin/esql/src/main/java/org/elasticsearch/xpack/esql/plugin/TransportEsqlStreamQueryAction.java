@@ -541,8 +541,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 listener.onResponse(ActionResponse.Empty.INSTANCE);
             }, failure -> {
                 computeDone.set(true);
+                Exception consumerFailure = publisher.failure();
                 // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
-                Exception ex = QueryCpuCap.resolve(failure, executionInfo);
+                Exception ex = consumerFailure != null ? consumerFailure : QueryCpuCap.resolve(failure, executionInfo);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
                 DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(
                     executionInfo,

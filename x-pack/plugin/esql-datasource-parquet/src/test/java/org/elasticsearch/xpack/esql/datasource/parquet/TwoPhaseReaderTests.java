@@ -50,6 +50,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -58,15 +59,19 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -87,6 +92,17 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneColumns;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
@@ -4640,6 +4656,675 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Exercises mixed row groups: 4 covered groups ([10, 12], one of which has only 10/11)
+     * and 1 partial-match control row group ([10, 15]) under {@code WHERE code IN (10, 11, 12, 99) | KEEP payload}.
+     * Pins planner retention of {@code FilterExec} and live {@code code} input, verifies exact
+     * row-group counts, {@code rowGroupsWithTrivialFilter() == 4}, targeted Phase-2 reads only on
+     * the undecided group, and fixture-derived ordered parity.
+     */
+    public void testContiguousSignedIntInTriviallyPassesMixedRowGroups() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_mixed_schema");
+
+        int rowsPerGroup = 256;
+        int rowGroupCount = 5;
+        List<Integer> expectedCodes = new ArrayList<>();
+        List<String> expectedPayloads = new ArrayList<>();
+        byte[] data = buildParquetWithoutDictionary(schema, rowsPerGroup * rowGroupCount, 64L * 1024 * 1024, rowsPerGroup, i -> {
+            int rg = i / rowsPerGroup;
+            int inGroup = i % rowsPerGroup;
+            int code = rg < 4 ? 10 + (inGroup % 3) : 10 + (inGroup % 6);
+            String payload = "p".repeat(256) + "_" + i;
+            if (code >= 10 && code <= 12) {
+                expectedCodes.add(code);
+                expectedPayloads.add(payload);
+            }
+            return new SimpleGroupFactory(schema).newGroup().append("code", code).append("payload", payload);
+        });
+        assertEquals(List.of(256L, 256L, 256L, 256L, 256L), readRowGroupCounts(data));
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.KEYWORD);
+        Expression filter = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER),
+                new Literal(Source.EMPTY, 99, DataType.INTEGER)
+            )
+        );
+
+        // Pin `WHERE code IN (...) | KEEP payload` planning: FilterExec stays retained and `code` stays live.
+        List<DatasetField> fields = ExternalSchema.fieldsOf(List.of(codeAttr, payloadAttr));
+        SourceMetadata sourceMeta = new SourceMetadata() {
+            @Override
+            public List<DatasetField> schema() {
+                return fields;
+            }
+
+            @Override
+            public String sourceType() {
+                return "parquet";
+            }
+
+            @Override
+            public String location() {
+                return "file:///mixed.parquet";
+            }
+        };
+        ExternalRelation rel = new ExternalRelation(
+            Source.EMPTY,
+            "file:///mixed.parquet",
+            sourceMeta,
+            List.of(codeAttr, payloadAttr),
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+        LogicalPlan prunedPlan = new PruneColumns().apply(
+            new Project(Source.EMPTY, new Filter(Source.EMPTY, rel, filter), List.of(payloadAttr))
+        );
+        Project project = (Project) prunedPlan;
+        Filter logicalFilter = (Filter) project.child();
+        ExternalRelation prunedRel = (ExternalRelation) logicalFilter.child();
+        assertEquals(List.of("code", "payload"), prunedRel.output().stream().map(Attribute::name).toList());
+
+        FormatReaderRegistry registry = new FormatReaderRegistry(null);
+        registry.registerLazy("parquet", (settings, bf) -> new ParquetFormatReader(bf, true), null, null);
+        LocalPhysicalOptimizerContext optCtx = new LocalPhysicalOptimizerContext(
+            null,
+            null,
+            null,
+            FoldContext.small(),
+            null,
+            new ExternalOptimizerContext(registry)
+        );
+        ExternalSourceExec sourceExec = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///mixed.parquet",
+            "parquet",
+            prunedRel.output(),
+            Map.of(),
+            Map.of(),
+            null,
+            null
+        );
+        PhysicalPlan pushedPlan = new PushFiltersToSource().apply(new FilterExec(Source.EMPTY, sourceExec, filter), optCtx);
+        assertTrue("RECHECK IN must retain FilterExec", pushedPlan instanceof FilterExec);
+        ExternalSourceExec plannedSource = (ExternalSourceExec) ((FilterExec) pushedPlan).child();
+        List<String> plannedColumns = plannedSource.output().stream().map(Attribute::name).toList();
+        assertEquals(List.of("code", "payload"), plannedColumns);
+
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(plannedColumns).build();
+        List<long[]> payloadRanges = columnChunkRanges(data, Set.of("payload"));
+        assertEquals(5, payloadRanges.size());
+        FailingChunkPrefetchStorageObject failing = new FailingChunkPrefetchStorageObject(data, true, payloadRanges, 1L);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Page> asyncPages = readAllPagesWithContext(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(plannedSource.pushedFilter()),
+            failing,
+            ctx,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(4L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(1L, failing.failedChunkReads.get());
+            long[] undecidedPayloadRange = payloadRanges.get(4);
+            assertTrue(
+                "only the undecided row group should trigger Phase-2 payload-only reads",
+                failing.attemptedAsyncRequests.isEmpty() == false
+                    && failing.attemptedAsyncRequests.stream().allMatch(req -> req.isWithin(undecidedPayloadRange))
+            );
+            assertEquals(4 * 256 + 129, expectedCodes.size());
+            assertEquals(expectedCodes, intCodesInOrder(asyncPages));
+            assertEquals(expectedPayloads, labelsInOrder(asyncPages));
+        } finally {
+            asyncPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testContiguousSignedIntInDoesNotTriviallyPassWhenNullsPresent() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_nulls_schema");
+
+        int rowCount = 256;
+        List<Integer> expectedCodes = new ArrayList<>();
+        List<String> expectedPayloads = new ArrayList<>();
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            String payload = "n_" + i;
+            if (i % 50 != 0) {
+                int code = 10 + (i % 3);
+                g.add("code", code);
+                expectedCodes.add(code);
+                expectedPayloads.add(payload);
+            }
+            return g.append("payload", payload);
+        });
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        Expression filter = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Page> asyncPages = readAllPagesWithContext(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(data, true),
+            ctx,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(250, expectedCodes.size());
+            assertEquals(expectedCodes, intCodesInOrder(asyncPages));
+            assertEquals(expectedPayloads, labelsInOrder(asyncPages));
+        } finally {
+            asyncPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testContiguousSignedLongInOverInt64TriviallyPasses() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_plain_int64_schema");
+
+        List<Long> expectedCodes = new ArrayList<>();
+        List<String> expectedPayloads = new ArrayList<>();
+        byte[] data = buildParquetWithoutDictionary(schema, 256, 64L * 1024 * 1024, 256, i -> {
+            long code = i % 3;
+            String payload = "l_" + i;
+            expectedCodes.add(code);
+            expectedPayloads.add(payload);
+            return new SimpleGroupFactory(schema).newGroup().append("code", code).append("payload", payload);
+        });
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.LONG);
+        Expression filter = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 0L, DataType.LONG),
+                new Literal(Source.EMPTY, 1L, DataType.LONG),
+                new Literal(Source.EMPTY, 2L, DataType.LONG),
+                new Literal(Source.EMPTY, 99L, DataType.LONG)
+            )
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+        List<Attribute> attrs = List.of(codeAttr, new ReferenceAttribute(Source.EMPTY, "payload", DataType.KEYWORD));
+        FormatReadContext ctx = FormatReadContext.builder()
+            .batchSize(512)
+            .projectedColumns(List.of("code", "payload"))
+            .readSchema(ExternalSchema.fieldsOf(attrs))
+            .build();
+
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Page> asyncPages = readAllPagesWithContext(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(data, true),
+            ctx,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(expectedCodes, longCodesInOrder(asyncPages));
+            assertEquals(expectedPayloads, labelsInOrder(asyncPages));
+        } finally {
+            asyncPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testContiguousIntInSuppressedWhenUntranslatableYesConjunctPresent() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_yes_guard_schema");
+
+        List<Integer> expectedCodes = new ArrayList<>();
+        List<String> expectedPayloads = new ArrayList<>();
+        byte[] data = buildParquetWithoutDictionary(schema, 256, 64L * 1024 * 1024, 256, i -> {
+            int code = 10 + (i % 3);
+            boolean match = (i % 4 == 0);
+            String url = match ? "http://google.com/" + i : "http://example.com/" + i;
+            String payload = "y_" + i;
+            if (match) {
+                expectedCodes.add(code);
+                expectedPayloads.add(payload);
+            }
+            return new SimpleGroupFactory(schema).newGroup().append("code", code).append("url", url).append("payload", payload);
+        });
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute urlAttr = new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD);
+        Expression like = new WildcardLike(Source.EMPTY, urlAttr, new WildcardPattern("*google*"));
+        Expression codeIn = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(like, codeIn));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Page> asyncPages = readAllPagesWithContext(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(data, true),
+            ctx,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(64, expectedCodes.size());
+            assertEquals(expectedCodes, intCodesInOrder(asyncPages));
+            assertEquals(expectedPayloads, labelsInOrder(asyncPages));
+        } finally {
+            asyncPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testContiguousIntInSuppressedWhenResidualOrPruningBoundConjunctPresent() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("tags")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_residual_coercion_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10 + (i % 3))
+                .append("tags", 40)
+                .append("x", "1")
+                .append("payload", "not_a_long")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tagsAttr = new ReferenceAttribute(Source.EMPTY, "tags", DataType.INTEGER);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, tagsAttr, xAttr, payloadAttr);
+        Expression codeIn = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        // Case 1: residual conjunct dropped by footer translation (string-backed declared LONG `x >= 40`).
+        Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null);
+        // Case 2: conjunct translated only as an inclusive pruning bound (strict `mv_greater(tags, 40)` -> `gte(tags, 40)`).
+        Expression mvGreater = new MvGreater(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER));
+
+        for (List<Expression> conjuncts : List.of(List.of(codeIn, xGte40), List.of(codeIn, mvGreater))) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(conjuncts);
+            for (boolean nativeAsync : List.of(false, true)) {
+                ParquetFormatReader strictReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushed
+                ).withDeclaredTypeColumns(Set.of("x", "payload"));
+                AtomicReference<OptimizedParquetColumnIterator> strictIter = new AtomicReference<>();
+                List<Page> strictPages = readAllPagesWithContext(
+                    strictReader,
+                    new CountingStorageObject(data, nativeAsync),
+                    stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                    it -> strictIter.set((OptimizedParquetColumnIterator) it)
+                );
+                try {
+                    assertEquals(0L, strictIter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(0, strictPages.stream().mapToInt(Page::getPositionCount).sum());
+                } finally {
+                    strictPages.forEach(Page::releaseBlocks);
+                }
+
+                List<String> warnings = new ArrayList<>();
+                ParquetFormatReader permissiveReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushed
+                ).withDeclaredTypeColumns(Set.of("x", "payload"));
+                AtomicReference<OptimizedParquetColumnIterator> permissiveIter = new AtomicReference<>();
+                List<Page> permissivePages = readAllPagesWithContext(
+                    permissiveReader,
+                    new CountingStorageObject(data, nativeAsync),
+                    stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                    it -> permissiveIter.set((OptimizedParquetColumnIterator) it)
+                );
+                try {
+                    assertEquals(0L, permissiveIter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(0, permissivePages.stream().mapToInt(Page::getPositionCount).sum());
+                    assertTrue("no coercion warning should be emitted for rejected rows: " + warnings, warnings.isEmpty());
+                } finally {
+                    permissivePages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+    }
+
+    public void testContiguousIntInWithNegatedStartsWithDoesNotLeakNullRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_negated_prefix_nulls_schema");
+
+        int rowCount = 256;
+        List<Integer> expectedCodes = new ArrayList<>();
+        List<String> expectedPayloads = new ArrayList<>();
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            int code = 10 + (i % 3);
+            String payload = "np_" + i;
+            Group g = new SimpleGroupFactory(schema).newGroup().append("code", code).append("payload", payload);
+            if (i % 4 != 0) {
+                g.add("url", "zzz");
+                expectedCodes.add(code);
+                expectedPayloads.add(payload);
+            }
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute urlAttr = new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD);
+        Expression codeIn = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        Expression notStartsWith = new Not(
+            Source.EMPTY,
+            new StartsWith(Source.EMPTY, urlAttr, new Literal(Source.EMPTY, new BytesRef("abc"), DataType.KEYWORD))
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeIn, notStartsWith));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, nativeAsync),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(192, expectedCodes.size());
+                assertEquals(expectedCodes, intCodesInOrder(pages));
+                assertEquals(expectedPayloads, labelsInOrder(pages));
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testContiguousIntInWithNegatedReplacementPrefixOnStringAnnotatedInvalidUtf8DoesNotLeakRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("s")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_string_invalid_utf8_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            SimpleGroupFactory f = new SimpleGroupFactory(schema);
+            Group g = f.newGroup().append("code", 10 + (i % 3)).append("payload", "s_" + i);
+            g.add("s", org.apache.parquet.io.api.Binary.fromConstantByteArray(new byte[] { (byte) 0xFF }));
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute sAttr = new ReferenceAttribute(Source.EMPTY, "s", DataType.KEYWORD);
+        Expression codeIn = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        // STRING annotation does not prevent UTF-8 sanitization of raw 0xFF into U+FFFD at decode time.
+        Expression notStartsWith = new Not(
+            Source.EMPTY,
+            new StartsWith(Source.EMPTY, sAttr, new Literal(Source.EMPTY, new BytesRef("\uFFFD"), DataType.KEYWORD))
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeIn, notStartsWith));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, nativeAsync),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testContiguousIntInWithOutOfRangeDateBoundDoesNotWrapOrCoercePayload() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .as(LogicalTypeAnnotation.dateType())
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_out_of_range_date_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10 + (i % 3)).append("ts", 0).append("payload", "not_a_long")
+        );
+
+        long twoTo32DaysMillis = 371_085_174_374_400_000L; // (1L << 32) * 86_400_000L
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        Expression codeIn = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        Expression tsGteOverflow = new GreaterThanOrEqual(
+            Source.EMPTY,
+            tsAttr,
+            new Literal(Source.EMPTY, twoTo32DaysMillis, DataType.DATETIME),
+            null
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeIn, tsGteOverflow));
+        List<Attribute> attrs = List.of(codeAttr, tsAttr, new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG));
+        var readSchema = ExternalSchema.fieldsOf(attrs);
+
+        FormatReadContext strictCtx = FormatReadContext.builder()
+            .projectedColumns(List.of("payload"))
+            .readSchema(readSchema)
+            .batchSize(256)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        AtomicReference<OptimizedParquetColumnIterator> strictIter = new AtomicReference<>();
+        List<Page> strictPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushed),
+            new CountingStorageObject(data, true),
+            strictCtx,
+            it -> strictIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, strictIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, strictPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            strictPages.forEach(Page::releaseBlocks);
+        }
+
+        List<String> warnings = new ArrayList<>();
+        FormatReadContext permissiveCtx = FormatReadContext.builder()
+            .projectedColumns(List.of("payload"))
+            .readSchema(readSchema)
+            .batchSize(256)
+            .errorPolicy(ErrorPolicy.PERMISSIVE)
+            .informationalWarningSink(warnings::add)
+            .build();
+        AtomicReference<OptimizedParquetColumnIterator> permissiveIter = new AtomicReference<>();
+        List<Page> permissivePages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushed),
+            new CountingStorageObject(data, true),
+            permissiveCtx,
+            it -> permissiveIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, permissiveIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, permissivePages.stream().mapToInt(Page::getPositionCount).sum());
+            assertTrue(warnings.isEmpty());
+        } finally {
+            permissivePages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testContiguousIntInWithDoubleComparisonDoesNotBypassNanRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .columnOrder(ColumnOrder.typeDefined())
+            .named("d")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("contiguous_in_double_nan_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            boolean isNan = (i % 4 == 0);
+            return new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10 + (i % 3))
+                .append("d", isNan ? Double.NaN : 6.0d)
+                .append("payload", isNan ? "not_a_long" : "100");
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.DOUBLE);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, dAttr, payloadAttr);
+        Expression codeIn = new In(
+            Source.EMPTY,
+            codeAttr,
+            List.of(
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                new Literal(Source.EMPTY, 11, DataType.INTEGER),
+                new Literal(Source.EMPTY, 12, DataType.INTEGER)
+            )
+        );
+        Expression dGt5 = new GreaterThan(Source.EMPTY, dAttr, new Literal(Source.EMPTY, 5.0d, DataType.DOUBLE), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeIn, dGt5));
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            ParquetFormatReader strictReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("payload"));
+            AtomicReference<OptimizedParquetColumnIterator> strictIter = new AtomicReference<>();
+            List<Page> strictPages = readAllPagesWithContext(
+                strictReader,
+                new CountingStorageObject(data, nativeAsync),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> strictIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, strictIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(192, strictPages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                strictPages.forEach(Page::releaseBlocks);
+            }
+
+            List<String> warnings = new ArrayList<>();
+            ParquetFormatReader permissiveReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                pushed
+            ).withDeclaredTypeColumns(Set.of("payload"));
+            AtomicReference<OptimizedParquetColumnIterator> permissiveIter = new AtomicReference<>();
+            List<Page> permissivePages = readAllPagesWithContext(
+                permissiveReader,
+                new CountingStorageObject(data, nativeAsync),
+                stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                it -> permissiveIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, permissiveIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(192, permissivePages.stream().mapToInt(Page::getPositionCount).sum());
+                assertTrue("no coercion warning should be emitted for NaN rows: " + warnings, warnings.isEmpty());
+            } finally {
+                permissivePages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
     private List<Long> readRowGroupCounts(byte[] parquetData) throws IOException {
         PlainCompressionCodecFactory codecFactory = new PlainCompressionCodecFactory();
         try (
@@ -4664,6 +5349,17 @@ public class TwoPhaseReaderTests extends ESTestCase {
             IntBlock block = page.getBlock(0);
             for (int i = 0; i < block.getPositionCount(); i++) {
                 codes.add(block.isNull(i) ? null : block.getInt(i));
+            }
+        }
+        return codes;
+    }
+
+    private static List<Long> longCodesInOrder(List<Page> pages) {
+        List<Long> codes = new ArrayList<>();
+        for (Page page : pages) {
+            LongBlock block = page.getBlock(0);
+            for (int i = 0; i < block.getPositionCount(); i++) {
+                codes.add(block.isNull(i) ? null : block.getLong(i));
             }
         }
         return codes;

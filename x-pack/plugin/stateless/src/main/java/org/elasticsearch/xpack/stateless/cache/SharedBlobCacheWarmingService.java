@@ -493,10 +493,16 @@ public class SharedBlobCacheWarmingService {
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
 
-    /// Shards whose search recovery is currently blocked waiting for warming (see [#searchRecoveryWarmingListener]), with that wait,
-    /// which closing the shard ends (see [#onShardClosing]). The warming only honours a direct recovery cancellation for these shards:
+    /// Shards whose search recovery is bound to its warming (see [#searchRecoveryWarmingListener]), with the recovery's wait on it.
+    /// Closing the shard (see [#onShardClosing]) or a request to cancel its recovery (see [#onRecoveryCancellationRequested]) ends the
+    /// wait.
+    /// The warming only honours a direct recovery cancellation for these shards (see [#isRecoveryCancelledWhileAwaitingWarming]):
     /// once the recovery has resumed (warming completed, timed out or failed) it may no longer notice a cancellation, so a late one must
     /// not leave the shard that goes on to start with a colder cache.
+    ///
+    /// An entry stays while the recovery is bound to the warming: until its wait ends. If a cancellation ended the wait
+    /// ([SearchRecoveryWaitOutcome#RECOVERY_CANCELLED]), the recovery is bound to fail, so the entry stays until the warming (which skips
+    /// its remaining tasks meanwhile) has finished.
     /// Held in the service rather than passed down so as not to change the signatures of the many
     /// `warmCacheForShardOpen`/`warmSearchCacheOffline` overrides.
     // package-private for tests
@@ -1167,11 +1173,21 @@ public class SharedBlobCacheWarmingService {
         // - warming completing (the listener passed to warmSearchCacheAndTimeIt): completes it with WARMING_COMPLETE
         // - shard closing (onShardClosing, or the closed-shard check below if the shard closed before this wait was registered): completes
         // it with SHARD_CLOSED
+        // - recovery cancellation requested (onRecoveryCancellationRequested, or the cancellation check below if it was requested before
+        // this wait was registered): completes it with RECOVERY_CANCELLED
         final SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait = new SubscribableListener<>();
 
-        // Registered before the caller enqueues any warming, and deregistered however the wait ends.
+        // Registered before the caller enqueues any warming. Deregistered when the wait ends, except after RECOVERY_CANCELLED: then once
+        // the warming has finished (see the end of this method).
         shardsAwaitingRecoveryWarming.put(indexShard, recoveryWait);
-        recoveryWait.addListener(ActionListener.running(() -> shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait)));
+        recoveryWait.addListener(ActionListener.wrap(outcome -> {
+            // RECOVERY_CANCELLED is followed by ensureRecoveryNotCancelled() (see TransportStatelessUnpromotableRelocationAction), so
+            // the recovery is bound to fail and its warming may keep stopping early. After any other outcome the recovery has resumed
+            // and may no longer notice a cancellation, so a late one must not stop warming for a shard that goes on to start.
+            if (outcome != SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
+                shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait);
+            }
+        }, e -> shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait))); // warming failed: the recovery fails regardless
 
         final var timeoutTask = new ReevaluatingTimeoutTask(
             clusterStateSupplier,
@@ -1241,22 +1257,55 @@ public class SharedBlobCacheWarmingService {
             return ActionListener.noop();
         }
 
+        // {@link #onRecoveryCancellationRequested} misses a wait registered after it ran. The cancellation flag is set before it is
+        // called, so checking the flag after registering means either this check or onRecoveryCancellationRequested ends the wait. Done
+        // after subscribing so the outcome is recorded. Unlike above, the listener below is still returned: the entry of a cancelled wait
+        // is only deregistered once its warming has finished.
+        if (indexShard.isRecoveryCancellationRequested()) {
+            logger.debug(
+                "{} ending the wait on search recovery warming, recovery cancellation was requested before the wait started",
+                indexShard.shardId()
+            );
+            recoveryWait.onResponse(SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+        }
+
         // warming finishing completes the wait with WARMING_COMPLETE, unless something else did first; warming failures propagate (after
-        // recording the wait metric).
-        return recoveryWait.map(ignored -> SearchRecoveryWaitOutcome.WARMING_COMPLETE);
+        // recording the wait metric). Either way, once warming has finished there is nothing left for a cancellation to stop, which is
+        // the only deregistration of a wait that a cancellation ended.
+        return ActionListener.runAfter(
+            recoveryWait.map(ignored -> SearchRecoveryWaitOutcome.WARMING_COMPLETE),
+            () -> shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait)
+        );
     }
 
-    /// Ends the wait of the shard's search recovery on warming, if it is waiting, because the shard is closing. The recovery holds the
-    /// shard lock for as long as it waits. Warming does not need the store, so it carries on in the background.
+    /// Ends the wait of the shard's search recovery on warming because the shard is closing. Warming does not need the store, so it
+    /// carries on in the background.
     ///
     /// Must be called once the shard is `CLOSED`, so that the resumed recovery fails.
     ///
     /// @param shard the shard that is closing
     public void onShardClosing(IndexShard shard) {
+        endRecoveryWait(shard, SearchRecoveryWaitOutcome.SHARD_CLOSED, "the shard is closing");
+        // a closed shard is no longer registered, even if the warming of its cancelled recovery has not finished
+        shardsAwaitingRecoveryWarming.remove(shard);
+    }
+
+    /// Ends the wait of the shard's search recovery on warming because cancellation of its recovery was requested.
+    ///
+    /// @param shard the shard whose recovery cancellation was requested
+    public void onRecoveryCancellationRequested(IndexShard shard) {
+        endRecoveryWait(shard, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED, "recovery cancellation was requested");
+    }
+
+    /// Completes the wait of the shard's search recovery on warming with the given outcome, if it is waiting. The recovery holds the
+    /// shard lock for as long as it waits, and would otherwise only stop once its timeout fired. Has no effect if the shard is not
+    /// waiting, or if the wait was already completed.
+    private void endRecoveryWait(IndexShard shard, SearchRecoveryWaitOutcome outcome, String reason) {
         final var recoveryWait = shardsAwaitingRecoveryWarming.get(shard);
-        if (recoveryWait != null) {
-            logger.debug("{} ending the wait on search recovery warming, the shard is closing", shard.shardId());
-            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
+        // an entry can outlive its wait: one that a cancellation ended stays until its warming has finished
+        if (recoveryWait != null && recoveryWait.isDone() == false) {
+            logger.debug("{} ending the wait on search recovery warming, {}", shard.shardId(), reason);
+            recoveryWait.onResponse(outcome);
         }
     }
 
@@ -1510,7 +1559,7 @@ public class SharedBlobCacheWarmingService {
     }
 
     /// Whether warming for the shard should stop because a direct recovery cancellation has been requested while the recovery is
-    /// waiting on that warming (see [#shardsAwaitingRecoveryWarming]).
+    /// waiting on that warming (see [#shardsAwaitingRecoveryWarming], which also says how long a shard stays there).
     ///
     /// A direct recovery cancellation does not close the store, so without this the recovery cannot notice the cancellation until
     /// warming completes or times out. Only while the recovery is waiting on the warming though: afterwards it may no longer check for

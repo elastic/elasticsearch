@@ -1,5 +1,8 @@
 ---
 navigation_title: "Redact processor timeout"
+description: Starting in 9.5.9, 9.6.1, and 9.7.0, the Redact processor enforces the Grok watchdog timeout, so slow patterns can fail document indexing.
+products:
+  - id: elasticsearch
 applies_to:
   stack: ga 9.5
   serverless: ga

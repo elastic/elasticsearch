@@ -19,6 +19,9 @@ import java.io.IOException;
 
 /**
  * {@code flattened} as a {@link MapLike}: every name is a key, except the empty one, and every key is a {@code keyword}.
+ * <p>
+ * A name is the key as it is written, whatever its characters: {@code a[0]} is the key of that name and not the first value of
+ * {@code a}. This differs from {@code FIELD_EXTRACT}, which refuses a key with brackets.
  */
 final class FlattenedMapLike implements MapLike {
 

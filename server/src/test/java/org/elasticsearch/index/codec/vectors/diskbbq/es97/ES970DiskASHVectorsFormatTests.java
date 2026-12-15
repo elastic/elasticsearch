@@ -173,7 +173,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
     /** The default configuration with any of the supported bit widths, so the suite covers both code layouts. */
     private static IvfSegmentConfig.AshConfig randomBitsConfig() {
         return IvfSegmentConfig.AshConfig.of(
-            randomFrom(1, 2, 4),
+            randomFrom(IvfSegmentConfig.AshConfig.supportedBitsPerDim()),
             IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION,
             IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS
         );
@@ -312,7 +312,7 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
 
     /** A segment whose bits per dimension are not supported, such as one written with 3 bits, is corrupt when opened. */
     public void testUnsupportedBitsPerDimIsCorruptOnOpen() throws IOException {
-        int bits = randomFrom(1, 2, 4);
+        int bits = randomFrom(IvfSegmentConfig.AshConfig.supportedBitsPerDim());
         // not a MockDirectoryWrapper, which checks the index on close and corrupts files it was not asked to sync
         try (Directory dir = new ByteBuffersDirectory()) {
             IndexWriterConfig iwc = newIndexWriterConfig();

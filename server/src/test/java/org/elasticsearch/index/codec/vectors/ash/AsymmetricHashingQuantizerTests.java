@@ -1473,7 +1473,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     /** The scale applies the gain to the cosine between the projected vector and its code. */
     public void testScaleAppliesTheGain() throws IOException {
         int dim = randomIntBetween(64, 256);
-        int bitsPerDim = randomFrom(1, 2, 4);
+        int bitsPerDim = randomFrom(AshCodeLayout.supportedBits());
         int nVectors = 50;
 
         AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
@@ -1521,7 +1521,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
     public void testInt8BlockEncoderMatchesFloatBlockEncoder() throws IOException {
         int dim = randomIntBetween(128, 512);
-        int bitsPerDim = randomFrom(1, 2, 4);
+        int bitsPerDim = randomFrom(AshCodeLayout.supportedBits());
         int nVectors = 100;
         // does not divide nVectors, so the last block is a partial one
         int maxBlockSize = 32;

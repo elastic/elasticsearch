@@ -34,8 +34,8 @@ public class AshCodeLayoutTests extends ESTestCase {
      * against the centered levels, within the error of the layout's query quantization.
      */
     public void testDotProductsMatchCenteredLevels() throws IOException {
-        int bitsPerDim = randomFrom(1, 2, 4);
-        AshCodeLayout layout = AshCodeLayout.forBits(bitsPerDim);
+        AshCodeLayout layout = randomFrom(AshCodeLayout.values());
+        int bitsPerDim = layout.bitsPerDim();
         int maxLevel = (1 << bitsPerDim) - 1;
         float center = maxLevel / 2f;
         int nDims = randomIntBetween(1, 1100);

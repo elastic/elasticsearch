@@ -30,7 +30,7 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * Sharing of the prepared query between the visitors of segments with the same projection matrix and document bits.
+ * Sharing of the prepared query between the visitors of segments with the same projection matrix and code layout.
  */
 public class AshPostingsVisitorTests extends ESTestCase {
 
@@ -50,7 +50,7 @@ public class AshPostingsVisitorTests extends ESTestCase {
         AshQueryProjection projection,
         float[] query,
         IndexInput input,
-        int bitsPerDim,
+        AshCodeLayout layout,
         CountingQueryTransformCache transforms
     ) throws IOException {
         float[] centroid = new float[ORIGINAL_DIM];
@@ -60,31 +60,31 @@ public class AshPostingsVisitorTests extends ESTestCase {
             VectorSimilarityFunction.EUCLIDEAN,
             input,
             null,
-            AshCodeLayout.forBits(bitsPerDim),
+            layout,
             ord -> centroid,
             transforms
         );
     }
 
-    public void testSharesPreparedQueryPerMatrixAndDocumentBits() throws IOException {
+    public void testSharesPreparedQueryPerMatrixAndLayout() throws IOException {
         try (Directory dir = new ByteBuffersDirectory(); IndexInput input = emptyInput(dir)) {
             AshQueryProjection projection = randomProjection();
             float[] query = VectorTestUtils.randomFloatVector(ORIGINAL_DIM);
             CountingQueryTransformCache transforms = new CountingQueryTransformCache();
-            int bits = randomFrom(1, 2, 4);
+            AshCodeLayout layout = randomFrom(AshCodeLayout.values());
 
-            AshPostingsVisitor first = visitor(projection, query, input, bits, transforms);
-            AshPostingsVisitor again = visitor(projection, query, input, bits, transforms);
+            AshPostingsVisitor first = visitor(projection, query, input, layout, transforms);
+            AshPostingsVisitor again = visitor(projection, query, input, layout, transforms);
             assertThat(transforms.computed(), equalTo(1));
             assertThat(again.preparedQuery, sameInstance(first.preparedQuery));
 
-            // the prepared query depends on the document bits
-            int otherBits = randomValueOtherThan(bits, () -> randomFrom(1, 2, 4));
-            AshPostingsVisitor otherBitsVisitor = visitor(projection, query, input, otherBits, transforms);
+            // the prepared query depends on the layout
+            AshCodeLayout otherLayout = randomValueOtherThan(layout, () -> randomFrom(AshCodeLayout.values()));
+            AshPostingsVisitor otherLayoutVisitor = visitor(projection, query, input, otherLayout, transforms);
             assertThat(transforms.computed(), equalTo(2));
-            assertThat(otherBitsVisitor.preparedQuery, not(sameInstance(first.preparedQuery)));
+            assertThat(otherLayoutVisitor.preparedQuery, not(sameInstance(first.preparedQuery)));
 
-            AshPostingsVisitor otherMatrix = visitor(randomProjection(), query, input, bits, transforms);
+            AshPostingsVisitor otherMatrix = visitor(randomProjection(), query, input, layout, transforms);
             assertThat(transforms.computed(), equalTo(3));
             assertThat(otherMatrix.preparedQuery, not(sameInstance(first.preparedQuery)));
         }
@@ -98,7 +98,7 @@ public class AshPostingsVisitorTests extends ESTestCase {
         try (Directory dir = new ByteBuffersDirectory(); IndexInput input = emptyInput(dir)) {
             AshQueryProjection projection = randomProjection();
             float[] query = VectorTestUtils.randomFloatVector(ORIGINAL_DIM);
-            int bitsPerDim = randomFrom(1, 2, 4);
+            AshCodeLayout layout = randomFrom(AshCodeLayout.values());
             int docs = randomIntBetween(2, 20);
             List<float[]> vectors = new ArrayList<>();
             for (int i = 0; i < docs; i++) {
@@ -109,8 +109,8 @@ public class AshPostingsVisitorTests extends ESTestCase {
             CountingQueryTransformCache transforms = new CountingQueryTransformCache();
 
             int sliceEnd = randomIntBetween(1, docs - 1);
-            AshPostingsVisitor first = slicedVisitor(projection, query, input, bitsPerDim, centroid, values, 0, sliceEnd, transforms);
-            AshPostingsVisitor second = slicedVisitor(projection, query, input, bitsPerDim, centroid, values, sliceEnd, docs, transforms);
+            AshPostingsVisitor first = slicedVisitor(projection, query, input, layout, centroid, values, 0, sliceEnd, transforms);
+            AshPostingsVisitor second = slicedVisitor(projection, query, input, layout, centroid, values, sliceEnd, docs, transforms);
             assertThat(transforms.computed(), equalTo(1));
             assertThat(second.preparedQuery, sameInstance(first.preparedQuery));
         }
@@ -120,7 +120,7 @@ public class AshPostingsVisitorTests extends ESTestCase {
         AshQueryProjection projection,
         float[] query,
         IndexInput input,
-        int bitsPerDim,
+        AshCodeLayout layout,
         float[] centroid,
         FloatVectorValues values,
         int startDoc,
@@ -133,7 +133,7 @@ public class AshPostingsVisitorTests extends ESTestCase {
             VectorSimilarityFunction.EUCLIDEAN,
             input,
             null,
-            AshCodeLayout.forBits(bitsPerDim),
+            layout,
             ord -> centroid,
             values,
             startDoc,

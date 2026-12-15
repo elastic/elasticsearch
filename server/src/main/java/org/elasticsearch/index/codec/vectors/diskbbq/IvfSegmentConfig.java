@@ -13,6 +13,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
@@ -136,6 +137,11 @@ public record IvfSegmentConfig(
          */
         public static boolean isValidBitsPerDim(int bits) {
             return AshCodeLayout.isSupported(bits);
+        }
+
+        /** The bits per dimension supported for ASH document encoding. */
+        public static List<Integer> supportedBitsPerDim() {
+            return AshCodeLayout.supportedBits();
         }
 
         /**

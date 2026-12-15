@@ -138,7 +138,7 @@ public class IvfSegmentConfigTests extends ESTestCase {
 
     public void testAshForDimsRespectsConfiguredBits() {
         for (int dims : new int[] { 384, 1024, 3072 }) {
-            int bits = randomFrom(1, 2, 4);
+            int bits = randomFrom(IvfSegmentConfig.AshConfig.supportedBitsPerDim());
             IvfSegmentConfig.AshConfig configured = IvfSegmentConfig.AshConfig.forDims(dims, bits);
             assertEquals(bits, configured.bitsPerDim());
             // the projection depends on the dimension only, so changing the bits never changes its shape

@@ -61,7 +61,7 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
 
     /** Bytes of correction data per vector: scale and offset, plus vecCentroidDot and vecCentroidSqDist for EUCLIDEAN. */
-    static int correctionBytes(VectorSimilarityFunction similarityFunction) {
+    private static int correctionBytes(VectorSimilarityFunction similarityFunction) {
         return similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? 4 * Float.BYTES : 2 * Float.BYTES;
     }
 

@@ -60,6 +60,7 @@ public enum AshCodeLayout {
         return Arrays.stream(values()).map(AshCodeLayout::bitsPerDim).toList();
     }
 
+    /** Bits per dimension of the codes in this layout. */
     public int bitsPerDim() {
         return bitsPerDim;
     }

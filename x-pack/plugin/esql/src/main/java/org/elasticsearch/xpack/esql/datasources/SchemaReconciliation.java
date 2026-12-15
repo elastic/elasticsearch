@@ -195,13 +195,17 @@ public final class SchemaReconciliation {
 
     /**
      * The one read contract every entry of {@code known} was built from, carrying no harvest: statistics and
-     * footer types are the individual file's, and a file nobody listed has neither.
+     * footer types are the individual file's, and a file nobody listed has neither. Where the entries describe a
+     * list column's element differently, the contract describes none: no listed file's element fields are known to be
+     * those of a file nobody listed.
      */
     private static FileSchemaInfo sharedReadContract(Map<StoragePath, FileSchemaInfo> known) {
         Iterator<FileSchemaInfo> entries = known.values().iterator();
         FileSchemaInfo first = entries.next();
+        boolean sameChildren = true;
         while (entries.hasNext()) {
             FileSchemaInfo other = entries.next();
+            sameChildren = sameChildren && (first.fileSchema() == other.fileSchema() || first.fileSchema().equals(other.fileSchema()));
             if (sameContract(first, other) == false) {
                 throw new IllegalStateException(
                     "["
@@ -211,7 +215,15 @@ public final class SchemaReconciliation {
                 );
             }
         }
-        return new FileSchemaInfo(first.fileSchema(), first.mapping(), null, null);
+        return new FileSchemaInfo(sameChildren ? first.fileSchema() : withoutChildren(first.fileSchema()), first.mapping(), null, null);
+    }
+
+    private static ExternalSchema withoutChildren(ExternalSchema schema) {
+        List<DatasetField> columns = new ArrayList<>(schema.size());
+        for (DatasetField column : schema) {
+            columns.add(column.children().isEmpty() ? column : DatasetField.value(column.name(), column.dataType(), column.nullable()));
+        }
+        return new ExternalSchema(columns);
     }
 
     private static boolean sameContract(FileSchemaInfo a, FileSchemaInfo b) {
@@ -223,7 +235,8 @@ public final class SchemaReconciliation {
 
     /**
      * Compares columns on name, type and nullability only. A column's children (the element fields of a list of
-     * structs) do not change how the top-level column is read, so they are not part of the read contract.
+     * structs) do not change how the top-level column is read, so files that differ only in them still share a read
+     * contract; {@link #sharedReadContract} then carries no children.
      */
     private static boolean sameColumns(ExternalSchema a, ExternalSchema b) {
         if (a.size() != b.size()) {

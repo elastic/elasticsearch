@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.Encoding;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
@@ -46,6 +47,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -86,6 +88,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
@@ -120,15 +123,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
@@ -4653,6 +4660,129 @@ public class TwoPhaseReaderTests extends ESTestCase {
             assertFalse(warnings.isEmpty());
         } finally {
             pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Integer dictionary filters through the iterator, on one chunk that falls back from dictionary to PLAIN pages. IN
+     * keeps a per-entry match table (its breaker label proves the path is taken), a comparison only its shape, and IS
+     * NULL records no dictionary ids at all. The rows must match a plain evaluation on both the single- and two-phase
+     * paths, and the breaker must end at zero.
+     */
+    public void testIntegerDictionaryFiltersAcrossPlainFallback() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("int_dictionary_fallback");
+        // 40 distinct values, then distinct ones that overflow the dictionary page and force PLAIN pages
+        Long[] codes = IntStream.range(0, 6_000)
+            .mapToObj(i -> i % 13 == 0 ? null : i < 3_000 ? (long) (i % 40) : 1_000L + i)
+            .toArray(Long[]::new);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(buildOutputFile(baos))
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryPageSize(1024)
+                .withPageSize(1024)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < codes.length; i++) {
+                Group g = new SimpleGroupFactory(schema).newGroup();
+                if (codes[i] != null) {
+                    g.add("code", codes[i]);
+                }
+                writer.write(g.append("label", label(i)));
+            }
+        }
+        byte[] data = baos.toByteArray();
+        assertThat(chunkEncodings(data, "code"), hasItems(Encoding.PLAIN_DICTIONARY, Encoding.PLAIN));
+        ReferenceAttribute code = new ReferenceAttribute(Source.EMPTY, "code", DataType.LONG);
+        List<Tuple<Expression, Predicate<Long>>> filters = List.of(
+            Tuple.tuple(
+                new In(Source.EMPTY, code, List.of(longLiteral(3), longLiteral(7), longLiteral(4_500))),
+                c -> c != null && (c == 3 || c == 7 || c == 4_500)
+            ),
+            Tuple.tuple(new LessThan(Source.EMPTY, code, longLiteral(100), null), c -> c != null && c < 100),
+            Tuple.tuple(new IsNull(Source.EMPTY, code), c -> c == null)
+        );
+        for (var filter : filters) {
+            List<String> expected = IntStream.range(0, codes.length)
+                .filter(i -> filter.v2().test(codes[i]))
+                .mapToObj(TwoPhaseReaderTests::label)
+                .toList();
+            for (boolean nativeAsync : List.of(false, true)) {
+                Set<String> charged = ConcurrentHashMap.newKeySet();
+                LimitedBreaker breaker = new LimitedBreaker("int-dictionary", ByteSizeValue.ofMb(256)) {
+                    @Override
+                    public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                        charged.add(label);
+                        super.addEstimateBytesAndMaybeBreak(bytes, label);
+                    }
+                };
+                BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+                ParquetFormatReader reader = new ParquetFormatReader(factory, true).withPushedFilter(
+                    new ParquetPushedExpressions(List.of(filter.v1()))
+                );
+                AtomicReference<OptimizedParquetColumnIterator> iterator = new AtomicReference<>();
+                List<Page> pages = readAllPagesWithContext(
+                    reader,
+                    new CountingStorageObject(data, nativeAsync),
+                    FormatReadContext.builder().batchSize(1024).build(),
+                    it -> iterator.set((OptimizedParquetColumnIterator) it)
+                );
+                String what = filter.v1() + " async=" + nativeAsync;
+                try {
+                    OptimizedParquetColumnIterator it = iterator.get();
+                    long twoPhaseRowGroups = it.twoPhaseRowGroupsWithPageSkipping() + it.twoPhaseRowGroupsFullProjectionFetch() + it
+                        .twoPhaseRowGroupsAllFiltered();
+                    assertEquals(what, nativeAsync, twoPhaseRowGroups > 0);
+                    assertEquals(what, expected, labelsInOrder(pages));
+                    assertEquals(what, filter.v1() instanceof IsNull == false, charged.contains("parquet dictionary ids"));
+                    assertEquals(what, filter.v1() instanceof In, charged.contains("parquet dictionary matches"));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
+                assertEquals(what, 0L, breaker.getUsed());
+            }
+        }
+    }
+
+    private static Literal longLiteral(long value) {
+        return new Literal(Source.EMPTY, value, DataType.LONG);
+    }
+
+    private static String label(int row) {
+        return repeat('x', 64) + "_" + row;
+    }
+
+    private Set<Encoding> chunkEncodings(byte[] parquetData, String column) throws IOException {
+        PlainCompressionCodecFactory codecFactory = new PlainCompressionCodecFactory();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(
+                    new CountingStorageObject(parquetData, false),
+                    footerByteCache,
+                    NoopCircuitBreaker.INSTANCE
+                ),
+                PlainParquetReadOptions.builder(codecFactory).build()
+            )
+        ) {
+            Set<Encoding> encodings = new HashSet<>();
+            for (BlockMetaData block : reader.getRowGroups()) {
+                for (ColumnChunkMetaData chunk : block.getColumns()) {
+                    if (chunk.getPath().toDotString().equals(column)) {
+                        encodings.addAll(chunk.getEncodings());
+                    }
+                }
+            }
+            return encodings;
+        } finally {
+            codecFactory.release();
         }
     }
 

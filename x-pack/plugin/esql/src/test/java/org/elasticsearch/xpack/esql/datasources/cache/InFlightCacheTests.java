@@ -477,6 +477,52 @@ public class InFlightCacheTests extends ESTestCase {
         assertNull(store.cache().getIfCompleted("k-retry-throw"));
     }
 
+    /** P3 regression: disabled bypass propagates listener throws, post-completion throws, and duplicate completions. */
+    public void testDisabledBypassPropagatesListenerAndPostCompletionThrows() throws Exception {
+        WeightedStore<String, String> store = newStore();
+        InFlightCache<String, String> cache = new InFlightCache<>(store, String::hashCode, l -> l, k -> {}, () -> false);
+
+        AtomicBoolean failureCalled = new AtomicBoolean();
+        ActionListener<String> throwingListener = new ActionListener<>() {
+            @Override
+            public void onResponse(String result) {
+                throw new IllegalStateException("listener-boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failureCalled.set(true);
+            }
+        };
+        AssertionError listenerErr = expectThrows(
+            AssertionError.class,
+            () -> cache.getOrLoad("k-listener-throw", l -> l.onResponse("ok"), throwingListener)
+        );
+        assertFalse("listener throw must not fall back to onFailure", failureCalled.get());
+        assertEquals("listener-boom", listenerErr.getCause().getCause().getMessage());
+
+        PlainActionFuture<String> postCompleteFuture = new PlainActionFuture<>();
+        IllegalStateException postEx = expectThrows(IllegalStateException.class, () -> cache.getOrLoad("k-post-throw", l -> {
+            l.onResponse("ok");
+            throw new IllegalStateException("post-complete-boom");
+        }, postCompleteFuture));
+        assertEquals("post-complete-boom", postEx.getMessage());
+        assertEquals("ok", postCompleteFuture.actionGet());
+
+        AtomicInteger responseCount = new AtomicInteger();
+        AtomicInteger failureCount = new AtomicInteger();
+        ActionListener<String> countingListener = ActionListener.wrap(
+            r -> responseCount.incrementAndGet(),
+            e -> failureCount.incrementAndGet()
+        );
+        expectThrows(AssertionError.class, () -> cache.getOrLoad("k-dup-complete", l -> {
+            l.onResponse("first");
+            l.onResponse("second");
+        }, countingListener));
+        assertEquals(1, responseCount.get());
+        assertEquals(0, failureCount.get());
+    }
+
     /** S0b-4 + P3#4 stress: concurrent operations leave zero stranded waiters, leaked flights, or stale residents. */
     public void testConcurrentStressNoStrandedWaitersLeakedFlightsOrStaleGenerations() throws Exception {
         WeightedStore<String, Long> store = WeightedStore.of("stress", 1024 * 1024L, v -> 64L, null);

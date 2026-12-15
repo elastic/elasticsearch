@@ -43,6 +43,8 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "settings", Map.of("accepted", "value")));
         DatasetDefinitionValidator.BoundDataset bound = validator().validateInline(project(), inline);
         assertThat(bound.dataSource().name(), equalTo(DATA_SOURCE));
+        // The placeholder a registration request needs; DatasetRewriter.inlineRelation keeps it out of the read.
+        assertThat(bound.dataset().name(), equalTo(DATA_SOURCE));
         assertThat(bound.dataset().resource(), equalTo(RESOURCE));
         assertThat(bound.dataset().settings(), equalTo(Map.of("accepted", "value")));
     }

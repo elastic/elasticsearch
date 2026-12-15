@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -50,17 +49,27 @@ public interface MapLike {
      */
     interface BytesChildReader {
         /**
-         * Appends the values of the child that {@code map} holds, in their order, and nothing when it does not hold the child.
+         * Adds the values of the child that {@code map} holds, in their order, and nothing when it does not hold the child.
          * <p>
-         * {@link ChildRead} calls this once for every map of a row, with the same open position of the result. So
-         * {@code previousChildren} can already hold the children of the maps before this one in the row, and this only appends
-         * values after them: it neither appends a {@code null} nor begins or ends a position. The bytes of {@code map} are
-         * only valid during the call.
+         * {@link ChildRead} calls this once for every map of a row, with the children of the same row. So
+         * {@code previousChildren} can already hold the children of the maps before this one in the row, and this only adds
+         * values after them. The bytes of {@code map} are only valid during the call.
          *
-         * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row. What was appended for the
-         *                                  row is taken back.
+         * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row. What was added for the row
+         *                                  is taken back.
          */
-        void read(BytesRef map, BytesRefBlock.Builder previousChildren);
+        void read(BytesRef map, BytesChildren previousChildren);
+    }
+
+    /**
+     * The values that the children of one row have, to which a {@link BytesChildReader} adds what it reads. Adding a value is
+     * all that a reader can do: what becomes of a row without a value, with one and with several is up to {@link ChildRead}.
+     */
+    interface BytesChildren {
+        /**
+         * Adds a value after the ones that the row already has. The bytes are copied, so {@code value} can be reused.
+         */
+        void add(BytesRef value);
     }
 
     /**

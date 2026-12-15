@@ -248,7 +248,10 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
     }
 
     public void testASmallColumnIsCopiedWithoutBeingHeld() throws IOException {
-        final BytesRef[] pool = PlainSkipTestValues.sortedPool(10);
+        final BytesRef[] pool = new BytesRef[10];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = new BytesRef(String.format(Locale.ROOT, "value-%02d", i));
+        }
         final BytesRef[][] docSlots = withoutNullSlots(column(Shape.DESCENDING, 50, pool));
         final StringColumnOptions options = plain(false, sizes(128, 4096)).withAdaptivePlainSkipIndex(true);
         final Counter held = new Counter();

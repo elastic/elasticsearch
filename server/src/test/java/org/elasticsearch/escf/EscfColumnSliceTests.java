@@ -10,6 +10,7 @@
 package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.util.ByteUtils;
@@ -209,6 +210,47 @@ public class EscfColumnSliceTests extends ESTestCase {
         assertFalse(slice.getBooleanValue(0));
         assertFalse(slice.getBooleanValue(1));
         assertNull("all-false slice must have null values bitset", sliceData(slice).values());
+    }
+
+    /**
+     * Checks {@link EscfColumn#windowBitSet} against a bit-by-bit window, for word-aligned and unaligned starts, for
+     * windows that stop before the end of the source and ones that run past it (as the builder's bitset ends at its last
+     * {@code true}), and for every density from all-clear to all-set.
+     */
+    public void testWindowBitSetMatchesBitByBit() {
+        for (int iter = 0; iter < 500; iter++) {
+            int srcLength = randomIntBetween(1, 600);
+            FixedBitSet src = new FixedBitSet(srcLength);
+            double density = randomFrom(0.0, 0.01, 0.5, 1.0);
+            for (int i = 0; i < srcLength; i++) {
+                if (randomDouble() < density) {
+                    src.set(i);
+                }
+            }
+            int base = randomBoolean() ? 64 * randomIntBetween(0, srcLength / 64) : randomIntBetween(0, srcLength);
+            int count = randomIntBetween(0, srcLength + 200 - base);
+
+            FixedBitSet expected = null;
+            for (int i = 0; i < count; i++) {
+                if (base + i < srcLength && src.get(base + i)) {
+                    if (expected == null) {
+                        expected = new FixedBitSet(count);
+                    }
+                    expected.set(i);
+                }
+            }
+
+            FixedBitSet actual = EscfColumn.windowBitSet(src, base, count);
+            String msg = "srcLength=" + srcLength + " base=" + base + " count=" + count;
+            if (expected == null) {
+                assertNull(msg, actual);
+            } else {
+                assertNotNull(msg, actual);
+                assertEquals(msg, count, actual.length());
+                assertEquals(msg, expected, actual);
+            }
+        }
+        assertNull(EscfColumn.windowBitSet(null, 0, 10));
     }
 
     public void testArraySliceReadsAndRoundTrip() {

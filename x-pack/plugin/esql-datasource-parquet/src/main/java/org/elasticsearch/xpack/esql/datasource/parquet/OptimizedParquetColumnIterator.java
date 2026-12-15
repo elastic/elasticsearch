@@ -5042,7 +5042,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     continue;
                 }
                 if (isElementSlot(col)) {
-                    // Decoded for every row of the batch, then filtered with the page, as a list column is.
+                    // Decoded for every row of the batch, then filtered with the page.
                     if (survivorCount == 0) {
                         ElementDecoder.skip(elementPlans[col], elementFieldReaders[col], elementCountReaders[col], rowsToRead);
                         blocks[col] = blockFactory.newConstantNullBlock(0);

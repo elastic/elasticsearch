@@ -3220,7 +3220,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         assertThat(
             inline.getMessage(),
-            equalTo("a dataset read from data source [s3_main] cannot be read through non-file source type [" + sourceType + "]")
+            equalTo("a dataset on data source [s3_main] cannot be read through non-file source type [" + sourceType + "]")
         );
     }
 

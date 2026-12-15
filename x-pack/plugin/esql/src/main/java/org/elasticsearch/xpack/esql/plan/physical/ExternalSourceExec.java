@@ -513,7 +513,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     /**
      * Convenience ctor (no splits/fileList/schema). Use {@link #withFileList(FileList)},
      * {@link #withSplits(List)}, and the other {@code with*} builders to attach the build-time and
-     * pushdown state. Primarily for tests and the inline {@code EXTERNAL} path.
+     * pushdown state. Primarily for tests and a path written in the query.
      */
     public ExternalSourceExec(
         Source source,

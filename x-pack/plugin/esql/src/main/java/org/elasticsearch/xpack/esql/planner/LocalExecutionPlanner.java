@@ -2736,7 +2736,7 @@ public class LocalExecutionPlanner {
         if (datasetRead && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
             String read = externalSource.datasetName() != null
                 ? "external dataset [" + externalSource.datasetName() + "]"
-                : "a dataset read from data source ["
+                : "a dataset on data source ["
                     + ((Map<?, ?>) externalSource.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY)).get("datasource")
                     + "]";
             throw new IllegalArgumentException(read + " cannot be read through non-file source type [" + externalSource.sourceType() + "]");

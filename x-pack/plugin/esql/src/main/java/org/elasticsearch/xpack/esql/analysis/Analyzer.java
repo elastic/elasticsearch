@@ -5692,13 +5692,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // count as kept.
             Set<String> explicitlyKept = explicitlyKeptVirtualNames(plan);
             // External metadata is hidden from default output (and surfaced via KEEP) ONLY for the
-            // EXTERNAL command. Its shim auto-injects the whole _file.* family because EXTERNAL has
-            // no METADATA grammar to be selective, so KEEP is how the user picks what surfaces. On
+            // parser's relation for a path written in the query. It auto-injects the whole _file.* family
+            // because that form has no METADATA grammar to be selective, so KEEP is how the user picks what surfaces. On
             // the FROM <dataset> path the user names metadata explicitly in a METADATA clause, so it
             // must surface unconditionally — KEEP there is ordinary projection, not a metadata gate.
             // The two are distinguishable on the relation: a registered dataset's leaf carries its name, and one
             // written in the query, which has no name, carries the context of the data source behind
-            // it, which the resolver merges onto the resolved source's config. The EXTERNAL shim's leaf has neither.
+            // it, which the resolver merges onto the resolved source's config. The parser's relation for a path has neither.
             boolean hasExternalCommandRelation = plan.anyMatch(
                 p -> p instanceof ExternalRelation er
                     && er.datasetName() == null

@@ -273,10 +273,11 @@ public abstract class PositionToXContent {
                     }
                     /*
                      * _source is already serialised, so copy its bytes into the response instead of parsing and
-                     * re-emitting every token. rawValue only does the raw copy when the output is JSON of the same content
-                     * type, without pretty printing or filtering; otherwise it falls back to a token-by-token copy.
+                     * re-emitting every token. The raw copy needs an output that is JSON of the same content type and has no
+                     * filter; otherwise this falls back to a token-by-token copy. Pretty printing does not stop it, at the cost of
+                     * a value that is not indented: indenting it would parse it on the network thread, in a big response.
                      */
-                    return builder.rawValue(bytes.streamInput(), sourceType);
+                    return builder.rawValueUnindented(bytes.streamInput(), sourceType);
                 }
             };
             case FLATTENED -> new PositionToXContent(block) {

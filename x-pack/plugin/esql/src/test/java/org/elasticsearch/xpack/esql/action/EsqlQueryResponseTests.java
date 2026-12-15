@@ -1453,7 +1453,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                             + "],[3,{\"title\":\"third\"}]]}"
                     )
                 );
-                // Pretty printing can't copy the bytes as they are, so this goes through the token-by-token copy.
+                // Pretty printing lays out the response, and copies JSON values as they are, so they are not indented, as a token-by-token
+                // copy would. The CBOR value cannot be copied, and is indented.
                 assertThat(Strings.toString(wrapAsToXContent(response), true, false), equalTo("""
                     {
                       "documents_found" : 0,
@@ -1481,24 +1482,11 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                       "values" : [
                         [
                           1,
-                          {
-                            "title" : "first",
-                            "nested" : {
-                              "a" : [
-                                1,
-                                2,
-                                {
-                                  "b" : null
-                                }
-                              ]
-                            }
-                          }
+                          {"title" : "first","nested":{"a":[1,2,{"b":null}]}}
                         ],
                         [
                           2,
-                          {
-                            "title" : "second"
-                          }
+                          {"title":"second"}
                         ],
                         [
                           3,

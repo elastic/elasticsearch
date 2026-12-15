@@ -55,8 +55,7 @@ final class PasswordBasedEncryption {
      * salt prefix followed by the {@link AesGcm#encrypt} output so {@link #unwrap} can recover the original PEK given the same password.
      */
     static EncryptedData wrap(byte[] plaintextPek, String passwordId, char[] password) {
-        byte[] salt = new byte[SALT_LENGTH_BYTES];
-        SECURE_RANDOM.nextBytes(salt);
+        byte[] salt = generateSalt();
 
         SecretKey kek = deriveKek(password, salt);
         byte[] inner = AesGcm.encrypt(kek, plaintextPek);
@@ -92,7 +91,13 @@ final class PasswordBasedEncryption {
         }
     }
 
-    private static SecretKey deriveKek(char[] password, byte[] salt) {
+    static byte[] generateSalt() {
+        byte[] salt = new byte[SALT_LENGTH_BYTES];
+        SECURE_RANDOM.nextBytes(salt);
+        return salt;
+    }
+
+    static SecretKey deriveKek(char[] password, byte[] salt) {
         try {
             SecretKeyFactory factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM);
             PBEKeySpec spec = new PBEKeySpec(password, salt, PBKDF2_ITERATIONS, KEK_LENGTH_BITS);

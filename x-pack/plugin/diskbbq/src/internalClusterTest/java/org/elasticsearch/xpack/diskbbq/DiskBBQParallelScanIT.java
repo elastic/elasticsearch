@@ -75,7 +75,7 @@ public class DiskBBQParallelScanIT extends ESIntegTestCase {
 
         for (int q = 0; q < 10; q++) {
             int k = randomIntBetween(1, 50);
-            Float visitPercentage = randomFrom(null, 5f, 50f);
+            Float visitPercentage = randomBoolean() ? null : randomFrom(5f, 50f);
             KnnSearchBuilder knn = new KnnSearchBuilder("vector", randomVector(), k, 2 * k, visitPercentage, null, null);
             assertResponse(prepareSearch("index").setKnnSearch(List.of(knn)).setSize(k), response -> {
                 assertNoFailures(response);

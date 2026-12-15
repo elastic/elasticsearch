@@ -72,26 +72,28 @@ public final class LuceneLongColumn extends LongColumn implements LuceneColumn {
 
     /**
      * Creates a sparse {@link LuceneLongColumn}: only documents whose bit is set in {@code validity}
-     * have a value. The {@code values} array has one little-endian 64-bit slot per document
-     * (including absent ones); absent slots may hold any value (they are never read).
+     * have a value. The {@code values} array has one little-endian 64-bit slot per present document;
+     * absent documents take none.
      *
-     * @param values   raw byte array, {@code docCount * 8} bytes; one 8-byte little-endian long per
-     *                 document position (present or absent).
-     * @param validity the presence bitset; {@code null} is not allowed for a sparse factory (use
-     *                 {@link #longColumn} for a dense column).
-     * @param docCount total number of documents (including absent ones).
+     * @param values     raw byte array holding one 8-byte little-endian long per present document, in document order, in its
+     *                   first {@code valueCount * 8} bytes; any bytes after those are ignored.
+     * @param validity   the presence bitset; {@code null} is not allowed for a sparse factory (use
+     *                   {@link #longColumn} for a dense column).
+     * @param valueCount the number of present documents.
+     * @param docCount   total number of documents (including absent ones).
      */
     public static LuceneLongColumn sparseLongColumn(
         byte[] values,
         FixedBitSet validity,
+        int valueCount,
         int docCount,
         String name,
         IndexableFieldType fieldType,
         LongColumn.NumericKind kind
     ) {
         assert validity != null : "use longColumn() for a dense (all-present) column";
-        assert values.length == docCount * 8 : "values.length must equal docCount * 8";
-        EscfLongColumn column = new EscfLongColumn(docCount, validity, new BytesArray(values));
+        assert values.length >= valueCount * 8 : "values holds " + values.length + " bytes for " + valueCount + " values";
+        EscfLongColumn column = new EscfLongColumn(docCount, validity, new BytesArray(values, 0, valueCount * 8));
         return new LuceneLongColumn(column, name, fieldType, Density.SPARSE, kind, null);  // validity != null → always sparse
     }
 

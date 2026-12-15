@@ -63,7 +63,7 @@ public final class ColumnarOffsetsBuilder {
      * single value can express about order and shape. The row path applies the same skip in
      * {@code FieldArrayContext#addToLuceneDocument}.
      *
-     * <p>An {@code ARRAY} column represents an absent row as a zero-width offset range, so this one check
+     * <p>Absent rows have no slots at all, and an empty array a zero-width offset range, so this one check
      * also excludes absent rows and empty arrays.
      */
     static final int MIN_RECORDED_SLOTS = 2;
@@ -92,35 +92,35 @@ public final class ColumnarOffsetsBuilder {
         assert source instanceof EscfArrayColumn : "expected ARRAY, got " + EscfColumnKind.name(source.kind());
         final EscfArrayColumn arrayColumn = (EscfArrayColumn) source;
 
+        // One slot range per present document: the document of a range is found by walking the column's present rows.
         final EscfColumnData data = arrayColumn.columnData();
         final int[] rowOffsets = data.offsets();
-        final int docCount = data.docCount();
-        final int maxSlotCount = findMaxSlotCount(rowOffsets, docCount);
+        final int maxSlotCount = findMaxSlotCount(rowOffsets, data.valueCount());
         // Also the empty-batch test: if any document records at all, maxSlotCount reaches MIN_RECORDED_SLOTS.
         if (maxSlotCount < MIN_RECORDED_SLOTS) {
             return null;
         }
         final LongTupleCursor cursor = switch (arrayColumn.leafValueKind()) {
             case EscfColumnKind.LONG -> arrayColumn.longCursor();
-            case EscfColumnKind.STRING, EscfColumnKind.BINARY -> batchRankCursor(arrayColumn, rowOffsets, docCount);
+            case EscfColumnKind.STRING, EscfColumnKind.BINARY -> batchRankCursor(arrayColumn, rowOffsets);
             default -> throw new AssertionError("unexpected element kind: " + EscfColumnKind.name(arrayColumn.leafValueKind()));
         };
-        return encodeColumn(cursor, rowOffsets, docCount, maxSlotCount, offsetsFieldName, recycler, ownedSink);
+        return encodeColumn(cursor, arrayColumn, rowOffsets, maxSlotCount, offsetsFieldName, recycler, ownedSink);
     }
 
     /** Widest per-document slot range. */
-    private static int findMaxSlotCount(int[] rowOffsets, int docCount) {
+    private static int findMaxSlotCount(int[] rowOffsets, int valueCount) {
         int max = 0;
-        for (int doc = 0; doc < docCount; doc++) {
-            max = Math.max(max, rowOffsets[doc + 1] - rowOffsets[doc]);
+        for (int v = 0; v < valueCount; v++) {
+            max = Math.max(max, rowOffsets[v + 1] - rowOffsets[v]);
         }
         return max;
     }
 
     private static LuceneBinaryColumn encodeColumn(
         LongTupleCursor cursor,
+        EscfArrayColumn source,
         int[] rowOffsets,
-        int docCount,
         int maxSlotCount,
         String offsetsFieldName,
         Recycler<BytesRef> recycler,
@@ -137,8 +137,11 @@ public final class ColumnarOffsetsBuilder {
             // One stream for the whole batch, rewound per document: bytes() is bounded by the stream position
             // and setBinary copies immediately, so rewriting over the previous document is safe. The stream
             // grows to the widest document's encoding and then stops allocating.
-            for (int doc = 0; doc < docCount; doc++) {
-                final int slotCount = rowOffsets[doc + 1] - rowOffsets[doc];
+            final EscfColumnCursor rows = source.cursor();
+            while (rows.nextPresent()) {
+                final int doc = rows.row();
+                final int v = rows.denseRowIndex();
+                final int slotCount = rowOffsets[v + 1] - rowOffsets[v];
                 // Drains skipped documents too: the cursor advances per element, so every document's slots
                 // are consumed to keep it in step with rowOffsets.
                 gatherSlots(cursor, doc, slotCount, slotValues);
@@ -166,7 +169,7 @@ public final class ColumnarOffsetsBuilder {
                 }
                 columnBuilder.setBinary(doc, encodedOffsets);
             }
-            EscfColumnData colData = columnBuilder.finish(docCount);
+            EscfColumnData colData = columnBuilder.finish(source.docCount());
             ownedSink.accept(colData);
             return LuceneBinaryColumn.of(colData, offsetsFieldName, OFFSETS_FIELD_TYPE);
         }
@@ -227,15 +230,18 @@ public final class ColumnarOffsetsBuilder {
      * {@code BytesRef} order). Elements from documents with fewer than {@link #MIN_RECORDED_SLOTS} slots
      * are drained without hashing.
      */
-    private static int[] batchRanksPerSlot(EscfArrayColumn source, int[] rowOffsets, int docCount) {
-        final int totalSlots = rowOffsets[docCount];
+    private static int[] batchRanksPerSlot(EscfArrayColumn source, int[] rowOffsets) {
+        final int totalSlots = rowOffsets[rowOffsets.length - 1];
         final BytesRefHash values = new BytesRefHash();
         final int[] termIds = new int[totalSlots];
         // retainValues=false: add() copies each value into the hash's pool before the cursor advances.
         final ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
-        for (int doc = 0; doc < docCount; doc++) {
-            final int slotStart = rowOffsets[doc];
-            final int slotCount = rowOffsets[doc + 1] - slotStart;
+        final EscfColumnCursor rows = source.cursor();
+        while (rows.nextPresent()) {
+            final int doc = rows.row();
+            final int v = rows.denseRowIndex();
+            final int slotStart = rowOffsets[v];
+            final int slotCount = rowOffsets[v + 1] - slotStart;
             final boolean needsHash = slotCount >= MIN_RECORDED_SLOTS;
             for (int slot = 0; slot < slotCount; slot++) {
                 final int advanced = cursor.nextDoc();
@@ -263,13 +269,12 @@ public final class ColumnarOffsetsBuilder {
 
     /**
      * Exposes {@link #batchRanksPerSlot} as a cursor with the same shape {@link EscfArrayColumn#longCursor}
-     * produces: one doc id per element, with empty and absent rows skipped by their zero-width offset range.
+     * produces: one doc id per element, with absent rows and empty arrays skipped.
      */
-    private static LongTupleCursor batchRankCursor(EscfArrayColumn source, int[] rowOffsets, int docCount) {
-        final int[] slotRanks = batchRanksPerSlot(source, rowOffsets, docCount);
+    private static LongTupleCursor batchRankCursor(EscfArrayColumn source, int[] rowOffsets) {
+        final int[] slotRanks = batchRanksPerSlot(source, rowOffsets);
+        final EscfColumnCursor rows = source.cursor();
         return new LongTupleCursor() {
-            private int currentDoc = -1;
-            private int rowEnd = 0;
             private int remainingInRow = 0;
             private int nextSlot = 0;
             private long currentValue;
@@ -277,18 +282,16 @@ public final class ColumnarOffsetsBuilder {
             @Override
             public int nextDoc() {
                 while (remainingInRow == 0) {
-                    if (currentDoc + 1 >= docCount) {
+                    if (rows.nextPresent() == false) {
                         return DocIdSetIterator.NO_MORE_DOCS;
                     }
-                    currentDoc++;
-                    final int nextEnd = rowOffsets[currentDoc + 1];
-                    remainingInRow = nextEnd - rowEnd;
-                    rowEnd = nextEnd;
+                    final int v = rows.denseRowIndex();
+                    remainingInRow = rowOffsets[v + 1] - rowOffsets[v];
                 }
                 remainingInRow--;
                 // longValue() may be called more than once per nextDoc(), so the value is read here.
                 currentValue = slotRanks[nextSlot++];
-                return currentDoc;
+                return rows.row();
             }
 
             @Override

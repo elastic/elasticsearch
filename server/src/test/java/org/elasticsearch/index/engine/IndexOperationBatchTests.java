@@ -439,7 +439,8 @@ public class IndexOperationBatchTests extends ESTestCase {
     }
 
     public void testSliceOutOfRangeThrows() {
-        final int n = randomIntBetween(2, 8);
+        // at least three rows, so that a non-empty slice remains after skipping two
+        final int n = randomIntBetween(3, 8);
         final IndexOperationBatch batch = primaryBatch(n);
         final IndexOperationBatch.BatchSlicer slicer = batch.slicer();
         // past docCount

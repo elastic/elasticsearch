@@ -4643,6 +4643,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
         // One little-endian slot per document for the raw bits of the magnitude of normalized cosine vectors; allocated on the
         // first document that needs it, since unit vectors and every other similarity store none.
         byte[] magnitudes = null;
+        int magnitudeCount = 0;
         FixedBitSet hasMagnitude = null;
         final EscfColumnCursor docs = source.cursor();
         while (docs.nextPresent()) {
@@ -4691,11 +4692,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     vector[i] /= length;
                 }
                 if (magnitudes == null) {
+                    // one slot per document with a magnitude, so at most one per document
                     magnitudes = new byte[docCount * Long.BYTES];
                     hasMagnitude = new FixedBitSet(docCount);
                 }
                 // FloatDocValuesField stores the float's raw bits as a numeric doc value.
-                ByteUtils.writeLongLE(Float.floatToRawIntBits(length), magnitudes, doc * Long.BYTES);
+                ByteUtils.writeLongLE(Float.floatToRawIntBits(length), magnitudes, magnitudeCount++ * Long.BYTES);
                 hasMagnitude.set(doc);
             }
             vectors[doc] = vector;
@@ -4713,6 +4715,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 LuceneLongColumn.sparseLongColumn(
                     magnitudes,
                     hasMagnitude,
+                    magnitudeCount,
                     docCount,
                     ft.name() + COSINE_MAGNITUDE_FIELD_SUFFIX,
                     NumericDocValuesField.TYPE,

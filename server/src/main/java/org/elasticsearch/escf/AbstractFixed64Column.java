@@ -25,35 +25,30 @@ import java.io.UncheckedIOException;
 
 /**
  * Shared base for the fixed-width 64-bit columns (LONG and DOUBLE), whose values are contiguous
- * little-endian 8-byte slots ({@code data.getLongLE(d * 8)}).
+ * little-endian 8-byte slots, one per present document ({@code data.getLongLE(v * 8)} for the {@code v}-th value).
  */
 abstract class AbstractFixed64Column extends EscfColumn {
 
     protected final BytesReference data;
 
     AbstractFixed64Column(int docCount, FixedBitSet validity, BytesReference data) {
-        super(docCount, validity);
-        assert assertDataValid(docCount, data);
+        super(docCount, validity, data.length() / 8);
+        assert assertDataValid(data);
         // We do not handle lifecycle here. Unwrap to reduce indirection.
         this.data = ReleasableBytesReference.unwrap(data);
     }
 
-    /**
-     * Returns a new dense {@link DenseLongValuesCursor} positioned before the first row of this
-     * column's window. The column must be fully present ({@link #validity} {@code == null}); call
-     * this only on dense columns (e.g. array children).
-     */
+    /** Returns a new {@link DenseLongValuesCursor} over the values of this column's present rows, in row order. */
     DenseLongValuesCursor longValuesCursor() {
-        assert validity == null : "values cursor is only valid for dense (fully-present) columns";
-        return new DenseLongValuesCursor(docCount, this);
+        return new DenseLongValuesCursor(valueCount, this);
     }
 
     /** The value stored in {@code raw}, the raw 8-byte slot of a row, narrowed to a float. */
     abstract float toFloat(long raw);
 
     /**
-     * Narrows the values of rows {@code [from, from + dst.length)} to floats into {@code dst}, reading the slots chunk by chunk
-     * rather than one random access per row.
+     * Narrows the values {@code [from, from + dst.length)} to floats into {@code dst}, reading the slots chunk by chunk
+     * rather than one random access per value.
      */
     private void readFloats(int from, float[] dst) {
         int i = 0;
@@ -100,16 +95,18 @@ abstract class AbstractFixed64Column extends EscfColumn {
 
         /** The raw little-endian 8-byte slot of the current row. */
         final long rawLong() {
-            return column.data.getLongLE(current() * 8);
+            return column.data.getLongLE(denseRowIndex() * 8);
         }
 
         /**
          * Narrows the values of the current row and the rows after it to floats into {@code dst}, which must not be empty, and
-         * leaves the cursor on the last row read. Reads the slots chunk by chunk rather than one row at a time.
+         * leaves the cursor on the last row read. Reads the slots chunk by chunk rather than one row at a time. Only a column without
+         * absent rows, such as an array's elements, reads its rows this way.
          */
         final void readFloats(float[] dst) {
+            assert column.validity == null : "bulk reads go over consecutive values, which only a column without absent rows has";
             final int from = current();
-            column.readFloats(from, dst);
+            column.readFloats(denseRowIndex(), dst);
             advanceTo(from + dst.length - 1);
         }
 
@@ -153,7 +150,7 @@ abstract class AbstractFixed64Column extends EscfColumn {
     /**
      * Returns a new {@link LongTupleCursor} positioned before the first row of this column's window.
      * Absent rows (tracked by the {@link #validity} bitset) are skipped; present rows are yielded in
-     * ascending order. Dense columns (no absent rows) iterate every row without any bitset overhead.
+     * ascending order, each reading the next value of the payload.
      *
      * <p>The yielded {@code longValue()} is the <em>raw 64-bit stored word</em>: for a
      * {@link EscfLongColumn} that is the long value; for a {@link EscfDoubleColumn} that is
@@ -164,9 +161,8 @@ abstract class AbstractFixed64Column extends EscfColumn {
         return new LongCursor(this);
     }
 
-    private static boolean assertDataValid(int docCount, BytesReference data) {
-        assert data.length() == (long) docCount * 8
-            : "fixed-64 column data length " + data.length() + " != docCount * 8 = " + ((long) docCount * 8);
+    private static boolean assertDataValid(BytesReference data) {
+        assert data.length() % 8 == 0 : "fixed-64 column data length " + data.length() + " is not a multiple of 8";
         try {
             BytesRefIterator iter = data.iterator();
             BytesRef chunk;
@@ -182,27 +178,20 @@ abstract class AbstractFixed64Column extends EscfColumn {
     private static final class LongCursor extends LongTupleCursor {
         private final EscfColumnCursor present;
         private final DenseLongValuesCursor values;
-        private int lastRow = -1;
         private long currentValue;
 
         LongCursor(AbstractFixed64Column column) {
             this.present = column.cursor();
-            this.values = new DenseLongValuesCursor(column.docCount, column);
+            this.values = column.longValuesCursor();
         }
 
         @Override
         public int nextDoc() {
-            int doc = present.nextPresent() ? present.row() : DocIdSetIterator.NO_MORE_DOCS;
-            if (doc == DocIdSetIterator.NO_MORE_DOCS) {
-                return doc;
-            }
-            int toSkip = doc - lastRow - 1;
-            if (toSkip > 0) {
-                values.skip(toSkip);
+            if (present.nextPresent() == false) {
+                return DocIdSetIterator.NO_MORE_DOCS;
             }
             currentValue = values.nextLong();
-            lastRow = doc;
-            return doc;
+            return present.row();
         }
 
         @Override
@@ -212,9 +201,8 @@ abstract class AbstractFixed64Column extends EscfColumn {
     }
 
     /**
-     * A forward-only, dense (no absent-row skipping) cursor over the raw 64-bit words of a
-     * {@link AbstractFixed64Column}. The caller is responsible for skipping absent rows; this cursor
-     * always advances exactly one word per call. See {@link LongCursor} for the sparse wrapper.
+     * A forward-only cursor over the raw 64-bit words of a {@link AbstractFixed64Column}, one per present row in row order. It
+     * advances exactly one word per call. See {@link LongCursor} for the wrapper that pairs each value with its row.
      */
     static final class DenseLongValuesCursor extends LongValuesCursor {
         private final BytesRefIterator iter;
@@ -252,20 +240,6 @@ abstract class AbstractFixed64Column extends EscfColumn {
             long val = ByteUtils.readLongLE(currentBytes, currentBytesOffset);
             currentBytesOffset += 8;
             return val;
-        }
-
-        /** Advances past {@code n} values without reading them. */
-        void skip(int n) {
-            pos += n;
-            while (n > 0) {
-                if (currentBytesOffset >= currentBytesEnd) {
-                    nextChunk();
-                }
-                int longsAvailable = (currentBytesEnd - currentBytesOffset) >> 3;
-                int toSkip = Math.min(n, longsAvailable);
-                currentBytesOffset += toSkip << 3;
-                n -= toSkip;
-            }
         }
 
         @Override

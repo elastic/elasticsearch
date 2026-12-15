@@ -69,7 +69,9 @@ public final class EscfLongColumn extends AbstractFixed64Column {
     EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
         final int from = fromCursor.boundary();
         final int count = toCursor.boundary() - from;
-        return new EscfLongColumn(count, windowValidity(validity, from, count), data.slice(from * 8, count * 8));
+        final int valueFrom = fromCursor.valuesBefore();
+        final int values = toCursor.valuesBefore() - valueFrom;
+        return new EscfLongColumn(count, windowValidity(validity, from, count), data.slice(valueFrom * 8, values * 8));
     }
 
     @Override

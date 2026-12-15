@@ -175,11 +175,11 @@ public class EscfCursorsTests extends ESTestCase {
     }
 
     public void testLongTupleCursorConsecutiveAbsentRows() {
-        // [10, absent, absent, 40] — toSkip accumulates to 2 before the single skip() call.
+        // [10, absent, absent, 40] — the payload holds the values of the present rows only.
         FixedBitSet validity = new FixedBitSet(4);
         validity.set(0); // row 0 present
         validity.set(3); // row 3 present; rows 1 and 2 absent (bits clear)
-        EscfLongColumn col = new EscfLongColumn(4, validity, longChunk(10L, 0L, 0L, 40L));
+        EscfLongColumn col = new EscfLongColumn(4, validity, longChunk(10L, 40L));
         List<long[]> tuples = drainLongTuples(col.longCursor());
         assertEquals(2, tuples.size());
         assertLongTuple(0, 10L, tuples.get(0));
@@ -187,13 +187,11 @@ public class EscfCursorsTests extends ESTestCase {
     }
 
     public void testLongTupleCursorAbsentRowsSpanChunkBoundary() {
-        // [10, absent, absent, 40], chunk split after row 1: [10, 0] | [0, 40].
-        // skip(2) must call nextChunk() mid-skip (exhausts chunk 1 after skipping row 1,
-        // then skips row 2 from chunk 2), and nextLong() reads row 3's value from chunk 2.
+        // [10, absent, absent, 40], one value per chunk: [10] | [40]. Reading row 3's value crosses into the second chunk.
         FixedBitSet validity = new FixedBitSet(4);
         validity.set(0); // row 0 present
         validity.set(3); // row 3 present; rows 1 and 2 absent (bits clear)
-        BytesReference data = CompositeBytesReference.of(longChunk(10L, 0L), longChunk(0L, 40L));
+        BytesReference data = CompositeBytesReference.of(longChunk(10L), longChunk(40L));
         EscfLongColumn col = new EscfLongColumn(4, validity, data);
         List<long[]> tuples = drainLongTuples(col.longCursor());
         assertEquals(2, tuples.size());
@@ -323,7 +321,7 @@ public class EscfCursorsTests extends ESTestCase {
 
         // All-absent column has kind LONG (the default), so we use a raw column
         // to get a string column with all absent. Build directly.
-        EscfColumnData data = EscfColumnData.ofVarWidth(EscfColumnKind.STRING, 2, absentAll(2), new int[] { 0, 0, 0 }, BytesArray.EMPTY);
+        EscfColumnData data = EscfColumnData.ofVarWidth(EscfColumnKind.STRING, 2, absentAll(2), new int[] { 0 }, BytesArray.EMPTY);
         assertEquals(DocIdSetIterator.NO_MORE_DOCS, EscfColumn.from(data).bytesRefCursor(randomBoolean()).nextDoc());
     }
 
@@ -366,9 +364,9 @@ public class EscfCursorsTests extends ESTestCase {
     }
 
     public void testBinaryTupleCursorSparse() {
-        // Row 0: [0x01], row 1: absent (same offsets), row 2: [0x02, 0x03]
+        // Row 0: [0x01], row 1: absent (no offsets entry), row 2: [0x02, 0x03]
         byte[] rawData = { 0x01, 0x02, 0x03 };
-        int[] offs = { 0, 1, 1, 3 };
+        int[] offs = { 0, 1, 3 };
         FixedBitSet validity = new FixedBitSet(3);
         validity.set(0); // row 0 present
         validity.set(2); // row 2 present; row 1 absent (bit clear)
@@ -485,13 +483,12 @@ public class EscfCursorsTests extends ESTestCase {
 
     public void testVarTupleCursorAbsentRowsSpanChunkBoundary() {
         // Rows: [0x01], absent, absent, [0x02, 0x03, 0x04]
-        // offsets: {0, 1, 1, 1, 4} — absent rows are zero-width
-        // Data split: first chunk [0x01], second chunk [0x02, 0x03, 0x04].
-        // skip(2) must walk past the two absent (zero-width) rows, then nextValue() crosses into the second chunk.
+        // offsets: {0, 1, 4} — absent rows have no entry
+        // Data split: first chunk [0x01], second chunk [0x02, 0x03, 0x04]; row 3's value crosses into the second chunk.
         byte[] chunk1 = { 0x01 };
         byte[] chunk2 = { 0x02, 0x03, 0x04 };
         BytesReference data = CompositeBytesReference.of(new BytesArray(chunk1), new BytesArray(chunk2));
-        int[] offs = { 0, 1, 1, 1, 4 };
+        int[] offs = { 0, 1, 4 };
         FixedBitSet validity = new FixedBitSet(4);
         validity.set(0); // row 0 present
         validity.set(3); // row 3 present; rows 1 and 2 absent

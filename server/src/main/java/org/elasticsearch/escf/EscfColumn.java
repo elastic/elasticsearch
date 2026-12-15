@@ -39,15 +39,25 @@ public abstract class EscfColumn {
      */
     final FixedBitSet validity;
 
-    EscfColumn(int docCount, FixedBitSet validity) {
+    /**
+     * The number of present documents. The payload of every kind holds values for the present documents only, in document order,
+     * so a value is addressed by the number of present documents before it (see {@link EscfColumnCursor}).
+     */
+    final int valueCount;
+
+    /** @param valueCount the number of present documents, which each kind knows from its payload or is given */
+    EscfColumn(int docCount, FixedBitSet validity, int valueCount) {
         if (docCount >= DocIdSetIterator.NO_MORE_DOCS) {
             throw new IllegalArgumentException(
                 "docCount " + docCount + " must be less than DocIdSetIterator.NO_MORE_DOCS (" + DocIdSetIterator.NO_MORE_DOCS + ")"
             );
         }
         assert validity == null || validity.length() == docCount : "validity length " + validity.length() + " != docCount " + docCount;
+        assert valueCount == (validity == null ? docCount : validity.cardinality())
+            : valueCount + " values for " + (validity == null ? docCount : validity.cardinality()) + " present documents";
         this.docCount = docCount;
         this.validity = validity;
+        this.valueCount = valueCount;
     }
 
     /** The column kind (see {@link EscfColumnKind}). */
@@ -74,6 +84,7 @@ public abstract class EscfColumn {
     /** Builds the typed column view for {@code col}, dispatching on its kind. The fields are already native. */
     public static EscfColumn from(EscfColumnData col) {
         int docCount = col.docCount();
+        int valueCount = col.valueCount();
         FixedBitSet validity = windowValidity(col.validity(), 0, docCount);
         return switch (col.kind()) {
             case EscfColumnKind.LONG -> new EscfLongColumn(docCount, validity, col.data());
@@ -84,20 +95,30 @@ public abstract class EscfColumn {
                 col.lexicalForms() == null ? null : (EscfStringColumn) from(col.lexicalForms())
             );
             case EscfColumnKind.FLOAT -> new EscfFloatColumn(docCount, validity, col.data());
-            case EscfColumnKind.BOOL -> new EscfBoolColumn(docCount, validity, windowBitSet(col.values(), 0, docCount));
-            case EscfColumnKind.STRING -> new EscfStringColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
-            case EscfColumnKind.BINARY -> new EscfBinaryColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
+            case EscfColumnKind.BOOL -> new EscfBoolColumn(docCount, validity, valueCount, windowBitSet(col.values(), 0, valueCount));
+            case EscfColumnKind.STRING -> new EscfStringColumn(
+                docCount,
+                validity,
+                col.data(),
+                new IntsRef(col.offsets(), 0, valueCount + 1)
+            );
+            case EscfColumnKind.BINARY -> new EscfBinaryColumn(
+                docCount,
+                validity,
+                col.data(),
+                new IntsRef(col.offsets(), 0, valueCount + 1)
+            );
             case EscfColumnKind.ARRAY -> new EscfArrayColumn(
                 docCount,
                 validity,
                 from(col.child()),
-                new IntsRef(col.offsets(), 0, docCount + 1)
+                new IntsRef(col.offsets(), 0, valueCount + 1)
             );
             case EscfColumnKind.UNION -> new EscfUnionColumn(
                 docCount,
                 validity,
                 col.typeVector(),
-                new IntsRef(col.offsets(), 0, docCount + 1),
+                new IntsRef(col.offsets(), 0, valueCount + 1),
                 col.data()
             );
             default -> throw new IllegalStateException("Unknown ESCF column kind: " + EscfColumnKind.name(col.kind()));

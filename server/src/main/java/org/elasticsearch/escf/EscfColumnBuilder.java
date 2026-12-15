@@ -77,8 +77,6 @@ public final class EscfColumnBuilder implements Releasable {
     private static final byte UNION_CHILD_KIND = -2;
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final String STRING_WRITE_FAILED = "a string write threw; the column must be repaired with discardRow first";
-    /** Reusable zero buffer for bulk absent writes in {@link FixedNumericBuilder#addAbsents}. */
-    private static final byte[] ZERO_BYTES = new byte[512];
 
     private final CollisionPolicy policy;
     private final Recycler<BytesRef> recycler;
@@ -585,23 +583,24 @@ public final class EscfColumnBuilder implements Releasable {
      * {@link SourceValueType#TRUE}, {@link SourceValueType#FALSE}, {@link SourceValueType#ABSENT})
      * must be passed with a zero-length {@code payload}; numeric types must carry exactly 8 bytes.
      *
-     * <p>Absent rows do not advance the write cursor ({@code lastWrittenRow} is not updated), matching
-     * the convention of {@link #addAbsent()}.
+     * <p>An {@link SourceValueType#ABSENT} row is recorded as {@link #addAbsent()} records it: it takes no type vector entry and
+     * does not advance the write cursor ({@code lastWrittenRow} is not updated).
      */
     public void addRawUnionRow(byte type, BytesRef payload) {
         assert current instanceof UnionBuilder : "addRawUnionRow requires hintUnion() to have been called first";
         UnionBuilder ub = (UnionBuilder) current;
         int row = ub.rowsConsumed();
+        if (type == SourceValueType.ABSENT) {
+            assert payload.length == 0 : "an absent row has no payload";
+            ub.addAbsent();
+            return;
+        }
         ub.beginInlineSlot(type);
         if (payload.length > 0) {
             ub.slotBytes(payload.bytes, payload.offset, payload.length);
         }
-        if (type == SourceValueType.ABSENT) {
-            ub.endAbsentSlot();
-        } else {
-            ub.endInlineSlot();
-            lastWrittenRow = row;
-        }
+        ub.endInlineSlot();
+        lastWrittenRow = row;
     }
 
     private void setBytes(int row, byte kind, byte[] bytes, int off, int len) {
@@ -988,7 +987,7 @@ public final class EscfColumnBuilder implements Releasable {
         UnionBuilder union = rewriteArrayToUnion(ab, openRow); // rewrites rows [0, openRow) as committed slots
         // Re-open the current row as a UNION_ARRAY slot and replay its homogeneous elements with per-element types.
         union.beginInlineSlot(SourceValueType.UNION_ARRAY);
-        replayRowAsUnionElements(union, ab, openRow);
+        replayLastRowAsUnionElements(union, ab);
         current = union;
         appendUnionArrayElement(typeByte, longBits, dbl, bytes, off, len);
     }
@@ -1031,7 +1030,7 @@ public final class EscfColumnBuilder implements Releasable {
     /**
      * Rewrites the first {@code upToRow} rows of {@code ab} into a fresh {@link UnionBuilder}: present
      * non-empty rows become {@code FIXED_ARRAY} slots (fixed children bulk-copied), present empty rows
-     * become zero-length {@code UNION_ARRAY} slots, absent rows become {@code ABSENT} slots.
+     * become zero-length {@code UNION_ARRAY} slots, absent rows become absent union rows.
      * Rows {@code [upToRow, rowsConsumed)} are left for the caller.
      */
     private UnionBuilder rewriteArrayToUnion(ArrayBuilder ab, int upToRow) {
@@ -1041,9 +1040,15 @@ public final class EscfColumnBuilder implements Releasable {
         int width = fixedWidth(ab.childKind);
         // Unresolved kind (only empty arrays/absents) never reaches the typed slot branch below.
         byte elemType = ab.childKind == UNSET_ARRAY_KIND ? 0 : childInlineType(ab.childKind);
+        int entry = 0;
         for (int r = 0; r < upToRow; r++) {
-            int from = ab.rowOffsets[r];
-            int to = ab.rowOffsets[r + 1];
+            int from = 0;
+            int to = 0;
+            if (ab.hasEntry(r)) {
+                from = ab.rowOffsets[entry];
+                to = ab.rowOffsets[entry + 1];
+                entry++;
+            }
             if (ab.isAbsentRow(r, from, to)) {
                 union.addAbsent();
             } else if (from == to) {
@@ -1072,12 +1077,12 @@ public final class EscfColumnBuilder implements Releasable {
         return union;
     }
 
-    /** Replays row {@code r} of {@code ab} into the currently-open union slot as typed elements. */
-    private void replayRowAsUnionElements(UnionBuilder union, ArrayBuilder ab, int r) {
+    /** Replays the last row of {@code ab}, which is present, into the currently-open union slot as typed elements. */
+    private void replayLastRowAsUnionElements(UnionBuilder union, ArrayBuilder ab) {
         int width = fixedWidth(ab.childKind);
         byte elemType = childInlineType(ab.childKind);
         BytesReference childBytes = ab.childData.bytes();
-        int from = ab.rowOffsets[r];
+        int from = ab.rowOffsets[ab.entries - 1];
         int to = ab.elemCount;
         if (ab.childKind == EscfColumnKind.FLOAT) {
             EscfFloatColumn.forEachRawBits(childBytes.slice(from * Float.BYTES, (to - from) * Float.BYTES), bits -> {
@@ -1246,7 +1251,10 @@ public final class EscfColumnBuilder implements Releasable {
 
     private abstract static class BaseBuilder implements TypedBuilder {
 
+        /** Rows accumulated so far, present and absent. */
         int count;
+        /** Present rows accumulated so far: the number of values, which every per-value vector holds an entry for. */
+        int valueCount;
         FixedBitSet validity;
 
         final long validityBytes() {
@@ -1318,13 +1326,14 @@ public final class EscfColumnBuilder implements Releasable {
             return length;
         }
 
-        /** Marks the current document present and advances {@code count}. */
+        /** Marks the current document present and advances {@code count} and {@code valueCount}. */
         final void advancePresent() {
             if (validity != null) {
                 validity = FixedBitSet.ensureCapacity(validity, count + 1);
                 validity.set(count);
             }
             count++;
+            valueCount++;
         }
 
         /** Marks {@code n} consecutive rows present; grows and fills the validity bitset once, if one exists. */
@@ -1334,6 +1343,62 @@ public final class EscfColumnBuilder implements Releasable {
                 validity.set(count, count + n);
             }
             count += n;
+            valueCount += n;
+        }
+
+        /**
+         * The number of values in the rows before row {@code rows}. Only {@link #truncate} asks, for the last row or two, so it
+         * walks back over the rows dropped.
+         */
+        final int valuesBefore(int rows) {
+            assert rows <= count : "row " + rows + " beyond " + count + " rows";
+            if (validity == null) {
+                return rows;
+            }
+            int values = valueCount;
+            for (int r = rows; r < count; r++) {
+                if (validity.get(r)) {
+                    values--;
+                }
+            }
+            return values;
+        }
+
+        /**
+         * Drops the rows from {@code rows} on and returns the number of values kept, to which the caller cuts its per-value
+         * vectors.
+         */
+        final int truncateRows(int rows) {
+            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
+            final int keep = valuesBefore(rows);
+            if (rows < count) {
+                clearValidity(rows);
+                count = rows;
+            }
+            valueCount = keep;
+            return keep;
+        }
+
+        /**
+         * The per-row element ranges of a {@link CollisionPolicy#MERGE} array that holds this column's values, one element per
+         * present row and an empty range per absent row (a MERGE array is finished without validity).
+         */
+        final int[] oneElementPerPresentRow() {
+            final int[] rowOffsets = new int[Math.max(16, count + 1)];
+            if (validity == null) {
+                for (int r = 0; r < count; r++) {
+                    rowOffsets[r] = r;
+                }
+            } else {
+                int elements = 0;
+                for (int r = 0; r < count; r++) {
+                    rowOffsets[r] = elements;
+                    if (validity.get(r)) {
+                        elements++;
+                    }
+                }
+            }
+            return rowOffsets;
         }
 
         @Override
@@ -1349,10 +1414,6 @@ public final class EscfColumnBuilder implements Releasable {
             if (validity != null) {
                 validity.clear(rows, count);
             }
-        }
-
-        final boolean isAbsentAt(int d) {
-            return validity != null && validity.get(d) == false;
         }
 
         @Override
@@ -1394,9 +1455,9 @@ public final class EscfColumnBuilder implements Releasable {
     }
 
     /**
-     * LONG / DOUBLE: 8-byte slots (LE), one per document; absent slots are written as zero. A DOUBLE column keeps
+     * LONG / DOUBLE: 8-byte slots (LE), one per present document; an absent document takes none. A DOUBLE column keeps
      * the stored spellings of its values in a {@link VarBuilder} sidecar that is created on the first spelling and
-     * kept in lockstep (one row per document, zero-length where there is none) from then on.
+     * kept in lockstep (one row per value, zero-length where there is none) from then on.
      */
     private static final class FixedNumericBuilder extends BaseBuilder {
         @Override
@@ -1441,36 +1502,20 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void addAbsent() {
-            writeLongLE(data, 0L);
-            if (lexicalForms != null) {
-                // Add empty to indicate the lack of spelling in a missing row
-                lexicalForms.addEmpty();
-            }
             advanceAbsent();
         }
 
         @Override
         public void addAbsents(int n) {
-            // Write n * 8 zero bytes in one shot, avoiding per-row stream-call overhead.
-            int remaining = n * Long.BYTES;
-            while (remaining > 0) {
-                int chunk = Math.min(remaining, ZERO_BYTES.length);
-                writeBytes(data, ZERO_BYTES, 0, chunk);
-                remaining -= chunk;
-            }
-            if (lexicalForms != null) {
-                // Add empty to indicate the lack of spelling in absent rows
-                lexicalForms.addEmpties(n);
-            }
             bulkAdvanceAbsent(n);
         }
 
-        /** The spellings sidecar, created on first use with an empty entry for every row written so far. */
+        /** The spellings sidecar, created on first use with an empty entry for every value written so far. */
         private VarBuilder lexicalForms() {
             if (lexicalForms == null) {
                 assert kind == EscfColumnKind.DOUBLE : "only doubles carry a lexical form";
                 lexicalForms = new VarBuilder(EscfColumnKind.STRING, recycler);
-                lexicalForms.addEmpties(count);
+                lexicalForms.addEmpties(valueCount);
             }
             return lexicalForms;
         }
@@ -1487,14 +1532,10 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void truncate(int rows) {
-            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
-            if (rows < count) {
-                clearValidity(rows);
-                count = rows;
-            }
-            data.seek((long) rows * Long.BYTES);
+            final int keep = truncateRows(rows);
+            data.seek((long) keep * Long.BYTES);
             if (lexicalForms != null) {
-                lexicalForms.truncate(rows);
+                lexicalForms.truncate(keep);
                 if (lexicalForms.dataLen == 0) {
                     // A stored spelling is never empty, so the sidecar holds none: it was created by a dropped row.
                     lexicalForms.discard();
@@ -1512,17 +1553,16 @@ public final class EscfColumnBuilder implements Releasable {
                 lexicalForms = null;
             }
             byte present = kind == EscfColumnKind.LONG ? SourceValueType.LONG : SourceValueType.DOUBLE;
-            byte[] typeVec = new byte[count];
-            int[] offsets = new int[count + 1];
-            for (int i = 0; i < count; i++) {
-                typeVec[i] = isAbsentAt(i) ? SourceValueType.ABSENT : present;
+            byte[] typeVec = new byte[Math.max(16, valueCount)];
+            Arrays.fill(typeVec, 0, valueCount, present);
+            int[] offsets = new int[Math.max(16, valueCount + 1)];
+            for (int i = 0; i <= valueCount; i++) {
                 offsets[i] = i * 8;
             }
-            offsets[count] = count * 8;
-            // Adopts the positional data buffer verbatim; null out to prevent double-close via discard().
+            // Adopts the data buffer verbatim; null out to prevent double-close via discard().
             RecyclerBytesStreamOutput adopted = data;
             data = null;
-            return new UnionBuilder(adopted, typeVec, offsets, count * 8, count, validity);
+            return new UnionBuilder(adopted, typeVec, offsets, valueCount * 8, count, valueCount, validity);
         }
 
         @Override
@@ -1530,46 +1570,29 @@ public final class EscfColumnBuilder implements Releasable {
             // Only MERGE promotes a scalar column to an array, and spellings are only recorded under SPLIT (the
             // encoder and the scatterer); a MERGE builder therefore never has a sidecar to carry over.
             assert lexicalForms == null : "a column with stored spellings is never promoted to an array";
-            int[] rowOffsets = new int[Math.max(16, count + 1)];
-            if (validity == null) {
-                // Dense: positional == element-packed. Adopt the data buffer; null out to prevent double-close via discard().
-                int[] childOffsets = new int[Math.max(16, count + 2)];
-                for (int i = 0; i < count; i++) {
-                    rowOffsets[i] = i;
-                }
-                RecyclerBytesStreamOutput adopted = data;
-                data = null;
-                return new ArrayBuilder(kind, adopted, childOffsets, rowOffsets, count, count * 8, count, null, recycler);
-            }
-            // Sparse: compact present slots into a fresh element-packed stream (the [swap]).
-            BytesReference positional = data.bytes();
-            RecyclerBytesStreamOutput childData = newStream(recycler);
-            int[] childOffsets = new int[Math.max(16, count + 2)];
-            int elemCount = 0;
-            int childDataLen = 0;
-            try {
-                for (int r = 0; r < count; r++) {
-                    rowOffsets[r] = elemCount;
-                    if (validity.get(r)) {
-                        childOffsets[elemCount] = childDataLen;
-                        positional.slice(r * 8, 8).writeTo(childData);
-                        childDataLen += 8;
-                        elemCount++;
-                    }
-                }
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-            data.close();
-            data = null; // handed off to the fresh childData above; null out so discard() does not double-close.
-            return new ArrayBuilder(kind, childData, childOffsets, rowOffsets, elemCount, childDataLen, count, validity, recycler);
+            // The data buffer holds one slot per value, which is the element-packed child layout already: adopt it, and null out
+            // to prevent double-close via discard(). A fixed-width child never reads its element offsets.
+            RecyclerBytesStreamOutput adopted = data;
+            data = null;
+            return new ArrayBuilder(
+                kind,
+                adopted,
+                new int[Math.max(16, valueCount + 2)],
+                oneElementPerPresentRow(),
+                valueCount,
+                valueCount * Long.BYTES,
+                count,
+                valueCount,
+                validity,
+                recycler
+            );
         }
 
         @Override
         public EscfColumnData finish(int docCount) {
             assert count == docCount : "builder count " + count + " != docCount " + docCount;
             if (lexicalForms != null) {
-                return EscfColumnData.ofDouble(docCount, validity, data.moveToBytesReference(), lexicalForms.finish(docCount));
+                return EscfColumnData.ofDouble(docCount, validity, data.moveToBytesReference(), lexicalForms.finish(valueCount));
             }
             return EscfColumnData.ofFixed64(kind, docCount, validity, data.moveToBytesReference());
         }
@@ -1581,7 +1604,7 @@ public final class EscfColumnBuilder implements Releasable {
         }
     }
 
-    /** BOOL: a value bitset (bit set = true). */
+    /** BOOL: a value bitset (bit set = true), one bit per present document. */
     private static final class BoolBuilder extends BaseBuilder {
         @Override
         public long ramBytesUsed() {
@@ -1606,17 +1629,19 @@ public final class EscfColumnBuilder implements Releasable {
             return EscfColumnKind.BOOL;
         }
 
-        /** The value at {@code row}, reading the tail past the end of the bitset as {@code false}. */
-        private boolean valueAt(int row) {
-            assert row >= 0 && row < count : "row " + row + " out of bounds for " + count + " rows";
-            return values != null && row < values.length() && values.get(row);
+        /** The {@code value}-th value, reading the tail past the end of the bitset as {@code false}. */
+        private boolean valueAt(int value) {
+            assert value >= 0 && value < valueCount : "value " + value + " out of bounds for " + valueCount + " values";
+            return values != null && value < values.length() && values.get(value);
         }
 
         @Override
         public void addBoolean(boolean value) {
             if (value) {
-                values = values == null ? new FixedBitSet(Math.max(64, count + 1)) : FixedBitSet.ensureCapacity(values, count + 1);
-                values.set(count);
+                values = values == null
+                    ? new FixedBitSet(Math.max(64, valueCount + 1))
+                    : FixedBitSet.ensureCapacity(values, valueCount + 1);
+                values.set(valueCount);
             }
             advancePresent();
         }
@@ -1634,46 +1659,39 @@ public final class EscfColumnBuilder implements Releasable {
         @Override
         public void repeatLastRow(int additionalCopies) {
             // A last value of false needs no bits set at all.
-            if (valueAt(count - 1)) {
-                values = FixedBitSet.ensureCapacity(values, count + additionalCopies);
-                values.set(count, count + additionalCopies);
+            if (valueAt(valueCount - 1)) {
+                values = FixedBitSet.ensureCapacity(values, valueCount + additionalCopies);
+                values.set(valueCount, valueCount + additionalCopies);
             }
             bulkAdvancePresent(additionalCopies);
         }
 
         @Override
         public void truncate(int rows) {
-            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
-            if (rows < count) {
-                if (values != null && rows < values.length()) {
-                    values.clear(rows, Math.min(count, values.length()));
-                }
-                clearValidity(rows);
-                count = rows;
+            final int values = valueCount;
+            final int keep = truncateRows(rows);
+            if (this.values != null && keep < this.values.length()) {
+                this.values.clear(keep, Math.min(values, this.values.length()));
             }
         }
 
         @Override
         public UnionBuilder promote(Recycler<BytesRef> recycler) {
-            byte[] typeVec = new byte[count];
-            for (int i = 0; i < count; i++) {
-                if (isAbsentAt(i)) {
-                    typeVec[i] = SourceValueType.ABSENT;
-                } else {
-                    typeVec[i] = valueAt(i) ? SourceValueType.TRUE : SourceValueType.FALSE;
-                }
+            byte[] typeVec = new byte[Math.max(16, valueCount)];
+            for (int i = 0; i < valueCount; i++) {
+                typeVec[i] = valueAt(i) ? SourceValueType.TRUE : SourceValueType.FALSE;
             }
-            return new UnionBuilder(newStream(recycler), typeVec, new int[count + 1], 0, count, validity);
+            return new UnionBuilder(newStream(recycler), typeVec, new int[Math.max(16, valueCount + 1)], 0, count, valueCount, validity);
         }
 
         @Override
         public EscfColumnData finish(int docCount) {
             assert count == docCount : "builder count " + count + " != docCount " + docCount;
-            return EscfColumnData.ofBool(docCount, validity, values);
+            return EscfColumnData.ofBool(docCount, validity, valueCount, values);
         }
     }
 
-    /** STRING / BINARY: raw bytes plus an offset vector. */
+    /** STRING / BINARY: raw bytes plus an offset vector with one entry per present document. */
     private static final class VarBuilder extends BaseBuilder {
         @Override
         public long ramBytesUsed() {
@@ -1722,23 +1740,19 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void addAbsent() {
-            recordOffset();
             advanceAbsent();
         }
 
         @Override
         public void addAbsents(int n) {
-            // VarBuilder writes no bytes for absent rows; bulk-fill the offset slots and advance.
-            offsets = ensureIntCapacity(offsets, count + n);
-            Arrays.fill(offsets, count, count + n, dataLen);
             bulkAdvanceAbsent(n);
         }
 
         @Override
         public void repeatLastRow(int additionalCopies) {
-            int blockBytes = dataLen - offsets[count - 1];
-            offsets = ensureIntCapacity(offsets, count + additionalCopies);
-            repeatIntBlock(offsets, count - 1, additionalCopies, blockBytes);
+            int blockBytes = dataLen - offsets[valueCount - 1];
+            offsets = ensureIntCapacity(offsets, valueCount + additionalCopies);
+            repeatIntBlock(offsets, valueCount - 1, additionalCopies, blockBytes);
             data.repeatLastBytes(blockBytes, additionalCopies);
             dataLen += blockBytes * additionalCopies;
             bulkAdvancePresent(additionalCopies);
@@ -1746,11 +1760,10 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void truncate(int rows) {
-            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
-            if (rows < count) {
-                dataLen = offsets[rows];
-                clearValidity(rows);
-                count = rows;
+            final int values = valueCount;
+            final int keep = truncateRows(rows);
+            if (keep < values) {
+                dataLen = offsets[keep];
             }
             data.seek(dataLen);
         }
@@ -1763,67 +1776,57 @@ public final class EscfColumnBuilder implements Releasable {
 
         /** Records {@code n} present, zero-length rows. */
         void addEmpties(int n) {
-            offsets = ensureIntCapacity(offsets, count + n);
-            Arrays.fill(offsets, count, count + n, dataLen);
+            offsets = ensureIntCapacity(offsets, valueCount + n);
+            Arrays.fill(offsets, valueCount, valueCount + n, dataLen);
             bulkAdvancePresent(n);
         }
 
         private void recordOffset() {
-            offsets = ensureIntCapacity(offsets, count + 1);
-            offsets[count] = dataLen;
+            offsets = ensureIntCapacity(offsets, valueCount + 1);
+            offsets[valueCount] = dataLen;
         }
 
         @Override
         public UnionBuilder promote(Recycler<BytesRef> recycler) {
             byte present = kind == EscfColumnKind.STRING ? SourceValueType.STRING : SourceValueType.BINARY;
-            byte[] typeVec = new byte[count];
-            for (int i = 0; i < count; i++) {
-                typeVec[i] = isAbsentAt(i) ? SourceValueType.ABSENT : present;
-            }
-            offsets = ensureIntCapacity(offsets, count + 1);
-            offsets[count] = dataLen;
+            byte[] typeVec = new byte[Math.max(16, valueCount)];
+            Arrays.fill(typeVec, 0, valueCount, present);
+            offsets = ensureIntCapacity(offsets, valueCount + 1);
+            offsets[valueCount] = dataLen;
             // Adopts both the data buffer and the offset array; null out to prevent double-close via discard().
             RecyclerBytesStreamOutput adopted = data;
             data = null;
-            return new UnionBuilder(adopted, typeVec, offsets, dataLen, count, validity);
+            return new UnionBuilder(adopted, typeVec, offsets, dataLen, count, valueCount, validity);
         }
 
         @Override
         public ArrayBuilder promoteToArray(Recycler<BytesRef> recycler) {
-            // The data buffer already holds only present bytes (absent rows wrote none), so it is adopted
-            // as-is in both dense and sparse cases; only the per-element offsets and row offsets differ.
-            offsets = ensureIntCapacity(offsets, count + 1);
-            offsets[count] = dataLen;
-            int[] rowOffsets = new int[Math.max(16, count + 1)];
-            // Adopts data; null out to prevent double-close via discard().
+            // The data buffer and the offsets hold one value per present row, which is the element-packed child layout already:
+            // both are adopted as-is; null out data to prevent double-close via discard().
+            offsets = ensureIntCapacity(offsets, valueCount + 1);
+            offsets[valueCount] = dataLen;
             RecyclerBytesStreamOutput adopted = data;
             data = null;
-            if (validity == null) {
-                // Dense: one element per row. Reuse the per-doc offsets as the per-element child offsets.
-                for (int i = 0; i < count; i++) {
-                    rowOffsets[i] = i;
-                }
-                return new ArrayBuilder(kind, adopted, offsets, rowOffsets, count, dataLen, count, null, recycler);
-            }
-            int[] childOffsets = new int[Math.max(16, count + 2)];
-            int elemCount = 0;
-            for (int r = 0; r < count; r++) {
-                rowOffsets[r] = elemCount;
-                if (validity.get(r)) {
-                    childOffsets[elemCount] = offsets[r];
-                    elemCount++;
-                }
-            }
-            childOffsets[elemCount] = dataLen;
-            return new ArrayBuilder(kind, adopted, childOffsets, rowOffsets, elemCount, dataLen, count, validity, recycler);
+            return new ArrayBuilder(
+                kind,
+                adopted,
+                offsets,
+                oneElementPerPresentRow(),
+                valueCount,
+                dataLen,
+                count,
+                valueCount,
+                validity,
+                recycler
+            );
         }
 
         @Override
         public EscfColumnData finish(int docCount) {
             assert count == docCount : "builder count " + count + " != docCount " + docCount;
-            offsets = ensureIntCapacity(offsets, count + 1);
-            offsets[count] = dataLen;
-            return EscfColumnData.ofVarWidth(kind, docCount, validity, Arrays.copyOf(offsets, docCount + 1), data.moveToBytesReference());
+            offsets = ensureIntCapacity(offsets, valueCount + 1);
+            offsets[valueCount] = dataLen;
+            return EscfColumnData.ofVarWidth(kind, docCount, validity, Arrays.copyOf(offsets, valueCount + 1), data.moveToBytesReference());
         }
 
         @Override
@@ -1833,8 +1836,9 @@ public final class EscfColumnBuilder implements Releasable {
     }
 
     /**
-     * ARRAY: per-row element-range offsets over a dense element-packed child. Under SPLIT a validity
-     * bitset distinguishes a present empty array from absent; under MERGE an absent row is an empty range.
+     * ARRAY: element-range offsets over a dense element-packed child. Under SPLIT a validity bitset distinguishes a present empty
+     * array from absent, and only present rows have a range. Under MERGE an absent row is an empty range, as the column is finished
+     * without validity, so every row has one.
      */
     private static final class ArrayBuilder extends BaseBuilder {
         @Override
@@ -1849,7 +1853,10 @@ public final class EscfColumnBuilder implements Releasable {
         private final Recycler<BytesRef> recycler;
         private final RecyclerBytesStreamOutput childData;
         private int[] childOffsets;
+        /** One element range per row with an entry (see {@link #hasEntry}), {@link #entries} of them. */
         private int[] rowOffsets;
+        /** The number of element ranges: the present rows under SPLIT, every row under MERGE. */
+        private int entries;
         private int elemCount;
         private int childDataLen;
         private boolean sealed;
@@ -1870,7 +1877,10 @@ public final class EscfColumnBuilder implements Releasable {
             this.rowOffsets = new int[16];
         }
 
-        /** Adoption constructor for {@link TypedBuilder#promoteToArray} (MERGE only); takes ownership of {@code childData}. */
+        /**
+         * Adoption constructor for {@link TypedBuilder#promoteToArray} (MERGE only); takes ownership of {@code childData}.
+         * {@code rowOffsets} holds a range for each of the {@code rows} rows.
+         */
         ArrayBuilder(
             byte childKind,
             RecyclerBytesStreamOutput childData,
@@ -1879,6 +1889,7 @@ public final class EscfColumnBuilder implements Releasable {
             int elemCount,
             int childDataLen,
             int rows,
+            int values,
             FixedBitSet validity,
             Recycler<BytesRef> recycler
         ) {
@@ -1888,9 +1899,11 @@ public final class EscfColumnBuilder implements Releasable {
             this.childData = childData;
             this.childOffsets = childOffsets;
             this.rowOffsets = rowOffsets;
+            this.entries = rows;
             this.elemCount = elemCount;
             this.childDataLen = childDataLen;
             this.count = rows;
+            this.valueCount = values;
             this.validity = validity;
         }
 
@@ -1905,16 +1918,26 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void addAbsent() {
-            rowOffsets = ensureIntCapacity(rowOffsets, count + 1);
-            rowOffsets[count] = elemCount;
+            if (splitValidity == false) {
+                rowOffsets = ensureIntCapacity(rowOffsets, entries + 1);
+                rowOffsets[entries++] = elemCount;
+            }
             advanceAbsent();
         }
 
         @Override
         public void addAbsents(int n) {
-            rowOffsets = ensureIntCapacity(rowOffsets, count + n);
-            Arrays.fill(rowOffsets, count, count + n, elemCount);
+            if (splitValidity == false) {
+                rowOffsets = ensureIntCapacity(rowOffsets, entries + n);
+                Arrays.fill(rowOffsets, entries, entries + n, elemCount);
+                entries += n;
+            }
             bulkAdvanceAbsent(n);
+        }
+
+        /** Whether row {@code r} has an element range: every row under MERGE, the present rows under SPLIT. */
+        boolean hasEntry(int r) {
+            return splitValidity == false || validity == null || validity.get(r);
         }
 
         @Override
@@ -1922,10 +1945,11 @@ public final class EscfColumnBuilder implements Releasable {
             assert sealed == false : "repeatLastRow would invalidate the sealed row and child fences";
             // Only the OTLP builder repeats rows, and its batches carry no spellings; a sidecar would have to be replicated too.
             assert childLexicalForms == null : "a repeated array row cannot carry spellings yet";
-            final int firstElem = rowOffsets[count - 1];
+            final int firstElem = rowOffsets[entries - 1];
             final int blockElems = elemCount - firstElem;
-            rowOffsets = ensureIntCapacity(rowOffsets, count + additionalCopies);
-            repeatIntBlock(rowOffsets, count - 1, additionalCopies, blockElems);
+            rowOffsets = ensureIntCapacity(rowOffsets, entries + additionalCopies);
+            repeatIntBlock(rowOffsets, entries - 1, additionalCopies, blockElems);
+            entries += additionalCopies;
             if (blockElems > 0) {
                 final int blockBytes;
                 final int width = fixedWidth(childKind);
@@ -1948,24 +1972,24 @@ public final class EscfColumnBuilder implements Releasable {
         @Override
         public void truncate(int rows) {
             assert sealed == false : "truncate would invalidate the sealed row and child fences";
-            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
-            if (rows < count) {
-                final int firstElem = rowOffsets[rows];
+            final int keepEntries = splitValidity ? valuesBefore(rows) : rows;
+            if (keepEntries < entries) {
+                final int firstElem = rowOffsets[keepEntries];
                 if (elemCount > firstElem) {
-                    childDataLen = childKind == EscfColumnKind.FLOAT ? firstElem * Float.BYTES : childOffsets[firstElem];
+                    childDataLen = fixedWidth(childKind) > 0 ? firstElem * fixedWidth(childKind) : childOffsets[firstElem];
                     elemCount = firstElem;
                     truncateLexicalForms(firstElem);
                 }
-                clearValidity(rows);
-                count = rows;
+                entries = keepEntries;
             }
+            truncateRows(rows);
             childData.seek(childDataLen);
         }
 
         /** Begins a new present row; the caller then appends zero or more elements. */
         void startRow() {
-            rowOffsets = ensureIntCapacity(rowOffsets, count + 1);
-            rowOffsets[count] = elemCount;
+            rowOffsets = ensureIntCapacity(rowOffsets, entries + 1);
+            rowOffsets[entries++] = elemCount;
             advancePresent();
         }
 
@@ -2100,8 +2124,8 @@ public final class EscfColumnBuilder implements Releasable {
             if (sealed) {
                 return;
             }
-            rowOffsets = ensureIntCapacity(rowOffsets, count + 1);
-            rowOffsets[count] = elemCount;
+            rowOffsets = ensureIntCapacity(rowOffsets, entries + 1);
+            rowOffsets[entries] = elemCount;
             childOffsets = ensureIntCapacity(childOffsets, elemCount + 1);
             childOffsets[elemCount] = childDataLen;
             sealed = true;
@@ -2116,8 +2140,9 @@ public final class EscfColumnBuilder implements Releasable {
         public EscfColumnData finish(int docCount) {
             assert count == docCount : "builder count " + count + " != docCount " + docCount;
             assert childKind != UNSET_ARRAY_KIND : "unresolved array child kind should be rewritten to a union before finish";
-            rowOffsets = ensureIntCapacity(rowOffsets, docCount + 1);
-            rowOffsets[docCount] = elemCount;
+            assert entries == (splitValidity ? valueCount : count) : entries + " element ranges for " + count + " rows";
+            rowOffsets = ensureIntCapacity(rowOffsets, entries + 1);
+            rowOffsets[entries] = elemCount;
             childOffsets = ensureIntCapacity(childOffsets, elemCount + 1);
             childOffsets[elemCount] = childDataLen;
             final EscfColumnData child;
@@ -2137,7 +2162,7 @@ public final class EscfColumnBuilder implements Releasable {
                 );
             }
             FixedBitSet arrayValidity = splitValidity ? validity : null;
-            return EscfColumnData.ofArray(docCount, arrayValidity, Arrays.copyOf(rowOffsets, docCount + 1), child);
+            return EscfColumnData.ofArray(docCount, arrayValidity, Arrays.copyOf(rowOffsets, entries + 1), child);
         }
 
         @Override
@@ -2148,7 +2173,7 @@ public final class EscfColumnBuilder implements Releasable {
         }
     }
 
-    /** UNION: a per-document {@link SourceValueType} vector, an offset vector, and a dense value buffer. */
+    /** UNION: a {@link SourceValueType} vector and an offset vector with one entry per present document, and a value buffer. */
     private static final class UnionBuilder extends BaseBuilder {
         @Override
         public long ramBytesUsed() {
@@ -2167,12 +2192,21 @@ public final class EscfColumnBuilder implements Releasable {
             this.typeVec = new byte[16];
         }
 
-        UnionBuilder(RecyclerBytesStreamOutput data, byte[] typeVec, int[] offsets, int dataLen, int count, FixedBitSet validity) {
+        UnionBuilder(
+            RecyclerBytesStreamOutput data,
+            byte[] typeVec,
+            int[] offsets,
+            int dataLen,
+            int count,
+            int values,
+            FixedBitSet validity
+        ) {
             this.data = data;
             this.typeVec = typeVec;
             this.offsets = offsets;
             this.dataLen = dataLen;
             this.count = count;
+            this.valueCount = values;
             this.validity = validity;
         }
 
@@ -2266,11 +2300,6 @@ public final class EscfColumnBuilder implements Releasable {
             advancePresent();
         }
 
-        /** Counterpart to {@link #endInlineSlot()} for absent rows. */
-        void endAbsentSlot() {
-            advanceAbsent();
-        }
-
         @Override
         public void addNull() {
             prep(SourceValueType.NULL);
@@ -2279,26 +2308,21 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void addAbsent() {
-            prep(SourceValueType.ABSENT);
             advanceAbsent();
         }
 
         @Override
         public void addAbsents(int n) {
-            offsets = ensureIntCapacity(offsets, count + n);
-            typeVec = ensureByteCapacity(typeVec, count + n);
-            Arrays.fill(typeVec, count, count + n, SourceValueType.ABSENT);
-            Arrays.fill(offsets, count, count + n, dataLen);
             bulkAdvanceAbsent(n);
         }
 
         @Override
         public void repeatLastRow(int additionalCopies) {
-            int blockBytes = dataLen - offsets[count - 1];
-            offsets = ensureIntCapacity(offsets, count + additionalCopies);
-            typeVec = ensureByteCapacity(typeVec, count + additionalCopies);
-            repeatIntBlock(offsets, count - 1, additionalCopies, blockBytes);
-            Arrays.fill(typeVec, count, count + additionalCopies, typeVec[count - 1]);
+            int blockBytes = dataLen - offsets[valueCount - 1];
+            offsets = ensureIntCapacity(offsets, valueCount + additionalCopies);
+            typeVec = ensureByteCapacity(typeVec, valueCount + additionalCopies);
+            repeatIntBlock(offsets, valueCount - 1, additionalCopies, blockBytes);
+            Arrays.fill(typeVec, valueCount, valueCount + additionalCopies, typeVec[valueCount - 1]);
             data.repeatLastBytes(blockBytes, additionalCopies);
             dataLen += blockBytes * additionalCopies;
             bulkAdvancePresent(additionalCopies);
@@ -2306,20 +2330,20 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void truncate(int rows) {
-            assert rows <= count : "cannot truncate " + count + " rows to " + rows;
-            if (rows < count) {
-                dataLen = offsets[rows];
-                clearValidity(rows);
-                count = rows;
+            final int values = valueCount;
+            final int keep = truncateRows(rows);
+            if (keep < values) {
+                dataLen = offsets[keep];
             }
             data.seek(dataLen);
         }
 
+        /** Records the type and payload start of the next value; the caller writes its payload and then advances. */
         private void prep(byte type) {
-            offsets = ensureIntCapacity(offsets, count + 1);
-            typeVec = ensureByteCapacity(typeVec, count + 1);
-            typeVec[count] = type;
-            offsets[count] = dataLen;
+            offsets = ensureIntCapacity(offsets, valueCount + 1);
+            typeVec = ensureByteCapacity(typeVec, valueCount + 1);
+            typeVec[valueCount] = type;
+            offsets[valueCount] = dataLen;
         }
 
         @Override
@@ -2330,13 +2354,13 @@ public final class EscfColumnBuilder implements Releasable {
         @Override
         public EscfColumnData finish(int docCount) {
             assert count == docCount : "builder count " + count + " != docCount " + docCount;
-            offsets = ensureIntCapacity(offsets, count + 1);
-            offsets[count] = dataLen;
+            offsets = ensureIntCapacity(offsets, valueCount + 1);
+            offsets[valueCount] = dataLen;
             return EscfColumnData.ofUnion(
                 docCount,
                 validity,
-                new BytesRef(Arrays.copyOf(typeVec, docCount)),
-                Arrays.copyOf(offsets, docCount + 1),
+                new BytesRef(Arrays.copyOf(typeVec, valueCount)),
+                Arrays.copyOf(offsets, valueCount + 1),
                 data.moveToBytesReference()
             );
         }

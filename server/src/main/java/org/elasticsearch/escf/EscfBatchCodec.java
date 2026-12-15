@@ -34,15 +34,21 @@ import java.util.List;
  * schema_offset(i32) column_index_offset(i32) data_offset(i32) total_size(i32)
  * [Schema]        non_leaf_count(u16) { parent(u16) name_len(u16) name }* leaf_count(u16) { parent(u16) name_len(u16) name }*
  * [Column Index]  per leaf: kind(u8) present_flags(u8) base_offset(i32)
- *                 validity_len(i32) typevec_len(i32) offsets_len(i32) data_len(i32)   [= 22 bytes]
+ *                 validity_len(i32) typevec_len(i32) offsets_len(i32) data_len(i32) value_count(i32)   [= 26 bytes]
  * [Column Data]   per leaf, present fields concatenated: [validity_bitset] [type_vector] [offsets] [data] [lexical_forms]
  * </pre>
  * {@code present_flags} bit 0 = Arrow-style validity bitset (bit set = present), bit 1 = type vector,
  * bit 2 = offsets, bit 3 = lexical forms; the data field is always present. {@code base_offset} is relative to
  * {@code data_offset}.
  *
+ * <p>The validity bitset covers every document. Every other field holds entries for the present documents only, in document
+ * order: {@code n} being the {@code value_count} of the column, the number of set validity bits (or the document count when there
+ * is no validity bitset), the type
+ * vector has {@code n} bytes, the offsets {@code (n + 1)} i32 LE entries, a fixed-width payload {@code n} slots and a BOOL
+ * payload {@code n} bits.
+ *
  * <p>The lexical forms section is {@code (n + 1)} i32 LE offsets followed by UTF-8 bytes, {@code n} being the
- * document count of a DOUBLE column or the element count of an ARRAY column with a DOUBLE child. It holds the
+ * value count of a DOUBLE column or the element count of an ARRAY column with a DOUBLE child. It holds the
  * client's spelling of each floating-point value whose canonical rendering differs from it, zero-length where it
  * does not (see {@link EscfColumnData#lexicalForms()}). It needs no length field of its own, its size follows from
  * its offsets.
@@ -55,10 +61,11 @@ final class EscfBatchCodec {
 
     /** Magic as a little-endian int: bytes 'e','s','c','f' read as LE i32. */
     public static final int MAGIC_LE = ('e' & 0xFF) | (('s' & 0xFF) << 8) | (('c' & 0xFF) << 16) | (('f' & 0xFF) << 24);
-    public static final int VERSION = 1;
+    /** Version 2 stores the fields other than validity for present documents only; version 1 kept an entry per document. */
+    public static final int VERSION = 2;
 
     private static final int HEADER_SIZE = 32;
-    private static final int COLUMN_INDEX_ENTRY_SIZE = 22;
+    private static final int COLUMN_INDEX_ENTRY_SIZE = 26;
 
     private static final int FLAG_VALIDITY = 0x1;
     private static final int FLAG_TYPE_VECTOR = 0x2;
@@ -103,6 +110,7 @@ final class EscfBatchCodec {
             int typeVecLen = data.getIntLE(entryBase + 10);
             int offsetsLen = data.getIntLE(entryBase + 14);
             int dataLen = data.getIntLE(entryBase + 18);
+            int valueCount = data.getIntLE(entryBase + 22);
 
             int pos = base;
             FixedBitSet validity = null;
@@ -117,18 +125,23 @@ final class EscfBatchCodec {
             }
             int[] offsets = null;
             if ((flags & FLAG_OFFSETS) != 0) {
-                offsets = bytesToOffsets(data, pos, docCount);
+                offsets = bytesToOffsets(data, pos, valueCount);
                 pos += offsetsLen;
             }
             // For BOOL the data field carries the value bitset; ARRAY carries a nested child column;
             // every other kind keeps its payload as a byte slice.
             columns[c] = switch (kind) {
-                case EscfColumnKind.BOOL -> EscfColumnData.ofBool(docCount, validity, bytesToFixedBitSet(data, pos, docCount));
+                case EscfColumnKind.BOOL -> EscfColumnData.ofBool(
+                    docCount,
+                    validity,
+                    valueCount,
+                    bytesToFixedBitSet(data, pos, valueCount)
+                );
                 case EscfColumnKind.ARRAY -> EscfColumnData.ofArray(
                     docCount,
                     validity,
                     offsets,
-                    decodeArrayChild(data, pos, dataLen, offsets[docCount])
+                    decodeArrayChild(data, pos, dataLen, offsets[valueCount])
                 );
                 case EscfColumnKind.UNION -> EscfColumnData.ofUnion(docCount, validity, typeVector, offsets, data.slice(pos, dataLen));
                 case EscfColumnKind.STRING, EscfColumnKind.BINARY -> EscfColumnData.ofVarWidth(
@@ -155,7 +168,7 @@ final class EscfBatchCodec {
 
     /**
      * Parses the lexical forms section at {@code lexicalPos} and attaches it to a DOUBLE column, or to the DOUBLE
-     * child of an ARRAY column.
+     * child of an ARRAY column. It has one entry for each value of that DOUBLE column.
      */
     private static EscfColumnData withLexicalForms(EscfColumnData column, BytesReference data, int lexicalPos) {
         final boolean array = column.kind() == EscfColumnKind.ARRAY;
@@ -163,11 +176,11 @@ final class EscfBatchCodec {
         if (target.kind() != EscfColumnKind.DOUBLE) {
             throw new IllegalStateException("lexical forms on a column of kind " + EscfColumnKind.name(column.kind()));
         }
-        final int n = target.docCount();
+        final int n = target.valueCount();
         final int[] offsets = bytesToOffsets(data, lexicalPos, n);
         final BytesReference text = data.slice(lexicalPos + (n + 1) * 4, offsets[n]);
         final EscfColumnData lexicalForms = EscfColumnData.ofVarWidth(EscfColumnKind.STRING, n, null, offsets, text);
-        final EscfColumnData withForms = EscfColumnData.ofDouble(n, target.validity(), target.data(), lexicalForms);
+        final EscfColumnData withForms = EscfColumnData.ofDouble(target.docCount(), target.validity(), target.data(), lexicalForms);
         return array ? EscfColumnData.ofArray(column.docCount(), column.validity(), column.offsets(), withForms) : withForms;
     }
 
@@ -206,7 +219,7 @@ final class EscfBatchCodec {
             // child_kind(1) | child_values bytes here (the only place ESCF serializes an ARRAY's child);
             // every other kind already has a byte payload.
             if (col.kind() == EscfColumnKind.BOOL) {
-                dataPart[c] = bitsetToRef(col.values(), docCount);
+                dataPart[c] = bitsetToRef(col.values(), col.valueCount());
             } else if (col.kind() == EscfColumnKind.ARRAY) {
                 dataPart[c] = encodeArrayChild(col.child());
             } else {
@@ -262,6 +275,7 @@ final class EscfBatchCodec {
             ByteUtils.writeIntLE(typeVecPart[c] != null ? typeVecPart[c].length() : 0, header, pos + 10);
             ByteUtils.writeIntLE(offsetsPart[c] != null ? offsetsPart[c].length() : 0, header, pos + 14);
             ByteUtils.writeIntLE(dataPart[c].length(), header, pos + 18);
+            ByteUtils.writeIntLE(columns[c].valueCount(), header, pos + 22);
             pos += COLUMN_INDEX_ENTRY_SIZE;
         }
 

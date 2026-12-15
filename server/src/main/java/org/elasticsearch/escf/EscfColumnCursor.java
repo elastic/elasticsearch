@@ -10,6 +10,7 @@
 package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
@@ -37,6 +38,14 @@ public abstract class EscfColumnCursor {
 
     private final EscfColumn column;
     private int row = -1;
+    /**
+     * The index into the column's payload, which holds the values of the present rows only, of the current row's value when the
+     * row is present, and of the last present row's value before it otherwise; {@code -1} before the first present row. Undefined
+     * once the cursor is past the last row.
+     */
+    private int denseRowIndex = -1;
+    /** Whether the cursor is on a present row, read from the validity bitset once, when the cursor moves to the row. */
+    private boolean present;
 
     EscfColumnCursor(EscfColumn column) {
         this.column = column;
@@ -46,6 +55,8 @@ public abstract class EscfColumnCursor {
     EscfColumnCursor(EscfColumnCursor other) {
         this.column = other.column;
         this.row = other.row;
+        this.denseRowIndex = other.denseRowIndex;
+        this.present = other.present;
     }
 
     /** The column this cursor walks. */
@@ -60,7 +71,16 @@ public abstract class EscfColumnCursor {
 
     /** Moves to the next row, present or absent, and returns whether there is one. */
     public final boolean next() {
-        return advanceTo(row + 1);
+        final int next = row + 1;
+        if (next >= column.docCount) {
+            return moveToEnd();
+        }
+        row = next;
+        present = isPresentRow(next);
+        if (present) {
+            denseRowIndex++;
+        }
+        return true;
     }
 
     /**
@@ -68,12 +88,17 @@ public abstract class EscfColumnCursor {
      * would, and returns whether there is one.
      */
     public final boolean nextPresent() {
-        final int docCount = column.docCount;
         int next = row + 1;
-        if (next < docCount && column.validity != null) {
+        if (next < column.docCount && column.validity != null) {
             next = column.validity.nextSetBit(next);
         }
-        return advanceTo(Math.min(next, docCount));
+        if (next >= column.docCount) {
+            return moveToEnd();
+        }
+        row = next;
+        present = true;
+        denseRowIndex++;
+        return true;
     }
 
     /**
@@ -83,15 +108,50 @@ public abstract class EscfColumnCursor {
      */
     public final boolean advanceTo(int target) {
         if (target < row || target < 0) {
-            throw new IllegalArgumentException("cannot move an ESCF column cursor from row [" + row + "] back to row [" + target + "]");
+            throw backwards(target);
         }
-        row = Math.min(target, column.docCount);
-        return row < column.docCount;
+        if (target >= column.docCount) {
+            return moveToEnd();
+        }
+        if (target == row + 1) {
+            return next();
+        }
+        if (target != row) {
+            // the present rows passed on the way, the target included
+            final FixedBitSet validity = column.validity;
+            denseRowIndex += validity == null ? target - row : validity.cardinality(row + 1, target + 1);
+            row = target;
+            present = isPresentRow(target);
+        }
+        return true;
+    }
+
+    /** Moves past the last row. Returns {@code false}, as there is no row there. */
+    private boolean moveToEnd() {
+        row = column.docCount;
+        present = false;
+        return false;
+    }
+
+    private IllegalArgumentException backwards(int target) {
+        return new IllegalArgumentException("cannot move an ESCF column cursor from row [" + row + "] back to row [" + target + "]");
+    }
+
+    private boolean isPresentRow(int r) {
+        return column.validity == null || column.validity.get(r);
     }
 
     /** The number of rows in front of the cursor: the row it is on, {@code 0} before the first row, the row count past the last. */
     final int boundary() {
         return Math.max(row, 0);
+    }
+
+    /** The number of values in front of the cursor, that is of present rows before {@link #boundary()}. */
+    final int valuesBefore() {
+        if (row >= column.docCount) {
+            return column.valueCount;
+        }
+        return present ? denseRowIndex : denseRowIndex + 1;
     }
 
     /** An independent cursor standing where this one stands, which takes constant time whatever the column's encoding. */
@@ -123,8 +183,17 @@ public abstract class EscfColumnCursor {
 
     /** Whether the current row has a value. */
     public final boolean isPresent() {
-        final int r = current();
-        return column.validity == null || column.validity.get(r);
+        current();
+        return present;
+    }
+
+    /**
+     * The index of the current row's value in the column's payload, which holds the values of the present rows only. The current
+     * row must be present.
+     */
+    final int denseRowIndex() {
+        assert isPresent() : "row " + row + " has no value";
+        return denseRowIndex;
     }
 
     /** Whether the current row holds an explicit JSON {@code null}. */

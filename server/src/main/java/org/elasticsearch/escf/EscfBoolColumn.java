@@ -19,17 +19,17 @@ import org.elasticsearch.sourcebatch.SourceValueType;
 final class EscfBoolColumn extends EscfColumn {
 
     /**
-     * Value bitset (bit set = {@code true}), or {@code null} when every value is {@code false}.
-     * Always zero-based and covers {@code [0, docCount)} when non-null.
+     * Value bitset (bit set = {@code true}) with one bit per present document, or {@code null} when every value is {@code false}.
+     * Always zero-based and covers {@code [0, valueCount)} when non-null.
      */
     private final FixedBitSet values;
 
-    EscfBoolColumn(int docCount, FixedBitSet validity, FixedBitSet values) {
-        super(docCount, validity);
+    EscfBoolColumn(int docCount, FixedBitSet validity, int valueCount, FixedBitSet values) {
+        super(docCount, validity, valueCount);
         // Unlike the builder's bitset, which stops at its last true, this one must span the whole column:
         // bitSet() reads it unguarded. windowBitSet is the only producer today and always widens to count.
-        assert values == null || values.length() >= docCount
-            : "bool values bitset of " + values.length() + " bits does not cover " + docCount + " docs";
+        assert values == null || values.length() >= valueCount
+            : "bool values bitset of " + values.length() + " bits does not cover " + valueCount + " values";
         this.values = values;
     }
 
@@ -64,8 +64,8 @@ final class EscfBoolColumn extends EscfColumn {
 
         @Override
         public boolean booleanValue() {
-            // values is null or covers [0, docCount), so no length guard is needed.
-            return values != null && values.get(current());
+            // values is null or covers [0, valueCount), so no length guard is needed.
+            return values != null && values.get(denseRowIndex());
         }
 
         // A boolean is one bit, which rounds to 0 bytes (SourceValueType.elemDataSize(TRUE/FALSE) == 0).
@@ -98,12 +98,14 @@ final class EscfBoolColumn extends EscfColumn {
     EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
         final int from = fromCursor.boundary();
         final int count = toCursor.boundary() - from;
-        return new EscfBoolColumn(count, windowValidity(validity, from, count), windowBitSet(values, from, count));
+        final int valueFrom = fromCursor.valuesBefore();
+        final int valueCount = toCursor.valuesBefore() - valueFrom;
+        return new EscfBoolColumn(count, windowValidity(validity, from, count), valueCount, windowBitSet(values, valueFrom, valueCount));
     }
 
     @Override
     EscfColumnData toColumnData() {
         // validity and values are already windowed and zero-based; return them directly.
-        return EscfColumnData.ofBool(docCount, validity, values);
+        return EscfColumnData.ofBool(docCount, validity, valueCount, values);
     }
 }

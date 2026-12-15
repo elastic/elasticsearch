@@ -28,9 +28,9 @@ import java.util.function.IntConsumer;
 
 /**
  * An ESCF column whose values are all {@code float}s, stored as contiguous little-endian 4-byte slots of their raw
- * IEEE 754 bits ({@code data.getIntLE(d * 4)}). Only the element column of an {@link EscfArrayColumn} has this kind:
- * the encoder writes it for the arrays of fields whose elements it parses straight to float, such as {@code float}
- * {@code dense_vector}s (see {@link EscfColumnKind#FLOAT}).
+ * IEEE 754 bits, one per present document ({@code data.getIntLE(v * 4)} for the {@code v}-th value). Only the element column
+ * of an {@link EscfArrayColumn} has this kind: the encoder writes it for the arrays of fields whose elements it parses straight
+ * to float, such as {@code float} {@code dense_vector}s (see {@link EscfColumnKind#FLOAT}).
  *
  * <p>A value reads the same as it would from an {@link EscfDoubleColumn} holding the float widened to a double:
  * {@link FloatCursor#doubleValue} widens it and {@link FloatCursor#stringValue} renders the widened double, so readers see no difference
@@ -43,9 +43,8 @@ final class EscfFloatColumn extends EscfColumn {
     private final BytesReference data;
 
     EscfFloatColumn(int docCount, FixedBitSet validity, BytesReference data) {
-        super(docCount, validity);
-        assert data.length() == (long) docCount * Float.BYTES
-            : "float column data length " + data.length() + " != docCount * 4 = " + ((long) docCount * Float.BYTES);
+        super(docCount, validity, data.length() / Float.BYTES);
+        assert data.length() % Float.BYTES == 0 : "float column data length " + data.length() + " is not a multiple of 4";
         // We do not handle lifecycle here. Unwrap to reduce indirection.
         this.data = ReleasableBytesReference.unwrap(data);
     }
@@ -82,11 +81,13 @@ final class EscfFloatColumn extends EscfColumn {
 
         /**
          * Reads the values of the current row and the rows after it into {@code dst}, which must not be empty, and leaves the cursor
-         * on the last row read. Reads the slots chunk by chunk rather than one row at a time.
+         * on the last row read. Reads the slots chunk by chunk rather than one row at a time. Only a column without absent rows, such
+         * as an array's elements, reads its rows this way.
          */
         void readFloats(float[] dst) {
+            assert column.validity == null : "bulk reads go over consecutive values, which only a column without absent rows has";
             final int from = current();
-            column.readFloats(from, dst);
+            column.readFloats(denseRowIndex(), dst);
             advanceTo(from + dst.length - 1);
         }
 
@@ -97,7 +98,7 @@ final class EscfFloatColumn extends EscfColumn {
 
         /** The raw little-endian 4-byte slot of the current row: the value's {@link Float#floatToRawIntBits} bits. */
         int rawBits() {
-            return column.data.getIntLE(current() * Float.BYTES);
+            return column.data.getIntLE(denseRowIndex() * Float.BYTES);
         }
 
         @Override
@@ -123,8 +124,8 @@ final class EscfFloatColumn extends EscfColumn {
     }
 
     /**
-     * Reads the values of rows {@code [from, from + dst.length)} into {@code dst}, chunk by chunk rather than one random access
-     * per row. A chunk need not hold whole slots, since a column parsed from serialized bytes starts wherever its payload does.
+     * Reads the values {@code [from, from + dst.length)} into {@code dst}, chunk by chunk rather than one random access
+     * per value. A chunk need not hold whole slots, since a column parsed from serialized bytes starts wherever its payload does.
      * This is the shard's per-vector read, so it keeps its own loop rather than going through {@link #forEachRawBits}.
      */
     private void readFloats(int from, float[] dst) {
@@ -230,7 +231,9 @@ final class EscfFloatColumn extends EscfColumn {
     EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
         final int from = fromCursor.boundary();
         final int count = toCursor.boundary() - from;
-        return new EscfFloatColumn(count, windowValidity(validity, from, count), data.slice(from * Float.BYTES, count * Float.BYTES));
+        final int valueFrom = fromCursor.valuesBefore();
+        final int values = toCursor.valuesBefore() - valueFrom;
+        return new EscfFloatColumn(count, windowValidity(validity, from, count), data.slice(valueFrom * Float.BYTES, values * Float.BYTES));
     }
 
     @Override

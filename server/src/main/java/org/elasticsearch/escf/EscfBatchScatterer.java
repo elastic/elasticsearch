@@ -231,9 +231,10 @@ public final class EscfBatchScatterer implements Releasable {
                 int elem = 0;
                 for (int row = 0; row < docCount; row++) {
                     int p = partitionIds[row];
-                    int elemCount = offs[base + row + 1] - offs[base + row];
                     rows.next();
                     if (rows.isPresent()) {
+                        final int v = base + rows.denseRowIndex();
+                        final int elemCount = offs[v + 1] - offs[v];
                         builders[p].beginArray(destRow[p]);
                         for (int e = 0; e < elemCount; e++) {
                             BytesRef lexicalForm = null;
@@ -244,9 +245,9 @@ public final class EscfBatchScatterer implements Releasable {
                             builders[p].appendFixedBits(childKind, childCursor.nextLong(), lexicalForm);
                         }
                         builders[p].endArray();
+                        elem += elemCount;
                     }
-                    elem += elemCount;
-                    // Absent row: child elements take up zero space (zero-width offset range).
+                    // An absent row has no elements.
                     destRow[p]++;
                 }
             }
@@ -255,9 +256,10 @@ public final class EscfBatchScatterer implements Releasable {
                 EscfFloatColumn.FloatCursor floats = ((EscfFloatColumn) child).cursor();
                 for (int row = 0; row < docCount; row++) {
                     int p = partitionIds[row];
-                    int elemCount = offs[base + row + 1] - offs[base + row];
                     rows.next();
                     if (rows.isPresent()) {
+                        final int v = base + rows.denseRowIndex();
+                        final int elemCount = offs[v + 1] - offs[v];
                         builders[p].beginArray(destRow[p]);
                         for (int e = 0; e < elemCount; e++) {
                             floats.next();
@@ -273,9 +275,10 @@ public final class EscfBatchScatterer implements Releasable {
                 var childCursor = ((AbstractVarColumn) child).bytesRefValuesCursor(false);
                 for (int row = 0; row < docCount; row++) {
                     int p = partitionIds[row];
-                    int elemCount = offs[base + row + 1] - offs[base + row];
                     rows.next();
                     if (rows.isPresent()) {
+                        final int v = base + rows.denseRowIndex();
+                        final int elemCount = offs[v + 1] - offs[v];
                         builders[p].beginArray(destRow[p]);
                         if (childKind == EscfColumnKind.STRING) {
                             for (int e = 0; e < elemCount; e++) {

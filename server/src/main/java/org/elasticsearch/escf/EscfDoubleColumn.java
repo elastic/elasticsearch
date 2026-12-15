@@ -24,7 +24,7 @@ import org.elasticsearch.xcontent.Text;
  */
 final class EscfDoubleColumn extends AbstractFixed64Column {
 
-    /** One row per document, zero-length where the canonical rendering is the spelling; {@code null} when no row has one. */
+    /** One row per value, zero-length where the canonical rendering is the spelling; {@code null} when no value has one. */
     @Nullable
     private final EscfStringColumn lexicalForms;
 
@@ -34,8 +34,8 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
 
     EscfDoubleColumn(int docCount, FixedBitSet validity, BytesReference data, @Nullable EscfStringColumn lexicalForms) {
         super(docCount, validity, data);
-        assert lexicalForms == null || lexicalForms.docCount() == docCount
-            : "lexical forms have " + (lexicalForms == null ? 0 : lexicalForms.docCount()) + " rows, column has " + docCount;
+        assert lexicalForms == null || lexicalForms.docCount() == valueCount
+            : "lexical forms have " + (lexicalForms == null ? 0 : lexicalForms.docCount()) + " rows, column has " + valueCount + " values";
         this.lexicalForms = lexicalForms;
     }
 
@@ -54,7 +54,10 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
         return new DoubleCursor(this);
     }
 
-    /** The cursor of a DOUBLE column, which walks the lexical forms, when there are any, in step with the values. */
+    /**
+     * The cursor of a DOUBLE column, which walks the lexical forms, when there are any, in step with the values: the lexical forms
+     * hold one row per value, so their cursor stands on the current row's value index.
+     */
     static final class DoubleCursor extends Fixed64Cursor {
 
         @Nullable
@@ -75,9 +78,9 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
             return new DoubleCursor(this);
         }
 
-        /** The lexical forms cursor moved to the boundary this cursor stands at. */
+        /** The lexical forms cursor moved to the value boundary this cursor stands at. */
         private EscfColumnCursor lexicalFormsAtBoundary() {
-            lexicalForms.advanceTo(boundary());
+            lexicalForms.advanceTo(valuesBefore());
             return lexicalForms;
         }
 
@@ -109,7 +112,7 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
             if (lexicalForms == null) {
                 return null;
             }
-            lexicalForms.advanceTo(current());
+            lexicalForms.advanceTo(denseRowIndex());
             return lexicalForms.valueLength() > 0 ? lexicalForms : null;
         }
     }
@@ -118,10 +121,17 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     EscfColumn sliceInternal(EscfColumnCursor from, EscfColumnCursor to) {
         final int start = from.boundary();
         final int count = to.boundary() - start;
+        final int valueFrom = from.valuesBefore();
+        final int values = to.valuesBefore() - valueFrom;
         final EscfStringColumn slicedLexicalForms = lexicalForms == null
             ? null
             : (EscfStringColumn) ((DoubleCursor) to).lexicalFormsAtBoundary().slice(((DoubleCursor) from).lexicalFormsAtBoundary());
-        return new EscfDoubleColumn(count, windowValidity(validity, start, count), data.slice(start * 8, count * 8), slicedLexicalForms);
+        return new EscfDoubleColumn(
+            count,
+            windowValidity(validity, start, count),
+            data.slice(valueFrom * 8, values * 8),
+            slicedLexicalForms
+        );
     }
 
     @Override

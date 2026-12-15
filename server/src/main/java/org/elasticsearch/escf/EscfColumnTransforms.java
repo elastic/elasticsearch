@@ -79,10 +79,7 @@ public final class EscfColumnTransforms {
         if (column.kind() != EscfColumnKind.UNION) {
             // Non-union columns hold a single uniform type, never null or an empty object, so any
             // present row disqualifies. Check presence without visiting individual rows.
-            if (column.validity == null) {
-                return column.docCount == 0; // dense: all rows present
-            }
-            return column.validity.cardinality() == 0; // sparse: no present rows
+            return column.valueCount == 0;
         }
         // Union column: visit only present rows; each carries its own type byte.
         final EscfColumnCursor rows = column.cursor();

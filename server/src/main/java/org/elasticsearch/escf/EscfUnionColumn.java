@@ -23,10 +23,10 @@ import org.elasticsearch.xcontent.Text;
 import org.elasticsearch.xcontent.XContentString;
 
 /**
- * A heterogeneous ESCF column: a per-document {@link SourceValueType} vector gives each row's type, and a
- * dense value buffer delimited by a {@code (docCount + 1)}-entry offset vector holds the payload.
- * Zero-byte types (NULL/TRUE/FALSE/ABSENT) occupy no payload, fixed numerics (LONG/DOUBLE) occupy 8
- * bytes, and variable types occupy their offset-delta bytes. Array and key-value rows are stored as
+ * A heterogeneous ESCF column: a {@link SourceValueType} vector gives the type of each present row's value, and a
+ * dense value buffer delimited by a {@code (valueCount + 1)}-entry offset vector holds the payload. Both hold one entry per
+ * present document, in document order. Zero-byte types (NULL/TRUE/FALSE) occupy no payload, fixed numerics (LONG/DOUBLE)
+ * occupy 8 bytes, and variable types occupy their offset-delta bytes. Array and key-value rows are stored as
  * inline bytes and read with {@link InlineArrayReader} / {@link KeyValueReader}.
  */
 final class EscfUnionColumn extends EscfColumn {
@@ -36,7 +36,8 @@ final class EscfUnionColumn extends EscfColumn {
     private final BytesReference data;
 
     EscfUnionColumn(int docCount, FixedBitSet validity, BytesRef typeVec, IntsRef offsets, BytesReference data) {
-        super(docCount, validity);
+        super(docCount, validity, typeVec.length);
+        assert offsets.length == valueCount + 1 : "offsets of " + offsets.length + " entries for " + valueCount + " values";
         this.typeVec = typeVec;
         this.offsets = offsets;
         this.data = data;
@@ -70,7 +71,7 @@ final class EscfUnionColumn extends EscfColumn {
 
         @Override
         byte typeByteForPresent() {
-            return byteAt(typeVec, current());
+            return byteAt(typeVec, denseRowIndex());
         }
 
         @Override
@@ -89,24 +90,24 @@ final class EscfUnionColumn extends EscfColumn {
         public int intValue() {
             // INT values are stored as 4 bytes in the UNION column, so this reads directly rather than
             // narrowing longValue() as the base class does. Caller must have checked typeByte.
-            return data.getIntLE(intAt(offsets, current()));
+            return data.getIntLE(intAt(offsets, denseRowIndex()));
         }
 
         @Override
         public float floatValue() {
             // FLOAT values are stored as 4 raw bytes (bit-identical IEEE 754), not as a narrowed double.
             // Caller must have checked typeByte.
-            return Float.intBitsToFloat(data.getIntLE(intAt(offsets, current())));
+            return Float.intBitsToFloat(data.getIntLE(intAt(offsets, denseRowIndex())));
         }
 
         @Override
         public long longValue() {
-            return data.getLongLE(intAt(offsets, current()));
+            return data.getLongLE(intAt(offsets, denseRowIndex()));
         }
 
         @Override
         public double doubleValue() {
-            return Double.longBitsToDouble(data.getLongLE(intAt(offsets, current())));
+            return Double.longBitsToDouble(data.getLongLE(intAt(offsets, denseRowIndex())));
         }
 
         @Override
@@ -119,33 +120,33 @@ final class EscfUnionColumn extends EscfColumn {
             if (type == SourceValueType.DOUBLE) {
                 return new Text(Double.toString(doubleValue()));
             }
-            final BytesRef ref = value(current());
+            final BytesRef ref = payload(denseRowIndex());
             return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
         }
 
         @Override
         public BytesRef binaryValue() {
-            return value(current());
+            return payload(denseRowIndex());
         }
 
         @Override
         public ArrayReader arrayValue() {
             final boolean fixed = typeByteForPresent() == SourceValueType.FIXED_ARRAY;
             // InlineArrayReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
-            final BytesRef ref = value(current());
+            final BytesRef ref = payload(denseRowIndex());
             return new InlineArrayReader(ref.bytes, ref.offset, ref.length, fixed);
         }
 
         @Override
         public KeyValueReader keyValue() {
             // KeyValueReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
-            final BytesRef ref = value(current());
+            final BytesRef ref = payload(denseRowIndex());
             return new KeyValueReader(ref.bytes, ref.offset, ref.length);
         }
 
         @Override
         int sizeOfPresent() {
-            return EscfUnionColumn.this.sizeOfPresent(current());
+            return EscfUnionColumn.this.sizeOfPresent(denseRowIndex());
         }
     }
 
@@ -188,14 +189,14 @@ final class EscfUnionColumn extends EscfColumn {
     public ObjectTupleCursor<BytesRef> bytesRefCursor(boolean retainValues) {
         return new AbstractVarColumn.BytesRefTupleCursor(
             cursor(),
-            new AbstractVarColumn.DenseBytesRefValuesCursor(docCount, offsets, data, retainValues)
+            new AbstractVarColumn.DenseBytesRefValuesCursor(valueCount, offsets, data, retainValues)
         );
     }
 
-    /** The contiguous bytes for document {@code row}'s value, sliced from the payload (zero-copy when contiguous). */
-    private BytesRef value(int row) {
-        int off0 = intAt(offsets, row);
-        return data.slice(off0, intAt(offsets, row + 1) - off0).toBytesRef();
+    /** The contiguous bytes of the {@code value}-th value, sliced from the payload (zero-copy when contiguous). */
+    private BytesRef payload(int value) {
+        int off0 = intAt(offsets, value);
+        return data.slice(off0, intAt(offsets, value + 1) - off0).toBytesRef();
     }
 
     @Override
@@ -208,8 +209,7 @@ final class EscfUnionColumn extends EscfColumn {
         }
         final EscfColumnCursor present = cursor();
         while (present.nextPresent()) {
-            final int d = present.row();
-            sizes[d] += sizeOfPresent(d);
+            sizes[present.row()] += sizeOfPresent(present.denseRowIndex());
         }
     }
 
@@ -227,11 +227,11 @@ final class EscfUnionColumn extends EscfColumn {
      * array or object by walking its values.
      */
     private long meteredSizeOfPresent(EscfColumnCursor rows, MeteringModel model) {
-        final int row = rows.row();
+        final int value = rows.denseRowIndex();
         final byte type = rows.typeByteForPresent();
         return switch (type) {
-            case SourceValueType.STRING -> model.stringBytes(payloadLength(row));
-            case SourceValueType.BINARY -> model.binaryBytes(payloadLength(row));
+            case SourceValueType.STRING -> model.stringBytes(payloadLength(value));
+            case SourceValueType.BINARY -> model.binaryBytes(payloadLength(value));
             case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
             case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
             case SourceValueType.NULL -> 0;
@@ -241,8 +241,8 @@ final class EscfUnionColumn extends EscfColumn {
         };
     }
 
-    private int payloadLength(int row) {
-        final int base = offsets.offset + row;
+    private int payloadLength(int value) {
+        final int base = offsets.offset + value;
         return offsets.ints[base + 1] - offsets.ints[base];
     }
 
@@ -288,10 +288,10 @@ final class EscfUnionColumn extends EscfColumn {
      * posts, and a fixed-width scalar is {@link SourceValueType#elemDataSize} of its type, floored at 0
      * for the zero-byte types.
      */
-    private int sizeOfPresent(int row) {
-        byte type = byteAt(typeVec, row);
+    private int sizeOfPresent(int value) {
+        byte type = byteAt(typeVec, value);
         if (SourceValueType.isVariable(type)) {
-            int base = offsets.offset + row;
+            int base = offsets.offset + value;
             return offsets.ints[base + 1] - offsets.ints[base];
         }
         return Math.max(SourceValueType.elemDataSize(type), 0);
@@ -301,19 +301,21 @@ final class EscfUnionColumn extends EscfColumn {
     EscfColumn sliceInternal(EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
         final int from = fromCursor.boundary();
         final int count = toCursor.boundary() - from;
+        final int valueFrom = fromCursor.valuesBefore();
+        final int values = toCursor.valuesBefore() - valueFrom;
         return new EscfUnionColumn(
             count,
             windowValidity(validity, from, count),
-            new BytesRef(typeVec.bytes, typeVec.offset + from, count),
-            sliceOffsets(offsets, from, count),
+            new BytesRef(typeVec.bytes, typeVec.offset + valueFrom, values),
+            sliceOffsets(offsets, valueFrom, values),
             data
         );
     }
 
     @Override
     EscfColumnData toColumnData() {
-        BytesReference newData = sliceData(offsets, data, docCount);
-        int[] newOffsets = rebasedOffsets(offsets, docCount);
+        BytesReference newData = sliceData(offsets, data, valueCount);
+        int[] newOffsets = rebasedOffsets(offsets, valueCount);
         return EscfColumnData.ofUnion(docCount, validity, typeVec, newOffsets, newData);
     }
 

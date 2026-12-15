@@ -21,9 +21,9 @@ import org.elasticsearch.sourcebatch.SourceValueType;
 
 /**
  * An ESCF column whose values are all arrays of a single fixed primitive element kind, stored in a
- * columnar list layout: a per-row element-range offset vector ({@code offsets}) over a single dense
- * primitive {@code child} sub-column. Row {@code d}'s elements are the child elements in
- * {@code [offsets[d], offsets[d + 1])}, counted from {@code offsets[0]}: a slice shares the offsets of the column it was cut from
+ * columnar list layout: an element-range offset vector ({@code offsets}) with one range per present row over a single dense
+ * primitive {@code child} sub-column. The {@code v}-th present row's elements are the child elements in
+ * {@code [offsets[v], offsets[v + 1])}, counted from {@code offsets[0]}: a slice shares the offsets of the column it was cut from
  * but holds only its own elements. There are no inline arrays.
  */
 final class EscfArrayColumn extends EscfColumn {
@@ -32,15 +32,15 @@ final class EscfArrayColumn extends EscfColumn {
     private final IntsRef rowOffsets;
 
     EscfArrayColumn(int docCount, FixedBitSet validity, EscfColumn child, IntsRef rowOffsets) {
-        super(docCount, validity);
+        super(docCount, validity, rowOffsets.length - 1);
         this.child = child;
         this.rowOffsets = rowOffsets;
-        assert child.docCount() == intAt(rowOffsets, docCount) - intAt(rowOffsets, 0) : "child holds other elements than the rows";
+        assert child.docCount() == elementStart(valueCount) : "child holds other elements than the rows";
     }
 
-    /** The index into {@link #child} of the first element of row {@code row}, or of the end for {@code row == docCount}. */
-    private int elementStart(int row) {
-        return intAt(rowOffsets, row) - intAt(rowOffsets, 0);
+    /** The index into {@link #child} of the first element of the {@code value}-th value, or of the end for {@code valueCount}. */
+    private int elementStart(int value) {
+        return intAt(rowOffsets, value) - intAt(rowOffsets, 0);
     }
 
     EscfColumn child() {
@@ -61,8 +61,8 @@ final class EscfArrayColumn extends EscfColumn {
     public boolean hasMultiValueDoc(boolean countNulls) {
         final int[] offs = rowOffsets.ints;
         final int base = rowOffsets.offset;
-        for (int d = 0; d < docCount; d++) {
-            if (offs[base + d + 1] - offs[base + d] > 1) {
+        for (int v = 0; v < valueCount; v++) {
+            if (offs[base + v + 1] - offs[base + v] > 1) {
                 return true;
             }
         }
@@ -107,15 +107,15 @@ final class EscfArrayColumn extends EscfColumn {
             return new ArrayCursor(this);
         }
 
-        /** The element cursor, moved to the first element at the boundary this cursor stands at. */
+        /** The element cursor, moved to the first element of the values from the boundary this cursor stands at on. */
         EscfColumnCursor elements() {
-            elements.advanceTo(elementStart(boundary()));
+            elements.advanceTo(elementStart(valuesBefore()));
             return elements;
         }
 
         private int elementCount() {
-            final int row = current();
-            return elementStart(row + 1) - elementStart(row);
+            final int value = denseRowIndex();
+            return elementStart(value + 1) - elementStart(value);
         }
 
         @Override
@@ -153,8 +153,8 @@ final class EscfArrayColumn extends EscfColumn {
 
         @Override
         int sizeOfPresent() {
-            final int row = current();
-            return elementsSizeInBytes(child.kind(), elementStart(row), elementStart(row + 1), elements);
+            final int value = denseRowIndex();
+            return elementsSizeInBytes(child.kind(), elementStart(value), elementStart(value + 1), elements);
         }
     }
 
@@ -164,8 +164,8 @@ final class EscfArrayColumn extends EscfColumn {
         final EscfColumnCursor elements = child.cursor();
         final EscfColumnCursor present = cursor();
         while (present.nextPresent()) {
-            final int d = present.row();
-            sizes[d] += elementsSizeInBytes(childKind, elementStart(d), elementStart(d + 1), elements);
+            final int v = present.denseRowIndex();
+            sizes[present.row()] += elementsSizeInBytes(childKind, elementStart(v), elementStart(v + 1), elements);
         }
     }
 
@@ -175,8 +175,8 @@ final class EscfArrayColumn extends EscfColumn {
         final EscfColumnCursor elements = child.cursor();
         final EscfColumnCursor present = cursor();
         while (present.nextPresent()) {
-            final int d = present.row();
-            sizes[d] += meteredElements(childKind, elementStart(d), elementStart(d + 1), elements, model);
+            final int v = present.denseRowIndex();
+            sizes[present.row()] += meteredElements(childKind, elementStart(v), elementStart(v + 1), elements, model);
         }
     }
 
@@ -258,33 +258,27 @@ final class EscfArrayColumn extends EscfColumn {
                 "longCursor() requires a fixed-64 child column, got: " + EscfColumnKind.name(child.kind())
             );
         }
-        final int numRows = docCount;
         final int[] offs = rowOffsets.ints;
         final int base = rowOffsets.offset;
         final AbstractFixed64Column.DenseLongValuesCursor values = fixedChild.longValuesCursor();
-        final int startElem = offs[base];
+        final EscfColumnCursor present = cursor();
         return new LongTupleCursor() {
-            private int currentDoc = -1;
-            private int rowEnd = startElem;  // element index one past the last element of the current row
             private int remainingInRow;
             private long currentValue;
 
             @Override
             public int nextDoc() {
-                // Advance past rows with no elements (empty arrays and absent rows are both zero-width).
+                // Advance past rows with no elements: absent rows and empty arrays.
                 while (remainingInRow == 0) {
-                    if (currentDoc + 1 >= numRows) {
+                    if (present.nextPresent() == false) {
                         return DocIdSetIterator.NO_MORE_DOCS;
                     }
-                    currentDoc++;
-                    // Rows are contiguous: one offset read per row, zero per mid-row element.
-                    int nextEnd = offs[base + currentDoc + 1];
-                    remainingInRow = nextEnd - rowEnd;
-                    rowEnd = nextEnd;
+                    final int v = base + present.denseRowIndex();
+                    remainingInRow = offs[v + 1] - offs[v];
                 }
                 remainingInRow--;
                 currentValue = values.nextLong();
-                return currentDoc;
+                return present.row();
             }
 
             @Override
@@ -316,33 +310,27 @@ final class EscfArrayColumn extends EscfColumn {
                 "bytesRefCursor() requires a var-width child column, got: " + EscfColumnKind.name(child.kind())
             );
         }
-        final int numRows = docCount;
         final int[] offs = rowOffsets.ints;
         final int base = rowOffsets.offset;
         final AbstractVarColumn.DenseBytesRefValuesCursor values = varChild.bytesRefValuesCursor(retainValues);
-        final int startElem = offs[base];
+        final EscfColumnCursor present = cursor();
         return new ObjectTupleCursor<>() {
-            private int currentDoc = -1;
-            private int rowEnd = startElem;  // element index one past the last element of the current row
             private int remainingInRow;
             private BytesRef currentValue;
 
             @Override
             public int nextDoc() {
-                // Advance past rows with no elements (empty arrays and absent rows are both zero-width).
+                // Advance past rows with no elements: absent rows and empty arrays.
                 while (remainingInRow == 0) {
-                    if (currentDoc + 1 >= numRows) {
+                    if (present.nextPresent() == false) {
                         return DocIdSetIterator.NO_MORE_DOCS;
                     }
-                    currentDoc++;
-                    // Rows are contiguous: one offset read per row, zero per mid-row element.
-                    int nextEnd = offs[base + currentDoc + 1];
-                    remainingInRow = nextEnd - rowEnd;
-                    rowEnd = nextEnd;
+                    final int v = base + present.denseRowIndex();
+                    remainingInRow = offs[v + 1] - offs[v];
                 }
                 remainingInRow--;
                 currentValue = values.nextValue();
-                return currentDoc;
+                return present.row();
             }
 
             @Override
@@ -357,13 +345,15 @@ final class EscfArrayColumn extends EscfColumn {
     EscfColumn sliceInternal(EscfColumnCursor from, EscfColumnCursor to) {
         final int start = from.boundary();
         final int count = to.boundary() - start;
+        final int valueFrom = from.valuesBefore();
+        final int values = to.valuesBefore() - valueFrom;
         final EscfColumnCursor fromElements = ((ArrayCursor) from).elements();
         final EscfColumn slicedChild = ((ArrayCursor) to).elements().slice(fromElements);
-        return new EscfArrayColumn(count, windowValidity(validity, start, count), slicedChild, sliceOffsets(rowOffsets, start, count));
+        return new EscfArrayColumn(count, windowValidity(validity, start, count), slicedChild, sliceOffsets(rowOffsets, valueFrom, values));
     }
 
     @Override
     EscfColumnData toColumnData() {
-        return EscfColumnData.ofArray(docCount, validity, rebasedOffsets(rowOffsets, docCount), child.toColumnData());
+        return EscfColumnData.ofArray(docCount, validity, rebasedOffsets(rowOffsets, valueCount), child.toColumnData());
     }
 }

@@ -1334,10 +1334,11 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(8);
         assertEquals(EscfColumnKind.BOOL, data.kind());
         EscfColumn col = EscfColumn.from(data);
-        boolean[] expected = { false, true, true, true, false, false, false, false };
+        boolean[] expected = { false, true, true, true, false, false, false };
         for (int r = 0; r < expected.length; r++) {
             assertEquals("row " + r, expected[r], at(col, r).booleanValue());
         }
+        assertFalse("the row past the last written one is absent", at(col, 7).isPresent());
     }
 
     /**
@@ -1685,7 +1686,10 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertArrayEquals(description + ": offsets", expected.offsets(), actual.offsets());
         for (int r = 0; r < expected.docCount(); r++) {
             assertEquals(description + ": present at " + r, isPresent(expected.validity(), r), isPresent(actual.validity(), r));
-            assertEquals(description + ": value at " + r, isTrue(expected.values(), r), isTrue(actual.values(), r));
+        }
+        assertEquals(description + ": values", expected.valueCount(), actual.valueCount());
+        for (int v = 0; v < expected.valueCount(); v++) {
+            assertEquals(description + ": value " + v, isTrue(expected.values(), v), isTrue(actual.values(), v));
         }
         if (expected.data() == null || actual.data() == null) {
             assertEquals(description + ": data", expected.data(), actual.data());
@@ -2036,22 +2040,31 @@ public class EscfColumnBuilderTests extends ESTestCase {
         return new BytesRef(s.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** The index of row {@code row}'s value: the fields other than validity hold entries for the present rows only. */
+    private static int valueIndex(EscfColumnData data, int row) {
+        return data.validity() == null ? row : data.validity().cardinality(0, row);
+    }
+
     private static int elemCount(EscfColumnData data, int row) {
-        return data.offsets()[row + 1] - data.offsets()[row];
+        if (isPresent(data.validity(), row) == false) {
+            return 0;
+        }
+        final int v = valueIndex(data, row);
+        return data.offsets()[v + 1] - data.offsets()[v];
     }
 
     private static String readArrayElem(EscfColumnData data, int row, int elemPos) {
-        int elemIdx = data.offsets()[row] + elemPos;
+        int elemIdx = data.offsets()[valueIndex(data, row)] + elemPos;
         return at(EscfColumn.from(data.child()), elemIdx).binaryValue().utf8ToString();
     }
 
     private static long readArrayLong(EscfColumnData data, int row, int elemPos) {
-        int elemIdx = data.offsets()[row] + elemPos;
+        int elemIdx = data.offsets()[valueIndex(data, row)] + elemPos;
         return at(EscfColumn.from(data.child()), elemIdx).longValue();
     }
 
     private static double readArrayDouble(EscfColumnData data, int row, int elemPos) {
-        int elemIdx = data.offsets()[row] + elemPos;
+        int elemIdx = data.offsets()[valueIndex(data, row)] + elemPos;
         return at(EscfColumn.from(data.child()), elemIdx).doubleValue();
     }
 

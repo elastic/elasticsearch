@@ -443,7 +443,9 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         }
 
         final int docCount = ctx.docCount();
+        // one slot per present document, so at most one per document
         final byte[] values = new byte[docCount * 8];
+        int valueCount = 0;
         FixedBitSet validity = null;
 
         final EscfColumnCursor lats = latCol.cursor();
@@ -487,7 +489,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
                 );
             }
             long packed = packLatLon(lat, lon);
-            ByteUtils.writeLongLE(packed, values, row * 8);
+            ByteUtils.writeLongLE(packed, values, valueCount++ * 8);
             if (validity != null) {
                 validity.set(row);
             }
@@ -505,6 +507,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             col = LuceneLongColumn.sparseLongColumn(
                 values,
                 validity,
+                valueCount,
                 docCount,
                 fullPath(),
                 GEO_POINT_DOC_VALUES_FIELD_TYPE,

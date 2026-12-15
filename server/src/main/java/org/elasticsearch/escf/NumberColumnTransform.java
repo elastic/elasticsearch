@@ -328,7 +328,7 @@ public final class NumberColumnTransform {
         Consumer<EscfColumnData> ownedSink
     ) {
         // Materialize the array structure: offsets + child data. The child is always dense (all
-        // elements present — absent rows are represented by an empty offset range, not a child gap).
+        // elements present — an absent row has no element range at all).
         EscfColumnData sourceData = source.toColumnData();
         EscfColumnData childData = sourceData.child();
         EscfColumn child = EscfColumn.from(childData);

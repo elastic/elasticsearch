@@ -244,8 +244,8 @@ public final class EscfBatch implements SourceBatch {
                 (int) refLen(col.data());
             // account for stored spellings too
             case EscfColumnKind.DOUBLE -> (int) (refLen(col.data()) + (col.lexicalForms() == null ? 0 : refLen(col.lexicalForms().data())));
-            // BOOL has no byte payload: values are one bit per document
-            case EscfColumnKind.BOOL -> EscfBatchCodec.bitsetBytes(col.docCount());
+            // BOOL has no byte payload: values are one bit per present document
+            case EscfColumnKind.BOOL -> EscfBatchCodec.bitsetBytes(col.valueCount());
             // ARRAY has no payload of its own: the elements live in the child column
             case EscfColumnKind.ARRAY -> valueBytes(col.child());
             default -> throw new IllegalStateException("Unknown ESCF column kind: " + EscfColumnKind.name(col.kind()));

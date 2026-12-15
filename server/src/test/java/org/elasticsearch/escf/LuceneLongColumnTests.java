@@ -53,16 +53,25 @@ public class LuceneLongColumnTests extends ESTestCase {
         return LuceneLongColumn.longColumn(new BytesRef(data), "num", FIELD_TYPE, LongColumn.NumericKind.LONG);
     }
 
-    /** Builds a sparse column with the given validity bitset. {@code presentDocs} are the set bits. */
+    /** Builds a sparse column with the given validity bitset. {@code presentDocs} are the set bits, ascending. */
     private static LuceneLongColumn buildSparseColumn(int docCount, int[] presentDocs, long[] values) {
         assert presentDocs.length == values.length;
         FixedBitSet validity = new FixedBitSet(docCount);
-        byte[] data = new byte[docCount * 8]; // slots for every doc; absent slots are 0
+        byte[] data = new byte[presentDocs.length * 8]; // one slot per present doc
         for (int i = 0; i < presentDocs.length; i++) {
+            assert i == 0 || presentDocs[i] > presentDocs[i - 1] : "present docs must ascend";
             validity.set(presentDocs[i]);
-            ByteUtils.writeLongLE(values[i], data, presentDocs[i] * 8);
+            ByteUtils.writeLongLE(values[i], data, i * 8);
         }
-        return LuceneLongColumn.sparseLongColumn(data, validity, docCount, "num", FIELD_TYPE, LongColumn.NumericKind.LONG);
+        return LuceneLongColumn.sparseLongColumn(
+            data,
+            validity,
+            presentDocs.length,
+            docCount,
+            "num",
+            FIELD_TYPE,
+            LongColumn.NumericKind.LONG
+        );
     }
 
     /** Drains a tuple cursor into a docId → value map. */

@@ -158,6 +158,24 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
+    /** A partition column is one value for the whole batch, and stays that when it is repeated. */
+    public void testConstantStaysConstant() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 1, 2, 2 };
+        try (
+            Block number = factory.newConstantLongBlockWith(7L, 3);
+            Block string = factory.newConstantBytesRefBlockWith(new BytesRef("p"), 3);
+            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 3)
+        ) {
+            for (Block constant : List.of(number, string)) {
+                assertMatchesFilter(repeater, constant, rows);
+                try (Block repeated = repeater.repeat(constant)) {
+                    assertTrue(repeated.asVector().isConstant());
+                }
+            }
+        }
+    }
+
     /** As many output rows as input rows, but not the same ones. */
     public void testSameLengthWithOtherRowsIsNotPassedThrough() {
         BlockFactory factory = blockFactory();

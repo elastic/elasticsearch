@@ -63,14 +63,14 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
     /** A setting naming one of the source's secrets is refused as a shadow, before the source's validator sees it. */
     public void testASettingShadowingASecretIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "settings", Map.of("secret_key", "x")));
-        ValidationException e = expectThrows(ValidationException.class, () -> validator().validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset setting [secret_key] shadows a secret data-source setting"));
     }
 
     /** The data source is given separately, so a definition naming one as well is ambiguous. */
     public void testDefinitionNamingItsOwnDataSourceIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "data_source", "somewhere_else"));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validator().validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("is given separately; remove [data_source] from the definition"));
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
@@ -100,7 +100,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
     /** A field a registration body has no slot for is refused by the registration parser, which this reuses. */
     public void testDefinitionWithAnUnknownFieldIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "formt", "csv"));
-        Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("[formt]"));
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
@@ -108,7 +108,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
     /** A definition with no resource cannot name anything to read; the registration body's own requirement. */
     public void testDefinitionWithNoResourceIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("settings", Map.of("accepted", "value")));
-        Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("[resource]"));
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
@@ -121,7 +121,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
      */
     public void testDefinitionWithAnEmptyResourceIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", ""));
-        Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset resource is missing or empty"));
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
@@ -132,7 +132,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
             DATA_SOURCE,
             Map.of("resource", RESOURCE, "description", randomAlphaOfLength(MAX_DESCRIPTION_LENGTH + 1))
         );
-        Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset description is too large"));
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
@@ -159,7 +159,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE));
         DatasetDefinitionValidator inventing = new DatasetDefinitionValidator(Map.of("strict", new SecretInventingValidator()));
 
-        ValidationException e = expectThrows(ValidationException.class, () -> inventing.validateInline(project(), inline));
+        VerificationException e = expectThrows(VerificationException.class, () -> inventing.validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset setting [secret_key] shadows a secret data-source setting"));
     }
 

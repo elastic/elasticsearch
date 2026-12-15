@@ -2734,13 +2734,12 @@ public class LocalExecutionPlanner {
         boolean datasetRead = externalSource.datasetName() != null
             || externalSource.config().containsKey(ExternalSourceResolver.DATASET_CONTEXT_KEY);
         if (datasetRead && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + (externalSource.datasetName() != null ? externalSource.datasetName() : "written in the query")
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+            String read = externalSource.datasetName() != null
+                ? "external dataset [" + externalSource.datasetName() + "]"
+                : "a dataset read from data source ["
+                    + ((Map<?, ?>) externalSource.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY)).get("datasource")
+                    + "]";
+            throw new IllegalArgumentException(read + " cannot be read through non-file source type [" + externalSource.sourceType() + "]");
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());

@@ -273,7 +273,7 @@ public class ReindexSettingsTests extends ESTestCase {
                 // The calling thread's project can't be resolved
                 reindexSettings = reindexSettings(cluster, TestProjectResolvers.mustExecuteFirst());
             }
-            default -> {
+            case 3 -> {
                 // The project's value can't be read
                 reindexSettings = reindexSettings(cluster, TestProjectResolvers.singleProject(projectId));
                 setProjectSettings(
@@ -281,6 +281,7 @@ public class ReindexSettingsTests extends ESTestCase {
                     Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2")).build()
                 );
             }
+            default -> throw new AssertionError("unexpected case");
         }
 
         assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));

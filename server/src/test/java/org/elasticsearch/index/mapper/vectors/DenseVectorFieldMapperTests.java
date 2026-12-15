@@ -37,6 +37,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.LegacyPerFieldMapperCodec;
+import org.elasticsearch.index.codec.PerFieldMapperCodec;
 import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93HnswBinaryQuantizedVectorsFormat;
@@ -77,6 +78,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -2424,7 +2426,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         if (setEfConstruction) {
             indexOptions.put("ef_construction", efConstruction);
         }
-        int dims = DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 64, 512);
+        int dims = DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 512);
         if (type.equals("int4_hnsw")) {
             dims = dims % 2 == 0 ? dims : dims + 1;
         }
@@ -2447,7 +2449,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     ) throws IOException {
         assertHnswParams(
             elementType,
-            DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 64, 512),
+            DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 512),
             indexOptions,
             expectedFormatName,
             expectedMaxConn,
@@ -2464,19 +2466,19 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         int expectedBeamWidth
     ) throws IOException {
         SimilarityMeasure similarity = randomFrom(DenseVectorFieldMapperTestUtils.getSupportedSimilarities(elementType));
-        MapperService mapperService = createMapperService(
-            IndexVersion.current(),
-            fieldMapping(
-                b -> new DenseVectorMappingBuilder().dims(dims)
-                    .elementType(elementType)
-                    .index(true)
-                    .similarity(similarity.vectorSimilarity())
-                    .indexOptions(indexOptions)
-                    .build(b)
-            )
-        );
+        MapperService mapperService = createMapperService(IndexVersion.current(), fieldMapping(b -> {
+            b.field("type", "dense_vector");
+            b.field("dims", dims);
+            b.field("element_type", elementType.toString());
+            b.field("index", true);
+            b.field("similarity", similarity.vectorSimilarity().toString());
+            b.field("index_options", indexOptions);
+        }));
         CodecService codecService = new CodecService(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
         Codec codec = codecService.codec("default");
+        if (codec instanceof CodecService.DeduplicateFieldInfosCodec deduplicateFieldInfosCodec) {
+            codec = deduplicateFieldInfosCodec.delegate();
+        }
         assertThat(codec, instanceOf(PerFieldMapperCodec.class));
         KnnVectorsFormat knnVectorsFormat = ((PerFieldMapperCodec) codec).getKnnVectorsFormatForField("field");
 

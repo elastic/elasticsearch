@@ -22,6 +22,7 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
+import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -41,13 +42,12 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
-/**
- * Transport action used to do a consistent cluster state read against the currently elected master.
- * This action relies on the blob store term lease to ensure that the reading node is still member of the cluster,
- * waiting to re-join otherwise. Once the blob store term lease (term, node-left-generation) are aligned the action
- * tries to read the current (term, version) from the latest known elected master. Knowing the elected master (term, version)
- * the local waits until the locally applied cluster state is at least on the (term, version).
- */
+/// Returns a cluster state which, at some point between invocation and completion, was not older than the state applied, or being
+/// applied, on any node. Use before destructive actions that are only safe if no other node knows a newer state, e.g. deleting blobs
+/// of an index this node doesn't know about.
+///
+/// How: wait until the local `(term, node-left-generation)` matches the blob store lease, ask the master for the `(term, version)` it last
+/// committed, then wait until the local node has applied at least that.
 public final class TransportConsistentClusterStateReadAction extends TransportAction<
     TransportConsistentClusterStateReadAction.Request,
     TransportConsistentClusterStateReadAction.Response> {
@@ -64,13 +64,15 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
     private final Executor executor;
     private final StatelessClusterConsistencyService consistencyService;
     private final ThreadPool threadPool;
+    private final Coordinator coordinator;
 
     @Inject
     public TransportConsistentClusterStateReadAction(
         TransportService transportService,
         ActionFilters actionFilters,
         ClusterService clusterService,
-        StatelessClusterConsistencyService consistencyService
+        StatelessClusterConsistencyService consistencyService,
+        Coordinator coordinator
     ) {
         super(NAME, actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.clusterService = clusterService;
@@ -78,6 +80,7 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
         this.executor = EsExecutors.DIRECT_EXECUTOR_SERVICE;
         this.consistencyService = consistencyService;
         this.threadPool = clusterService.threadPool();
+        this.coordinator = coordinator;
         transportService.registerRequestHandler(
             MASTER_NODE_ACTION,
             executor,
@@ -140,6 +143,7 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
             listener.onFailure(new TaskCancelledException("Task was cancelled"));
             return;
         }
+        final var masterCommitted = new Coordinator.TermAndVersion(response.getTerm(), response.getVersion());
         ClusterStateObserver.waitForState(clusterService, threadPool.getThreadContext(), new ClusterStateObserver.Listener() {
             @Override
             public void onNewClusterState(ClusterState state) {
@@ -155,7 +159,11 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
             public void onTimeout(TimeValue timeout) {
                 listener.onFailure(new RuntimeException());
             }
-        }, state -> state.term() >= response.getTerm() && state.version() >= response.getVersion(), TimeValue.MAX_VALUE, logger);
+        },
+            state -> masterCommitted.isNewerThan(new Coordinator.TermAndVersion(state.term(), state.version())) == false,
+            TimeValue.MAX_VALUE,
+            logger
+        );
     }
 
     private void readMasterClusterStateTermAndVersion(
@@ -171,14 +179,14 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
                 return;
             }
 
-            var state = clusterService.state();
-            var blockException = state.blocks().globalBlockedException(ClusterBlockLevel.METADATA_READ);
+            var blockException = clusterService.state().blocks().globalBlockedException(ClusterBlockLevel.METADATA_READ);
             if (blockException != null) {
                 listener.onFailure(blockException);
                 return;
             }
 
-            listener.onResponse(new ReadMasterTermAndVersionResponse(state.term(), state.version()));
+            var committed = coordinator.getLastCommittedAsMaster();
+            listener.onResponse(new ReadMasterTermAndVersionResponse(committed.term(), committed.version()));
         } finally {
             request.decRef();
         }

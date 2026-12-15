@@ -125,7 +125,9 @@ public class HashJoinTests extends ESTestCase {
         FieldAttribute leftKey = getFieldAttribute("k", DataType.LONG);
         FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
         HashJoin onCoordinator = hashJoin(leftKey, rightKey, null, HashJoin.Kind.ESQL_INNER_JOIN);
-        assertThat(SubPlans.of(onCoordinator).next().resultSentToDataNodes(), is(false));
+        SubPlans.SubPlan coordinatorSubPlan = SubPlans.of(onCoordinator).next();
+        assertThat(coordinatorSubPlan.resultSentToDataNodes(), is(false));
+        assertThat(coordinatorSubPlan.checkCopiedResultSize(), is(false));
 
         HashJoin onDataNodes = new HashJoin(
             Source.EMPTY,
@@ -137,7 +139,9 @@ public class HashJoinTests extends ESTestCase {
             HashJoin.Kind.ESQL_INNER_JOIN,
             ExecutesOn.ExecuteLocation.ANY
         );
-        assertThat(SubPlans.of(onDataNodes).next().resultSentToDataNodes(), is(true));
+        SubPlans.SubPlan dataNodeSubPlan = SubPlans.of(onDataNodes).next();
+        assertThat(dataNodeSubPlan.resultSentToDataNodes(), is(true));
+        assertThat(dataNodeSubPlan.checkCopiedResultSize(), is(true));
     }
 
     public void testNoSubPlanAfterRightIsMaterialized() {

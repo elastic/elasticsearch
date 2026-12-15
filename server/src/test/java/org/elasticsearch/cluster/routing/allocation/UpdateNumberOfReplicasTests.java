@@ -10,17 +10,41 @@
 package org.elasticsearch.cluster.routing.allocation;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteRequest;
+import org.elasticsearch.action.admin.indices.create.CreateIndexRequest;
+import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.elasticsearch.action.support.ActiveShardCount;
+import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ESAllocationTestCase;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
+import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.indices.cluster.ClusterStateChanges;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS;
+import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_SHARDS;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.INITIALIZING;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.UNASSIGNED;
@@ -165,5 +189,118 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
         logger.info("do a reroute, should remain the same");
         newState = strategy.reroute(clusterState, "reroute", ActionListener.noop());
         assertThat(newState, equalTo(clusterState));
+    }
+
+    /**
+     * Fewer replicas remove the copy on a node marked for removal.
+     */
+    public void testFewerReplicasRemoveTheCopyOnALeavingNode() {
+        final ThreadPool threadPool = new TestThreadPool(getClass().getName());
+        final ClusterStateChanges cluster = new ClusterStateChanges(xContentRegistry(), threadPool);
+        try {
+            final DiscoveryNode master = DiscoveryNodeUtils.builder("master").roles(Set.of(DiscoveryNodeRole.MASTER_ROLE)).build();
+            final List<DiscoveryNode> nodes = new ArrayList<>(List.of(master));
+            for (int i = 0; i < 4; i++) {
+                nodes.add(DiscoveryNodeUtils.builder("data-" + i).roles(Set.of(DiscoveryNodeRole.DATA_ROLE)).build());
+            }
+            ClusterState state = ClusterStateCreationUtils.state(master, master, nodes.toArray(new DiscoveryNode[0]));
+            state = cluster.createIndex(
+                state,
+                new CreateIndexRequest(
+                    "index",
+                    Settings.builder().put(SETTING_NUMBER_OF_SHARDS, 1).put(SETTING_NUMBER_OF_REPLICAS, 3).build()
+                ).waitForActiveShards(ActiveShardCount.NONE)
+            );
+            state = startAllShards(cluster, state);
+
+            // without a leaving node, the first started replica would go
+            final List<ShardRouting> replicas = state.routingTable().index("index").shard(0).replicaShards();
+            final ShardRouting leaving = replicas.get(replicas.size() - 1);
+            state = markForRemoval(state, leaving.currentNodeId());
+            state = cluster.updateSettings(
+                state,
+                new UpdateSettingsRequest("index").settings(Settings.builder().put(SETTING_NUMBER_OF_REPLICAS, 2))
+            );
+
+            final IndexShardRoutingTable shard = state.routingTable().index("index").shard(0);
+            assertThat(shard.toString(), replicaAllocationIds(shard), equalTo(replicaAllocationIds(replicas, leaving)));
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * Auto-expand removes the copy on a node marked for removal.
+     */
+    public void testAutoExpandRemovesTheCopyOnALeavingNode() {
+        final AllocationService allocation = createAllocationService();
+        final Metadata metadata = Metadata.builder()
+            .put(
+                IndexMetadata.builder("index")
+                    .settings(settings(IndexVersion.current()).put(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS, "0-all"))
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+            )
+            .build();
+        final DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
+        for (int i = 0; i < 4; i++) {
+            nodes.add(newNode("data-" + i));
+        }
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(metadata)
+            .routingTable(
+                RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+                    .addAsNew(metadata.getProject().index("index"))
+                    .build()
+            )
+            .nodes(nodes)
+            .build();
+        state = allocation.reroute(state, "expand", ActionListener.noop());
+        state = applyStartedShardsUntilNoChange(state, allocation);
+
+        // without a leaving node, the first started replica would go
+        final List<ShardRouting> replicas = state.routingTable().index("index").shard(0).replicaShards();
+        assertThat(replicas.size(), equalTo(3));
+        final ShardRouting leaving = replicas.get(replicas.size() - 1);
+        state = allocation.reroute(markForRemoval(state, leaving.currentNodeId()), "shutdown", ActionListener.noop());
+
+        final IndexShardRoutingTable shard = state.routingTable().index("index").shard(0);
+        assertThat(shard.toString(), replicaAllocationIds(shard), equalTo(replicaAllocationIds(replicas, leaving)));
+    }
+
+    /** The allocation ids of the replicas, which a copy keeps while it moves. */
+    private static Set<String> replicaAllocationIds(IndexShardRoutingTable shard) {
+        return shard.replicaShards().stream().map(r -> r.allocationId().getId()).collect(Collectors.toSet());
+    }
+
+    private static Set<String> replicaAllocationIds(List<ShardRouting> replicas, ShardRouting removed) {
+        return replicas.stream().filter(r -> r != removed).map(r -> r.allocationId().getId()).collect(Collectors.toSet());
+    }
+
+    private static ClusterState startAllShards(ClusterStateChanges cluster, ClusterState state) {
+        while (state.routingTable().index("index").shard(0).allShardsStarted() == false) {
+            state = cluster.applyStartedShards(
+                state,
+                state.routingTable().index("index").shard(0).shardsWithState(ShardRoutingState.INITIALIZING)
+            );
+            state = cluster.reroute(state, new ClusterRerouteRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT));
+        }
+        return state;
+    }
+
+    private static ClusterState markForRemoval(ClusterState state, String nodeId) {
+        final SingleNodeShutdownMetadata shutdown = SingleNodeShutdownMetadata.builder()
+            .setNodeId(nodeId)
+            .setNodeEphemeralId(state.nodes().get(nodeId).getEphemeralId())
+            .setType(SingleNodeShutdownMetadata.Type.REMOVE)
+            .setReason("test")
+            .setStartedAtMillis(0)
+            .build();
+        return ClusterState.builder(state)
+            .metadata(
+                Metadata.builder(state.metadata())
+                    .putCustom(NodesShutdownMetadata.TYPE, new NodesShutdownMetadata(Map.of(nodeId, shutdown)))
+            )
+            .build();
     }
 }

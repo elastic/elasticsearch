@@ -198,6 +198,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.querydsl.query.TsidPrefixRangeQueryBuilder;
+import org.elasticsearch.xpack.esql.querydsl.query.TsidSampleQueryBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
@@ -321,9 +322,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     /**
      * Whether a node that shuts down gracefully stops admitting the exchanges of new shard-bound data node work once its shards can be
-     * served elsewhere, and waits for those it admitted, see {@link #startDrainOnShutdown()}. Read when the drain starts; changing it
-     * later has no effect on a drain in progress. Set to false, the node refuses nothing and does not drain: it only waits for its
-     * awaited tasks. An escape hatch for operators.
+     * served elsewhere, and of new work over external splits, and waits for those it admitted, as well as for the cross-cluster
+     * exchanges it admitted before then, see {@link #startDrainOnShutdown()}.
+     * Read when the drain starts; changing it later has no effect on a drain in progress. Set to false, the node refuses nothing and
+     * does not drain: it only waits for its awaited tasks. An escape hatch for operators.
      */
     public static final Setting<Boolean> SHUTDOWN_ADMISSION_GATE_ENABLED = Setting.boolSetting(
         "esql.shutdown.admission_gate.enabled",
@@ -362,6 +364,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * Whether a name under a {@code flattened} field is a field: the key of that name.
      */
     public static final FeatureFlag FLATTENED_KEYS_FEATURE_FLAG = new FeatureFlag("esql_flattened_subfields");
+
+    /**
+     * Whether nested fields can be queried: the {@code NESTED_EXPAND} command and the {@code NESTED_ANY} function.
+     */
+    public static final FeatureFlag NESTED_FEATURE_FLAG = new FeatureFlag("esql_nested");
 
     public static final Setting<TimeValue> ESQL_QUERYLOG_THRESHOLD_WARN_SETTING = Setting.timeSetting(
         "esql.querylog.threshold.warn",
@@ -457,6 +464,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
     /** Set by {@link #createComponents}; closes its admission in {@link #startDrainOnShutdown()}. */
     private final SetOnce<ExchangeService> exchangeService = new SetOnce<>();
+    /** Set by {@link #createComponents}; records the duration of the drain in {@link #startDrainOnShutdown()}. */
+    private final SetOnce<ShutdownAdmissionMetrics> shutdownAdmissionMetrics = new SetOnce<>();
+    /** The listener the first {@link #startDrainOnShutdown()} that closed admission returned, returned again by any later call. */
+    private SubscribableListener<Void> drain; // guarded by this
     /** The current value of {@link #SHUTDOWN_ADMISSION_GATE_ENABLED}, read by {@link #startDrainOnShutdown()}. */
     private volatile boolean shutdownAdmissionGateEnabled = true;
 
@@ -752,6 +763,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 blockFactoryProvider.blockFactory()
             )
         );
+        shutdownAdmissionMetrics.set(new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get()));
         return List.of(
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
@@ -959,7 +971,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      *     <li>on the coordinator, the async query tasks, which outlive the HTTP request that started them and only complete once the
      *     result is stored;</li>
      *     <li>on the nodes holding the queried shards, the data node tasks;</li>
-     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks;</li>
+     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks, and the field resolution
+     *     tasks, which are how the planning of the query reaches that cluster. On the coordinator the field resolution runs within the
+     *     planning of a query whose HTTP request or async task is waited for already, so the name adds nothing there;</li>
      *     <li>on the nodes holding the lookup or enrich shards, the lookup tasks.</li>
      * </ul>
      * The compute and exchange tasks are not listed: they only run while one of the above is still running, since those tasks wait
@@ -973,35 +987,53 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             EsqlQueryAction.NAME + AsyncTaskManagementService.ASYNC_ACTION_SUFFIX,
             ComputeService.DATA_ACTION_NAME,
             ComputeService.CLUSTER_ACTION_NAME,
+            EsqlResolveFieldsAction.NAME,
             EnrichLookupService.LOOKUP_ACTION_NAME,
             LookupFromIndexService.LOOKUP_ACTION_NAME
         );
     }
 
     /**
-     * Stops admitting the exchanges that a coordinator opens here for shard-bound data node work, and completes once those already
-     * admitted have finished. Such an exchange is opened by one request and used by the data node request that follows; until the
-     * latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in between. A
-     * coordinator whose open is refused resolves the shards again and retries them on another node. Any data node request that is
-     * still running when the exchanges have finished is covered by the task wait that follows. Exchanges opened without a kind are
-     * still admitted and not waited for.
+     * Stops admitting the exchanges that a coordinator opens here for shard-bound data node work or for external splits, and completes
+     * once those already admitted have finished. Such an exchange is opened by one request and used by the data node request that
+     * follows; until the latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in
+     * between. A coordinator whose open is refused resolves the shards again and retries them on another node, or hands the external
+     * splits to another worker. Any data node request that is
+     * still running when the exchanges have finished is covered by the task wait that follows. The drain also waits for the
+     * exchanges a remote coordinator opened here for a cross-cluster query before the cutoff; those opened after it are still
+     * admitted, and not waited for, as are exchanges opened without a kind.
      * <p>
      * No deadline is passed in: with {@code node.maximum_shutdown_grace_period} set the server stops waiting for the drain at its
      * deadline, and with the default there is none. The exchanges end by themselves, at the latest through the inactive-sink reaper.
      * <p>
+     * Once the drain completes it is logged and its duration recorded, see {@link ShutdownAdmissionMetrics}. A failure to do either
+     * fails the returned listener, which the server takes as a completed drain. A later call returns the same listener, and logs and
+     * records nothing more.
+     * <p>
      * With {@link #SHUTDOWN_ADMISSION_GATE_ENABLED} set to false, admission stays open and there is nothing to wait for here.
      */
     @Override
-    public SubscribableListener<Void> startDrainOnShutdown() {
+    public synchronized SubscribableListener<Void> startDrainOnShutdown() {
         ExchangeService service = exchangeService.get();
         if (service == null) {
             return SubscribableListener.nullSuccess();
+        }
+        if (drain != null) {
+            return drain;
         }
         if (shutdownAdmissionGateEnabled == false) {
             logger.info("still admitting new exchanges while shutting down, as [{}] is [false]", SHUTDOWN_ADMISSION_GATE_ENABLED.getKey());
             return SubscribableListener.nullSuccess();
         }
-        return service.closeAdmission();
+        drain = service.closeAdmission().andThenAccept(summary -> {
+            logger.info(
+                "all [{}] exchanges admitted before the cutoff finished, after [{}]",
+                summary.admittedAtCutoff(),
+                summary.duration()
+            );
+            shutdownAdmissionMetrics.get().recordDrainDuration(summary.duration());
+        });
+        return drain;
     }
 
     @Override
@@ -1101,6 +1133,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         entries.add(ValuesSourceReaderOperatorStatus.ENTRY);
         entries.add(SingleValueQuery.ENTRY);
         entries.add(TsidPrefixRangeQueryBuilder.ENTRY);
+        entries.add(TsidSampleQueryBuilder.ENTRY);
         entries.add(AsyncOperator.Status.ENTRY);
         entries.add(EnrichQuerySourceOperator.Status.ENTRY);
         entries.add(LookupQueryOperator.Status.ENTRY);

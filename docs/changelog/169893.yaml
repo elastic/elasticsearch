@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169893
+summary: Push filename prefix into fan-out listing
+type: enhancement

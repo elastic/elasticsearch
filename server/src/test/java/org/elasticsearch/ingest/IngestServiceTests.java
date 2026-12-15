@@ -1944,13 +1944,15 @@ public class IngestServiceTests extends ESTestCase {
         ClusterState previousClusterState = clusterState;
         clusterState = executePut(projectId, putJsonPipelineRequest("_id", "{\"processors\": [{\"set\" : {}}]}"), clusterState);
         ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, previousClusterState));
-        final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
-            .source(Map.of("original", "a"))
-            .setPipeline("_id")
-            .setFinalPipeline("_none");
-        final long originalLength = indexRequest.indexSource().byteLength();
+        final long originalLength = new IndexRequest("_index").source(Map.of("original", "a")).indexSource().byteLength();
         for (long reported : new long[] { originalLength + 1234, originalLength, originalLength - 1, 0 }) {
+            // a request of its own each time: one that has been through its pipelines does not run them again
+            final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
+                .source(Map.of("original", "a"))
+                .setPipeline("_id")
+                .setFinalPipeline("_none");
             final List<Long> charged = new ArrayList<>();
+            final AtomicInteger written = new AtomicInteger();
             @SuppressWarnings("unchecked")
             final ActionListener<Void> listener = mock(ActionListener.class);
             ingestService.executeBulkRequest(
@@ -1963,10 +1965,14 @@ public class IngestServiceTests extends ESTestCase {
                 (slot, e, status) -> fail("Should not be failing documents"),
                 charged::add,
                 // keeps the source elsewhere, as a writer that encodes it into a batch does
-                (request, source) -> reported,
+                (request, source) -> {
+                    written.incrementAndGet();
+                    return reported;
+                },
                 listener
             );
             verify(listener, times(1)).onResponse(null);
+            assertEquals(1, written.get());
             assertEquals(reported > originalLength ? List.of(reported - originalLength) : List.of(), charged);
             assertEquals(Map.of("original", "a"), indexRequest.sourceAsMap());
         }

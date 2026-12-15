@@ -453,19 +453,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         // a single region, so that every filler blob below takes exactly one region
         final byte[] blob = randomByteArrayOfLength(between(1, MERGE_BLOB_REGION_SIZE));
         try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
-            // fill every region with other merge blobs, which a non-forced fetch cannot evict
-            final int numberOfRegions = harness.cacheService.getStats().numberOfRegions();
-            for (int i = 0; i < numberOfRegions; i++) {
-                final var otherMergeBlob = new MergeBlob(
-                    MergeBlob.blobName(randomByteArrayOfLength(StringHelper.ID_LENGTH)),
-                    harness.mergeBlob.primaryTerm()
-                );
-                final var future = new PlainActionFuture<Void>();
-                harness.prefetcher.prefetchMergeBlob(otherMergeBlob, blob.length, randomTimestampFieldValueRangeOrNull(), future);
-                harness.taskQueue.runAllRunnableTasks();
-                safeGet(future);
-            }
-            assertThat(harness.cacheService.getStats().evictCount(), equalTo(0L));
+            harness.fillCacheWithOtherMergeBlobs();
             final long prefetchedBytesBefore = harness.prefetcher.getTotalPrefetchedMergeBlobBytes();
 
             final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
@@ -478,6 +466,39 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                 harness.prefetcher.getTotalPrefetchedMergeBlobBytes() - prefetchedBytesBefore,
                 equalTo(toPageAlignedSize(blob.length))
             );
+            assertArrayEquals(blob, harness.readCachedBlob());
+        }
+    }
+
+    public void testPrefetchMergeBlobDoesNotEvictWhenForceIsDisabled() throws Exception {
+        // a single region, so that every filler blob below takes exactly one region
+        final byte[] blob = randomByteArrayOfLength(between(1, MERGE_BLOB_REGION_SIZE));
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
+            harness.fillCacheWithOtherMergeBlobs();
+            harness.clusterSettings.applySettings(
+                Settings.builder().put(SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING.getKey(), false).build()
+            );
+            final long prefetchedBytesBefore = harness.prefetcher.getTotalPrefetchedMergeBlobBytes();
+            final int servedRangesBefore = harness.reader.servedRanges.size();
+
+            final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+            harness.taskQueue.runAllRunnableTasks();
+            safeGet(future);
+
+            assertThat(harness.cacheService.getStats().evictCount(), equalTo(0L));
+            assertThat(harness.cachedRegionStartOffsets(), empty());
+            assertThat(harness.prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(prefetchedBytesBefore));
+            assertThat(harness.reader.servedRanges, hasSize(servedRangesBefore));
+
+            harness.clusterSettings.applySettings(
+                Settings.builder().put(SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING.getKey(), true).build()
+            );
+            final var forcedFuture = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+            harness.taskQueue.runAllRunnableTasks();
+            safeGet(forcedFuture);
+
+            assertThat(harness.cacheService.getStats().evictCount(), equalTo(1L));
+            assertThat(harness.cachedRegionStartOffsets(), equalTo(Set.of(0L)));
             assertArrayEquals(blob, harness.readCachedBlob());
         }
     }
@@ -628,6 +649,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         private final InMemoryCacheBlobReader reader;
         /// The blobs the prefetcher asked readers for, all of which must be uploaded
         private final List<Blob> readerRequests = new CopyOnWriteArrayList<>();
+        private final ClusterSettings clusterSettings;
         private final NodeEnvironment environment;
         private final StatelessSharedBlobCacheService cacheService;
         private final SearchCommitPrefetcher prefetcher;
@@ -642,7 +664,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                 .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
                 .put("path.home", createTempDir())
                 .build();
-            final ClusterSettings clusterSettings = prefetcherClusterSettings(settings);
+            this.clusterSettings = prefetcherClusterSettings(settings);
             this.blobLength = blob.length;
             this.environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
             this.cacheService = new StatelessSharedBlobCacheService(
@@ -677,6 +699,22 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
             final var future = new PlainActionFuture<Void>();
             prefetcher.prefetchMergeBlob(mergeBlob, mergeBlobLengthBytes, timestampFieldValueRange, future);
             return future;
+        }
+
+        /// Fills every region of the cache with other merge blobs of [#blobLength] bytes, which a non-forced fetch cannot evict.
+        void fillCacheWithOtherMergeBlobs() {
+            final int numberOfRegions = cacheService.getStats().numberOfRegions();
+            for (int i = 0; i < numberOfRegions; i++) {
+                final var otherMergeBlob = new MergeBlob(
+                    MergeBlob.blobName(randomByteArrayOfLength(StringHelper.ID_LENGTH)),
+                    mergeBlob.primaryTerm()
+                );
+                final var future = new PlainActionFuture<Void>();
+                prefetcher.prefetchMergeBlob(otherMergeBlob, blobLength, randomTimestampFieldValueRangeOrNull(), future);
+                taskQueue.runAllRunnableTasks();
+                safeGet(future);
+            }
+            assertThat(cacheService.getStats().evictCount(), equalTo(0L));
         }
 
         void assertSecondPrefetchFetchesNothing(long mergeBlobLengthBytes) {
@@ -836,6 +874,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING,
                 StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING,

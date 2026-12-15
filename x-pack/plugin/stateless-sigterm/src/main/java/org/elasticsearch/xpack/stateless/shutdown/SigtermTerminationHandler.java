@@ -76,7 +76,11 @@ public class SigtermTerminationHandler implements TerminationHandler {
     private final TimeValue timeout;
     private final String nodeId;
     private final SigtermShutdownMetrics metrics;
+    private final LingeringNodeWatchdog lingeringNodeWatchdog;
 
+    /**
+     * @param lingeringNodeWatchdog warns if this node keeps running for too long after its shard migration completed
+     */
     public SigtermTerminationHandler(
         Client client,
         ThreadPool threadPool,
@@ -85,7 +89,8 @@ public class SigtermTerminationHandler implements TerminationHandler {
         TimeValue pollInterval,
         TimeValue timeout,
         String nodeId,
-        SigtermShutdownMetrics metrics
+        SigtermShutdownMetrics metrics,
+        LingeringNodeWatchdog lingeringNodeWatchdog
     ) {
         this.client = new OriginSettingClient(client, ClientHelper.STACK_ORIGIN);
         this.threadPool = threadPool;
@@ -95,6 +100,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
         this.timeout = timeout;
         this.nodeId = nodeId;
         this.metrics = metrics;
+        this.lingeringNodeWatchdog = lingeringNodeWatchdog;
     }
 
     /**
@@ -488,7 +494,9 @@ public class SigtermTerminationHandler implements TerminationHandler {
             SingleNodeShutdownStatus status = statuses.get(0);
             lastStatus.set(status);
             if (status.migrationStatus().getStatus() == SingleNodeShutdownMetadata.Status.COMPLETE) {
-                migrationCompleteMillis.compareAndSet(UNSET, threadPool.rawRelativeTimeInMillis());
+                if (migrationCompleteMillis.compareAndSet(UNSET, threadPool.rawRelativeTimeInMillis())) {
+                    lingeringNodeWatchdog.start(nodeId, lastStatus::get);
+                }
             }
             if (status.overallStatus().equals(SingleNodeShutdownMetadata.Status.COMPLETE)) {
                 logger.debug("node ready for shutdown with status [{}]: {}", status.overallStatus(), status);

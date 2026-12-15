@@ -1577,6 +1577,46 @@ public class FromDatasetSubqueryIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /**
+     * {@code JOIN x} is short for {@code JOIN (FROM x)}, so a dataset can be joined by its name, as {@code FROM} reads it.
+     */
+    public void testDatasetAsBareJoinTarget() {
+        assumeTrue("requires the short forms of JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_SHORT_FORMS.isEnabled());
+        createRealEmployees();
+        registerEmployees();
+
+        // real_employees emp_no {1, 3, 99, 100, 101} overlaps the employees dataset {1, 2, 3} on {1, 3}.
+        try (var response = run(syncEsqlQueryRequest("""
+            FROM real_employees
+            | KEEP emp_no
+            | LEFT JOIN employees ON emp_no
+            | KEEP emp_no, last_name
+            | SORT emp_no
+            """), TIMEOUT)) {
+            assertThat(
+                getValuesList(response),
+                equalTo(
+                    List.of(
+                        List.of(1, "Anderson"),
+                        List.of(3, "Cox"),
+                        Arrays.asList(99, null),
+                        Arrays.asList(100, null),
+                        Arrays.asList(101, null)
+                    )
+                )
+            );
+        }
+        try (var response = run(syncEsqlQueryRequest("""
+            FROM real_employees
+            | KEEP emp_no
+            | JOIN employees ON emp_no
+            | KEEP emp_no, last_name
+            | SORT emp_no
+            """), TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1, "Anderson"), List.of(3, "Cox"))));
+        }
+    }
+
     // Helpers
 
     private void createDepartmentsLookup() {

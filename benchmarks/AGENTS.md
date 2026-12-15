@@ -81,9 +81,8 @@ the shape's `Expect`, so a fallback can never be measured as a fast column resul
 
 Facts about the code the catalog pins down:
 
-- With the simdjson ESCF encoder, arrays mixing float-exact and non-float-exact values (`[50.5, 50.4]`)
-  encode as UNION and fall back at `mapColumnBatch`; the floating `mv1to4` shapes are therefore fallback
-  shapes, and only when that encoder is on (the default in snapshot builds), so they are opt-in.
+- Arrays mixing float-exact and non-float-exact values (`[50.5, 50.4]`) pack as a fixed array of doubles with
+  either encoder, so the floating `mv1to4` shapes, `scaled_float.mv1to4` included, are column shapes.
 - Explicit JSON nulls make a UNION column, which `NumberFieldMapper` maps row by row, so `long.nullexplicit` is a column
   shape; absent values ride the validity bitset.
 - `scaled_float` does not map an explicit JSON null in a UNION column, so `scaled_float.nullexplicit` falls back at

@@ -392,7 +392,7 @@ public class ListExpanderTests extends ListReadTestCase {
             MessageTypeParser.parseMessageType(items("optional binary sku (STRING);")),
             request(),
             FILE,
-            null
+            new ArrayList<>()
         );
         assertEquals(List.of(), plan.fields());
         PageReader sku = pages(page(reps(0, 1, 0, 0, 0, 1), defs(4, 3, 0, 1, 2, 4), 1));
@@ -478,7 +478,7 @@ public class ListExpanderTests extends ListReadTestCase {
 
     private <T> T onRowGroup(File file, BlockFactory factory, List<DatasetField> read, CheckedFunction<ListExpander, T, IOException> use)
         throws IOException {
-        Plan plan = ElementLeaves.resolve(file.schema(), request(read.toArray(DatasetField[]::new)), FILE, warnings::add);
+        Plan plan = ElementLeaves.resolve(file.schema(), request(read.toArray(DatasetField[]::new)), FILE, warnings);
         return onRowGroup(file.data(), rowGroup -> {
             try (ListExpander expander = expander(plan, rowGroup::getPageReader, rowGroup.getRowCount(), 0, factory)) {
                 return use.apply(expander);

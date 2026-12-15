@@ -42,8 +42,13 @@ final class ElementLeaves {
 
     private ElementLeaves() {}
 
-    /** One requested child, named by its path below the element; {@code info} is null when it is null in every element. */
-    record Field(String name, @Nullable ColumnInfo info) {}
+    /**
+     * One requested child, named by its path below the element.
+     *
+     * @param info   {@code null} when the child is null in every element
+     * @param inFile whether the file has the child, at whatever type
+     */
+    record Field(String name, @Nullable ColumnInfo info, boolean inFile) {}
 
     /**
      * The list as one file holds it.
@@ -57,16 +62,39 @@ final class ElementLeaves {
      */
     record Plan(String column, int elementDefLevel, boolean elementOptional, List<Field> fields, ColumnInfo reference) {
 
+        /** Every leaf to read. */
+        Set<ColumnDescriptor> leaves() {
+            Set<ColumnDescriptor> leaves = new LinkedHashSet<>();
+            for (Field field : fields) {
+                if (field.info() != null) {
+                    leaves.add(field.info().descriptor());
+                }
+            }
+            leaves.add(reference.descriptor());
+            return leaves;
+        }
+
         /** The dotted path of every leaf to read, as the iterator keys column chunks. */
         Set<String> leafPaths() {
             Set<String> paths = new LinkedHashSet<>();
-            for (Field field : fields) {
-                if (field.info() != null) {
-                    paths.add(String.join(".", field.info().descriptor().getPath()));
+            leaves().forEach(leaf -> paths.add(String.join(".", leaf.getPath())));
+            return paths;
+        }
+
+        /** Which of {@link #fields} a projection means by {@code name}, or {@code -1} for a column outside the list. */
+        int indexOf(String name) {
+            for (int i = 0; i < fields.size(); i++) {
+                if (name.equals(column + "." + fields.get(i).name())) {
+                    return i;
                 }
             }
-            paths.add(String.join(".", reference.descriptor().getPath()));
-            return paths;
+            return -1;
+        }
+
+        /** Whether {@code name} is a requested child that the file has. */
+        boolean isInFile(String name) {
+            int index = indexOf(name);
+            return index >= 0 && fields.get(index).inFile();
         }
     }
 
@@ -112,7 +140,8 @@ final class ElementLeaves {
         List<String> mismatches = new ArrayList<>();
         List<Field> fields = new ArrayList<>(children.size());
         for (DatasetField child : children) {
-            fields.add(new Field(child.name(), resolveField(fileSchema, elementPath, column, terminals, child, fileLocation, mismatches)));
+            ColumnInfo info = resolveField(fileSchema, elementPath, column, terminals, child, fileLocation, mismatches);
+            fields.add(new Field(child.name(), info, isInFile(terminals, child.name())));
         }
         if (mismatches.isEmpty() == false) {
             SkipWarnings warnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
@@ -162,6 +191,11 @@ final class ElementLeaves {
         return children;
     }
 
+    /** Whether the element has a field, or a struct of fields, named {@code child}. */
+    private static boolean isInFile(Map<String, Terminal> terminals, String child) {
+        return terminals.containsKey(child) || terminals.keySet().stream().anyMatch(other -> other.startsWith(child + "."));
+    }
+
     /** How one child is read, or {@code null} when it is null in every element. */
     @Nullable
     private static ColumnInfo resolveField(
@@ -183,7 +217,7 @@ final class ElementLeaves {
             if (terminals.containsKey(name)) {
                 throw refusal(column, fileLocation, "two of its children have the name [" + name + "]");
             }
-            if (terminals.keySet().stream().anyMatch(other -> other.startsWith(name + "."))) {
+            if (isInFile(terminals, name)) {
                 mismatches.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column + "." + name, DataType.UNSUPPORTED, wanted));
             }
             return null;

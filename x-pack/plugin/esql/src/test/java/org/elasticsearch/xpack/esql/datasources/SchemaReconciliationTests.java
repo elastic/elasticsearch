@@ -1825,13 +1825,14 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(listColumnSchema(element), pinned.get(unlisted).fileSchema());
     }
 
-    /** A top-level type or nullability difference does change how a column is read, so it still has no shared contract. */
+    /** A top-level name, type or nullability difference does change how a column is read, so it still has no shared contract. */
     public void testTopLevelTypeOrNullabilityStillSeparatesReadContracts() {
         StoragePath first = StoragePath.of("s3://b/a.parquet");
         StoragePath second = StoragePath.of("s3://b/b.parquet");
         StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
         ExternalSchema base = new ExternalSchema(List.of(DatasetField.value("v", DataType.LONG, false)));
         for (ExternalSchema other : List.of(
+            new ExternalSchema(List.of(DatasetField.value("w", DataType.LONG, false))),
             new ExternalSchema(List.of(DatasetField.value("v", DataType.KEYWORD, false))),
             new ExternalSchema(List.of(DatasetField.value("v", DataType.LONG, true)))
         )) {

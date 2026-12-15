@@ -47,6 +47,42 @@ hires_per_month:long | total_salary:long | month:date
 ;
 
 
+Empty buckets with date bounds from EVAL
+required_capability_coordinator: fn_bucket_include_empty_buckets_eval_bounds
+
+FROM employees
+| EVAL f = "1985-01-01T00:00:00Z", t = "1986-01-01T00:00:00Z"
+| WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
+| STATS c = COUNT(*) BY month = BUCKET(hire_date, 20, f, t, {"include_empty_buckets": true})
+| SORT month
+| LIMIT 3
+;
+
+c:long | month:date
+0      | 1985-01-01T00:00:00.000Z
+2      | 1985-02-01T00:00:00.000Z
+0      | 1985-03-01T00:00:00.000Z
+;
+
+
+Empty buckets with numeric bounds from EVAL
+required_capability_coordinator: fn_bucket_include_empty_buckets_eval_bounds
+
+FROM employees
+| EVAL f = 60000, t = 70000
+| STATS c = COUNT(*) BY b = BUCKET(salary, 25, f, t, {"include_empty_buckets": true})
+| WHERE b >= 62000 AND b <= 63500
+| SORT b
+;
+
+c:long | b:double
+2      | 62000.0
+0      | 62500.0
+0      | 63000.0
+1      | 63500.0
+;
+
+
 Empty buckets for numeric range
 required_capability_coordinator: bucket_include_empty_buckets
 

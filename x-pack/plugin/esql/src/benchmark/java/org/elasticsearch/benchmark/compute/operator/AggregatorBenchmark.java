@@ -105,8 +105,10 @@ public class AggregatorBenchmark {
      */
     private static final String SPARSE_ORDINALS = "sparse_" + ORDINALS;
     /**
-     * Each row references its own entry of a dictionary four times the size of the page. Models high-cardinality
-     * pages, where nearly every row is a new value.
+     * Each row references its own entry of a dictionary four times the size of the page, so the page isn't dense and no
+     * ordinal repeats, while the referenced entries hold only {@link #GROUPS} values. Measures giving up on such a page
+     * after a bounded scan and falling back to per-row hashing; the small hash keeps that fallback cheap, so the
+     * overhead shows. It does not exercise hash growth.
      */
     private static final String UNIQUE_ORDINALS = "unique_" + ORDINALS;
     private static final String NULLS_AS_LONGS = "nulls_as_longs";

@@ -275,14 +275,15 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
      * REJECT on the first listing page lists one page.
      */
     public void testHiveWhereRejectKeepLimitTenListsOnePage() throws Exception {
-        String dataset = registerHiveActionCsv("hive_reject_limit", 4, 10, f -> f < 2);
+        RegisteredDataset dataset = registerHiveActionCsvWithLocation("hive_reject_limit", 4, 10, f -> f < 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        warmSchemaAndPageListings(coordinator, dataset.name());
 
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(2);
         try (
-            EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | KEEP action | LIMIT 10")
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + dataset.name() + " | WHERE action == \"REJECT\" | KEEP action | LIMIT 10"
+            )
         ) {
             List<List<Object>> rows = getValuesList(response);
             assertThat(rows.size(), equalTo(10));
@@ -290,7 +291,12 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 assertThat(row.get(0), equalTo("REJECT"));
             }
         }
-        assertThat("hive WHERE REJECT LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        // Prefix-scoped so a late background prefetch from an earlier test cannot increment the counter after reset.
+        assertThat(
+            "hive WHERE REJECT LIMIT 10 must list one page",
+            CountingStorageProvider.listingPagesForPrefix(dataset.location()),
+            equalTo(1L)
+        );
         assertThat("hive WHERE REJECT must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
     }
 
@@ -913,16 +919,17 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         return registerHiveCsv(name, years, filesPerYear, rowsPerFile, "/year=*/*.csv", false);
     }
 
-    private String registerHiveActionCsv(String name, int years, int filesPerYear, IntPredicate matchingFile) throws IOException {
-        return registerHiveCsv(name, years, filesPerYear, 10, "/*/*.csv", true, matchingFile);
+    private RegisteredDataset registerHiveActionCsvWithLocation(String name, int years, int filesPerYear, IntPredicate matchingFile)
+        throws IOException {
+        return registerHiveCsvWithLocation(name, years, filesPerYear, 10, "/*/*.csv", true, matchingFile);
     }
 
     private String registerHiveCsv(String name, int years, int filesPerYear, int rowsPerFile, String globSuffix, boolean actionColumn)
         throws IOException {
-        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, globSuffix, actionColumn, f -> true);
+        return registerHiveCsvWithLocation(name, years, filesPerYear, rowsPerFile, globSuffix, actionColumn, f -> true).name();
     }
 
-    private String registerHiveCsv(
+    private RegisteredDataset registerHiveCsvWithLocation(
         String name,
         int years,
         int filesPerYear,
@@ -952,8 +959,10 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 fileIndex++;
             }
         }
-        String glob = CountingStorageProvider.location(dir) + globSuffix;
-        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        String location = CountingStorageProvider.location(dir);
+        String glob = location + globSuffix;
+        String registered = registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        return new RegisteredDataset(registered, location);
     }
 
     private String registerGlobstarCsv(String name, int fileCount, int rowsPerFile) throws IOException {

@@ -1,0 +1,5 @@
+area: "ES|QL, Infra/Core"
+issues: []
+pr: 170290
+summary: Copy `_source` values as they are under pretty
+type: enhancement

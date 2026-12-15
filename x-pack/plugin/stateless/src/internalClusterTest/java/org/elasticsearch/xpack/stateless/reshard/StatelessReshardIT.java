@@ -5774,8 +5774,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
     }
 
     public void testTargetShardRetriesStartSplitWithoutRecoveryFailure() {
-        var masterNode = startMasterOnlyNode();
-        var indexNodeA = startIndexNode();
+        String masterNode = startMasterOnlyNode();
+        String indexNodeA = startIndexNode();
         startSearchNode();
         ensureStableCluster(3);
 
@@ -5786,10 +5786,10 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
                 .put(IndexBalanceConstraintSettings.INDEX_BALANCE_DECIDER_ENABLED_SETTING.getKey(), false)
         );
 
-        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        String indexName = randomIndexName();
         createIndex(indexName, indexSettings(1, 1).build());
         ensureGreen(indexName);
-        final Index index = resolveIndex(indexName);
+        Index index = resolveIndex(indexName);
 
         int numDocs = 100;
         indexDocs(indexName, numDocs);
@@ -5797,7 +5797,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         assertHitCount(prepareSearch(indexName), numDocs);
 
         // Spin up new index node which will host the target shard
-        var indexNodeB = startIndexNode();
+        startIndexNode();
         ensureStableCluster(4);
 
         // Fail the start split request two times and then proceed.
@@ -5818,7 +5818,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         assertHitCount(prepareSearch(indexName), numDocs);
 
         // Target performed retries without failing the recovery.
-        var targetPrimaryTerm = internalCluster().clusterService(masterNode).state().metadata().findIndex(index).get().primaryTerm(1);
+        long targetPrimaryTerm = internalCluster().clusterService(masterNode).state().metadata().findIndex(index).get().primaryTerm(1);
         assertEquals(1, targetPrimaryTerm);
     }
 
@@ -5830,13 +5830,13 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         startSearchNodes(2);
         ensureStableCluster(4);
 
-        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        String indexName = randomIndexName();
         createIndex(
             indexName,
             indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
         );
         ensureGreen(indexName);
-        final Index index = resolveIndex(indexName);
+        Index index = resolveIndex(indexName);
 
         int numDocs = 100;
         indexDocs(indexName, numDocs);
@@ -5848,7 +5848,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
         // Block relocation from completion.
         var blockRelocation = new CountDownLatch(1);
-        var sourceShardNode = findIndexNode(index, 0);
+        DiscoveryNode sourceShardNode = findIndexNode(index, 0);
         MockTransportService.getInstance(sourceShardNode.getName()).addSendBehavior((connection, requestId, action, request, options) -> {
             if (action.equals(TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME)) {
                 safeAwait(blockRelocation);
@@ -5857,7 +5857,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         });
 
         // And relocate the source.
-        var otherNode = startIndexNode(
+        String otherNode = startIndexNode(
             Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
         );
         ensureStableCluster(5);
@@ -5870,6 +5870,80 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
         // Now we can unblock source relocation and split succeeds.
         blockRelocation.countDown();
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+    }
+
+    // Tests that the stale split (based on target shard primary term gets cancelled even after the copy phase).
+    public void testCancellationOfSplitRightBeforeHandoff() throws Exception {
+        startMasterOnlyNode();
+        String indexNode1 = startIndexNode(
+            Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
+        );
+        startSearchNodes(2);
+        ensureStableCluster(4);
+
+        String indexName = randomIndexName();
+        createIndex(
+            indexName,
+            indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
+        );
+        ensureGreen(indexName);
+        Index index = resolveIndex(indexName);
+
+        int numDocs = 100;
+        indexDocs(indexName, numDocs);
+        refresh(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+
+        // Disable rebalancing so that the source shard doesn't move until we want it to.
+        updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
+
+        // Block commit uploads to block the source shard inside the first flush performed before acquiring permits.
+        var handoffFirstFlushEntered = new CountDownLatch(1);
+        var handoffFirstFlushBlocked = new CountDownLatch(1);
+        setNodeRepositoryStrategy(indexNode1, new StatelessMockRepositoryStrategy() {
+            @Override
+            public void blobContainerWriteBlobAtomic(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                String blobName,
+                InputStream inputStream,
+                long blobSize,
+                boolean failIfAlreadyExists
+            ) throws IOException {
+                handoffFirstFlushEntered.countDown();
+                safeAwait(handoffFirstFlushBlocked);
+                super.blobContainerWriteBlobAtomic(originalRunnable, purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
+            }
+        });
+
+        // Node for the target shard.
+        String indexNode2 = startIndexNode();
+        ensureStableCluster(5);
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        safeAwait(handoffFirstFlushEntered);
+
+        // Fail the target shard node, on recovery it will perform START_SPLIT again and that should cancel the previous split attempt.
+        internalCluster().restartNode(indexNode2);
+        ensureStableCluster(5);
+
+        // We need to wait until we actually see the new split happen to exercise the code path we are interested in.
+        var newStartSplit = new CountDownLatch(1);
+        MockTransportService.getInstance(indexNode2).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (action.equals(TransportReshardSplitAction.START_SPLIT_ACTION_NAME)) {
+                newStartSplit.countDown();
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        safeAwait(newStartSplit);
+
+        handoffFirstFlushBlocked.countDown();
 
         waitForReshardCompletion(indexName);
         ensureGreen(indexName);

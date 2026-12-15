@@ -1203,7 +1203,17 @@ public class SplitTargetService {
                 return;
             }
 
-            // TODO this 0 is really ugly
+            // This is pretty silly. At this point we are past handoff (we don't use ChangeState for handoff state) and
+            // so the target shard is completely independent from the source.
+            // But `TransportUpdateSplitTargetShardStateAction` takes the same `SplitStateRequest` no matter what the destination state is
+            // and `SplitStateRequest` includes `sourcePrimaryTerm` since it matters for the transition to HANDOFF state.
+            //
+            // We don't know what the source primary term is here. We could remember the term we used during handoff
+            // but nothing prevents it from advancing in the meantime.
+            // Now, `TransportUpdateSplitTargetShardStateAction` doesn't actually check the source term
+            // for states that are not HANDOFF (which again, is correct) so we can set this to 0 here.
+            // It's of course a hack, the proper fix is probably to have separate request shapes or transport actions,
+            // but it's not that bad.
             var request = new SplitStateRequest(splitMetadata.shardId(), state, 0, splitMetadata.targetPrimaryTerm());
             client.execute(TransportUpdateSplitTargetShardStateAction.TYPE, request, listener);
         }
@@ -1212,7 +1222,7 @@ public class SplitTargetService {
         public boolean shouldRetry(Exception e) {
             // Retry forever unless canceled (shard is closed).
             // TODO consider not retrying IllegalStateException or introducing a specific exception for cases
-            // when we know that split needs to be restarted
+            // when we know that split needs to be restarted.
             boolean isCancelled = cancelled.get();
             return isCancelled == false;
         }

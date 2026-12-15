@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170455
+summary: Circuit break when deserializing plan
+type: bug

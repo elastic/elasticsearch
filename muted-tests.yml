@@ -668,3 +668,7 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyFailure
   issue: https://github.com/elastic/elasticsearch/issues/170273
+- class: org.elasticsearch.escf.EscfEncoderMapTests
+  tasks:
+  - :server:test
+  issue: https://github.com/elastic/elasticsearch/issues/170276

@@ -382,6 +382,7 @@ public class FakeStatelessNode implements Closeable {
 
     protected List<Setting<?>> additionalClusterSettings() {
         return List.of(
+            StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING,
             SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING,
@@ -754,7 +755,7 @@ public class FakeStatelessNode implements Closeable {
         ThreadPool threadPool,
         ObjectStoreService objectStoreService
     ) {
-        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, clusterSettings);
     }
 
     protected SnapshotsCommitService createSnapshotsCommitService() {

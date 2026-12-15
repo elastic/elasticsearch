@@ -672,6 +672,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.nope:a\"))",
             containsString("Field [items.nope] is outside the nested scope")
         );
+        // query_string reads _exists_ as the field of a prefix query, so this searches a field named _exists_
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(\"_exists_:items.s*\"))",
+            containsString("Field [_exists_] is outside the nested scope")
+        );
     }
 
     public void testQueryStringOnARuntimeFieldUnderTheCollectionIsRejected() {
@@ -712,7 +717,6 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "NESTED_ANY(items, QSTR(\"items.sku:a OR b\"))",
             "NESTED_ANY(items, QSTR(\"items.\\\\*:a\"))",
             "NESTED_ANY(items, QSTR(\"*:a\"))",
-            "NESTED_ANY(items, QSTR(\"_exists_:items.s*\"))",
             "NESTED_ANY(items, QSTR(\"a\", {\"default_field\": \"items.*\"}))"
         )) {
             queryStringAnalyzer().error(

@@ -7,17 +7,15 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
-import org.apache.lucene.analysis.core.KeywordAnalyzer;
-import org.apache.lucene.queryparser.classic.ParseException;
-import org.apache.lucene.queryparser.classic.QueryParser;
-import org.apache.lucene.search.Query;
-import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.QueryStringQueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
+import org.elasticsearch.xpack.esql.core.querydsl.query.QueryStringQuery;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.Options;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
+import org.elasticsearch.xpack.esql.planner.RuntimeSearchExecutionContext;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -29,12 +27,15 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.Param
 /**
  * The fields a {@code QSTR} in a {@code NESTED_ANY} body searches. {@code QSTR} names them in its query string rather than as
  * expressions, so {@code NESTED_ANY} reads them from there to hold them to the rule it holds every field of its body to: each
- * must be a field of the nested objects it reads.
+ * must be a field of the nested objects it reads. The query string is parsed as {@code query_string} parses it on a shard, over a
+ * context that records each field the query resolves.
  */
 public final class QueryStringFields {
-    /** Stands in for the field of a term that names none, which a real field name cannot be. */
+    /**
+     * The field of a term that names none, unless {@code default_field} names one. A shard would search the fields of its
+     * {@code index.query.default_field} setting instead.
+     */
     private static final String UNNAMED = "";
-    private static final String EXISTS = "_exists_";
 
     private QueryStringFields() {}
 
@@ -54,72 +55,21 @@ public final class QueryStringFields {
                 "NESTED_ANY does not support [" + QueryStringQueryBuilder.QUOTE_FIELD_SUFFIX_FIELD.getPreferredName() + "] in QSTR"
             );
         }
-        Object defaultField = options.get(QueryStringQueryBuilder.DEFAULT_FIELD_FIELD.getPreferredName());
+        // The analyzers decide the terms of each field, not which fields it searches, and only a shard knows the ones they name.
+        options.remove(QueryStringQueryBuilder.ANALYZER_FIELD.getPreferredName());
+        options.remove(QueryStringQueryBuilder.QUOTE_ANALYZER_FIELD.getPreferredName());
+        options.putIfAbsent(QueryStringQueryBuilder.DEFAULT_FIELD_FIELD.getPreferredName(), UNNAMED);
         String query = Foldables.queryAsString(queryString.query(), queryString.sourceText());
         Set<String> fields = new TreeSet<>();
-        FieldRecorder parser = new FieldRecorder(defaultField == null ? UNNAMED : defaultField.toString(), fields);
         try {
-            parser.parse(query);
-        } catch (ParseException e) {
+            RuntimeSearchExecutionContext.recordingFields(fields)
+                .toQuery(new QueryStringQuery(queryString.source(), query, Map.of(), options).toQueryBuilder());
+        } catch (QueryShardException | IllegalArgumentException e) {
             throw new IllegalArgumentException("NESTED_ANY cannot read the fields of QSTR [" + query + "]: " + e.getMessage(), e);
         }
         if (fields.stream().anyMatch(field -> field.equals(UNNAMED) || Regex.isSimpleMatchPattern(field))) {
             throw new IllegalArgumentException("NESTED_ANY requires QSTR to name each nested field it searches");
         }
         return fields;
-    }
-
-    /**
-     * Parses a query string with the syntax of {@code query_string} and records the field of each term instead of building it.
-     * {@code _exists_:field} searches the field it names.
-     */
-    private static final class FieldRecorder extends QueryParser {
-        private final Set<String> fields;
-
-        FieldRecorder(String defaultField, Set<String> fields) {
-            super(defaultField, new KeywordAnalyzer());
-            this.fields = fields;
-            setAllowLeadingWildcard(true);
-        }
-
-        private Query record(String field) {
-            fields.add(field);
-            return Queries.ALL_DOCS_INSTANCE;
-        }
-
-        @Override
-        protected Query getFieldQuery(String field, String queryText, boolean quoted) {
-            return record(EXISTS.equals(field) ? queryText : field);
-        }
-
-        @Override
-        protected Query getFieldQuery(String field, String queryText, int slop) {
-            return record(EXISTS.equals(field) ? queryText : field);
-        }
-
-        @Override
-        protected Query getRangeQuery(String field, String part1, String part2, boolean startInclusive, boolean endInclusive) {
-            return record(field);
-        }
-
-        @Override
-        protected Query getPrefixQuery(String field, String termStr) {
-            return record(EXISTS.equals(field) ? termStr + "*" : field);
-        }
-
-        @Override
-        protected Query getWildcardQuery(String field, String termStr) {
-            return record(EXISTS.equals(field) ? termStr : field);
-        }
-
-        @Override
-        protected Query getFuzzyQuery(String field, String termStr, float minSimilarity) {
-            return record(field);
-        }
-
-        @Override
-        protected Query getRegexpQuery(String field, String termStr) {
-            return record(field);
-        }
     }
 }

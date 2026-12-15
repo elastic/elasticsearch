@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -247,16 +248,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (read == null || read.field() instanceof NestedScopeField == false) {
                     throw error(nested, "Field [" + name + "] is outside the nested scope");
                 }
-                NestedScopeField scope = (NestedScopeField) read.field();
-                if (scope.conflict() != null) {
-                    throw error(nested, "NESTED_ANY cannot read [" + name + "]: " + scope.conflict());
-                }
-                if (path.equals(scope.path()) == false) {
-                    throw error(nested, "NESTED_ANY requires one nested path");
-                }
-                if (scope.kind() != NestedScopeField.Kind.VALUE) {
-                    throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + name + "]");
-                }
+                checkReadable(nested, read, path);
+                checkValue(nested, read);
                 if (isRuntimeFieldOfTheRows(input, name)) {
                     throw runtimeFieldError(nested, name);
                 }
@@ -298,12 +291,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (field.hasTypeConflicts()) {
                     throw error(field, ((UnsupportedAttribute) field.flagTypeConflicts()).unresolvedMessage());
                 }
-                if (scope.conflict() != null) {
-                    throw error(nested, "NESTED_ANY cannot read [" + publicName(read) + "]: " + scope.conflict());
-                }
-                if (path != null && path.equals(scope.path()) == false) {
-                    throw error(nested, "NESTED_ANY requires one nested path");
-                }
+                checkReadable(nested, read, path);
                 path = scope.path();
                 children.put(attribute.id(), attribute);
             } else {
@@ -327,9 +315,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             FieldAttribute field = (FieldAttribute) attribute;
             FieldAttribute read = schemaOf(field, schema.byName());
             NestedScopeField scope = (NestedScopeField) read.field();
-            if (scope.kind() != NestedScopeField.Kind.VALUE) {
-                throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + publicName(read) + "]");
-            }
+            checkValue(nested, read);
             if (NestedRowChecks.fromLookupIndex(input, read.id())) {
                 throw lookupError(nested, publicName(read));
             }
@@ -439,6 +425,23 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             return named;
         }
         return field.field() instanceof NestedScopeField ? field : null;
+    }
+
+    /** Refuses {@code read}, a field of the nested schema, when its indices disagree on it or it is not under {@code path}. */
+    private static void checkReadable(NestedAny nested, FieldAttribute read, @Nullable String path) {
+        NestedScopeField scope = (NestedScopeField) read.field();
+        if (scope.conflict() != null) {
+            throw error(nested, "NESTED_ANY cannot read [" + publicName(read) + "]: " + scope.conflict());
+        }
+        if (path != null && path.equals(scope.path()) == false) {
+            throw error(nested, "NESTED_ANY requires one nested path");
+        }
+    }
+
+    private static void checkValue(NestedAny nested, FieldAttribute read) {
+        if (((NestedScopeField) read.field()).kind() != NestedScopeField.Kind.VALUE) {
+            throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + publicName(read) + "]");
+        }
     }
 
     private static String publicName(FieldAttribute field) {

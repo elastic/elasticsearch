@@ -33,7 +33,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -70,6 +73,22 @@ public class RuntimeSearchExecutionContextTests extends ESTestCase {
         // The default "*" field expands to all synthetic fields.
         DisjunctionMaxQuery disMax = asInstanceOf(DisjunctionMaxQuery.class, query(QueryBuilders.queryStringQuery("fox")));
         assertThat(terms(disMax), containsInAnyOrder(new Term("title", "fox"), new Term("body", "fox")));
+    }
+
+    public void testRecordingFieldsRecordsEachFieldAQueryStringResolves() {
+        Set<String> recorded = new TreeSet<>();
+        RuntimeSearchExecutionContext.recordingFields(recorded)
+            .toQuery(QueryBuilders.queryStringQuery("a.b:x AND (c:[1 TO 2] OR _exists_:d) AND e\\*:y").defaultField("f"));
+        assertThat(recorded, contains("a.b", "c", "d", "e*"));
+    }
+
+    public void testRecordingFieldsResolvesAPatternToNoFields() {
+        Set<String> recorded = new TreeSet<>();
+        Query query = RuntimeSearchExecutionContext.recordingFields(recorded)
+            .toQuery(QueryBuilders.queryStringQuery("a\\*:x").defaultField("f"))
+            .query();
+        assertThat(query, instanceOf(MatchNoDocsQuery.class));
+        assertThat(recorded, contains("a*"));
     }
 
     // Exercise all builder options to catch new dependencies on shard state.

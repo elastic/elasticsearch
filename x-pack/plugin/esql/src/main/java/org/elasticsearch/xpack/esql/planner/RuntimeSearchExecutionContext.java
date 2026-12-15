@@ -14,11 +14,13 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.fielddata.IndexFieldData;
+import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -47,7 +49,8 @@ import java.util.stream.Collectors;
  * {@link IllegalArgumentException}. This lets callers reject queries that reference unavailable fields. When the context
  * is created with {@code lenientFields}, such names resolve to an empty set instead, so the referencing clause becomes a
  * match-none query rather than failing; implicit HIGHLIGHT queries borrowed from an upstream WHERE use this. Direct
- * {@link #getFieldType} lookups return {@code null} for unmapped names, as required by the base contract.
+ * {@link #getFieldType} lookups return {@code null} for unmapped names, as required by the base contract. A context made by
+ * {@link #recordingFields} has no fixed fields: it records the names a query resolves instead.
  */
 public final class RuntimeSearchExecutionContext extends SearchExecutionContext {
 
@@ -65,6 +68,8 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
     private final Map<String, MappedFieldType> fields;
     private final IndexAnalyzers indexAnalyzers;
     private final boolean lenientFields;
+    @Nullable
+    private final Set<String> recordedFields;
 
     public static RuntimeSearchExecutionContext create(List<String> fieldNames) {
         return create(fieldNames, Lucene.STANDARD_ANALYZER);
@@ -105,8 +110,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         Map<String, MappedFieldType> fields = new LinkedHashMap<>();
         Map<String, NamedAnalyzer> analyzers = new LinkedHashMap<>();
         fieldAnalyzers.forEach((name, analyzer) -> {
-            TextSearchInfo tsi = new TextSearchInfo(TextFieldMapper.Defaults.FIELD_TYPE, null, analyzer, analyzer);
-            fields.put(name, new TextFieldMapper.TextFieldType(name, true, false, tsi, false, false, null, Map.of(), false, false));
+            fields.put(name, textField(name, analyzer));
             analyzers.putIfAbsent(analyzer.name(), analyzer);
         });
         extraAnalyzers.forEach(analyzers::putIfAbsent);
@@ -115,7 +119,23 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         if (fieldAnalyzers.isEmpty() == false) {
             analyzers.putIfAbsent(DEFAULT_ANALYZER_KEY, fieldAnalyzers.values().iterator().next());
         }
-        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields);
+        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields, null);
+    }
+
+    /**
+     * Creates a context that has a keyword-analyzed text field of every exact name a query resolves, and adds each name a query
+     * resolves to {@code recorded}, field patterns included. A pattern matches no fields, so a query can be read for the fields it
+     * names without a mapping.
+     */
+    public static RuntimeSearchExecutionContext recordingFields(Set<String> recorded) {
+        NamedAnalyzer keyword = Lucene.KEYWORD_ANALYZER;
+        IndexAnalyzers analyzers = IndexAnalyzers.of(Map.of(keyword.name(), keyword, DEFAULT_ANALYZER_KEY, keyword));
+        return new RuntimeSearchExecutionContext(new LinkedHashMap<>(), analyzers, false, recorded);
+    }
+
+    private static MappedFieldType textField(String name, NamedAnalyzer analyzer) {
+        TextSearchInfo tsi = new TextSearchInfo(TextFieldMapper.Defaults.FIELD_TYPE, null, analyzer, analyzer);
+        return new TextFieldMapper.TextFieldType(name, true, false, tsi, false, false, null, Map.of(), false, false);
     }
 
     private static IndexSettings syntheticIndexSettings() {
@@ -130,7 +150,12 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         return new IndexSettings(meta, Settings.EMPTY);
     }
 
-    private RuntimeSearchExecutionContext(Map<String, MappedFieldType> fields, IndexAnalyzers indexAnalyzers, boolean lenientFields) {
+    private RuntimeSearchExecutionContext(
+        Map<String, MappedFieldType> fields,
+        IndexAnalyzers indexAnalyzers,
+        boolean lenientFields,
+        @Nullable Set<String> recordedFields
+    ) {
         super(
             0,                              // shardId
             0,                              // shardRequestIndex
@@ -158,6 +183,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         this.fields = fields;
         this.indexAnalyzers = indexAnalyzers;
         this.lenientFields = lenientFields;
+        this.recordedFields = recordedFields;
     }
 
     @Override
@@ -167,11 +193,23 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
 
     @Override
     protected MappedFieldType fieldType(String name) {
+        if (recordedFields != null && FieldNamesFieldMapper.NAME.equals(name)) {
+            // A query string's _exists_ looks for this field before it resolves the field it names
+            return FieldNamesFieldMapper.FieldNamesFieldType.get(true);
+        }
         return fields.get(name);
     }
 
     @Override
     public Set<String> getMatchingFieldNames(String pattern) {
+        if (recordedFields != null) {
+            recordedFields.add(pattern);
+            if (Regex.isSimpleMatchPattern(pattern)) {
+                return Set.of();
+            }
+            fields.computeIfAbsent(pattern, name -> textField(name, Lucene.KEYWORD_ANALYZER));
+            return Set.of(pattern);
+        }
         if (Regex.isSimpleMatchPattern(pattern) == false) {
             if (fields.containsKey(pattern)) {
                 return Set.of(pattern);

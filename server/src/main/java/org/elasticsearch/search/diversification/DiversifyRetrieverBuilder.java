@@ -29,6 +29,7 @@ import org.elasticsearch.search.rank.RankDoc;
 import org.elasticsearch.search.retriever.CompoundRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverParserContext;
+import org.elasticsearch.search.sort.ScoreSortBuilder;
 import org.elasticsearch.search.vectors.QueryVectorBuilder;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -328,9 +329,17 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
     protected SearchSourceBuilder finalizeSourceBuilder(SearchSourceBuilder sourceBuilder) {
         // Diversification only needs each hit's score and the embeddings from the diversification field. The source builder created by
         // the base class already suppresses _source and stored fields, so nothing else has to be turned off here.
-        return super.finalizeSourceBuilder(
-            sourceBuilder.trackScores(true).fetchEmbeddingsField(diversificationField, VectorType.DENSE_VECTOR)
-        );
+        // With _score in the sort, the coordinator takes hit scores from the sort values (SearchPhaseController#getHits). Tracking scores
+        // would only make the fetch phase re-run the whole query (FetchScorePhase), and fail the shard if that re-run, e.g. an approximate
+        // kNN, no longer matches a hit collected in the query phase.
+        if (sortsByScore(sourceBuilder) == false) {
+            sourceBuilder.trackScores(true);
+        }
+        return super.finalizeSourceBuilder(sourceBuilder.fetchEmbeddingsField(diversificationField, VectorType.DENSE_VECTOR));
+    }
+
+    private static boolean sortsByScore(SearchSourceBuilder sourceBuilder) {
+        return sourceBuilder.sorts() != null && sourceBuilder.sorts().stream().anyMatch(sort -> sort instanceof ScoreSortBuilder);
     }
 
     @Override

@@ -82,7 +82,8 @@ public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
     public void testQueriesMatchWhatAScanFindsWhenTheEscapesAreFiltered() throws IOException {
         for (int round = 0; round < 5; round++) {
             final int count = between(INTERVAL, INTERVAL * 8);
-            final BytesRef[][] docSlots = randomDocSlots(count, between(2, 64), between(1, 4), true);
+            // The filters are written in a format that has no null slots.
+            final BytesRef[][] docSlots = randomDocSlots(count, between(2, 64), between(1, 4), false);
             final List<BytesRef> pool = values(docSlots);
             withColumn(docSlots, filtering(between(4, 32)), (metadata, reader) -> {
                 for (int query = 0; query < 25; query++) {

@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 
+import { NON_BLOCKING_TESTS } from "../domain.ts";
 import { analyzeReports, classifyFailure, nameWithFailureSeed, stripSeedSuffix, StripSystemStreams } from "./junit-reports-analyzer.ts";
 
 describe("stripSeedSuffix", () => {
@@ -420,6 +421,199 @@ ${cases}
     expect(report.batches[0].tempDirExhaustedMarkers).toBe(2);
     expect(report.perTest[0].failures).toBe(0);
     expect(report.tempDirExhaustedClasses).toEqual(["org.example.BarTests"]);
+  });
+
+  describe("with a non-blocking list", () => {
+    const LIST = [
+      { className: "org.example.ListedTests", method: "testListed", reason: "Leaves an index behind." },
+      { className: "org.example.ListedClassTests", reason: "Creates an index and never deletes it." },
+    ];
+    const TEMP_DIR_MESSAGE =
+      "Failed to get a temporary name too many times, check your temp directory and consider manually cleaning it: /tmp/x";
+    const suite = (className: string, cases: string[]) => ({
+      path: `server/build/test-results/test/TEST-${className}.xml`,
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${className}" tests="${cases.length}">\n${cases.join("\n")}\n</testsuite>`,
+    });
+    const pass = (className: string, name: string) => `  <testcase classname="${className}" name="${name}"/>`;
+    const fail = (className: string, name: string, message: string, type = "java.lang.AssertionError", tag = "failure") =>
+      `  <testcase classname="${className}" name="${name}">\n    <${tag}${type === "" ? "" : ` type="${type}"`} message="${message}"/>\n  </testcase>`;
+
+    test("failures of listed tests are counted as exempted, while their markers stay markers", async () => {
+      const L = "org.example.ListedTests";
+      const C = "org.example.ListedClassTests";
+      // One root per suite: roots are read in order, files within a root are not.
+      const roots = [
+        await mkTmpReports([
+          suite(L, [
+            pass(L, "testListed {seed=[AAAA:1]}"),
+            fail(L, "testListed {seed=[AAAA:2]}", "listed boom"),
+            fail(L, "testListed {seed=[AAAA:4]}", "listed kaboom"),
+            fail(L, "testListed {p0=x}", "param boom", "java.lang.RuntimeException", "error"),
+            fail(L, "testListedBar {seed=[AAAA:3]}", "prefix boom"),
+          ]),
+        ]),
+        await mkTmpReports([
+          suite(C, [
+            fail(C, "testA {seed=[BBBB:1]}", "other boom", ""),
+            pass(C, "testB {seed=[BBBB:2]}"),
+            fail(C, "testC {seed=[BBBB:3]}", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
+            fail(C, "testD {seed=[BBBB:4]}", TEMP_DIR_MESSAGE, "java.lang.RuntimeException"),
+          ]),
+        ]),
+      ];
+      const report = await analyzeReports(roots, undefined, LIST);
+      expect(report.totals).toEqual({
+        iterations: 9,
+        realFailures: 1,
+        exemptedFailures: 4,
+        suiteTimeoutMarkers: 1,
+        tempDirExhaustedMarkers: 1,
+        successfulCases: 2,
+      });
+      expect(report.batches.map((b) => [b.totalCases, b.failed])).toEqual([
+        [5, 1],
+        [4, 0],
+      ]);
+      expect(report.tempDirExhaustedClasses).toEqual([C]);
+      expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.failureKinds, t.exemptReason])).toEqual([
+        ["testListed", 1, 2, ["assertion", "assertion"], "Leaves an index behind."],
+        ["testListed {p0=x}", 0, 1, ["error"], "Leaves an index behind."],
+        ["testListedBar", 0, 1, ["assertion"], undefined],
+        ["testA", 0, 1, ["other"], "Creates an index and never deletes it."],
+        ["testB", 1, 0, [], "Creates an index and never deletes it."],
+        ["testC", 0, 0, [], "Creates an index and never deletes it."],
+        ["testD", 0, 0, [], "Creates an index and never deletes it."],
+      ]);
+      expect(report.perTest[0].exampleFailures).toEqual([
+        { name: "testListed {seed=[AAAA:2]}", message: "listed boom" },
+        { name: "testListed {seed=[AAAA:4]}", message: "listed kaboom" },
+      ]);
+    });
+
+    test("without an explicit list, NON_BLOCKING_TESTS is used", async () => {
+      const entry = NON_BLOCKING_TESTS[0];
+      const method = entry.method ?? "testAnything";
+      const root = await mkTmpReports([suite(entry.className, [fail(entry.className, `${method} {seed=[DDDD:1]}`, "boom")])]);
+      const report = await analyzeReports([root]);
+      expect(report.totals.exemptedFailures).toBe(1);
+      expect(report.totals.realFailures).toBe(0);
+      expect(report.perTest[0].exemptReason).toBe(entry.reason);
+    });
+  });
+
+  describe("iteration-dependent rows", () => {
+    const CLASS = "org.example.LeakTests";
+    // One letter per testcase: P pass, S skipped, F assertion failure, E error, O failure without a type,
+    // T suite-timeout marker, D temp-dir-exhausted marker.
+    const testcase = (code: string, name: string, className = CLASS) => {
+      const failure = (tag: string, type: string, message: string) =>
+        `  <testcase classname="${className}" name="${name}"><${tag}${type && ` type="${type}"`} message="${message}"/></testcase>`;
+      switch (code) {
+        case "P":
+          return `  <testcase classname="${className}" name="${name}"/>`;
+        case "S":
+          return `  <testcase classname="${className}" name="${name}"><skipped/></testcase>`;
+        case "F":
+          return failure("failure", "java.lang.AssertionError", "boom");
+        case "E":
+          return failure("error", "java.lang.RuntimeException", "kaboom");
+        case "O":
+          return failure("failure", "", "boom");
+        case "T":
+          return failure("failure", "java.lang.Exception", "Test abandoned because suite timeout was reached.");
+        case "D":
+          return failure("failure", "java.lang.RuntimeException", "Failed to get a temporary name too many times");
+      }
+      throw new Error(`unknown testcase code ${code}`);
+    };
+    const cases = (name: string, codes: string) => codes.split(" ").map((code) => testcase(code, name));
+    const suite = (testcases: string[]) => ({
+      path: `server/build/test-results/test/TEST-${CLASS}.xml`,
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${CLASS}" tests="${testcases.length}">\n${testcases.join("\n")}\n</testsuite>`,
+    });
+    // Each report file in its own root, read in the given order.
+    const analyze = async (files: string[][], nonBlockingTests: Parameters<typeof analyzeReports>[2] = []) =>
+      analyzeReports(await Promise.all(files.map((f) => mkTmpReports([suite(f)]))), undefined, nonBlockingTests);
+
+    test.each([
+      ["passes first and fails every repeat", ["P F F"], true],
+      ["fails first", ["F F F"], false],
+      ["passes again after failing", ["P F F P"], false],
+      ["passes twice before failing", ["P P F F"], false],
+      ["fails only once", ["P F"], false],
+      ["fails once in each of two files", ["P F", "P F"], true],
+      ["fails once, with another file that only passes", ["P F", "P"], false],
+      ["keeps the pattern, with a single pass or no counted case in other files", ["P F F", "P", "S T D"], true],
+      ["breaks the pattern in an earlier file", ["F F", "P F F"], false],
+      ["breaks the pattern in a later file", ["P F F", "F F"], false],
+      ["has skipped cases and markers, also as its first cases", ["T D S P S F T D F"], true],
+      ["has skipped cases and markers but only one failure", ["P F S T D"], false],
+      ["fails first with an error", ["E F F"], false],
+      ["fails first with an error, then passes and fails", ["E P F F"], false],
+      ["fails first with a failure without a type", ["O F F"], false],
+      ["fails with an error and a failure without a type after the first pass", ["P E O"], true],
+      ["has one case per file, as REST and YAML re-runs do", ["P", "F", "F"], false],
+      ["has no failures", ["P"], false],
+    ])("a row that %s", async (_, files, expected) => {
+      const report = await analyze(files.map((codes) => cases("testLeaks", codes)));
+      expect(report.perTest.map((t) => t.iterationDependent)).toEqual([expected]);
+    });
+
+    test("rows are keyed by class and method, so another class and each parameterised variant are separate", async () => {
+      const OTHER = "org.example.OtherTests";
+      const report = await analyze([
+        [
+          testcase("P", "testShared"),
+          testcase("F", "testShared", OTHER),
+          testcase("P", "testParam {p0=a}"),
+          testcase("F", "testParam {p0=b}"),
+          testcase("F", "testShared"),
+          testcase("P", "testShared", OTHER),
+          testcase("F", "testParam {p0=a}"),
+          testcase("P", "testParam {p0=b}"),
+          testcase("F", "testShared"),
+          testcase("F", "testParam {p0=a}"),
+          testcase("F", "testParam {p0=b}"),
+        ],
+      ]);
+      expect(report.perTest.map((t) => [t.className, t.method, t.iterationDependent])).toEqual([
+        ["org.example.LeakTests", "testShared", true],
+        ["org.example.OtherTests", "testShared", false],
+        ["org.example.LeakTests", "testParam {p0=a}", true],
+        ["org.example.LeakTests", "testParam {p0=b}", false],
+      ]);
+    });
+
+    test("exempted failures count toward the pattern", async () => {
+      const report = await analyze([[...cases("testListed", "P F F"), ...cases("testFailsFirst", "F P F")]], [
+        { className: CLASS, reason: "Leaks." },
+      ]);
+      expect(report.perTest.map((t) => [t.method, t.exemptReason, t.iterationDependent])).toEqual([
+        ["testListed", "Leaks.", true],
+        ["testFailsFirst", "Leaks.", false],
+      ]);
+    });
+
+    test("a flagged real failure keeps its counts, its error severity and its flaky_detected outcome", async () => {
+      const { severity } = await import("./render.ts");
+      const { payloadFromSummary, summarizeJobReport } = await import("../entrypoints/analyze.ts");
+      const report = await analyze([cases("testLeaks", "P F F")]);
+      expect(report.perTest.map((t) => t.iterationDependent)).toEqual([true]);
+      expect(report.totals).toEqual({
+        iterations: 3,
+        realFailures: 2,
+        exemptedFailures: 0,
+        suiteTimeoutMarkers: 0,
+        tempDirExhaustedMarkers: 0,
+        successfulCases: 1,
+      });
+      expect(report.batches.map(({ reportPath: _, ...counts }) => counts)).toEqual([
+        { totalCases: 3, failed: 2, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0 },
+      ]);
+      expect(severity(report)).toBe("error");
+      const status = { jobId: "job-1", stepKey: "flakiness-test-1", kind: "test", rc: 1, durationSec: 60, oomDetected: false, taskSkipped: false };
+      expect(payloadFromSummary(status, summarizeJobReport(report)).outcome).toBe("flaky_detected");
+    });
   });
 });
 

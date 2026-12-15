@@ -1302,17 +1302,6 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
-    public void testSchemaCacheEntryRebuildsTheSameColumns() {
-        SchemaCacheEntry entry = testSchemaEntry();
-        List<DatasetField> columns = entry.toAttributes();
-        assertEquals(entry.columnNames().length, columns.size());
-        for (int i = 0; i < columns.size(); i++) {
-            assertEquals(entry.columnNames()[i], columns.get(i).name());
-            assertEquals(entry.columnTypes()[i], columns.get(i).dataType());
-        }
-        assertEquals("every call rebuilds the same columns", columns, entry.toAttributes());
-    }
-
     public void testListingCacheStoresHiveFileList() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*" + "*/*.parquet", "", "", Map.of(), "");
@@ -2333,8 +2322,12 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     public void testCoerceColumnStatsToResolvedTypesRules() {
-        String[] names = { "d", "l", "i", "kw" };
-        DataType[] types = { DataType.DOUBLE, DataType.LONG, DataType.INTEGER, DataType.KEYWORD };
+        List<DatasetField> columns = List.of(
+            DatasetField.value("d", DataType.DOUBLE, true),
+            DatasetField.value("l", DataType.LONG, true),
+            DatasetField.value("i", DataType.INTEGER, true),
+            DatasetField.value("kw", DataType.KEYWORD, true)
+        );
 
         // DOUBLE column: a Long extremum widens to Double (exact for an extremum — monotonic rounding).
         Map<String, Object> in = new LinkedHashMap<>();
@@ -2348,7 +2341,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         // KEYWORD column: BytesRef-style value is left untouched.
         in.put(SourceStatisticsSerializer.columnMinKey("kw"), "alpha");
 
-        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, names, types, false);
+        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, columns, false);
         assertEquals(Double.valueOf(7.0), out.get(SourceStatisticsSerializer.columnMinKey("d")));
         assertEquals(Double.valueOf(7.0), out.get(SourceStatisticsSerializer.columnMaxKey("d")));
         assertEquals(Long.valueOf(3L), out.get(SourceStatisticsSerializer.columnMinKey("l")));
@@ -2363,12 +2356,12 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         assertEquals(
             "left for POISON on the stripe path",
             Double.valueOf(1.0e19),
-            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, names, types, false)
+            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, columns, false)
                 .get(SourceStatisticsSerializer.columnMaxKey("l"))
         );
         assertFalse(
             "dropped on the whole-file path",
-            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, names, types, true)
+            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, columns, true)
                 .containsKey(SourceStatisticsSerializer.columnMaxKey("l"))
         );
     }
@@ -2381,13 +2374,12 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
      * whole-file path — a non-Number extremum is never servable on a numeric column.
      */
     public void testCoerceColumnStatsToResolvedTypesDropsNonNumberOnNumericColumn() {
-        String[] names = { "v" };
-        DataType[] types = { DataType.DOUBLE };
+        List<DatasetField> columns = List.of(DatasetField.value("v", DataType.DOUBLE, true));
         for (boolean dropUnrepresentable : new boolean[] { false, true }) {
             Map<String, Object> in = new LinkedHashMap<>();
             in.put(SourceStatisticsSerializer.columnMinKey("v"), "alpha"); // keyword min landed on a DOUBLE column
             in.put(SourceStatisticsSerializer.columnMaxKey("v"), 42.0);    // a valid Double max — must survive untouched
-            Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, names, types, dropUnrepresentable);
+            Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, columns, dropUnrepresentable);
             assertFalse(
                 "non-Number min must be dropped (dropUnrepresentable=" + dropUnrepresentable + ")",
                 out.containsKey(SourceStatisticsSerializer.columnMinKey("v"))
@@ -2402,8 +2394,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     public void testCoerceColumnStatsToResolvedTypesUnrepresentableValuesNeverTruncate() {
-        String[] names = { "i", "l" };
-        DataType[] types = { DataType.INTEGER, DataType.LONG };
+        List<DatasetField> columns = List.of(DatasetField.value("i", DataType.INTEGER, true), DatasetField.value("l", DataType.LONG, true));
 
         Map<String, Object> in = new LinkedHashMap<>();
         // INTEGER column, Long past int range: (int) 5_000_000_000L is 705_032_704 — coercing instead of
@@ -2416,7 +2407,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         in.put(SourceStatisticsSerializer.columnMinKey("l"), Double.POSITIVE_INFINITY);
         in.put(SourceStatisticsSerializer.columnMaxKey("l"), Double.NaN);
 
-        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, names, types, true);
+        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, columns, true);
         assertFalse(
             "an out-of-int-range Long must be dropped for an INTEGER column, never truncated",
             out.containsKey(SourceStatisticsSerializer.columnMinKey("i"))
@@ -4611,7 +4602,11 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
 
             SchemaCacheEntry schemaRecord = service.getSchemaIfPresent(key);
             assertNotNull(schemaRecord);
-            assertArrayEquals("the schema record keeps the file's shape", new String[] { "v" }, schemaRecord.columnNames());
+            assertEquals(
+                "the schema record keeps the file's shape",
+                List.of("v"),
+                schemaRecord.schema().stream().map(DatasetField::name).toList()
+            );
             for (String measurement : schemaRecord.safeMetadata().keySet()) {
                 assertFalse(
                     "a schema record must hold no measurement, found [" + measurement + "]",

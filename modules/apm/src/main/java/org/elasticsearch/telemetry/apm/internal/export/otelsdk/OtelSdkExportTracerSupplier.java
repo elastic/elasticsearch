@@ -20,7 +20,6 @@ import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.common.InternalTelemetryVersion;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
-import io.opentelemetry.sdk.trace.samplers.Sampler;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
@@ -39,6 +38,7 @@ public class OtelSdkExportTracerSupplier implements TraceSupplier {
     private static final Logger logger = LogManager.getLogger(OtelSdkExportTracerSupplier.class);
 
     private final Settings settings;
+    private final ElasticTracestateSampler sampler;
     private final Supplier<MeterProvider> meterProvider;
     final String authHeader;
     private final Object mutex = new Object();
@@ -46,8 +46,14 @@ public class OtelSdkExportTracerSupplier implements TraceSupplier {
 
     public OtelSdkExportTracerSupplier(Settings settings, Supplier<MeterProvider> meterProvider) {
         this.settings = settings;
+        this.sampler = new ElasticTracestateSampler(OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.get(settings));
         this.meterProvider = meterProvider;
         this.authHeader = OtelSdkExportMeterSupplier.buildOtlpAuthorizationHeader(settings);
+    }
+
+    @Override
+    public void setSampleRate(double sampleRate) {
+        sampler.setSampleRate(sampleRate);
     }
 
     @Override
@@ -87,7 +93,6 @@ public class OtelSdkExportTracerSupplier implements TraceSupplier {
         }
 
         TimeValue interval = OtelSdkSettings.TELEMETRY_EXPORT_INTERVAL.get(settings);
-        double sampleRate = OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.get(settings);
         int maxQueueSize = OtelSdkSettings.TELEMETRY_TRACING_MAX_QUEUE_SIZE.get(settings);
         int maxExportBatchSize = OtelSdkSettings.TELEMETRY_TRACING_MAX_BATCH_SIZE.get(settings);
 
@@ -112,9 +117,6 @@ public class OtelSdkExportTracerSupplier implements TraceSupplier {
             .setMaxQueueSize(maxQueueSize)
             .setMaxExportBatchSize(maxExportBatchSize)
             .build();
-
-        // TODO: emit the modern th: tracestate instead of ot=p: once exporting to EDOT gateway
-        Sampler sampler = new ElasticTracestateSampler(sampleRate);
 
         SdkTracerProvider tracerProvider = SdkTracerProvider.builder()
             .setResource(OtelSdkResource.get(settings))

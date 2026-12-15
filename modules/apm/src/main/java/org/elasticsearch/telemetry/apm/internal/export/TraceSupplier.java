@@ -21,6 +21,9 @@ import java.util.function.Supplier;
  */
 public interface TraceSupplier extends Supplier<OpenTelemetry>, AutoCloseable {
 
+    /** Updates sampling for new local roots if this supplier controls the sampler. */
+    default void setSampleRate(double sampleRate) {}
+
     /**
      * Initiates a best-effort export of buffered traces. Callers must join the result with an appropriate timeout.
      */

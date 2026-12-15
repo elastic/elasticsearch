@@ -178,6 +178,11 @@ public class APMTracer extends AbstractLifecycleComponent implements org.elastic
         this.maxTraceDepth = maxTraceDepth;
     }
 
+    /** Applies the updated rate to new local traces, including when tracing is currently disabled. */
+    public void setSampleRate(double sampleRate) {
+        traceSupplier.setSampleRate(sampleRate);
+    }
+
     public void setMaxSpans(int maxSpans) {
         this.maxSpans = maxSpans;
     }

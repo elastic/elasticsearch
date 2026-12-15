@@ -66,6 +66,7 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.seqno.ReplicationTracker;
 import org.elasticsearch.index.seqno.RetentionLease;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.store.TransportNodesListShardStoreMetadata;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.ESTestCase;
@@ -1396,6 +1397,19 @@ public class StoreTests extends ESTestCase {
             store.decRef();
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    public void testSlowCloseThresholdDefaultsToHalfTheShardLockRetryTimeout() {
+        assertThat(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.get(Settings.EMPTY), equalTo(TimeValue.timeValueSeconds(30)));
+        final Settings customRetryTimeout = Settings.builder()
+            .put(IndicesClusterStateService.SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(), "2m")
+            .build();
+        assertThat(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.get(customRetryTimeout), equalTo(TimeValue.timeValueMinutes(1)));
+        final Settings explicit = Settings.builder()
+            .put(customRetryTimeout)
+            .put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), "5s")
+            .build();
+        assertThat(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.get(explicit), equalTo(TimeValue.timeValueSeconds(5)));
     }
 
     public void testSlowCloseLoggingCanBeDisabled() throws IOException {

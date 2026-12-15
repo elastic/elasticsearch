@@ -72,6 +72,7 @@ import org.elasticsearch.index.shard.AbstractIndexShardComponent;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 
 import java.io.Closeable;
 import java.io.EOFException;
@@ -150,13 +151,13 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     /// If closing a shard's store takes at least this long, from [#beforeClose()] until the shard lock is released, then an INFO
     /// message with a timeline of the close is logged when the shard lock is eventually released. A value of `-1` disables this.
     ///
-    /// The default is half of the default of `indices.store.shard_lock_retry.timeout`, which is how long a new copy of the shard waits
-    /// for the lock of the closing one before it gives up. A close that is nowhere near that long cannot cause such a timeout, whereas
-    /// a close that takes this long might be heading for one. Note that the time includes any time the close spends queued behind other
-    /// shard closes.
+    /// The default is half of `indices.store.shard_lock_retry.timeout` ([IndicesClusterStateService#SHARD_LOCK_RETRY_TIMEOUT_SETTING]),
+    /// which is how long a new copy of the shard waits for the lock of the closing one before it gives up. A close that is nowhere near
+    /// that long cannot cause such a timeout, whereas a close that takes this long might be heading for one. Note that the time includes
+    /// any time the close spends queued behind other shard closes.
     public static final Setting<TimeValue> SLOW_CLOSE_LOG_THRESHOLD_SETTING = Setting.timeSetting(
         "indices.store.slow_close.log_threshold",
-        TimeValue.timeValueSeconds(30),
+        settings -> TimeValue.timeValueMillis(IndicesClusterStateService.SHARD_LOCK_RETRY_TIMEOUT_SETTING.get(settings).millis() / 2),
         TimeValue.MINUS_ONE,
         Property.NodeScope
     );

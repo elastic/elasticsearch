@@ -64,25 +64,39 @@
             }
           }
         },
-        "app": {
+        "kibana": {
           "properties": {
-            "screen": {
+            "object": {
               "properties": {
                 "id": {
                   "type": "keyword"
                 },
-                "name": {
+                "type": {
                   "type": "keyword"
                 }
               }
             },
-            "widget": {
+            "execution_context": {
               "properties": {
-                "id": {
-                  "type": "keyword"
+                "screen": {
+                  "properties": {
+                    "id": {
+                      "type": "keyword"
+                    },
+                    "name": {
+                      "type": "keyword"
+                    }
+                  }
                 },
-                "name": {
-                  "type": "keyword"
+                "widget": {
+                  "properties": {
+                    "id": {
+                      "type": "keyword"
+                    },
+                    "name": {
+                      "type": "keyword"
+                    }
+                  }
                 }
               }
             }

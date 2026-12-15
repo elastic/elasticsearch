@@ -70,11 +70,13 @@ import java.util.Map;
 
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS;
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS_GTE;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_ID_FIELD;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_NAME_FIELD;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_ID_FIELD;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_NAME_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_SCREEN_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_SCREEN_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_WIDGET_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_WIDGET_NAME_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_IS_SYSTEM;
@@ -250,16 +252,18 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
     public void testKibanaContext() {
         setupIndex();
 
-        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "req;kibana:application:dashboards:d;control:optionsList:c"))
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "req;kibana:dashboard:dashboards:d;control:optionsList:c"))
             .prepareSearch(INDEX_NAME)
             .setQuery(matchQuery("field1", "quick"))
             .get()
             .decRef();
         Map<String, String> message = getMessageData(appender.getLastEventAndReset());
-        assertThat(message.get(APP_SCREEN_NAME_FIELD), equalTo("dashboards"));
-        assertThat(message.get(APP_SCREEN_ID_FIELD), equalTo("d"));
-        assertThat(message.get(APP_WIDGET_NAME_FIELD), equalTo("control:optionsList"));
-        assertThat(message.get(APP_WIDGET_ID_FIELD), equalTo("c"));
+        assertThat(message.get(KIBANA_SCREEN_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(KIBANA_SCREEN_ID_FIELD), equalTo("d"));
+        assertThat(message.get(KIBANA_WIDGET_NAME_FIELD), equalTo("control:optionsList"));
+        assertThat(message.get(KIBANA_WIDGET_ID_FIELD), equalTo("c"));
+        assertThat(message.get(KIBANA_OBJECT_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_OBJECT_ID_FIELD), equalTo("d"));
     }
 
     public void testIndicesFieldIsArray() {

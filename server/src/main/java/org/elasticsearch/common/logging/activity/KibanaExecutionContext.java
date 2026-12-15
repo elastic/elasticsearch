@@ -14,6 +14,7 @@ import org.elasticsearch.core.Nullable;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The execution context Kibana appends to the {@code X-Opaque-Id} of its requests, which tells the app, dashboard, panel or
@@ -35,6 +36,9 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
      */
     public record Context(@Nullable String type, @Nullable String name, @Nullable String id) {}
 
+    /** The context types that point to a Kibana object, named as the type of that object: dashboards, and alerting rules. */
+    static final Set<String> OBJECT_TYPES = Set.of("dashboard", "alert");
+
     static final String MARKER = ";kibana:";
     static final int MAX_LENGTH = 1024;
 
@@ -44,6 +48,22 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
     @Nullable
     public String screenName() {
         return screen.name() == null ? screen.type() : screen.name();
+    }
+
+    /**
+     * The Kibana object the query comes from, such as a dashboard or an alerting rule: the innermost of the two contexts that
+     * points to an object with its id, or {@code null} if none does.
+     */
+    @Nullable
+    public Context object() {
+        if (widget != null && isObject(widget)) {
+            return widget;
+        }
+        return isObject(screen) ? screen : null;
+    }
+
+    private static boolean isObject(Context context) {
+        return context.id() != null && OBJECT_TYPES.contains(context.type());
     }
 
     /**
@@ -67,7 +87,8 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
         if (opaqueId == null) {
             return Optional.empty();
         }
-        int marker = opaqueId.indexOf(MARKER);
+        // Kibana appends its context last, after a request id that can come from its own caller.
+        int marker = opaqueId.lastIndexOf(MARKER);
         if (marker < 0) {
             return Optional.empty();
         }
@@ -76,12 +97,17 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget) {
         if (contexts.length == 0 || contexts[0].isEmpty()) {
             return Optional.empty();
         }
+        Context screen = context(contexts[0]);
         Context widget = null;
         // When Kibana cuts the contexts the last one is partial, so the widget is unknown.
         if (contexts.length > 1 && encoded.length() < MAX_LENGTH) {
             widget = context(contexts[contexts.length - 1]);
+            // Kibana's search route repeats the context it received, so a query without a widget sends its screen twice.
+            if (widget.equals(screen)) {
+                widget = null;
+            }
         }
-        return Optional.of(new KibanaExecutionContext(context(contexts[0]), widget));
+        return Optional.of(new KibanaExecutionContext(screen, widget));
     }
 
     /**

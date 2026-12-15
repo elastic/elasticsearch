@@ -99,14 +99,19 @@ public interface QueryLogging {
     }
 
     /**
-     * Adds the Kibana screen and widget a query comes from to its log message.
+     * Adds the Kibana screen, widget and object a query comes from to its log message.
      */
     static void addKibanaContext(ESLogMessage msg, KibanaExecutionContext kibana) {
-        msg.field(ActivityLogProducer.APP_SCREEN_NAME_FIELD, kibana.screenName());
-        msg.field(ActivityLogProducer.APP_SCREEN_ID_FIELD, kibana.screen().id());
+        msg.field(ActivityLogProducer.KIBANA_SCREEN_NAME_FIELD, kibana.screenName());
+        msg.field(ActivityLogProducer.KIBANA_SCREEN_ID_FIELD, kibana.screen().id());
         if (kibana.widget() != null) {
-            msg.field(ActivityLogProducer.APP_WIDGET_NAME_FIELD, kibana.widgetName());
-            msg.field(ActivityLogProducer.APP_WIDGET_ID_FIELD, kibana.widget().id());
+            msg.field(ActivityLogProducer.KIBANA_WIDGET_NAME_FIELD, kibana.widgetName());
+            msg.field(ActivityLogProducer.KIBANA_WIDGET_ID_FIELD, kibana.widget().id());
+        }
+        KibanaExecutionContext.Context object = kibana.object();
+        if (object != null) {
+            msg.field(ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD, object.type());
+            msg.field(ActivityLogProducer.KIBANA_OBJECT_ID_FIELD, object.id());
         }
     }
 }

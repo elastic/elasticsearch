@@ -64,10 +64,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_ID_FIELD;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_SCREEN_NAME_FIELD;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_ID_FIELD;
-import static org.elasticsearch.common.logging.activity.ActivityLogProducer.APP_WIDGET_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_SCREEN_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_SCREEN_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_WIDGET_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_WIDGET_NAME_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_FILTER;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_PARAMS;
@@ -175,10 +175,10 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             .actionGet(30, TimeUnit.SECONDS)
             .close();
         Map<String, String> message = getMessageData(appender.getLastEventAndReset());
-        assertThat(message.get(APP_SCREEN_NAME_FIELD), equalTo("dashboards"));
-        assertThat(message.get(APP_SCREEN_ID_FIELD), equalTo("d"));
-        assertThat(message.get(APP_WIDGET_NAME_FIELD), equalTo("lens:lnsXY"));
-        assertThat(message.get(APP_WIDGET_ID_FIELD), equalTo("panel"));
+        assertThat(message.get(KIBANA_SCREEN_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(KIBANA_SCREEN_ID_FIELD), equalTo("d"));
+        assertThat(message.get(KIBANA_WIDGET_NAME_FIELD), equalTo("lens:lnsXY"));
+        assertThat(message.get(KIBANA_WIDGET_ID_FIELD), equalTo("panel"));
     }
 
     public void testAnalyzeOnlyIsNotLogged() throws Exception {

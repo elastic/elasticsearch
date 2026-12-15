@@ -86,6 +86,30 @@ public class KibanaExecutionContextTests extends ESTestCase {
         assertThat(kibana.widgetName(), nullValue());
     }
 
+    public void testRepeatedScreen() {
+        // Kibana's search route nests the context it received under itself.
+        KibanaExecutionContext kibana = parse("req;kibana:application:discover:;application:discover:");
+        assertThat(kibana.screen(), equalTo(new Context("application", "discover", null)));
+        assertThat(kibana.widget(), nullValue());
+        kibana = parse("req;kibana:dashboard:dashboards:d;dashboard:dashboards:d;lens:lnsXY:p");
+        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "p")));
+    }
+
+    public void testObject() {
+        // A dashboard shown in the browser.
+        assertThat(parse("req;kibana:dashboard:dashboards:d;lens:lnsXY:p").object(), equalTo(new Context("dashboard", "dashboards", "d")));
+        // An alerting rule run by the task manager.
+        assertThat(
+            parse("req;kibana:task%20manager:run%20alerting%3A.es-query:t1;alert:execute%20.es-query:r1").object(),
+            equalTo(new Context("alert", "execute .es-query", "r1"))
+        );
+        assertThat(parse("req;kibana:alert:execute%20.es-query:r1").object(), equalTo(new Context("alert", "execute .es-query", "r1")));
+        // Contexts that are not objects, or objects without an id.
+        assertThat(parse("req;kibana:application:discover:").object(), nullValue());
+        assertThat(parse("req;kibana:application:dashboards:d;lens:lnsXY:p").object(), nullValue());
+        assertThat(parse("req;kibana:dashboard:dashboards:").object(), nullValue());
+    }
+
     public void testBackgroundTask() {
         // Background work, such as an alerting rule, is its own screen.
         KibanaExecutionContext kibana = parse("unknownId;kibana:alert:execute%20.es-query:r1");
@@ -129,6 +153,13 @@ public class KibanaExecutionContextTests extends ESTestCase {
 
     public void testRequestIdWithSemicolon() {
         assertThat(parse("my;request;kibana:application:discover:").screen(), equalTo(new Context("application", "discover", null)));
+    }
+
+    public void testRequestIdWithContext() {
+        // Kibana reuses the opaque id of its caller as its request id, and appends its own context.
+        KibanaExecutionContext kibana = parse("caller;kibana:application:other:x;kibana:dashboard:dashboards:d;lens:lnsXY:p");
+        assertThat(kibana.screen(), equalTo(new Context("dashboard", "dashboards", "d")));
+        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "p")));
     }
 
     public void testTruncated() {

@@ -67,7 +67,8 @@ public record StatelessCompoundCommit(
     Map<String, BlobLocation> commitFiles,
     // the size of the compound commit including codec, header, checksums, replicated content and all internal files and extra content
     long sizeInBytes,
-    // the additional internal files that are part of this commit
+    // the files stored inside this CC: the new files of the commit and, for the first CC of a BCC, copies of the generational files that
+    // are not new. The other files of the commit are referenced from the blobs that already store them.
     Set<String> internalFiles,
     long headerSizeInBytes,
     InternalFilesReplicatedRanges internalFilesReplicatedRanges,

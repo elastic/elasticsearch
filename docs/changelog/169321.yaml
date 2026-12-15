@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 168917
+pr: 169321
+summary: Retry `bbq_disk` cluster splits that collapse into a single cluster
+type: bug

@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
@@ -201,10 +202,12 @@ public class SearchContextStats implements SearchStats {
      * A field ES|QL can extract from this shard: present in the mapping and not under a nested
      * parent. {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested}
      * on the field-caps request, so treating nested subfields as present here would make
-     * {@code exists}/{@code count} or pushed-down predicates disagree with extraction.
+     * {@code exists}/{@code count} or pushed-down predicates disagree with extraction. A runtime field is defined at the
+     * root of the mapping, so one named under a nested object is a field of the parent documents and extractable.
      */
     public static boolean isExtractableMappedField(SearchExecutionContext context, String field) {
-        return context.isMappedField(field) && isNestedSubfield(context, field) == false;
+        return context.isMappedField(field)
+            && (isNestedSubfield(context, field) == false || context.isRuntimeField(field, context.getFieldType(field)));
     }
 
     private static boolean isNestedSubfield(SearchExecutionContext context, String field) {
@@ -296,7 +299,9 @@ public class SearchContextStats implements SearchStats {
         boolean mapped = false;
         for (SearchExecutionContext context : contexts) {
             if (context.isMappedField(field.string())) {
-                if (context.getFieldType(field.string()).isSearchable() == false) {
+                MappedFieldType fieldType = context.getFieldType(field.string());
+                // A runtime field under a nested path is computed from the parent document, so the child documents cannot run it.
+                if (fieldType instanceof AbstractScriptFieldType || fieldType.isSearchable() == false) {
                     return false;
                 }
                 mapped = true;
@@ -317,6 +322,20 @@ public class SearchContextStats implements SearchStats {
             if (fieldType != null
                 && (dataType(fieldType) != type
                     || fieldType instanceof KeywordFieldMapper.KeywordFieldType keyword && keyword.hasNormalizer())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public boolean nestedFieldIsSearchableAs(FieldName field, DataType type) {
+        if (nestedFieldIsSearchable(field) == false) {
+            return false;
+        }
+        for (SearchExecutionContext context : contexts) {
+            MappedFieldType fieldType = context.getFieldType(field.string());
+            if (fieldType != null && dataType(fieldType) != type) {
                 return false;
             }
         }
@@ -813,6 +832,30 @@ public class SearchContextStats implements SearchStats {
 
         // unsupported type - default to MV
         return false;
+    }
+
+    @Override
+    public boolean holdsValuesAsTerms(FieldName field) {
+        for (SearchExecutionContext context : contexts) {
+            if (holdsValuesAsTerms(context.getFieldType(field.string())) == false) {
+                return false;
+            }
+        }
+        return contexts.isEmpty() == false;
+    }
+
+    /**
+     * Whether seeking a value under the name of {@code fieldType} in the terms dictionary finds the documents a term query
+     * for it would: an indexed {@code keyword} with no normalizer. A runtime field or a {@code keyword} with
+     * {@code index: false} has no terms, and a normalizer changes the value before indexing it.
+     * <p>
+     * A normalized {@code keyword} without doc values counts too, although only values that are already normalized are
+     * found: the lookup can't run term queries on it, because it needs doc values to leave out multivalued keys.
+     */
+    public static boolean holdsValuesAsTerms(@Nullable MappedFieldType fieldType) {
+        return fieldType instanceof KeywordFieldMapper.KeywordFieldType keyword
+            && keyword.indexType().hasTerms()
+            && (keyword.hasNormalizer() == false || keyword.hasDocValues() == false);
     }
 
     @Override

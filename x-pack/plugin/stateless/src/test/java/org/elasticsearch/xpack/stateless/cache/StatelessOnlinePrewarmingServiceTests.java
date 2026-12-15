@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryTestUtils;
@@ -85,6 +86,7 @@ public class StatelessOnlinePrewarmingServiceTests extends ESTestCase {
             int regionSize = fakeNode.sharedCacheService.getRegionSize();
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -95,7 +97,7 @@ public class StatelessOnlinePrewarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             vbcc.freeze();
             // upload vbcc
@@ -212,6 +214,7 @@ public class StatelessOnlinePrewarmingServiceTests extends ESTestCase {
             int regionSize = fakeNode.sharedCacheService.getRegionSize();
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -222,7 +225,7 @@ public class StatelessOnlinePrewarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             vbcc.freeze();
             // upload vbcc

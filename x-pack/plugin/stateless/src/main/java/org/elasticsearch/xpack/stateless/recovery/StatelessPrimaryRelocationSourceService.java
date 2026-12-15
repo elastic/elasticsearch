@@ -307,6 +307,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     request.targetNode(),
                     new TransportStatelessPrimaryRelocationPrewarmAction.Request(
                         shardId,
+                        request.targetAllocationId(),
                         new BlobFileWithLength(latestBcc.toBccBlob(), latestBcc.calculateBccBlobLength()),
                         hasRecentIdLookup
                     )

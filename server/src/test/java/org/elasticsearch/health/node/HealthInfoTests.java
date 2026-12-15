@@ -244,13 +244,13 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
                 0
             );
         }
-        int recoveryPointCount = randomIntBetween(1, 200);
+        int backupCount = randomIntBetween(1, 200);
         long newestStartMillis = randomNonNegativeLong();
         return new DataRecoveryHealthInfo.ProjectSummary(
             newestStartMillis,
             randomLongBetween(0, newestStartMillis),
-            recoveryPointCount,
-            randomIntBetween(0, recoveryPointCount),
+            backupCount,
+            randomIntBetween(0, backupCount),
             randomIntBetween(0, 50)
         );
     }

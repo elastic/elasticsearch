@@ -8,14 +8,19 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
+import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.column.statistics.IntStatistics;
+import org.apache.parquet.compression.CompressionCodecFactory;
+import org.apache.parquet.compression.CompressionCodecFactory.BytesInputDecompressor;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.NanoTime;
@@ -27,10 +32,12 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.OutputFile;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -38,9 +45,13 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.time.DateFormatter;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.data.AbstractBlockRefCounted;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -55,8 +66,13 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
@@ -67,6 +83,13 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.Range;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.junit.After;
 import org.junit.Before;
 
@@ -79,16 +102,20 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.IntFunction;
+import java.util.stream.IntStream;
 
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BOOLEAN;
@@ -102,6 +129,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -550,6 +578,133 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         } finally {
             result.close();
         }
+    }
+
+    public void testFilterAndReleaseCloseErrorAndFailureCleanupAvoidVarargs() {
+        LimitedBreaker breaker = new LimitedBreaker("filter-close-error", ByteSizeValue.ofMb(1));
+        BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        Block source = tracking.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
+        AtomicBoolean sourceCloseNoVarargs = new AtomicBoolean();
+        ((AbstractBlockRefCounted) source).attachReleasable(() -> {
+            sourceCloseNoVarargs.set(hasNoParquetReadFailuresVarargsOnStack());
+            throw new AssertionError("source close boom");
+        });
+        AssertionError err = expectThrows(
+            AssertionError.class,
+            () -> PageColumnReader.filterAndRelease(source, new int[] { 0, 2 }, 2, tracking)
+        );
+        assertEquals("source close boom", err.getMessage());
+        assertTrue("source close must not allocate ParquetReadFailures varargs array", sourceCloseNoVarargs.get());
+        assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+        assertTrue("source must stay released", ((AbstractBlockRefCounted) source).isReleased());
+        assertEquals("filtered replacement block must be closed on source release failure", 0L, breaker.getUsed());
+
+        LimitedBreaker oomBreaker = new LimitedBreaker("filter-oom-error", ByteSizeValue.ofMb(1)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 0
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("PageColumnReader") && f.getMethodName().equals("filterBlockKeepSource")
+                            )
+                        )) {
+                    throw new OutOfMemoryError("filter OOM");
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory oomFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(oomBreaker).build();
+        Block oomSource = oomFactory.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
+        AtomicBoolean oomCloseNoVarargs = new AtomicBoolean();
+        ((AbstractBlockRefCounted) oomSource).attachReleasable(() -> oomCloseNoVarargs.set(hasNoParquetReadFailuresVarargsOnStack()));
+        OutOfMemoryError oom = expectThrows(
+            OutOfMemoryError.class,
+            () -> PageColumnReader.filterAndRelease(oomSource, new int[] { 0, 2 }, 2, oomFactory)
+        );
+        assertEquals("filter OOM", oom.getMessage());
+        assertTrue("filter failure cleanup must not allocate ParquetReadFailures varargs array", oomCloseNoVarargs.get());
+        assertEquals("no callback failure may be suppressed on OOM", 0, oom.getSuppressed().length);
+        assertEquals("source must be closed on Error without leaking", 0L, oomBreaker.getUsed());
+
+        AtomicBoolean replacementCloseViaCloseOne = new AtomicBoolean();
+        Releasable replacement = () -> replacementCloseViaCloseOne.set(isImmediateCloseOneWithoutCloseAll());
+        Releasable failingInput = () -> { throw new AssertionError("input close boom"); };
+        AssertionError multiErr = expectThrows(
+            AssertionError.class,
+            () -> ParquetReadFailures.closeConsumedOrReleaseReplacement(replacement, new Releasable[] { failingInput })
+        );
+        assertEquals("input close boom", multiErr.getMessage());
+        assertTrue("grouped replacement cleanup must call closeOne without closeAll", replacementCloseViaCloseOne.get());
+        assertEquals("no callback failure may be suppressed on grouped replacement cleanup", 0, multiErr.getSuppressed().length);
+    }
+
+    static boolean hasNoParquetReadFailuresVarargsOnStack() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+            .walk(
+                frames -> frames.filter(f -> f.getDeclaringClass() == ParquetReadFailures.class)
+                    .noneMatch(f -> Arrays.stream(f.getMethodType().parameterArray()).anyMatch(Class::isArray))
+            );
+    }
+
+    private static boolean isImmediateCloseOneWithoutCloseAll() {
+        List<StackWalker.StackFrame> parquetReadFailuresFrames = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+            .walk(frames -> frames.filter(f -> f.getDeclaringClass() == ParquetReadFailures.class).toList());
+        return parquetReadFailuresFrames.isEmpty() == false
+            && parquetReadFailuresFrames.get(0).getMethodName().equals("closeOne")
+            && Arrays.stream(parquetReadFailuresFrames.get(0).getMethodType().parameterArray()).noneMatch(Class::isArray)
+            && parquetReadFailuresFrames.stream().noneMatch(f -> f.getMethodName().equals("closeAll"));
+    }
+
+    public void testConcatSnapshotOomDoesNotLeakReplacement() {
+        LimitedBreaker breaker = new LimitedBreaker("concat-snapshot-oom", ByteSizeValue.ofMb(1));
+        BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        Block chunk0 = tracking.newLongArrayVector(new long[] { 1L, 2L }, 2).asBlock();
+        Block chunk1 = tracking.newLongArrayVector(new long[] { 3L, 4L }, 2).asBlock();
+        List<Block> chunks = new ArrayList<>(List.of(chunk0, chunk1)) {
+            @Override
+            public <T> T[] toArray(IntFunction<T[]> generator) {
+                throw new OutOfMemoryError("snapshot OOM");
+            }
+        };
+        OutOfMemoryError err = expectThrows(OutOfMemoryError.class, () -> PageColumnReader.concatAndRelease(chunks, tracking));
+        assertEquals("snapshot OOM", err.getMessage());
+        Releasables.closeExpectNoException(chunk0, chunk1);
+        assertEquals("snapshot OOM must not leak replacement block", 0L, breaker.getUsed());
+    }
+
+    static LimitedBreaker concatErrorBreaker(AtomicBoolean threwConcatError, String message) {
+        return new LimitedBreaker("concat-error", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 0
+                    && threwConcatError.get() == false
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("BlockChunks") && f.getMethodName().equals("concatKeepInputs")
+                            )
+                        )
+                    && threwConcatError.compareAndSet(false, true)) {
+                    throw new OutOfMemoryError(message);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+    }
+
+    public void testReadBatchSparseConcatErrorReleasesInputChunks() throws IOException {
+        byte[] data = sparseFile();
+        AtomicBoolean threwConcatError = new AtomicBoolean();
+        LimitedBreaker concatErrorBreaker = concatErrorBreaker(threwConcatError, "concat OOM");
+        BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(concatErrorBreaker).build();
+        OutOfMemoryError err = expectThrows(
+            OutOfMemoryError.class,
+            () -> declaredRead(data, "opt_int", DataType.INTEGER, DataType.INTEGER, new int[] { 1, 3 }, tracking)
+        );
+        assertEquals("concat OOM", err.getMessage());
+        assertTrue("expected concat allocation Error to fire", threwConcatError.get());
+        assertEquals("all sparse input chunks must be released on Error", 0L, concatErrorBreaker.getUsed());
     }
 
     private void assertReadersMatch(ParquetProperties.WriterVersion version, CompressionCodecName codec) throws IOException {
@@ -2463,6 +2618,412 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         };
     }
 
+    // --- Integer dictionary filters ---
+
+    /**
+     * Pushed filters on a dictionary-encoded INT32 / INT64 column, tested once per dictionary entry, keep exactly the rows
+     * they keep on the same data written PLAIN only, through null gaps (or none) and batches crossing the writer's
+     * dictionary-to-PLAIN fallback. Each entry is tested at most once per leaf over the whole chunk, and closing the
+     * reader releases everything it charged.
+     */
+    public void testIntegerDictionaryFiltersMatchPlainOracle() throws IOException {
+        for (boolean optional : new boolean[] { true, false }) {
+            assertIntegerDictionaryFiltersMatchPlainOracle(INT32, DataType.INTEGER, optional);
+            assertIntegerDictionaryFiltersMatchPlainOracle(INT64, DataType.LONG, optional);
+        }
+    }
+
+    private void assertIntegerDictionaryFiltersMatchPlainOracle(PrimitiveType.PrimitiveTypeName physical, DataType type, boolean optional)
+        throws IOException {
+        int rows = 6_000;
+        // Low cardinality first, then distinct values, which overflow the dictionary and make the writer fall back to PLAIN.
+        IntFunction<Long> valueFor = row -> optional && row % 13 == 0 ? null : row < 3_000 ? row % 40 - 20L : row;
+        byte[] dictionary = writeIntegerFile(physical, optional, true, valueFor, rows);
+        byte[] plain = writeIntegerFile(physical, optional, false, valueFor, rows);
+        assertThat(dictionaryEncodedRows(dictionary, Encoding.PLAIN), lessThan(rows));
+
+        Expression s = new ReferenceAttribute(Source.EMPTY, "s", type);
+        IntFunction<Expression> lit = v -> new Literal(Source.EMPTY, type == DataType.INTEGER ? (Object) v : (Object) (long) v, type);
+        Expression in = new In(Source.EMPTY, s, List.of(lit.apply(1), lit.apply(7), lit.apply(-20), lit.apply(3_500)));
+        Expression range = new Range(Source.EMPTY, s, lit.apply(-5), true, lit.apply(10), false, ZoneOffset.UTC);
+        List<Expression> leaves = List.of(
+            new Equals(Source.EMPTY, s, lit.apply(5), null),
+            new NotEquals(Source.EMPTY, s, lit.apply(5), null),
+            new LessThan(Source.EMPTY, s, lit.apply(-3), null),
+            new GreaterThanOrEqual(Source.EMPTY, s, lit.apply(3_500), null),
+            new Equals(Source.EMPTY, s, lit.apply(1_000_000), null), // no entry matches
+            new GreaterThanOrEqual(Source.EMPTY, s, lit.apply(-1_000_000), null), // every entry matches
+            in,
+            range,
+            new Not(Source.EMPTY, in),
+            new Not(Source.EMPTY, range)
+        );
+        List<ParquetPushedExpressions> pushed = leaves.stream().map(leaf -> new ParquetPushedExpressions(List.of(leaf))).toList();
+
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        int batchSize = between(300, 1_500);
+        IntegerDictionaryIds.ChunkDictionary chunkDictionary = null;
+        IntegerDictionaryIds.RowGroupMemo memo = new IntegerDictionaryIds.RowGroupMemo();
+        try (
+            ParquetFileReader dictReader = openReader(dictionary);
+            ParquetFileReader plainReader = openReader(plain);
+            PageColumnReader dictColumn = integerColumnReader(dictReader, type);
+            PageColumnReader plainColumn = integerColumnReader(plainReader, type)
+        ) {
+            dictColumn.recordDictionaryIds();
+            plainColumn.recordDictionaryIds();
+            for (int read = 0; read < rows; read += batchSize) {
+                int n = Math.min(batchSize, rows - read);
+                try (Block dictBlock = dictColumn.readBatch(n, counting); Block plainBlock = plainColumn.readBatch(n, blockFactory)) {
+                    assertNull("a PLAIN-only chunk has no ids", plainColumn.dictionaryIds(plainBlock));
+                    IntegerDictionaryIds ids = dictColumn.dictionaryIds(dictBlock);
+                    assertNotNull("every batch of a dictionary chunk records ids", ids);
+                    chunkDictionary = ids.dictionary();
+                    memo.putIds(0, ids);
+                    for (int l = 0; l < leaves.size(); l++) {
+                        String ctx = leaves.get(l)
+                            + " on "
+                            + type
+                            + (optional ? "" : " required")
+                            + " rows ["
+                            + read
+                            + ", "
+                            + (read + n)
+                            + ")";
+                        int[] expected = survivors(pushed.get(l).evaluateFilter(Map.of("s", plainBlock), n, new WordMask()), n);
+                        int[] actual = survivors(pushed.get(l).evaluateFilter(Map.of("s", dictBlock), n, new WordMask(), memo), n);
+                        assertArrayEquals(ctx, expected, actual);
+                    }
+                }
+            }
+            int entries = chunkDictionary.dictionary().getMaxId() + 1;
+            assertThat("the dictionary path ran", chunkDictionary.entryTests, greaterThan(0));
+            assertThat("at most one test per entry and leaf", chunkDictionary.entryTests, lessThanOrEqualTo(entries * leaves.size()));
+        }
+        assertEquals("the reader releases its ids buffer and entry matches", 0L, breaker.used());
+    }
+
+    public void testHasIntegerDictionaryIds() {
+        LogicalTypeAnnotation signed16 = LogicalTypeAnnotation.intType(16, true);
+        assertTrue(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT32, DataType.INTEGER, 1, 0, null)));
+        assertTrue(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT32, DataType.INTEGER, 1, 0, signed16)));
+        assertTrue(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT64, DataType.LONG, 0, 0, null)));
+        // unsigned, temporal and decimal annotations
+        LogicalTypeAnnotation uint16 = LogicalTypeAnnotation.intType(16, false);
+        LogicalTypeAnnotation uint32 = LogicalTypeAnnotation.intType(32, false);
+        LogicalTypeAnnotation uint64 = LogicalTypeAnnotation.intType(64, false);
+        LogicalTypeAnnotation millis = LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MILLIS);
+        LogicalTypeAnnotation decimal = LogicalTypeAnnotation.decimalType(2, 10);
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT32, DataType.INTEGER, 0, 0, uint16)));
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT32, DataType.LONG, 0, 0, uint32)));
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT64, DataType.UNSIGNED_LONG, 0, 0, uint64)));
+        assertFalse(
+            PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT32, DataType.DATETIME, 0, 0, LogicalTypeAnnotation.dateType()))
+        );
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT64, DataType.DATETIME, 0, 0, millis)));
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT64, DataType.DOUBLE, 0, 0, decimal)));
+        // INT32 widened to long, a declared cast, a date format, a list
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT32, DataType.LONG, 0, 0, null)));
+        ColumnInfo cast = new ColumnInfo(null, INT32, DataType.LONG, 0, 0, null, null, DataType.INTEGER);
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(cast));
+        DateFormatter format = DateFormatter.forPattern("yyyy");
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT64, DataType.LONG, 0, 0, null, format)));
+        assertFalse(PageColumnReader.hasIntegerDictionaryIds(new ColumnInfo(null, INT64, DataType.LONG, 1, 1, null)));
+    }
+
+    private static int[] survivors(@Nullable WordMask mask, int rows) {
+        return mask == null ? IntStream.range(0, rows).toArray() : mask.survivingPositions();
+    }
+
+    private static PageColumnReader integerColumnReader(ParquetFileReader reader, DataType type) throws IOException {
+        ColumnDescriptor desc = reader.getFileMetaData().getSchema().getColumnDescription(new String[] { "s" });
+        PageReadStore store = reader.readNextRowGroup();
+        ColumnInfo info = new ColumnInfo(desc, desc.getPrimitiveType().getPrimitiveTypeName(), type, desc.getMaxDefinitionLevel(), 0, null);
+        return new PageColumnReader(store.getPageReader(desc), desc, info, RowRanges.all(Math.toIntExact(store.getRowCount())));
+    }
+
+    /** One integer column {@code s} in one row group, with small pages and a dictionary that overflows easily. */
+    private byte[] writeIntegerFile(
+        PrimitiveType.PrimitiveTypeName physical,
+        boolean optional,
+        boolean dictionary,
+        IntFunction<Long> valueFor,
+        int rows
+    ) throws IOException {
+        var column = optional ? Types.optional(physical) : Types.required(physical);
+        MessageType schema = Types.buildMessage().addField(column.named("s")).named("integer_dictionary");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(schema)
+                .withWriterVersion(ParquetProperties.WriterVersion.PARQUET_1_0)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(dictionary)
+                .withDictionaryPageSize(1024)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withPageSize(1024)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                Long v = valueFor.apply(i);
+                if (v != null) {
+                    if (physical == INT32) {
+                        g.append("s", v.intValue());
+                    } else {
+                        g.append("s", v.longValue());
+                    }
+                }
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    public void testPreferBulkDecode() {
+        ColumnInfo plain = new ColumnInfo(null, INT64, DataType.LONG, 0, 0, null);
+        int source = 1_000;
+        int[] sparse = new int[10];
+        for (int i = 0; i < sparse.length; i++) {
+            sparse[i] = i * 100;
+        }
+        assertFalse(PageColumnReader.preferBulkDecode(true, plain, source, sparse, sparse.length));
+
+        int[] dense = new int[source / 2];
+        for (int i = 0; i < dense.length; i++) {
+            dense[i] = i * 2;
+        }
+        assertTrue(PageColumnReader.preferBulkDecode(true, plain, source, dense, dense.length));
+
+        // Exactly 10% of the batch, scattered. The comparison is strict less-than, so this is bulk.
+        int[] atThreshold = new int[source / 10];
+        for (int i = 0; i < atThreshold.length; i++) {
+            atThreshold[i] = i * 2;
+        }
+        assertTrue(PageColumnReader.preferBulkDecode(true, plain, source, atThreshold, atThreshold.length));
+        int[] under = new int[atThreshold.length - 1];
+        System.arraycopy(atThreshold, 0, under, 0, under.length);
+        assertFalse(PageColumnReader.preferBulkDecode(true, plain, source, under, under.length));
+
+        int[] oneRun = new int[500];
+        for (int i = 0; i < oneRun.length; i++) {
+            oneRun[i] = 100 + i;
+        }
+        assertFalse(PageColumnReader.preferBulkDecode(true, plain, source, oneRun, oneRun.length));
+        assertFalse(PageColumnReader.preferBulkDecode(false, plain, source, dense, dense.length));
+
+        ColumnInfo keywordToLong = new ColumnInfo(null, BINARY, DataType.KEYWORD, 0, 0, LogicalTypeAnnotation.stringType()).targetTyped(
+            DataType.LONG,
+            null
+        );
+        assertTrue(PageColumnReader.preferBulkDecode(true, keywordToLong, source, dense, dense.length));
+
+        ColumnInfo parsed = new ColumnInfo(null, BINARY, DataType.KEYWORD, 0, 0, LogicalTypeAnnotation.stringType()).targetTyped(
+            DataType.DATETIME,
+            null
+        );
+        assertFalse(PageColumnReader.preferBulkDecode(true, parsed, source, dense, dense.length));
+
+        LogicalTypeAnnotation micros = LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS);
+        ColumnInfo microsNanos = new ColumnInfo(null, INT64, DataType.DATE_NANOS, 0, 0, micros);
+        assertFalse(PageColumnReader.preferBulkDecode(true, microsNanos, source, dense, dense.length));
+        ColumnInfo microsAsDatetime = microsNanos.targetTyped(DataType.DATETIME, null);
+        assertTrue(PageColumnReader.preferBulkDecode(true, microsAsDatetime, source, dense, dense.length));
+        ColumnInfo intToLong = new ColumnInfo(null, INT32, DataType.INTEGER, 0, 0, null).targetTyped(DataType.LONG, null);
+        assertTrue(PageColumnReader.preferBulkDecode(true, intToLong, source, dense, dense.length));
+        ColumnInfo nanos = new ColumnInfo(
+            null,
+            INT64,
+            DataType.DATE_NANOS,
+            0,
+            0,
+            LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.NANOS)
+        );
+        assertTrue(PageColumnReader.preferBulkDecode(true, nanos, source, dense, dense.length));
+    }
+
+    /**
+     * A value the filter drops must not fail a strict cast. Keyword to long goes through
+     * {@code castBlock} after the filter, so the bulk arm is taken and {@code "nope"} is never parsed.
+     * Decoding the declared type over the whole batch would throw.
+     */
+    public void testReadSurvivorsCastsAfterSelection() throws IOException {
+        int rows = 100;
+        String[] values = new String[rows];
+        int[] survivors = new int[rows / 2];
+        for (int i = 0; i < rows; i++) {
+            values[i] = i % 2 == 0 ? Integer.toString(i) : "nope";
+            if (i % 2 == 0) {
+                survivors[i / 2] = i;
+            }
+        }
+        byte[] data = writeStringColumn(values);
+        try (Block block = readSurvivors(data, DataType.LONG, survivors)) {
+            LongBlock longs = (LongBlock) block;
+            assertEquals(survivors.length, longs.getPositionCount());
+            for (int i = 0; i < survivors.length; i++) {
+                assertEquals(survivors[i], longs.getLong(longs.getFirstValueIndex(i)));
+            }
+        }
+    }
+
+    /**
+     * String to datetime is parsed inside the decode. Bulk-decoding would fail the strict read on
+     * {@code not-a-date} even though that row does not survive. The choice stays per-run.
+     */
+    public void testReadSurvivorsDoesNotParseDroppedDatetime() throws IOException {
+        int rows = 100;
+        String[] values = new String[rows];
+        int[] survivors = new int[rows / 2];
+        for (int i = 0; i < rows; i++) {
+            values[i] = i % 2 == 0 ? "2024-01-01T00:00:00Z" : "not-a-date";
+            if (i % 2 == 0) {
+                survivors[i / 2] = i;
+            }
+        }
+        byte[] data = writeStringColumn(values);
+        try (ParquetFileReader reader = openReader(data); Block block = readSurvivors(reader, DataType.DATETIME, survivors)) {
+            LongBlock longs = (LongBlock) block;
+            assertEquals(survivors.length, longs.getPositionCount());
+            for (int i = 0; i < survivors.length; i++) {
+                assertEquals(1_704_067_200_000L, longs.getLong(longs.getFirstValueIndex(i)));
+            }
+        }
+    }
+
+    /**
+     * Dense, non-contiguous survivors over a reader that skips a gap page. The positions would
+     * bulk-decode if every page were present, and that decode would be wrong: the store has no
+     * bytes for the gap. The reader must stay on the per-run arm and return the source row numbers.
+     */
+    public void testReadSurvivorsDoesNotBulkAcrossSkippedPages() throws IOException {
+        int rows = 100;
+        byte[] data = writePagedLongs(rows, 10);
+        int[] survivors = new int[40];
+        int n = 0;
+        for (int i = 0; i < rows; i += 2) {
+            if (i >= 40 && i < 60) {
+                continue;
+            }
+            survivors[n++] = i;
+        }
+        assertEquals(40, n);
+        RowRanges ranges = RowRanges.ofSorted(new long[] { 0, 60 }, new long[] { 40, 100 }, rows);
+        try (
+            ParquetFileReader chosenReader = openReader(data);
+            ParquetFileReader sparseReader = openReader(data);
+            Block chosen = readLongRange(chosenReader, ranges, survivors, true);
+            Block sparse = readLongRange(sparseReader, ranges, survivors, false)
+        ) {
+            LongBlock chosenLongs = (LongBlock) chosen;
+            LongBlock sparseLongs = (LongBlock) sparse;
+            assertEquals(survivors.length, chosenLongs.getPositionCount());
+            for (int i = 0; i < survivors.length; i++) {
+                assertEquals(survivors[i], chosenLongs.getLong(chosenLongs.getFirstValueIndex(i)));
+                assertEquals(survivors[i], sparseLongs.getLong(sparseLongs.getFirstValueIndex(i)));
+            }
+        }
+    }
+
+    private Block readLongRange(ParquetFileReader reader, RowRanges ranges, int[] survivors, boolean survivorsPath) throws IOException {
+        ColumnDescriptor desc = SKIP_OVERSHOOT_SCHEMA.getColumns().getFirst();
+        ColumnInfo info = new ColumnInfo(
+            desc,
+            desc.getPrimitiveType().getPrimitiveTypeName(),
+            DataType.LONG,
+            desc.getMaxDefinitionLevel(),
+            desc.getMaxRepetitionLevel(),
+            desc.getPrimitiveType().getLogicalTypeAnnotation()
+        );
+        int rgRows = Math.toIntExact(reader.getRowGroups().getFirst().getRowCount());
+        assertTrue(PageColumnReader.preferBulkDecode(true, info, rgRows, survivors, survivors.length));
+        PageReadStore store = reader.readNextRowGroup();
+        assertNotNull(store);
+        try (PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, ranges)) {
+            Block decoded = survivorsPath
+                ? pcr.readSurvivors(rgRows, blockFactory, survivors, survivors.length)
+                : pcr.readBatchSparse(rgRows, blockFactory, survivors, survivors.length);
+            if (survivorsPath) {
+                assertFalse(pcr.lastReadWasBulk());
+            }
+            return decoded;
+        }
+    }
+
+    private byte[] writePagedLongs(int rows, int pageRows) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(SKIP_OVERSHOOT_SCHEMA);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(SKIP_OVERSHOOT_SCHEMA)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withPageRowCountLimit(pageRows)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                writer.write(factory.newGroup().append("v", (long) i));
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private Block readSurvivors(byte[] data, DataType declared, int[] survivors) throws IOException {
+        try (ParquetFileReader reader = openReader(data)) {
+            return readSurvivors(reader, declared, survivors);
+        }
+    }
+
+    private Block readSurvivors(ParquetFileReader reader, DataType declared, int[] survivors) throws IOException {
+        BlockMetaData block = reader.getRowGroups().getFirst();
+        ColumnDescriptor desc = reader.getFileMetaData().getSchema().getColumnDescription(new String[] { "s" });
+        ColumnInfo info = new ColumnInfo(
+            desc,
+            desc.getPrimitiveType().getPrimitiveTypeName(),
+            DataType.KEYWORD,
+            desc.getMaxDefinitionLevel(),
+            desc.getMaxRepetitionLevel(),
+            desc.getPrimitiveType().getLogicalTypeAnnotation()
+        ).targetTyped(declared, null);
+        int rgRows = Math.toIntExact(block.getRowCount());
+        boolean bulk = PageColumnReader.preferBulkDecode(true, info, rgRows, survivors, survivors.length);
+        assertEquals(declared == DataType.LONG, bulk);
+        PageReadStore store = reader.readNextRowGroup();
+        assertNotNull(store);
+        try (PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, RowRanges.all(rgRows))) {
+            Block decoded = pcr.readSurvivors(rgRows, blockFactory, survivors, survivors.length);
+            assertEquals(bulk, pcr.lastReadWasBulk());
+            return decoded;
+        }
+    }
+
+    private byte[] writeStringColumn(String[] values) throws IOException {
+        MessageType schema = Types.buildMessage().required(BINARY).as(LogicalTypeAnnotation.stringType()).named("s").named("s");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .build()
+        ) {
+            for (String value : values) {
+                writer.write(factory.newGroup().append("s", value));
+            }
+        }
+        return out.toByteArray();
+    }
+
     private static OutputFile outputFile(ByteArrayOutputStream out) {
         return new OutputFile() {
             @Override
@@ -2514,5 +3075,382 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
                 return "memory://correctness_test.parquet";
             }
         };
+    }
+
+    // --- Whole-page skip before decompression (#12) ---
+
+    public void testWholePageSkipBeforeDecompression() throws Exception {
+        MessageType schema = Types.buildMessage().optional(INT32).named("v").named("page_skip");
+        ColumnDescriptor desc = schema.getColumns().getFirst();
+        ColumnInfo info = new ColumnInfo(desc, INT32, DataType.INTEGER, desc.getMaxDefinitionLevel(), 0, null);
+        int rows = 800;
+        int[] survivors = { 410, 463, 480 };
+        for (var version : new ParquetProperties.WriterVersion[] {
+            ParquetProperties.WriterVersion.PARQUET_1_0,
+            ParquetProperties.WriterVersion.PARQUET_2_0 }) {
+            byte[] data = writePagedIntColumn(schema, version, rows, 200);
+            try (Block dense = sparseRead(data, "v", DataType.INTEGER, survivors)) {
+                assertPrefetchedPageSkip(data, schema, desc, info, rows, RowRanges.all(rows), survivors, 1, 1, dense);
+                assertPrefetchedPageSkip(data, schema, desc, info, rows, RowRanges.all(rows), new int[0], 0, 0, null);
+                assertPrefetchedPageSkip(data, schema, desc, info, rows, RowRanges.of(400, 600, rows), survivors, 1, 1, dense);
+            }
+        }
+        assertIndexedGapsCreditsAndFallbacks(desc, info);
+    }
+
+    private void assertPrefetchedPageSkip(
+        byte[] data,
+        MessageType schema,
+        ColumnDescriptor desc,
+        ColumnInfo info,
+        int rows,
+        RowRanges rowRanges,
+        int[] survivors,
+        int expectedDataCalls,
+        int expectedDictCalls,
+        Block dense
+    ) throws Exception {
+        LimitedBreaker breaker = new LimitedBreaker("page-skip", ByteSizeValue.ofMb(16));
+        BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        StorageObject so = storageObject(data);
+        Set<String> cols = Set.of("v");
+        try (ParquetFileReader reader = openReader(data)) {
+            BlockMetaData block = reader.getRowGroups().getFirst();
+            OffsetIndex oi = reader.readOffsetIndex(block.getColumns().getFirst());
+            assertTrue("expected >= 4 pages, got " + oi.getPageCount(), oi.getPageCount() >= 4);
+            ColumnChunkPrefetcher.PrefetchedChunks chunks = ColumnChunkPrefetcher.fetchSync(so, block, cols, breaker);
+            try (Releasable rel = chunks.release()) {
+                CountingCodecFactory c1 = new CountingCodecFactory(codecFactory);
+                try (
+                    PageReadStore store = PrefetchedRowGroupBuilder.build(block, 0, schema, cols, null, null, chunks.chunks(), c1, breaker);
+                    PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, rowRanges);
+                    Block sparse = pcr.readBatchSparse(rows, bf, survivors, survivors.length)
+                ) {
+                    assertEquals(expectedDataCalls, c1.dataCalls.get());
+                    assertEquals(expectedDictCalls, c1.dictCalls.get());
+                    if (dense != null) {
+                        assertEquals(dense.getPositionCount(), sparse.getPositionCount());
+                        for (int i = 0; i < dense.getPositionCount(); i++) {
+                            assertEquals(dense.isNull(i), sparse.isNull(i));
+                            if (dense.isNull(i) == false) {
+                                assertEquals(((IntBlock) dense).getInt(i), ((IntBlock) sparse).getInt(i));
+                            }
+                        }
+                    }
+                }
+                if (survivors.length > 0 && rowRanges.overlaps(0, 400)) {
+                    CountingCodecFactory c2 = new CountingCodecFactory(codecFactory);
+                    try (
+                        PageReadStore store = PrefetchedRowGroupBuilder.build(
+                            block,
+                            0,
+                            schema,
+                            cols,
+                            null,
+                            null,
+                            chunks.chunks(),
+                            c2,
+                            breaker
+                        );
+                        PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, rowRanges);
+                        Block b1 = pcr.readBatchSparse(400, bf, new int[0], 0);
+                        Block b2 = pcr.readBatchSparse(400, bf, new int[] { 10, 63, 80 }, 3)
+                    ) {
+                        assertEquals(0, b1.getPositionCount());
+                        assertEquals(3, b2.getPositionCount());
+                        assertEquals(1, c2.dataCalls.get());
+                        assertEquals(1, c2.dictCalls.get());
+                    }
+                } else if (survivors.length > 0) {
+                    // Direct readBatch over [400, 600) exercises loadNextPage's pre-decompression exclusion
+                    assertEquals(400L, oi.getFirstRowIndex(2));
+                    assertEquals(600L, oi.getFirstRowIndex(3));
+                    CountingCodecFactory c3 = new CountingCodecFactory(codecFactory);
+                    try (
+                        PageReadStore store = PrefetchedRowGroupBuilder.build(
+                            block,
+                            0,
+                            schema,
+                            cols,
+                            null,
+                            null,
+                            chunks.chunks(),
+                            c3,
+                            breaker
+                        );
+                        PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, rowRanges);
+                        IntBlock page2 = (IntBlock) pcr.readBatch(200, bf)
+                    ) {
+                        assertEquals(1, c3.dataCalls.get());
+                        assertEquals(1, c3.dictCalls.get());
+                        assertEquals(200, page2.getPositionCount());
+                        for (int j = 0; j < 200; j++) {
+                            int row = 400 + j;
+                            assertEquals(row == 463, page2.isNull(j));
+                            if (row != 463) {
+                                assertEquals((row % 5) * 10, page2.getInt(j));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    private void assertIndexedGapsCreditsAndFallbacks(ColumnDescriptor desc, ColumnInfo info) throws Exception {
+        LimitedBreaker breaker = new LimitedBreaker("gaps", ByteSizeValue.ofMb(16));
+        CountingCodecFactory counting = new CountingCodecFactory(codecFactory);
+        BytesInputDecompressor decomp = counting.getDecompressor(CompressionCodecName.SNAPPY);
+        var comp = codecFactory.getCompressor(CompressionCodecName.SNAPPY);
+        byte[] p0 = intPlainBytes(10, 10);
+        byte[] p1 = intPlainBytes(30, 10);
+        byte[] p2 = intPlainBytes(40, 10);
+        List<PrefetchedPageReader.CompressedPage> pages = List.of(
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p0)), p0.length), 10L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p1)), p1.length), 30L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p2)), p2.length), -1L)
+        );
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(decomp, breaker, pages, null, 30);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(50))
+        ) {
+            pcr.skipRows(4);
+            pcr.skipRows(6);
+            assertEquals(0, counting.dataCalls.get());
+            try (IntBlock b1 = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(10, b1.getInt(0));
+                assertEquals(11, b1.getInt(1));
+            }
+            assertEquals(1, counting.dataCalls.get());
+            pcr.skipRows(8); // exact boundary at row 20
+            assertEquals(1, counting.dataCalls.get());
+            pcr.skipRows(4); // jumps interior gap [20, 30), banks 6 credit
+            pcr.skipRows(6); // spends credit
+            assertEquals(1, counting.dataCalls.get());
+            try (IntBlock b2 = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(30, b2.getInt(0));
+                assertEquals(31, b2.getInt(1));
+            }
+            assertEquals(2, counting.dataCalls.get());
+            pcr.skipRows(18); // drains [32, 40) + skips page 2 whole without decompressing
+            assertEquals(2, counting.dataCalls.get());
+        }
+        assertEquals(0L, breaker.getUsed());
+
+        // End-of-chunk excluded-page overshoot credit + damaged skipped page vs intact selected page
+        byte[] bad = new byte[] { 1, 2, 3, 4 };
+        List<PrefetchedPageReader.CompressedPage> eocPages = List.of(
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, BytesInput.from(bad), 40), 0L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p1)), p1.length), 10L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, BytesInput.from(bad), 40), 20L)
+        );
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(decomp, breaker, eocPages, null, 30);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.of(10, 15, 30))
+        ) {
+            pcr.skipRows(10); // skips damaged page 0 without decompressing
+            try (IntBlock b = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(30, b.getInt(0));
+            }
+            pcr.skipRows(10); // drains [12, 20) + skips excluded damaged page 2 past target 22 (banks 8)
+            pcr.skipRows(7);
+            expectThrows(IllegalStateException.class, () -> pcr.readBatch(1, blockFactory));
+            pcr.skipRows(1); // spends the final banked row cleanly
+            try (Block eof = pcr.readBatch(1, blockFactory)) {
+                assertEquals(0, eof.getPositionCount());
+            }
+        }
+        assertEquals(0L, breaker.getUsed());
+
+        // Allocating decompressor retains previous page charge across discard while decoder views stay live
+        BytesInputDecompressor allocatingDecomp = new BytesInputDecompressor() {
+            @Override
+            public BytesInput decompress(BytesInput bytes, int uncompressedSize) throws IOException {
+                return codecFactory.getDecompressor(CompressionCodecName.SNAPPY).decompress(bytes, uncompressedSize);
+            }
+
+            @Override
+            public void decompress(ByteBuffer c, int cs, ByteBuffer d, int us) throws IOException {
+                codecFactory.getDecompressor(CompressionCodecName.SNAPPY).decompress(c, cs, d, us);
+            }
+
+            @Override
+            public void release() {}
+        };
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(allocatingDecomp, breaker, pages.subList(0, 2), null, 20);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(40))
+        ) {
+            try (IntBlock b = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(10, b.getInt(0));
+            }
+            assertEquals(p0.length, breaker.getUsed());
+            pcr.skipRows(28); // drains [12, 20) and discards [30, 40) whole; p0 views stay live
+            assertEquals(p0.length, breaker.getUsed());
+        }
+        assertEquals(0L, breaker.getUsed());
+
+        // Fallbacks: mismatched V2 rowCount != valueCount (full-page skip proves fallback), repeated column, generic PageReader
+        List<PrefetchedPageReader.CompressedPage> mismatch = List.of(
+            new PrefetchedPageReader.CompressedPage(v2Page(5, 6, comp.compress(BytesInput.from(intPlainBytes(0, 6))), 24), -1L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p0)), p0.length), -1L)
+        );
+        int beforeMismatch = counting.dataCalls.get();
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(decomp, breaker, mismatch, null, 16);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(16))
+        ) {
+            pcr.skipRows(6);
+            assertEquals(beforeMismatch + 1, counting.dataCalls.get());
+            try (IntBlock b = (IntBlock) pcr.readBatch(1, blockFactory)) {
+                assertEquals(10, b.getInt(0));
+            }
+        }
+        ColumnDescriptor repDesc = new ColumnDescriptor(new String[] { "v" }, Types.repeated(INT32).named("v"), 1, 1);
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(
+                decomp,
+                breaker,
+                List.of(new PrefetchedPageReader.CompressedPage(v2Page(10, 10, BytesInput.from(bad), 40), 0L)),
+                null,
+                10
+            );
+            PageColumnReader repPcr = new PageColumnReader(pr, repDesc, info, RowRanges.all(10))
+        ) {
+            expectThrows(ParquetDecodingException.class, () -> repPcr.skipRows(10));
+        }
+        byte[] dl = new byte[] { (byte) (10 << 1), 0x01 };
+        PageReader generic = new PageReader() {
+            @Override
+            public DictionaryPage readDictionaryPage() {
+                return null;
+            }
+
+            @Override
+            public long getTotalValueCount() {
+                return 10;
+            }
+
+            @Override
+            public DataPage readPage() {
+                return DataPageV2.uncompressed(
+                    10,
+                    0,
+                    10,
+                    BytesInput.empty(),
+                    BytesInput.from(dl),
+                    Encoding.PLAIN,
+                    BytesInput.from(p0),
+                    new IntStatistics()
+                );
+            }
+        };
+        try (PageColumnReader gpcr = new PageColumnReader(generic, desc, info, RowRanges.all(10))) {
+            gpcr.skipRows(5);
+            try (IntBlock b = (IntBlock) gpcr.readBatch(1, blockFactory)) {
+                assertEquals(15, b.getInt(0));
+            }
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    private byte[] writePagedIntColumn(MessageType schema, ParquetProperties.WriterVersion version, int rows, int pageRows)
+        throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(schema)
+                .withWriterVersion(version)
+                .withCompressionCodec(CompressionCodecName.SNAPPY)
+                .withDictionaryEncoding(true)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withPageRowCountLimit(pageRows)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                if (i != 463) {
+                    g.append("v", (i % 5) * 10);
+                }
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] intPlainBytes(int startVal, int count) {
+        ByteBuffer buf = ByteBuffer.allocate(count * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < count; i++) {
+            buf.putInt(startVal + i);
+        }
+        return buf.array();
+    }
+
+    private static DataPageV2 v2Page(int rows, int values, BytesInput data, int uncompressedDataLen) {
+        byte[] dl = new byte[] { (byte) (values << 1), 0x01 };
+        return new DataPageV2(
+            rows,
+            0,
+            values,
+            BytesInput.empty(),
+            BytesInput.from(dl),
+            Encoding.PLAIN,
+            data,
+            dl.length + uncompressedDataLen,
+            new IntStatistics(),
+            true
+        );
+    }
+
+    private static final class CountingCodecFactory implements CompressionCodecFactory {
+        private final CompressionCodecFactory delegate;
+        final AtomicInteger dataCalls = new AtomicInteger();
+        final AtomicInteger dictCalls = new AtomicInteger();
+
+        CountingCodecFactory(CompressionCodecFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public BytesInputCompressor getCompressor(CompressionCodecName codecName) {
+            return delegate.getCompressor(codecName);
+        }
+
+        @Override
+        public BytesInputDecompressor getDecompressor(CompressionCodecName codecName) {
+            PlainCompressionCodecFactory.HeapDestDecompressor inner = (PlainCompressionCodecFactory.HeapDestDecompressor) delegate
+                .getDecompressor(codecName);
+            return new PlainCompressionCodecFactory.HeapDestDecompressor() {
+                @Override
+                public BytesInput decompress(BytesInput bytes, int uncompressedSize) throws IOException {
+                    dictCalls.incrementAndGet();
+                    return inner.decompress(bytes, uncompressedSize);
+                }
+
+                @Override
+                public void decompress(ByteBuffer compressed, int compressedSize, ByteBuffer decompressed, int uncompressedSize)
+                    throws IOException {
+                    inner.decompress(compressed, compressedSize, decompressed, uncompressedSize);
+                }
+
+                @Override
+                public void decompressInto(BytesInput bytes, byte[] dest, int uncompressedSize) throws IOException {
+                    dataCalls.incrementAndGet();
+                    inner.decompressInto(bytes, dest, uncompressedSize);
+                }
+
+                @Override
+                public void release() {
+                    inner.release();
+                }
+            };
+        }
+
+        @Override
+        public void release() {}
     }
 }

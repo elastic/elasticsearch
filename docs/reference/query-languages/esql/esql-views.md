@@ -145,7 +145,7 @@ FROM my-view-*
 You can also send it in the `_query` request body as `"settings": {"wildcards_match_views": true}`. A value set in the query overrides the request body, but neither value enters a referenced view. Refer to [Settings across view boundaries](#settings-across-view-boundaries) for the limits and warnings.
 
 {applies_to}`stack: ga 9.6+` As an alternative, set the cluster-wide default
-with `esql.query.settings.wildcards_match_views` in `elasticsearch.yml` or
+with [`esql.query.settings.wildcards_match_views`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-views) in `elasticsearch.yml` or
 through the cluster settings API. The cluster default applies both outside and
 inside views.
 

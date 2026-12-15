@@ -86,6 +86,7 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.MutableObjectStoreUploadTracker;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
@@ -248,8 +249,8 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
         when(commitService.getIndexEngineLocalReaderListenerForShard(any(ShardId.class))).thenReturn(
             (bccHoldingClosedCommit, openBCCs) -> {}
         );
-        when(commitService.getCommitBCCResolverForShard(any(ShardId.class))).thenReturn(
-            generation -> Set.of(new PrimaryTermAndGeneration(1, generation))
+        when(commitService.getCommitBlobsDependenciesResolverForShard(any(ShardId.class))).thenReturn(
+            generation -> Set.of(new BccBlob(new PrimaryTermAndGeneration(1, generation)))
         );
         when(commitService.getShardLocalCommitsTracker(any(ShardId.class))).thenReturn(
             new ShardLocalCommitsTracker(
@@ -348,7 +349,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
             sharedBlobCacheWarmingService,
             new RefreshManagerService.Noop(),
             mockReshardIndexService(),
-            commitService.getCommitBCCResolverForShard(indexConfig.getShardId()),
+            commitService.getCommitBlobsDependenciesResolverForShard(indexConfig.getShardId()),
             documentParsingProvider,
             engineMetrics,
             dynamicSettings,
@@ -498,6 +499,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
                 ReshardUnownedBitsetCache.CACHE_SIZE_SETTING
@@ -660,6 +662,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
                 ReshardUnownedBitsetCache.CACHE_SIZE_SETTING

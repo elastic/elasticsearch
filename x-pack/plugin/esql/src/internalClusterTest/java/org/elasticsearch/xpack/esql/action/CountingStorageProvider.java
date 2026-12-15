@@ -11,6 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasource.http.local.LocalStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 
 /**
  * A local-filesystem storage provider that counts what a query asks of the store: how many times it lists, how
@@ -62,6 +64,8 @@ public final class CountingStorageProvider implements StorageProvider {
     private static final AtomicLong LIST_OBJECT_CALLS = new AtomicLong();
     /** One increment per {@code listObjectsPage} call. */
     private static final AtomicLong LIST_PAGE_CALLS = new AtomicLong();
+    /** Per-prefix {@code listObjectsPage} counts, isolating assertions from late background prefetches of other datasets. */
+    private static final ConcurrentHashMap<String, AtomicLong> LIST_PAGE_CALLS_BY_PREFIX = new ConcurrentHashMap<>();
     /** Keys handed out across every pass — the drain's {@code listed} counter, observed from the store side. */
     private static final AtomicLong KEYS_VISITED = new AtomicLong();
     /**
@@ -85,12 +89,15 @@ public final class CountingStorageProvider implements StorageProvider {
     private static volatile CountDownLatch RESUME_ARRIVED;
     /** Counted down by the test to let the parked resume LIST continue. */
     private static volatile CountDownLatch RESUME_RELEASE;
+    /** Opt-in per-LIST planning I/O bytes reported via {@link ExternalPlanningIo#addMetadataGet(long)}; {@code -1} disables. */
+    private static final AtomicLong PLANNING_BYTES_PER_LIST = new AtomicLong(-1L);
 
     private final LocalStorageProvider delegate = new LocalStorageProvider();
 
     public static void reset() {
         LIST_OBJECT_CALLS.set(0);
         LIST_PAGE_CALLS.set(0);
+        LIST_PAGE_CALLS_BY_PREFIX.clear();
         LIST_CHILDREN_CALLS.set(0);
         KEYS_VISITED.set(0);
         PATHS_READ.clear();
@@ -98,10 +105,28 @@ public final class CountingStorageProvider implements StorageProvider {
         FAIL_ON_RESUME.set(false);
         RESUME_ARRIVED = null;
         RESUME_RELEASE = null;
+        PLANNING_BYTES_PER_LIST.set(-1L);
+    }
+
+    /** Records {@code bytes} and 1 planning request into {@link ExternalPlanningIo} on each LIST call. */
+    public static void recordPlanningIoPerList(long bytes) {
+        PLANNING_BYTES_PER_LIST.set(bytes);
     }
 
     public static long listingPages() {
         return LIST_PAGE_CALLS.get();
+    }
+
+    /** {@link #listObjectsPage} calls whose prefix falls under {@code locationPrefix}. */
+    public static long listingPagesForPrefix(String locationPrefix) {
+        String normalized = normalizePrefix(locationPrefix);
+        long total = 0;
+        for (var entry : LIST_PAGE_CALLS_BY_PREFIX.entrySet()) {
+            if (normalizePrefix(entry.getKey()).startsWith(normalized)) {
+                total += entry.getValue().get();
+            }
+        }
+        return total;
     }
 
     public static void listPageSize(int pageSize) {
@@ -141,6 +166,16 @@ public final class CountingStorageProvider implements StorageProvider {
     /** The objects a query opened, as paths, so a failure can name the files it should not have touched. */
     public static Set<String> pathsRead() {
         return Set.copyOf(PATHS_READ);
+    }
+
+    /** Subset of {@link #pathsRead()} under {@code locationPrefix}. */
+    public static Set<String> pathsReadForPrefix(String locationPrefix) {
+        String normalized = normalizePrefix(locationPrefix);
+        return PATHS_READ.stream().filter(p -> p.startsWith(normalized)).collect(Collectors.toUnmodifiableSet());
+    }
+
+    private static String normalizePrefix(String locationPrefix) {
+        return locationPrefix.endsWith("/") ? locationPrefix : locationPrefix + "/";
     }
 
     /**
@@ -185,6 +220,7 @@ public final class CountingStorageProvider implements StorageProvider {
     @Override
     public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
         LIST_OBJECT_CALLS.incrementAndGet();
+        recordPlanningIoIfEnabled();
         List<StorageEntry> entries = new ArrayList<>();
         try (StorageIterator inner = delegate.listObjects(toFileScheme(prefix), namePrefix, recursive)) {
             while (inner.hasNext()) {
@@ -218,9 +254,11 @@ public final class CountingStorageProvider implements StorageProvider {
         throws IOException {
         LIST_OBJECT_CALLS.incrementAndGet();
         LIST_PAGE_CALLS.incrementAndGet();
+        LIST_PAGE_CALLS_BY_PREFIX.computeIfAbsent(prefix.toString(), ignored -> new AtomicLong()).incrementAndGet();
         if (FAIL_ON_RESUME.get() && token != null) {
             throw new IOException("invalid listing token");
         }
+        recordPlanningIoIfEnabled();
         CountDownLatch arrived = RESUME_ARRIVED;
         CountDownLatch release = RESUME_RELEASE;
         if (token != null && arrived != null && release != null) {
@@ -261,6 +299,13 @@ public final class CountingStorageProvider implements StorageProvider {
         }
         String next = end < entries.size() ? Integer.toString(end) : null;
         return new ListingPage(page, next);
+    }
+
+    private static void recordPlanningIoIfEnabled() {
+        long planningBytes = PLANNING_BYTES_PER_LIST.get();
+        if (planningBytes >= 0) {
+            ExternalPlanningIo.addMetadataGet(planningBytes);
+        }
     }
 
     @Override

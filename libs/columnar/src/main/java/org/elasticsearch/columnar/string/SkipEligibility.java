@@ -29,8 +29,8 @@ import java.util.Arrays;
  * concluded.
  *
  * <p>For example, take 8 chunks and one probe drawn from each. The row "matches" counts the chunks whose bounds contain
- * the probe, the chunk it came from included, as all eight entries are compared. The bounds are shown uncut. When the bounds do not overlap, a probe
- * matches only its own chunk:
+ * the probe, the chunk it came from included, as all eight entries are compared. The bounds are shown uncut. When the
+ * bounds do not overlap, a probe matches only its own chunk:
  * <pre>
  * chunk    0         1         2         ...  7
  * bounds   100..199  200..299  300..399  ...  800..899

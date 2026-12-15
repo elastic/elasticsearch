@@ -19,12 +19,14 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
+import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
+import org.elasticsearch.action.update.GetSearcherPins;
 import org.elasticsearch.action.update.UpdateHelper;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.ClusterState;
@@ -35,6 +37,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -50,6 +53,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.DocumentMissingException;
+import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
@@ -73,6 +77,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -157,12 +162,20 @@ public class PreResolvedUpdatesTests extends IndexShardTestCase {
             IndexShard indexShard,
             LongSupplier nowInMillis,
             FetchSourceContext fetchSourceContext,
-            SplitShardCountSummary splitShardCountSummary
+            SplitShardCountSummary splitShardCountSummary,
+            GetSearcherPins searcherPins
         ) {
             if (failure != null) {
                 throw failure;
             }
-            PreResolvedUpdate result = super.preResolve(request, indexShard, nowInMillis, fetchSourceContext, splitShardCountSummary);
+            PreResolvedUpdate result = super.preResolve(
+                request,
+                indexShard,
+                nowInMillis,
+                fetchSourceContext,
+                splitShardCountSummary,
+                searcherPins
+            );
             if (result != null) {
                 preResolved.add(result);
                 // We clear the request reference once we close the PreResolvedUpdate, that's why we need to keep the ids
@@ -289,6 +302,68 @@ public class PreResolvedUpdatesTests extends IndexShardTestCase {
                 .isExists()
         );
 
+    }
+
+    public void testResultsOnTheSameReaderShareOnePinnedSearcher() throws Exception {
+        indexDoc(primary, "_doc", "0", "{\"foo\" : \"bar\"}");
+        indexDoc(primary, "_doc", "1", "{\"foo\" : \"bar\"}");
+        indexDoc(primary, "_doc", "2", "{\"foo\" : \"bar\"}");
+        primary.refresh("test");
+
+        final var results = new ArrayList<Engine.GetResult>();
+        final Engine.GetResult first = primary.getService().preResolveForUpdate("0", null, SplitShardCountSummary.IRRELEVANT);
+        final var reader = ElasticsearchDirectoryReader.getElasticsearchDirectoryReader(first.searcher().getDirectoryReader());
+        final int refCountWithOneSearcher = reader.getRefCount();
+        try (var pins = new GetSearcherPins()) {
+            results.add(pins.share(first));
+            for (String id : List.of("1", "2")) {
+                results.add(pins.share(primary.getService().preResolveForUpdate(id, null, SplitShardCountSummary.IRRELEVANT)));
+            }
+            assertEquals(refCountWithOneSearcher, reader.getRefCount());
+        }
+        for (Engine.GetResult result : results) {
+            assertTrue(result.exists());
+            assertNull(result.searcher());
+        }
+        // releasing the pins' own reference must not release the searcher while results still hold it
+        assertEquals(refCountWithOneSearcher, reader.getRefCount());
+        results.forEach(Engine.GetResult::close);
+        assertEquals(refCountWithOneSearcher - 1, reader.getRefCount());
+    }
+
+    /**
+     * Each pre-resolution is followed by a refresh and a merge down to one segment, so the reader and the segment an earlier
+     * pre-resolved update read from are retired as soon as nothing holds them. Executing the bulk afterwards must still read
+     * every document, which only works if each result keeps alive the reader generation it was resolved against.
+     */
+    public void testPreResolvedUpdatesSurviveRefreshAndMergeBetweenPreResolutions() throws Exception {
+        // a force merge issued from inside the bulk never completes when merges run on the thread-pool merge scheduler of this
+        // test harness, with or without pre-resolution
+        assumeTrue("requires the classic merge scheduler", threadPoolMergeExecutorService == null);
+        final int updates = randomIntBetween(3, 6);
+        for (int i = 0; i < updates; i++) {
+            indexDoc(primary, "_doc", String.valueOf(i), "{\"foo\" : \"bar\"}");
+        }
+        primary.refresh("test");
+
+        final AtomicInteger generation = new AtomicInteger();
+        updateHelper.doAfterPreResolve(() -> {
+            indexDoc(primary, "_doc", "extra-" + generation.incrementAndGet(), "{\"foo\" : \"bar\"}");
+            primary.refresh("test");
+            primary.forceMerge(new ForceMergeRequest().maxNumSegments(1).flush(false));
+        });
+        final DocWriteRequest<?>[] requests = new DocWriteRequest<?>[updates];
+        for (int i = 0; i < updates; i++) {
+            requests[i] = update(String.valueOf(i));
+        }
+        final BulkShardRequest request = request(primary, requests);
+        executeBulk(primary, request);
+
+        assertEquals(updates, updateHelper.preResolved().size());
+        for (int i = 0; i < updates; i++) {
+            assertEquals(DocWriteResponse.Result.UPDATED, response(request, i).getResponse().getResult());
+            assertEquals("updated", source(primary, String.valueOf(i)).get("foo"));
+        }
     }
 
     public void testSettingDisabledSkipsPreResolution() throws Exception {

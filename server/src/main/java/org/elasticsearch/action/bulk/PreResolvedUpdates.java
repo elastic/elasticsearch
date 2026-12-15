@@ -12,6 +12,7 @@ package org.elasticsearch.action.bulk;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.StoredFields;
 import org.elasticsearch.action.DocWriteRequest;
+import org.elasticsearch.action.update.GetSearcherPins;
 import org.elasticsearch.action.update.UpdateHelper;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.common.settings.Setting;
@@ -77,7 +78,7 @@ public final class PreResolvedUpdates implements Releasable {
         }
         final BulkItemRequest[] items = request.items();
         UpdateHelper.PreResolvedUpdate[] slots = null;
-        try {
+        try (GetSearcherPins searcherPins = new GetSearcherPins()) {
             Set<String> seenIds = Sets.newHashSetWithExpectedSize(items.length);
             // Shared per segment so Lucene's CompressingStoredFieldsReader can reuse its
             // per-chunk decompression state across docs in the same leaf.
@@ -99,7 +100,8 @@ public final class PreResolvedUpdates implements Releasable {
                     primary,
                     nowInMillis,
                     fetchSourceContext,
-                    request.splitShardCountSummary()
+                    request.splitShardCountSummary(),
+                    searcherPins
                 );
                 if (preResolved != null) {
                     if (slots == null) {

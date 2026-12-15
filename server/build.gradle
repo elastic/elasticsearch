@@ -7,6 +7,8 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import org.gradle.api.internal.tasks.testing.filter.DefaultTestFilter
+
 apply plugin: 'elasticsearch.build'
 apply plugin: 'elasticsearch.publish'
 apply plugin: 'elasticsearch.internal-cluster-test'
@@ -197,6 +199,25 @@ tasks.named("test").configure {
   systemProperty 'es.insecure_network_trace_enabled', 'true'
   jacoco {
     enabled = buildParams.ci
+  }
+  // A --tests pattern with a leading wildcard (e.g. '*.FooTests') can match any class by its method part, so every
+  // covering-array test would be discovered and then excluded one at a time, which takes hours (#170431). When --tests is
+  // given, skip each covering-array class that no pattern names, by its package or class, before its first wildcard.
+  // Command-line patterns are only set after configuration, so read them lazily.
+  def testFilter = filter as DefaultTestFilter
+  def coveringArrayPackage = 'org.elasticsearch.index.mapper.coveringarray.'
+  exclude { FileTreeElement e ->
+    def className = e.path.replace('/', '.') - ~/(\$.*)?\.class$/
+    if (className.startsWith(coveringArrayPackage) == false) {
+      return false
+    }
+    def patterns = testFilter.commandLineIncludePatterns
+    return patterns.isEmpty() == false && patterns.every { pattern ->
+      def prefix = pattern.split(/\*/, 2)[0]
+      boolean names = prefix.startsWith(coveringArrayPackage)
+        && (className.startsWith(prefix) || prefix.startsWith(className + '.'))
+      return names == false
+    }
   }
 }
 

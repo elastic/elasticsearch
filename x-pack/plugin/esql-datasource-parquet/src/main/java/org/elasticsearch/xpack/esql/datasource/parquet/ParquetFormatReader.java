@@ -4452,7 +4452,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (useOptimized == false) {
             throw new IllegalStateException("the baseline Parquet iterator cannot expand [" + expansion.name() + "]");
         }
-        if (projectedColumns != null && projectedColumns.contains(expansion.name())) {
+        if (projectedColumns == null || projectedColumns.contains(expansion.name())) {
             throw new IllegalStateException("[" + expansion.name() + "] is expanded, so it cannot be read as a column");
         }
         if (pushedExpressions != null) {

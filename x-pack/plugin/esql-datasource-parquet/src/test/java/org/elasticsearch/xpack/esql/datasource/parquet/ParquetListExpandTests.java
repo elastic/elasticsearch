@@ -93,7 +93,6 @@ import java.util.stream.IntStream;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
-import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -334,17 +333,20 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected(rows, List.of("id", "items.x"), i -> i % 5 != 2 && (i < 60 || i >= 70)), actual);
     }
 
-    /** One bad row of ten is one in 91 rows after expanding, which is what the error ratio is taken of. */
-    public void testErrorRatioCountsOutputRows() throws IOException {
+    /** Errors and rows are both counted after expanding: one bad row of ten, each with ten elements, is 10 in 100. */
+    public void testErrorBudgetCountsOutputRows() throws IOException {
         List<List<Elem>> rows = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem((long) e, "s")).toList());
         }
-        byte[] file = write("standard", rows, 20_000, 50, i -> i == 5 ? "bad" : "1");
-        assertEquals(90, readWithDeclaredCode(file, 1000, new ErrorPolicy(Long.MAX_VALUE, 0.02, false)).size());
-        Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, 1000, new ErrorPolicy(Long.MAX_VALUE, 0.01, false)));
-        // How many of the 91 were read by then depends on the pages: whole rows of ten elements, and the bad one.
-        assertThat(causes(e), matchesPattern("(?s).*\\[1] dropped rows in \\[\\d*1] rows.*"));
+        byte[] file = write("standard", rows, 20_000, 50, i -> i == 9 ? "bad" : "1");
+        for (ErrorPolicy enough : List.of(new ErrorPolicy(10, false), new ErrorPolicy(Long.MAX_VALUE, 0.1, false))) {
+            assertEquals(90, readWithDeclaredCode(file, between(1, 1000), enough).size());
+        }
+        for (ErrorPolicy tooFew : List.of(new ErrorPolicy(9, false), new ErrorPolicy(Long.MAX_VALUE, 0.09, false))) {
+            Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, between(1, 1000), tooFew));
+            assertThat(causes(e), containsString("dropped rows in ["));
+        }
     }
 
     /** Reads {@code id} and {@code items.x} beside a string {@code code} declared as a long. */
@@ -587,6 +589,8 @@ public class ParquetListExpandTests extends ESTestCase {
             () -> reader(X).read(storage(file), context(List.of("id", "items"), 4))
         );
         assertEquals("[items] is expanded, so it cannot be read as a column", asColumn.getMessage());
+        IllegalStateException allColumns = expectThrows(IllegalStateException.class, () -> reader(X).read(storage(file), context(null, 4)));
+        assertEquals("[items] is expanded, so it cannot be read as a column", allColumns.getMessage());
 
         for (String name : List.of("items", "items.s")) {
             Expression onList = new Equals(

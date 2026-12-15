@@ -50,11 +50,13 @@ import java.util.stream.Collectors;
  * promotion (integers above {@code 2^53} are not exact), and {@link DataType#KEYWORD} as the
  * cross-type top. {@link #schemaWiden} is the lossless form and stays {@code null} for
  * {@code LONG + DOUBLE}. {@code schema_resolution = "strict"} still rejects on exact type
- * inequality ({@link #validateStrictTypeMatch}); it does not call {@link #schemaWiden}.
+ * inequality, and on any difference in what a list, map or struct holds
+ * ({@link #validateStrictTypeMatch}); it does not call {@link #schemaWiden}.
  * <p>
  * Under {@code UNION_BY_NAME}, a {@code LONG + DOUBLE} column becomes {@code DOUBLE} with a
  * precision-loss warning. Any other pair with no closer supertype falls back to
- * {@link DataType#KEYWORD} with a stringification warning. How the wider type is produced depends
+ * {@link DataType#KEYWORD} with a stringification warning, except that a column
+ * {@link DataType#UNSUPPORTED} in any file is unsupported. How the wider type is produced depends
  * on the format: columnar files (Parquet, ORC) read the physically-typed value and cast it via
  * {@code ColumnMapping}, while text files (CSV, TSV, NDJSON) are pinned to the reconciled type
  * and read it at that type directly (see {@code readsColumnsAtReconciledType}). Sampler
@@ -470,6 +472,8 @@ public final class SchemaReconciliation {
      * Missing columns are NULL-filled. Type differences use {@link TypeWidening#join}: lossless
      * promotions, {@code LONG + DOUBLE → DOUBLE} with a precision-loss warning, or
      * {@link DataType#KEYWORD} with a stringification warning when there is no closer supertype.
+     * Lists, maps and structs merge what they hold, and a column unsupported in any file is unsupported
+     * ({@link #joined}).
      * <p>
      * The merge is by exact name for every format, so a scalar {@code user} in one file and dotted
      * {@code user.id}/{@code user.tier} in another are simply different columns: all three names survive and

@@ -31,10 +31,10 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
- * Checks how much of a {@code NESTED_ANY} {@link ParquetNestedFilter#translate} hands to the reader, and which fields and conjuncts it
+ * Checks how much of a {@code NESTED_ANY} {@link ParquetNestedQuery#translate} hands to the reader, and which fields and conjuncts it
  * keeps.
  */
-public class ParquetNestedFilterTests extends ESTestCase {
+public class ParquetNestedQueryTests extends ESTestCase {
     private final Attribute type = new ReferenceAttribute(Source.EMPTY, "answers.type", DataType.KEYWORD);
     private final Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
     private final Attribute seen = new ReferenceAttribute(Source.EMPTY, "answers.seen", DataType.DATETIME);
@@ -42,72 +42,72 @@ public class ParquetNestedFilterTests extends ESTestCase {
 
     public void testEveryConjunctOverSupportedFieldsIsTranslatedExactly() {
         NestedPredicate predicate = predicate(and(isCname(), isShort()), type, ttl);
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
-        ParquetNestedFilter filter = translation.filter();
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
+        ParquetNestedQuery filter = translation.filter();
         assertThat(filter.path(), equalTo("answers"));
         assertThat(filter.conjuncts(), equalTo(List.of(isCname(), isShort())));
-        assertThat(filter.fields().stream().map(ParquetNestedFilter.Field::path).toList(), equalTo(List.of("type", "ttl")));
+        assertThat(filter.fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type", "ttl")));
         assertThat(filter.negated(), equalTo(false));
     }
 
     public void testConjunctOverAnUnsupportedFieldIsLeftToARecheck() {
         NestedPredicate predicate = predicate(and(isCname(), isRecent()), type, seen);
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.RECHECK));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(isCname())));
-        assertThat(translation.filter().fields().stream().map(ParquetNestedFilter.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(translation.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
     }
 
     public void testConjunctOverAnOuterColumnIsLeftToARecheck() {
         Expression sameQuestion = new Equals(Source.EMPTY, question, keyword("r0"), null);
         NestedPredicate predicate = predicate(and(isCname(), sameQuestion), type);
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.RECHECK));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(isCname())));
     }
 
     public void testNothingTheReaderCanRunIsNotTranslated() {
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate(isRecent(), seen), false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.NO));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(isRecent(), seen), false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.NO));
         assertThat(translation.filter(), nullValue());
     }
 
     public void testNegationIsTranslatedOnlyWhenNothingIsLeftOut() {
-        ParquetNestedFilter.Translation exact = ParquetNestedFilter.translate(predicate(isCname(), type), true);
-        assertThat(exact.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        ParquetNestedQuery.Translation exact = ParquetNestedQuery.translate(predicate(isCname(), type), true);
+        assertThat(exact.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
         assertThat(exact.filter().negated(), equalTo(true));
-        ParquetNestedFilter.Translation partial = ParquetNestedFilter.translate(predicate(and(isCname(), isRecent()), type, seen), true);
-        assertThat(partial.pushability(), equalTo(ParquetNestedFilter.Pushability.NO));
+        ParquetNestedQuery.Translation partial = ParquetNestedQuery.translate(predicate(and(isCname(), isRecent()), type, seen), true);
+        assertThat(partial.pushability(), equalTo(ParquetNestedQuery.Pushability.NO));
         assertThat(partial.filter(), nullValue());
     }
 
     public void testTrueBodyReadsNoFieldAndKeepsRowsWithAnElement() {
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate(Literal.TRUE), false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(Literal.TRUE), false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
         assertThat(translation.filter().fields(), empty());
         assertThat(translation.filter().conjuncts(), empty());
     }
 
     public void testTrueConjunctIsDropped() {
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate(and(Literal.TRUE, isCname()), type), false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(and(Literal.TRUE, isCname()), type), false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(isCname())));
     }
 
     public void testConjunctThatMixesSupportedAndUnsupportedFieldsIsLeftOutWhole() {
         Expression either = new Or(Source.EMPTY, isCname(), isRecent());
-        ParquetNestedFilter.Translation none = ParquetNestedFilter.translate(predicate(either, type, seen), false);
-        assertThat(none.pushability(), equalTo(ParquetNestedFilter.Pushability.NO));
-        ParquetNestedFilter.Translation some = ParquetNestedFilter.translate(predicate(and(either, isShort()), type, seen, ttl), false);
-        assertThat(some.pushability(), equalTo(ParquetNestedFilter.Pushability.RECHECK));
+        ParquetNestedQuery.Translation none = ParquetNestedQuery.translate(predicate(either, type, seen), false);
+        assertThat(none.pushability(), equalTo(ParquetNestedQuery.Pushability.NO));
+        ParquetNestedQuery.Translation some = ParquetNestedQuery.translate(predicate(and(either, isShort()), type, seen, ttl), false);
+        assertThat(some.pushability(), equalTo(ParquetNestedQuery.Pushability.RECHECK));
         assertThat(some.filter().conjuncts(), equalTo(List.of(isShort())));
-        assertThat(some.filter().fields().stream().map(ParquetNestedFilter.Field::path).toList(), equalTo(List.of("ttl")));
+        assertThat(some.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("ttl")));
     }
 
     public void testNegatedTrueBodyIsTranslated() {
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate(Literal.TRUE), true);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(Literal.TRUE), true);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
         assertThat(translation.filter().negated(), equalTo(true));
         assertThat(translation.filter().fields(), empty());
         assertThat(translation.filter().conjuncts(), empty());
@@ -116,17 +116,17 @@ public class ParquetNestedFilterTests extends ESTestCase {
     public void testEveryTypeTheReaderSupportsIsTranslated() {
         for (DataType dataType : List.of(DataType.INTEGER, DataType.LONG, DataType.DOUBLE, DataType.KEYWORD, DataType.BOOLEAN)) {
             Attribute field = new ReferenceAttribute(Source.EMPTY, "answers.value", dataType);
-            ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(
+            ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(
                 predicate(new IsNull(Source.EMPTY, field), field),
                 false
             );
-            assertThat(dataType.typeName(), translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+            assertThat(dataType.typeName(), translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
         }
     }
 
     public void testInputsWithoutPathsAreNotTranslated() {
         NestedPredicate predicate = new NestedPredicate(Source.EMPTY, "answers", isCname(), List.of(type), List.of(), null, TEST_CFG);
-        assertThat(ParquetNestedFilter.translate(predicate, false).pushability(), equalTo(ParquetNestedFilter.Pushability.NO));
+        assertThat(ParquetNestedQuery.translate(predicate, false).pushability(), equalTo(ParquetNestedQuery.Pushability.NO));
     }
 
     private Expression isCname() {

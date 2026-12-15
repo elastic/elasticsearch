@@ -30,7 +30,7 @@ import java.util.Set;
  * @param conjuncts the child conjuncts the reader evaluates, over the attributes of {@code fields}
  * @param negated whether the rows kept are those with no matching element, and no unknown one
  */
-record ParquetNestedFilter(String path, List<Field> fields, List<Expression> conjuncts, boolean negated) {
+record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conjuncts, boolean negated) {
     record Field(String path, Attribute attribute) {}
 
     /** How well a filter stands for the predicate it translates. */
@@ -44,7 +44,7 @@ record ParquetNestedFilter(String path, List<Field> fields, List<Expression> con
     }
 
     /** The filter is {@code null} when the pushability is {@link Pushability#NO}. */
-    record Translation(Pushability pushability, ParquetNestedFilter filter) {
+    record Translation(Pushability pushability, ParquetNestedQuery filter) {
         private static final Translation NO = new Translation(Pushability.NO, null);
     }
 
@@ -95,6 +95,6 @@ record ParquetNestedFilter(String path, List<Field> fields, List<Expression> con
             }
         }
         Pushability pushability = complete ? Pushability.YES : Pushability.RECHECK;
-        return new Translation(pushability, new ParquetNestedFilter(predicate.path(), List.copyOf(fields), List.copyOf(taken), negated));
+        return new Translation(pushability, new ParquetNestedQuery(predicate.path(), List.copyOf(fields), List.copyOf(taken), negated));
     }
 }

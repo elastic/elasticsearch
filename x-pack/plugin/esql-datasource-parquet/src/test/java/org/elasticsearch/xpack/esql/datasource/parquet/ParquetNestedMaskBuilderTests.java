@@ -139,7 +139,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     }
 
     public void testMultivaluedFieldIsUnknownAndNeverMatches() {
-        ParquetNestedFilter filter = translated(anyOf(new Equals(Source.EMPTY, type, keyword("CNAME"), null)), false);
+        ParquetNestedQuery filter = translated(anyOf(new Equals(Source.EMPTY, type, keyword("CNAME"), null)), false);
         try (
             ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext);
             BytesRefBlock.Builder types = blockFactory.newBytesRefBlockBuilder(3)
@@ -178,7 +178,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
 
     public void testOneBuilderServesSeveralBatches() {
         NestedPredicate predicate = anyOf(cnameShort());
-        ParquetNestedFilter filter = translated(predicate, false);
+        ParquetNestedQuery filter = translated(predicate, false);
         List<Boolean> kept = new ArrayList<>();
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
             for (List<List<Answer>> batch : List.of(rows().subList(0, 3), rows().subList(3, 4), rows().subList(4, 8))) {
@@ -192,7 +192,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
 
     public void testElementsThatDoNotMatchTheFilterAreRefused() {
         NestedPredicate predicate = anyOf(cnameShort());
-        ParquetNestedFilter filter = translated(predicate, false);
+        ParquetNestedQuery filter = translated(predicate, false);
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
             Block[] none = new Block[0];
             IllegalArgumentException tooFew = expectThrows(IllegalArgumentException.class, () -> builder.mask(new int[] { 0, 0 }, none));
@@ -209,7 +209,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     }
 
     public void testFirstPositionsThatAreNotOffsetsAreRefused() {
-        ParquetNestedFilter filter = translated(predicate(new Literal(Source.EMPTY, true, DataType.BOOLEAN)), false);
+        ParquetNestedQuery filter = translated(predicate(new Literal(Source.EMPTY, true, DataType.BOOLEAN)), false);
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
             Block[] none = new Block[0];
             expectThrows(IllegalArgumentException.class, () -> builder.mask(new int[0], none));
@@ -226,8 +226,8 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
             new Equals(Source.EMPTY, question, keyword("r0"), null)
         );
         NestedPredicate predicate = new NestedPredicate(Source.EMPTY, "answers", body, List.of(type), List.of("type"), null, TEST_CFG);
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, false);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.RECHECK));
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.RECHECK));
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(translation.filter(), driverContext)) {
             List<Boolean> kept = new ArrayList<>();
             for (boolean survivor : mask(builder, translation.filter(), rows())) {
@@ -238,7 +238,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     }
 
     private List<Boolean> survivors(List<List<Answer>> rows, NestedPredicate predicate, boolean negated) {
-        ParquetNestedFilter filter = translated(predicate, negated);
+        ParquetNestedQuery filter = translated(predicate, negated);
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
             List<Boolean> survivors = new ArrayList<>();
             for (boolean survivor : mask(builder, filter, rows)) {
@@ -249,7 +249,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     }
 
     private List<Boolean> answers(List<List<Answer>> rows, NestedPredicate predicate) {
-        ParquetNestedFilter filter = translated(predicate, false);
+        ParquetNestedQuery filter = translated(predicate, false);
         try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
             return withElements(filter, rows, (first, fields) -> {
                 ParquetNestedMaskBuilder.Answers answers = builder.answers(first, fields);
@@ -262,13 +262,13 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         }
     }
 
-    private boolean[] mask(ParquetNestedMaskBuilder builder, ParquetNestedFilter filter, List<List<Answer>> rows) {
+    private boolean[] mask(ParquetNestedMaskBuilder builder, ParquetNestedQuery filter, List<List<Answer>> rows) {
         return withElements(filter, rows, builder::mask);
     }
 
-    private static ParquetNestedFilter translated(NestedPredicate predicate, boolean negated) {
-        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, negated);
-        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+    private static ParquetNestedQuery translated(NestedPredicate predicate, boolean negated) {
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, negated);
+        assertThat(translation.pushability(), equalTo(ParquetNestedQuery.Pushability.YES));
         return translation.filter();
     }
 
@@ -280,7 +280,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
      * Lays the elements out as a reader hands them over: the position of the first element of each row, and one block per field of
      * the filter. A null element of a list is not a child, so it gets no position.
      */
-    private <T> T withElements(ParquetNestedFilter filter, List<List<Answer>> rows, WithElements<T> action) {
+    private <T> T withElements(ParquetNestedQuery filter, List<List<Answer>> rows, WithElements<T> action) {
         int[] first = new int[rows.size() + 1];
         List<Answer> elements = new ArrayList<>();
         for (int row = 0; row < rows.size(); row++) {

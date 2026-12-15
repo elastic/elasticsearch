@@ -24,18 +24,18 @@ import org.elasticsearch.xpack.esql.planner.Layout;
 import java.util.List;
 
 /**
- * Decides which rows hold a list element that satisfies a {@link ParquetNestedFilter}, from the elements of a batch of rows that
+ * Decides which rows hold a list element that satisfies a {@link ParquetNestedQuery}, from the elements of a batch of rows that
  * the caller has read. It evaluates the conjuncts over all elements in one page and folds the answers per row as the nested predicate
  * does for an index. The caller owns the {@link DriverContext} and finishes it, so the warnings the conjuncts record are not lost.
  */
 final class ParquetNestedMaskBuilder implements Releasable {
-    private final ParquetNestedFilter filter;
+    private final ParquetNestedQuery filter;
     private final ExpressionEvaluator evaluator;
 
-    ParquetNestedMaskBuilder(ParquetNestedFilter filter, DriverContext driverContext) {
+    ParquetNestedMaskBuilder(ParquetNestedQuery filter, DriverContext driverContext) {
         this.filter = filter;
         Expression condition = filter.conjuncts().isEmpty() ? Literal.TRUE : Predicates.combineAnd(filter.conjuncts());
-        List<Attribute> attributes = filter.fields().stream().map(ParquetNestedFilter.Field::attribute).toList();
+        List<Attribute> attributes = filter.fields().stream().map(ParquetNestedQuery.Field::attribute).toList();
         Layout layout = new Layout.Builder().append(attributes).build();
         this.evaluator = EvalMapper.toEvaluator(FoldContext.small(), condition, layout).get(driverContext);
     }

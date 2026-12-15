@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentType;
@@ -373,6 +374,7 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testChildrenAcrossPagesShardsSegmentsAndDeletedParentsKeepTheirRows() {
+        assumeTrue("the page_size pragma is snapshot-only", Build.current().isSnapshot());
         assertAcked(
             prepareCreate("wide").setSettings(Settings.builder().put("index.number_of_shards", randomIntBetween(1, 3))).setMapping("""
                 {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {

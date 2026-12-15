@@ -79,7 +79,6 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VEC
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V2;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V3;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EMBEDDING_FUNCTION;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_ON_SUBQUERY;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.KNN_FUNCTION_V5;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ML_ANOMALIES;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.RERANK;
@@ -433,8 +432,6 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         return randomBoolean()
             && testCase.expectedWarningsHavePositions() == false // avoid shifting warnings positions in source query
             && query.startsWith("SET") == false // avoid conflicts with provided settings
-            // a JOIN on a subquery only supports unmapped_fields="default"
-            && testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName()) == false
                 ? "SET unmapped_fields=" + randomFrom("\"nullify\"; ", "\"default\"; ") + query
                 : query;
     }

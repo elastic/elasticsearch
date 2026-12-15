@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -28,12 +30,14 @@ import org.elasticsearch.xpack.esql.datasources.glob.ListedObjectsLimitException
 import org.elasticsearch.xpack.esql.datasources.glob.ListingWalkHarness;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -63,6 +67,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Paged split discovery: one LIST page plus resume, chained pages matching eager, ineligible
@@ -1536,6 +1542,248 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    public void testPagedListingHonorsLiveDynamicCaps() throws Exception {
+        Settings startup = Settings.builder()
+            .put("esql.external.max_discovered_files", 2)
+            .put("esql.external.max_listed_objects", 2)
+            .put("esql.external.max_concurrent_requests", 2)
+            .build();
+        AtomicInteger liveDiscovered = new AtomicInteger(10);
+        AtomicInteger liveListed = new AtomicInteger(100);
+        DatasetListingService liveListingService = new DatasetListingService(startup, null, liveDiscovered::get, null, liveListed::get);
+
+        ListingWalkHarness flatHarness = new ListingWalkHarness(csvFiles(5), 5);
+        try (StorageProviderRegistry registry = registry(flatHarness, startup)) {
+            FileSplitProvider provider = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                null,
+                registry,
+                null,
+                startup,
+                null,
+                liveListingService,
+                null
+            );
+
+            // Live caps raised above startup settings (2) allow 5 files.
+            FileSplitProvider.ListedPage page = provider.listListingPage(pagedContext(), 0);
+            assertEquals(5, page.files().fileCount());
+            Releasables.close(page.listingReservation());
+
+            // Lowered live max_discovered_files takes effect in listListingPage and enforceResidentDiscoveredCap.
+            liveDiscovered.set(3);
+            expectThrows(DiscoveredFilesLimitException.class, () -> provider.listListingPage(pagedContext(), 0));
+            provider.enforceResidentDiscoveredCap(1, 2);
+            expectThrows(DiscoveredFilesLimitException.class, () -> provider.enforceResidentDiscoveredCap(2, 2));
+            liveDiscovered.set(2);
+            expectThrows(DiscoveredFilesLimitException.class, () -> provider.enforceResidentDiscoveredCap(1, 2));
+
+            // Lowered live max_listed_objects takes effect in listListingPage.
+            liveDiscovered.set(10);
+            liveListed.set(3);
+            expectThrows(ListedObjectsLimitException.class, () -> provider.listListingPage(pagedContext(), 0));
+        }
+
+        // Fan-out buildFanOutSlots and SlotListingCoordinator also honor live caps dynamically.
+        String pattern = "s3://bucket/logs/date=2024-01-0*/*.csv";
+        List<StorageEntry> folderFiles = paddedDateFolderFiles(5, 2, 2);
+        ListingWalkHarness folderHarness = new ListingWalkHarness(folderFiles, 2);
+        ExecutorService io = Executors.newFixedThreadPool(4);
+        liveDiscovered.set(10);
+        liveListed.set(100);
+        try (StorageProviderRegistry registry = registry(folderHarness, startup)) {
+            FileSplitProvider provider = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                null,
+                registry,
+                null,
+                startup,
+                io,
+                liveListingService,
+                null
+            );
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
+
+            List<String> collected = new ArrayList<>();
+            PlainActionFuture<SplitDiscoveryResult> f1 = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, f1);
+            SplitDiscoveryResult r = f1.actionGet(10, TimeUnit.SECONDS);
+            collectPaths(r, collected);
+            Releasables.close(r.planningReservation());
+            Releasable successFanOut = r.resume() != null ? r.resume().fanOut() : null;
+            try {
+                while (r.resume() != null) {
+                    PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                    provider.discoverSplitsAsync(ctx.withResume(r.resume()), io, next);
+                    r = next.actionGet(10, TimeUnit.SECONDS);
+                    collectPaths(r, collected);
+                    Releasables.close(r.planningReservation());
+                }
+            } finally {
+                Releasables.close(successFanOut);
+            }
+            assertEquals(4, collected.size());
+
+            liveListed.set(3);
+            Exception listedEx = expectThrows(Exception.class, () -> {
+                PlainActionFuture<SplitDiscoveryResult> firstFuture = new PlainActionFuture<>();
+                provider.discoverSplitsAsync(ctx, io, firstFuture);
+                SplitDiscoveryResult page = firstFuture.actionGet(10, TimeUnit.SECONDS);
+                Releasables.close(page.planningReservation());
+                Releasable fanOut = page.resume() != null ? page.resume().fanOut() : null;
+                try {
+                    while (page.resume() != null) {
+                        PlainActionFuture<SplitDiscoveryResult> nextFuture = new PlainActionFuture<>();
+                        provider.discoverSplitsAsync(ctx.withResume(page.resume()), io, nextFuture);
+                        page = nextFuture.actionGet(10, TimeUnit.SECONDS);
+                        Releasables.close(page.planningReservation());
+                    }
+                } finally {
+                    Releasables.close(fanOut);
+                }
+            });
+            assertTrue(listedEx instanceof ListedObjectsLimitException || listedEx.getCause() instanceof ListedObjectsLimitException);
+
+            liveListed.set(100);
+            liveDiscovered.set(1);
+            PlainActionFuture<SplitDiscoveryResult> discoveredCapFuture = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, discoveredCapFuture);
+            Exception discoveredEx = expectThrows(Exception.class, () -> discoveredCapFuture.actionGet(10, TimeUnit.SECONDS));
+            assertTrue(
+                discoveredEx instanceof DiscoveredFilesLimitException || discoveredEx.getCause() instanceof DiscoveredFilesLimitException
+            );
+        } finally {
+            terminate(io);
+        }
+
+        // Direct objects at the fan-out root exercise buildFanOutSlots's live max_listed_objects check.
+        List<StorageEntry> slotBuildFiles = new ArrayList<>(paddedDateFolderFiles(2, 2, 2));
+        for (int i = 0; i < 3; i++) {
+            slotBuildFiles.add(entry("s3://bucket/logs/root-" + i + ".csv"));
+        }
+        ListingWalkHarness slotBuildHarness = new ListingWalkHarness(slotBuildFiles, 2);
+        ExecutorService slotBuildIo = Executors.newFixedThreadPool(4);
+        liveDiscovered.set(10);
+        liveListed.set(100);
+        try (StorageProviderRegistry registry = registry(slotBuildHarness, startup)) {
+            FileSplitProvider provider = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                null,
+                registry,
+                null,
+                startup,
+                slotBuildIo,
+                liveListingService,
+                null
+            );
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
+
+            // Raised live cap (100 > startup 2) admits slot building past the 3 direct root objects.
+            PlainActionFuture<SplitDiscoveryResult> admitted = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, slotBuildIo, admitted);
+            SplitDiscoveryResult page = admitted.actionGet(10, TimeUnit.SECONDS);
+            Releasables.close(page.planningReservation());
+            Releasable fanOut = page.resume() != null ? page.resume().fanOut() : null;
+            try {
+                while (page.resume() != null) {
+                    PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                    provider.discoverSplitsAsync(ctx.withResume(page.resume()), slotBuildIo, next);
+                    page = next.actionGet(10, TimeUnit.SECONDS);
+                    Releasables.close(page.planningReservation());
+                }
+            } finally {
+                Releasables.close(fanOut);
+            }
+
+            // Live cap below the 3 direct root objects rejects in buildFanOutSlots before any folder page fetch.
+            int pagesBefore = slotBuildHarness.listObjectPages();
+            liveListed.set(2);
+            PlainActionFuture<SplitDiscoveryResult> rejected = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, slotBuildIo, rejected);
+            Exception ex = expectThrows(Exception.class, () -> rejected.actionGet(10, TimeUnit.SECONDS));
+            assertTrue(ex instanceof ListedObjectsLimitException || ex.getCause() instanceof ListedObjectsLimitException);
+            assertEquals("slot-builder cap must reject before any folder page is fetched", pagesBefore, slotBuildHarness.listObjectPages());
+        } finally {
+            terminate(slotBuildIo);
+        }
+    }
+
+    public void testFanOutPagingHonorsCapChangeBetweenPages() throws Exception {
+        Settings startup = Settings.builder()
+            .put("esql.external.max_discovered_files", 10)
+            .put("esql.external.max_listed_objects", 6)
+            .put("esql.external.max_concurrent_requests", 2)
+            .build();
+        AtomicInteger liveDiscovered = new AtomicInteger(10);
+        AtomicInteger liveListed = new AtomicInteger(6);
+        DatasetListingService liveListingService = new DatasetListingService(startup, null, liveDiscovered::get, null, liveListed::get);
+
+        String pattern = "s3://bucket/logs/date=2024-01-0*/*.csv";
+        List<StorageEntry> files = paddedDateFolderFiles(0, 4, 2);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(harness, startup)) {
+            FileSplitProvider provider = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                null,
+                registry,
+                null,
+                startup,
+                io,
+                liveListingService,
+                null
+            );
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
+
+            // 1. Raising max_listed_objects after page 1 allows slot 3 (objects 7..8) to pass despite initial cap 6.
+            List<String> raisedCollected = new ArrayList<>();
+            PlainActionFuture<SplitDiscoveryResult> f1 = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, f1);
+            SplitDiscoveryResult page = f1.actionGet(10, TimeUnit.SECONDS);
+            collectPaths(page, raisedCollected);
+            Releasables.close(page.planningReservation());
+            Releasable fanOut = page.resume().fanOut();
+            try {
+                liveListed.set(100);
+                while (page.resume() != null) {
+                    PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                    provider.discoverSplitsAsync(ctx.withResume(page.resume()), io, next);
+                    page = next.actionGet(10, TimeUnit.SECONDS);
+                    collectPaths(page, raisedCollected);
+                    Releasables.close(page.planningReservation());
+                }
+            } finally {
+                Releasables.close(fanOut);
+            }
+            assertEquals(8, raisedCollected.size());
+
+            // 2. Lowering max_listed_objects after page 1 rejects slot 3 (objects 7..8) under the lowered cap 7.
+            liveListed.set(100);
+            PlainActionFuture<SplitDiscoveryResult> f2 = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, f2);
+            SplitDiscoveryResult pageTwo = f2.actionGet(10, TimeUnit.SECONDS);
+            Releasables.close(pageTwo.planningReservation());
+            Releasable fanOutLower = pageTwo.resume().fanOut();
+            try {
+                liveListed.set(7);
+                Exception lowerEx = expectThrows(Exception.class, () -> {
+                    SplitDiscoveryResult cur = pageTwo;
+                    while (cur.resume() != null) {
+                        PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
+                        provider.discoverSplitsAsync(ctx.withResume(cur.resume()), io, next);
+                        cur = next.actionGet(10, TimeUnit.SECONDS);
+                        Releasables.close(cur.planningReservation());
+                    }
+                });
+                assertTrue(lowerEx instanceof ListedObjectsLimitException || lowerEx.getCause() instanceof ListedObjectsLimitException);
+            } finally {
+                Releasables.close(fanOutLower);
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
     private static void collectPaths(SplitDiscoveryResult result, List<String> into) {
         for (var split : result.splits()) {
             into.add(((FileSplit) split).path().toString());
@@ -1656,6 +1904,112 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
     private static FileSplitProvider provider(StorageProviderRegistry registry) {
         return new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, Settings.EMPTY);
+    }
+
+    public void testPagedLimitPagesListingMemoryAcrossAllCumulativeCapCallers() throws Exception {
+        int pageSize = 100;
+        int plannedPages = 5;
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles((plannedPages + 1) * pageSize), pageSize);
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy(
+            "csv",
+            (s, bf) -> new CsvFormatReader(bf, CsvFormatOptions.DEFAULT, "csv", List.of(".csv")),
+            Settings.EMPTY,
+            null
+        );
+        formatRegistry.registerExtension(".csv", "csv");
+        try (
+            StorageProviderRegistry registry = registry(harness);
+            ExternalPlanningReservation reservation = new ExternalPlanningReservation(new NoopCircuitBreaker("test"))
+        ) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            AtomicLong peakHeld = new AtomicLong();
+            PlanningMemory trackedRun = new PlanningMemory() {
+                @Override
+                public void reserve(long bytes) {
+                    run.reserve(bytes);
+                    peakHeld.accumulateAndGet(run.held(), Math::max);
+                }
+
+                @Override
+                public Releasable reservePage(long bytes) {
+                    Releasable page = run.reservePage(bytes);
+                    peakHeld.accumulateAndGet(run.held(), Math::max);
+                    return page;
+                }
+            };
+            FileSourceFactory sourceFactory = new FileSourceFactory(
+                registry,
+                formatRegistry,
+                new DecompressionCodecRegistry(),
+                Settings.EMPTY,
+                null,
+                null,
+                null,
+                null,
+                AdmissionTracker.NOOP,
+                () -> false
+            );
+            FileSplitProvider provider = (FileSplitProvider) sourceFactory.splitProvider();
+            SplitDiscoveryContext ctx = pagedContext().withLive(() -> false, trackedRun);
+
+            // Caller 1: page 1 via listAndPlanOnePage (FileSplitProvider#discoverSplits)
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            assertEquals(pageSize, page1.splits().size());
+            long onePageListingBytes = (long) pageSize * FileList.LISTING_BYTES_PER_ENTRY;
+            long onePagePhase2Bytes = Phase2Reservation.bytesForDiscovered(null, Set.of(), page1.fileSet(), pageSize);
+            long onePagePeakBound = onePageListingBytes + onePagePhase2Bytes;
+
+            // Callers 2 & 3: real FileSourceFactory refill and prefetch callbacks on ExternalSliceQueue
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                page1.splits(),
+                new ListingContinuation(ctx, page1.resume(), null, page1.planningReservation())
+            );
+            sourceFactory.operatorFactory()
+                .create(
+                    SourceOperatorContext.builder()
+                        .sourceType("file")
+                        .path(StoragePath.of(PATTERN))
+                        .attributes(List.of())
+                        .sliceQueue(queue)
+                        .executor(Runnable::run)
+                        .build()
+                );
+
+            try {
+                for (int page = 0; page < plannedPages; page++) {
+                    for (int i = 0; i < pageSize; i++) {
+                        assertNotNull(queue.nextSplit());
+                    }
+                    if (page < plannedPages - 1) {
+                        PlainActionFuture<Void> refilled = new PlainActionFuture<>();
+                        queue.refill(() -> false).addListener(refilled);
+                        refilled.actionGet(10, TimeUnit.SECONDS);
+                    }
+                }
+                assertEquals(plannedPages + 1, harness.listObjectPages());
+                assertTrue("page 6 should sit prefetched and unplanned", queue.hasPrefetchedPage());
+                assertEquals(
+                    "unplanned prefetched page 6 must hold its listing charge on Run before drop",
+                    onePageListingBytes,
+                    run.held()
+                );
+                // Drop unplanned prefetch + any queue leases (before run.close())
+                queue.close();
+                assertThat(
+                    "peak Run.held() must stay bounded to one page across 5 planned + 1 prefetched pages",
+                    peakHeld.get(),
+                    lessThanOrEqualTo(onePagePeakBound)
+                );
+                assertEquals(
+                    "releasing consumed pages and dropping prefetch must return Run.held() to zero before Run.close()",
+                    0L,
+                    run.held()
+                );
+            } finally {
+                queue.close();
+            }
+        }
     }
 
     private static PlanningMemory countingPageMemory(AtomicLong held) {

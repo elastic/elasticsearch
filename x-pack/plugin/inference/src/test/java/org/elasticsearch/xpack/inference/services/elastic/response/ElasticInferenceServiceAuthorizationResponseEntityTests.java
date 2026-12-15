@@ -1434,6 +1434,65 @@ public class ElasticInferenceServiceAuthorizationResponseEntityTests extends EST
         assertThat(capabilities.contextWindow().maxOutputTokens(), is(128000));
     }
 
+    public void testParse_ParsesRerankCapability() throws IOException {
+        var json = Strings.format("""
+            {
+              "inference_endpoints": [
+                {
+                  "id": "listwise-model",
+                  "model_name": "listwise-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "rerank" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "rerank": { "scoring": "listwise" }
+                  }
+                },
+                {
+                  "id": "pointwise-model",
+                  "model_name": "pointwise-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "rerank" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "rerank": { "scoring": "pointwise" }
+                  }
+                },
+                {
+                  "id": "future-model",
+                  "model_name": "future-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "rerank" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "rerank": { "scoring": "tournament" }
+                  }
+                }
+              ]
+            }
+            """, EIS_RERANK_PATH, EIS_RERANK_PATH, EIS_RERANK_PATH);
+
+        var response = parse(json);
+        assertThat(response.authorizedEndpoints().size(), is(3));
+
+        assertThat(
+            response.authorizedEndpoints().get(0).capabilities().rerank(),
+            is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.LISTWISE))
+        );
+        assertThat(
+            response.authorizedEndpoints().get(1).capabilities().rerank(),
+            is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.POINTWISE))
+        );
+        // A scoring this node does not know about is kept as unknown rather than dropped
+        assertThat(
+            response.authorizedEndpoints().get(2).capabilities().rerank(),
+            is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.UNKNOWN))
+        );
+    }
+
     public void testParse_ParsesTemplatesCapability() throws IOException {
         var json = Strings.format("""
             {

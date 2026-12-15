@@ -9385,15 +9385,14 @@ message:keyword | bag:keyword | _unmapped_fields:keyword
 42              | null        | null
 ;
 
-loadAllLeftJoinIndexUnmappedFieldsFromLeftSide
+loadAllLeftJoinSubqueryUnmappedFieldsFromLeftSide
 required_capability: join_on_subquery
-required_capability: join_on_subquery_short_forms
 required_capability: join_on_subquery_unmapped_fields
 
 SET unmapped_fields="LOAD_ALL"\;
 FROM unmapped_multi_stored_foo
 | EVAL message = "42"
-| LEFT JOIN partial_mapping_sample_data ON message
+| LEFT JOIN (FROM partial_mapping_sample_data) ON message
 | DROP @timestamp, client_ip
 ;
 

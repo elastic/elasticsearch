@@ -3773,7 +3773,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         LimitedBreaker roomy = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     charged.set(true);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -3789,7 +3789,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -3822,7 +3822,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         LimitedBreaker roomy = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     charged.set(true);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -6407,15 +6407,14 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 "name",
                 DatasetField.value("name", DataType.KEYWORD, true),
                 "addr",
-                new DatasetField(
+                DatasetField.struct(
                     "addr",
-                    DataType.UNSUPPORTED,
                     true,
                     Map.of(
                         "city",
                         DatasetField.value("city", DataType.KEYWORD, true),
                         "geo",
-                        new DatasetField("geo", DataType.UNSUPPORTED, true, Map.of("lat", DatasetField.value("lat", DataType.DOUBLE, true)))
+                        DatasetField.struct("geo", true, Map.of("lat", DatasetField.value("lat", DataType.DOUBLE, true)))
                     )
                 )
             ),
@@ -6423,7 +6422,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    public void testListMapOrVariantInsideElementIsAnUnsupportedChildWithoutChildren() throws Exception {
+    public void testListsMapsAndVariantsInsideAnElement() throws Exception {
         List<DatasetField> schema = schemaOf("""
             message test_schema {
               optional group items (LIST) {
@@ -6457,7 +6456,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
               }
             }
             """);
-        // The variant is one child: the walk does not go into its metadata and value.
+        // A list of structs is described wherever it sits. A list of values, a map and a variant are not: each is one
+        // child, and the walk does not go into a variant's metadata and value.
         assertEquals(
             Map.of(
                 "var",
@@ -6467,7 +6467,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 "tags",
                 DatasetField.value("tags", DataType.UNSUPPORTED, true),
                 "parts",
-                DatasetField.value("parts", DataType.UNSUPPORTED, true),
+                DatasetField.listOfStructs("parts", true, Map.of("n", DatasetField.value("n", DataType.LONG, true))),
                 "attrs",
                 DatasetField.value("attrs", DataType.UNSUPPORTED, true)
             ),
@@ -6591,13 +6591,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
         byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
         Map<String, DatasetField> children = Map.of(
             "addr",
-            new DatasetField("addr", DataType.UNSUPPORTED, true, Map.of("city", DatasetField.value("city", DataType.LONG, true))),
+            DatasetField.struct("addr", true, Map.of("city", DatasetField.value("city", DataType.LONG, true))),
             "addr.city",
             DatasetField.value("addr.city", DataType.LONG, true)
         );
         // The column and the three fields under it make four: a struct counts, and so does each field below it.
         assertEquals(
-            List.of(new DatasetField("items", DataType.UNSUPPORTED, true, children)),
+            List.of(DatasetField.listOfStructs("items", true, children)),
             new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(data)).schema()
         );
         assertWidthRefused(data, 3);
@@ -6622,7 +6622,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -6661,7 +6661,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     schemaBytes.addAndGet(bytes);
                 }
             }
@@ -6710,9 +6710,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """), factory -> List.of(factory.newGroup()));
         assertEquals(
             List.of(
-                new DatasetField(
+                DatasetField.listOfStructs(
                     "items",
-                    DataType.UNSUPPORTED,
                     true,
                     Map.of("x", DatasetField.value("x", DataType.LONG, true), "y", DatasetField.value("y", DataType.LONG, true))
                 ),
@@ -6744,9 +6743,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """);
         assertEquals(
             List.of(
-                new DatasetField(
+                DatasetField.listOfStructs(
                     "items",
-                    DataType.UNSUPPORTED,
                     false,
                     Map.of("qty", DatasetField.value("qty", DataType.LONG, true), "sku", DatasetField.value("sku", DataType.KEYWORD, true))
                 )
@@ -6757,7 +6755,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /**
      * When the repeated group's only field is itself repeated, Parquet's backward-compatibility rules make the repeated
-     * group the element. Its repeated field is then one unsupported child, as any repeated field inside an element is.
+     * group the element. Its repeated field is then a list of structs inside the element, as any repeated struct there is.
      */
     public void testThreeLevelListWithRepeatedElementGroup() throws Exception {
         List<DatasetField> schema = schemaOf("""
@@ -6773,11 +6771,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """);
         assertEquals(
             List.of(
-                new DatasetField(
+                DatasetField.listOfStructs(
                     "items",
-                    DataType.UNSUPPORTED,
                     true,
-                    Map.of("element", DatasetField.value("element", DataType.UNSUPPORTED, true))
+                    Map.of(
+                        "element",
+                        DatasetField.listOfStructs("element", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                    )
                 )
             ),
             schema
@@ -6842,8 +6842,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """);
         assertEquals(
             List.of(
-                new DatasetField("items", DataType.UNSUPPORTED, true, Map.of("n", DatasetField.value("n", DataType.LONG, true))),
-                new DatasetField("parts", DataType.UNSUPPORTED, true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
+                DatasetField.listOfStructs("items", true, Map.of("n", DatasetField.value("n", DataType.LONG, true))),
+                DatasetField.listOfStructs("parts", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
             ),
             schema
         );
@@ -6867,7 +6867,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(
             List.of(
                 DatasetField.value("s.id", DataType.LONG, true),
-                new DatasetField("s.items", DataType.UNSUPPORTED, true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
+                DatasetField.listOfStructs("s.items", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
             ),
             schema
         );
@@ -6900,7 +6900,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 "p",
                 DatasetField.value("p", DataType.LONG, true),
                 "g",
-                new DatasetField("g", DataType.UNSUPPORTED, true, Map.of("q", DatasetField.value("q", DataType.UNSUPPORTED, true)))
+                DatasetField.struct("g", true, Map.of("q", DatasetField.value("q", DataType.UNSUPPORTED, true)))
             ),
             schema.get(0).children()
         );
@@ -6950,14 +6950,17 @@ public class ParquetFormatReaderTests extends ESTestCase {
             List.of(
                 DatasetField.value("tp.items", DataType.UNSUPPORTED, true),
                 DatasetField.value("s.r.t.items", DataType.UNSUPPORTED, true),
-                new DatasetField("st.items", DataType.UNSUPPORTED, true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                DatasetField.listOfStructs("st.items", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
             ),
             schema
         );
     }
 
-    /** An element field holds one value per element, so a repeated field inside the element is one unsupported child. */
-    public void testRepeatedFieldInsideElementIsAnUnsupportedChild() throws Exception {
+    /**
+     * Inside an element a repeated field is a list written without the list annotation: a repeated struct is a list of
+     * structs, and a repeated value, a list of values, is not described.
+     */
+    public void testRepeatedFieldInsideElementIsAList() throws Exception {
         List<DatasetField> schema = schemaOf("""
             message test_schema {
               repeated int32 tv;
@@ -6982,9 +6985,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             List.of(
                 DatasetField.value("tv", DataType.INTEGER, true),
                 DatasetField.value("tp.x", DataType.DOUBLE, true),
-                new DatasetField(
+                DatasetField.listOfStructs(
                     "items",
-                    DataType.UNSUPPORTED,
                     true,
                     Map.of(
                         "id",
@@ -6992,7 +6994,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
                         "v",
                         DatasetField.value("v", DataType.UNSUPPORTED, true),
                         "pts",
-                        DatasetField.value("pts", DataType.UNSUPPORTED, true)
+                        DatasetField.listOfStructs(
+                            "pts",
+                            true,
+                            Map.of("x", DatasetField.value("x", DataType.DOUBLE, true), "y", DatasetField.value("y", DataType.DOUBLE, true))
+                        )
                     )
                 )
             ),

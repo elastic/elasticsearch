@@ -2178,6 +2178,17 @@ public class SchemaReconciliationTests extends ESTestCase {
             2,
             SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 6).unifiedSchema().size()
         );
+        // A merge that is refused warns about nothing, though the files disagree about a column.
+        Map<StoragePath, SourceMetadata> disagreeing = orderedMap(
+            path("s3://b/a.parquet"),
+            meta(List.of(below("x", DataType.LONG), listOfStructs("answers", below("type", DataType.KEYWORD)))),
+            path("s3://b/b.parquet"),
+            meta(List.of(listOfStructs("x", below("a", DataType.LONG)), listOfStructs("answers", below("ttl", DataType.LONG))))
+        );
+        expectThrows(
+            ExternalClientException.class,
+            () -> SchemaReconciliation.reconcileUnionByName(disagreeing, WarningSinks.FAILING, new SchemaInterner(null, 0), 4)
+        );
     }
 
     /**

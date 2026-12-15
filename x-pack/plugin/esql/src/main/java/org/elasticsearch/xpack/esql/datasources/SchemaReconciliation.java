@@ -635,6 +635,15 @@ public final class SchemaReconciliation {
             }
         }
 
+        // Fields below a column count towards the cap, as in one file's schema.
+        long fields = 0;
+        for (DatasetField column : unified.values()) {
+            fields += 1 + fieldsBelow(column);
+            if (fields > maxFields) {
+                throw unionTooWide(maxFields);
+            }
+        }
+
         emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
         emitPrecisionLossWarnings(unified, contributions, warningSink, label);
         emitUnsupportedWarnings(unified, contributions, warningSink, label);
@@ -652,16 +661,7 @@ public final class SchemaReconciliation {
             }
         }
 
-        List<DatasetField> unifiedSchema = new ArrayList<>(unified.size());
-        // Fields below a column count towards the cap, as in one file's schema.
-        long fields = 0;
-        for (DatasetField column : unified.values()) {
-            fields += 1 + fieldsBelow(column);
-            if (fields > maxFields) {
-                throw unionTooWide(maxFields);
-            }
-            unifiedSchema.add(column);
-        }
+        List<DatasetField> unifiedSchema = new ArrayList<>(unified.values());
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {

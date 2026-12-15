@@ -37,7 +37,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<MultiTermsAggregationBuilder> {
@@ -158,13 +157,12 @@ public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<Mul
     }
 
     @Override
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
         for (MultiValuesSourceFieldConfig sourceFieldConfig : terms) {
             if (sourceFieldConfig.getScript() != null) {
                 return false;
             }
-            long cardinality = FieldCardinalityResolver.cardinality(
-                fieldCardinalityResolver,
+            long cardinality = fieldCardinalityResolver.cardinality(
                 sourceFieldConfig.getFieldName(),
                 TermsAggregationBuilder.parallelCollectionCardinalityLimit(order, bucketCountThresholds)
             );

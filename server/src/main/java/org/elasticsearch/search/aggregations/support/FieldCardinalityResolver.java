@@ -13,15 +13,16 @@ import java.util.function.ToLongFunction;
 
 /**
  * Counts the distinct values of fields to decide on parallel collection.
- * {@link #applyAsLong} returns an upper bound, or {@code -1} if unknown.
  */
+@FunctionalInterface
 public interface FieldCardinalityResolver extends ToLongFunction<String> {
 
-    /** Like {@link #applyAsLong}, but exact when needed to compare with {@code limit}. */
+    /** Upper bound, exact when needed to compare with {@code limit}, or {@code -1} if unknown. */
     long cardinality(String field, long limit);
 
-    /** Calls {@link #cardinality} if supported, else {@link #applyAsLong}. */
-    static long cardinality(ToLongFunction<String> resolver, String field, long limit) {
-        return resolver instanceof FieldCardinalityResolver r ? r.cardinality(field, limit) : resolver.applyAsLong(field);
+    /** Upper bound, or {@code -1} if unknown. */
+    @Override
+    default long applyAsLong(String field) {
+        return cardinality(field, Long.MAX_VALUE);
     }
 }

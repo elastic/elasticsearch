@@ -32,7 +32,6 @@ import java.io.IOException;
 import java.util.List;
 import java.util.function.LongConsumer;
 import java.util.function.LongUnaryOperator;
-import java.util.function.ToLongFunction;
 
 /**
  * A {@link CompositeValuesSourceBuilder} that builds a {@link ValuesSource} from a {@link Script} or
@@ -225,10 +224,10 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
     }
 
     @Override
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
         if (script() == null) {
             long limit = TermsAggregationBuilder.KEY_ORDER_CONCURRENCY_THRESHOLD + 1;
-            long cardinality = FieldCardinalityResolver.cardinality(fieldCardinalityResolver, field(), limit);
+            long cardinality = fieldCardinalityResolver.cardinality(field(), limit);
             return cardinality != -1 && cardinality < limit;
         }
         return false;

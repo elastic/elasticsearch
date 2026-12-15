@@ -100,7 +100,6 @@ import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.LongSupplier;
-import java.util.function.ToLongFunction;
 
 import static org.elasticsearch.search.SearchService.DEFAULT_SIZE;
 
@@ -215,17 +214,7 @@ final class DefaultSearchContext extends SearchContext {
                 request,
                 resultsType,
                 enableQueryPhaseParallelCollection,
-                new FieldCardinalityResolver() {
-                    @Override
-                    public long applyAsLong(String field) {
-                        return cardinality(field, Long.MAX_VALUE);
-                    }
-
-                    @Override
-                    public long cardinality(String field, long limit) {
-                        return getFieldCardinality(field, readerContext.indexService(), engineSearcher.getDirectoryReader(), limit);
-                    }
-                }
+                (field, limit) -> getFieldCardinality(field, readerContext.indexService(), engineSearcher.getDirectoryReader(), limit)
             );
             boolean searcherRequiresExecutor = executor != null && maximumNumberOfSlices > 1;
             if (searcherRequiresExecutor == false) {
@@ -419,7 +408,7 @@ final class DefaultSearchContext extends SearchContext {
         ShardSearchRequest request,
         SearchService.ResultsType resultsType,
         boolean enableQueryPhaseParallelCollection,
-        ToLongFunction<String> fieldCardinality
+        FieldCardinalityResolver fieldCardinality
     ) {
         return executor instanceof ThreadPoolExecutor tpe
             && tpe.getQueue().size() <= tpe.getMaximumPoolSize()
@@ -431,7 +420,7 @@ final class DefaultSearchContext extends SearchContext {
     static boolean isParallelCollectionSupportedForResults(
         SearchService.ResultsType resultsType,
         SearchSourceBuilder source,
-        ToLongFunction<String> fieldCardinality,
+        FieldCardinalityResolver fieldCardinality,
         boolean isQueryPhaseParallelismEnabled
     ) {
         if (resultsType == SearchService.ResultsType.DFS) {

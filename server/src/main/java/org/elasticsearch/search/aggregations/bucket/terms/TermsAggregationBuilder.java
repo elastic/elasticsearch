@@ -36,7 +36,6 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.ToLongFunction;
 
 public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<TermsAggregationBuilder> {
     public static final int KEY_ORDER_CONCURRENCY_THRESHOLD = 50;
@@ -140,7 +139,7 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
     }
 
     @Override
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
         if (minDocCount() == 0) {
             // if minDocCount os zero, we collect the zero buckets looking into all segments in the index. to avoid
             // looking into the same segment for each thread we disable concurrency
@@ -153,8 +152,7 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
          */
         if (script() == null
             && (executionHint == null || executionHint.equals(TermsAggregatorFactory.ExecutionMode.GLOBAL_ORDINALS.toString()))) {
-            long cardinality = FieldCardinalityResolver.cardinality(
-                fieldCardinalityResolver,
+            long cardinality = fieldCardinalityResolver.cardinality(
                 field(),
                 parallelCollectionCardinalityLimit(order, bucketCountThresholds)
             );

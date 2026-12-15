@@ -198,6 +198,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.querydsl.query.TsidPrefixRangeQueryBuilder;
+import org.elasticsearch.xpack.esql.querydsl.query.TsidSampleQueryBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
@@ -363,6 +364,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * Whether a name under a {@code flattened} field is a field: the key of that name.
      */
     public static final FeatureFlag FLATTENED_KEYS_FEATURE_FLAG = new FeatureFlag("esql_flattened_subfields");
+
+    /**
+     * Whether nested fields can be queried: the {@code NESTED_EXPAND} command and the {@code NESTED_ANY} function.
+     */
+    public static final FeatureFlag NESTED_FEATURE_FLAG = new FeatureFlag("esql_nested");
 
     public static final Setting<TimeValue> ESQL_QUERYLOG_THRESHOLD_WARN_SETTING = Setting.timeSetting(
         "esql.querylog.threshold.warn",
@@ -1127,6 +1133,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         entries.add(ValuesSourceReaderOperatorStatus.ENTRY);
         entries.add(SingleValueQuery.ENTRY);
         entries.add(TsidPrefixRangeQueryBuilder.ENTRY);
+        entries.add(TsidSampleQueryBuilder.ENTRY);
         entries.add(AsyncOperator.Status.ENTRY);
         entries.add(EnrichQuerySourceOperator.Status.ENTRY);
         entries.add(LookupQueryOperator.Status.ENTRY);

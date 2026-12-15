@@ -331,6 +331,9 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Like {@link #lookupBytesVector}, for a block.
+     */
     IntBlock lookupBytesBlock(BytesRefBlock bytes) {
         final OrdinalBytesRefBlock ordinals = bytes.asOrdinals();
         if (ordinals != null && ordinals.isDense()) {
@@ -370,6 +373,16 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Finds the {@code bytesHash} ordinal of each value, {@code -1} if absent.
+     * <p>
+     *     Unlike {@code add}, only {@link OrdinalBytesRefVector#isDense dense} pages take an ordinal path; others are
+     *     probed per row, on purpose: going through their dictionary would cost the dictionary's size, not the page's
+     *     (see {@link DictionaryOrdinals#markReferenced(IntVector, boolean[])}). Nor is the
+     *     {@link DictionaryOrdinals#distinct(IntVector) repeated-ordinals} path mirrored: no production operator looks up
+     *     through this hash ({@code RowInTableLookup} uses {@code PackedValuesBlockHash}).
+     * </p>
+     */
     IntVector lookupBytesVector(BytesRefVector bytes) {
         OrdinalBytesRefVector ordinals = bytes.asOrdinals();
         if (ordinals != null && ordinals.isDense()) {

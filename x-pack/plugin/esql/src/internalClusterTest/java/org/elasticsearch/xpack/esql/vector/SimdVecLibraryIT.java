@@ -278,6 +278,69 @@ public class SimdVecLibraryIT extends AbstractEsqlIntegTestCase {
         assertThat(iae.getMessage(), containsString("vector dimensions differ"));
     }
 
+    public void testOutOfByteRangeQueryVector() {
+        assumeTrue("only applies to byte/bit element types", elementType == ElementType.BYTE || elementType == ElementType.BIT);
+        assumeTrue("need at least one non-null document vector", leftVectors.stream().anyMatch(v -> v != null));
+
+        List<Number> queryVector = new ArrayList<>(randomVector(numDims, false));
+        boolean useDecimal = randomBoolean();
+        Number outOfRangeValue = useDecimal ? 1.5f : randomFrom(128, 200, 256, -129);
+        queryVector.set(0, outOfRangeValue);
+
+        var evalQuery = String.format(Locale.ROOT, """
+                FROM test
+                | EVAL similarity = %s(left_vector, %s)
+                | KEEP similarity
+            """, functionName, queryVector);
+        var sortedQuery = String.format(Locale.ROOT, """
+                FROM test
+                | EVAL similarity = %s(left_vector, %s)
+                | SORT similarity DESC NULLS LAST
+                | LIMIT 10
+                | KEEP similarity
+            """, functionName, queryVector);
+
+        if (functionName.equals("v_hamming")) {
+            String expectedFragment = useDecimal ? "non-decimal" : "[-128, 127]";
+            IllegalArgumentException evalEx = expectThrows(IllegalArgumentException.class, () -> run(evalQuery));
+            assertThat(evalEx.getMessage(), containsString(expectedFragment));
+            IllegalArgumentException sortedEx = expectThrows(IllegalArgumentException.class, () -> run(sortedQuery));
+            assertThat(sortedEx.getMessage(), containsString(expectedFragment));
+        } else {
+            float[] queryFloats = asFloatArray(queryVector);
+            List<Double> expectedTopN = leftVectors.stream()
+                .map(v -> v == null ? null : (double) similarityFunction.calculateSimilarity(queryFloats, asFloatArray(v)))
+                .sorted((d1, d2) -> {
+                    if (d1 == null && d2 == null) {
+                        return 0;
+                    }
+                    if (d1 == null) {
+                        return 1;
+                    }
+                    if (d2 == null) {
+                        return -1;
+                    }
+                    return -Double.compare(d1, d2);
+                })
+                .limit(10)
+                .toList();
+
+            try (var resp = run(sortedQuery)) {
+                List<List<Object>> valuesList = EsqlTestUtils.getValuesList(resp);
+                assertEquals(expectedTopN.size(), valuesList.size());
+                for (int i = 0; i < valuesList.size(); i++) {
+                    Double similarity = (Double) valuesList.get(i).get(0);
+                    Double expected = expectedTopN.get(i);
+                    if (similarity == null) {
+                        assertNull(expected);
+                    } else {
+                        assertEquals(expected, similarity, 1e-3);
+                    }
+                }
+            }
+        }
+    }
+
     public void testSimilarityBetweenConstantVectors() {
         var vectorLeft = randomVector();
         var vectorRight = randomVector();

@@ -71,7 +71,8 @@ public class Hamming extends VectorSimilarityFunction {
     @FunctionInfo(
         returnType = "double",
         briefSummary = "Calculates the Hamming distance between two dense vectors.",
-        description = "Calculates the Hamming distance between two dense vectors.",
+        description = "Calculates the Hamming distance between two dense vectors. "
+            + "Vector elements must be integers in the signed byte range `[-128, 127]`.",
         examples = { @Example(file = "vector-hamming", tag = "vector-hamming") },
         appliesTo = {
             @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3.0"),
@@ -98,14 +99,9 @@ public class Hamming extends VectorSimilarityFunction {
         super(in);
     }
 
-    /**
-     * Hamming distance is bit-based, so unlike the other similarity functions it accepts integers in [-128, 255]: the {@code (byte)}
-     * cast keeps the bit pattern of 128..255, so those values already give correct results and have always been accepted.
-     * Decimals, NaN, infinities and anything outside that range would be silently truncated, so they are rejected instead.
-     */
     @Override
-    protected void checkByteQueryVector(float[] vector) {
-        checkHammingVector(vector);
+    protected boolean supportsFloatVectorPushdown() {
+        return false;
     }
 
     @Override
@@ -132,42 +128,13 @@ public class Hamming extends VectorSimilarityFunction {
         return ENTRY.name;
     }
 
-    private static final int MAX_HAMMING_VALUE = 255;
-
-    private static void checkHammingVector(float[] vector) {
-        for (int i = 0; i < vector.length; i++) {
-            checkHammingValue(vector[i], i);
-        }
-    }
-
-    private static void checkHammingValue(float value, int dim) {
-        if (Float.isFinite(value) == false || value % 1.0f != 0.0f) {
-            throw new IllegalArgumentException(
-                "element_type [byte] vectors only support non-decimal values but found value [" + value + "] at dim [" + dim + "];"
-            );
-        }
-        if (value < Byte.MIN_VALUE || value > MAX_HAMMING_VALUE) {
-            throw new IllegalArgumentException(
-                "element_type [byte] vectors only support integers between ["
-                    + Byte.MIN_VALUE
-                    + ", "
-                    + MAX_HAMMING_VALUE
-                    + "] for Hamming distance but found ["
-                    + value
-                    + "] at dim ["
-                    + dim
-                    + "];"
-            );
-        }
-    }
-
     /**
-     * Validates and narrows in a single pass; the cast is only safe once {@link #checkHammingValue} has accepted the value.
+     * Validates the vector against the mapper's signed byte bounds before narrowing to {@code byte[]}.
      */
     private static byte[] toBytes(float[] vector) {
+        DenseVectorFieldMapper.BYTE_ELEMENT.checkVectorBounds(vector);
         byte[] bytes = new byte[vector.length];
         for (int i = 0; i < vector.length; i++) {
-            checkHammingValue(vector[i], i);
             bytes[i] = (byte) vector[i];
         }
         return bytes;

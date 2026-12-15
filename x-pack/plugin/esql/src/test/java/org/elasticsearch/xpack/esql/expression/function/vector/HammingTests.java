@@ -41,12 +41,12 @@ public class HammingTests extends AbstractVectorSimilarityFunctionTestCase {
     }
 
     /**
-     * Hamming only accepts integers in [-128, 255]; {@code randomDenseVector} produces floats in [0, 1) which are not valid.
+     * Hamming only accepts signed byte integers in [-128, 127]; {@code randomDenseVector} produces floats in [0, 1) which are not valid.
      */
     private static List<Float> randomHammingVector(int dimensions) {
         List<Float> vector = new ArrayList<>(dimensions);
         for (int i = 0; i < dimensions; i++) {
-            vector.add((float) between(Byte.MIN_VALUE, 255));
+            vector.add((float) between(Byte.MIN_VALUE, Byte.MAX_VALUE));
         }
         return vector;
     }

@@ -12,8 +12,8 @@ import org.elasticsearch.test.ESTestCase;
 import static org.hamcrest.Matchers.containsString;
 
 /**
- * Hamming works on the bit pattern of bytes, so its evaluator accepts integers in [-128, 255] and rejects everything
- * else instead of silently truncating it.
+ * {@link Hamming} validates inputs against the mapper's signed byte bounds {@code [-128, 127]} rather than silently
+ * narrowing out-of-range or decimal values.
  */
 public class HammingVectorRangeTests extends ESTestCase {
 
@@ -21,14 +21,16 @@ public class HammingVectorRangeTests extends ESTestCase {
         return Hamming.EVALUATOR_SIMILARITY_FUNCTION.calculateSimilarity(left, right);
     }
 
-    public void testValueAbove255IsRejected() {
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> evaluate(new float[] { 1, 456, 3 }, new float[] { 0, 1, 2 })
-        );
-        assertThat(e.getMessage(), containsString("[-128, 255]"));
-        assertThat(e.getMessage(), containsString("456"));
-        assertThat(e.getMessage(), containsString("dim [1]"));
+    public void testValueAbove127IsRejected() {
+        for (float invalid : new float[] { 128, 200, 255, 456 }) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> evaluate(new float[] { 1, invalid, 3 }, new float[] { 0, 1, 2 })
+            );
+            assertThat(e.getMessage(), containsString("[-128, 127]"));
+            assertThat(e.getMessage(), containsString(String.valueOf(invalid)));
+            assertThat(e.getMessage(), containsString("dim [1]"));
+        }
     }
 
     public void testValueBelowMinus128IsRejected() {
@@ -36,6 +38,7 @@ public class HammingVectorRangeTests extends ESTestCase {
             IllegalArgumentException.class,
             () -> evaluate(new float[] { 1, -129, 3 }, new float[] { 0, 1, 2 })
         );
+        assertThat(e.getMessage(), containsString("[-128, 127]"));
         assertThat(e.getMessage(), containsString("-129"));
     }
 
@@ -54,15 +57,18 @@ public class HammingVectorRangeTests extends ESTestCase {
     public void testNonFiniteIsRejected() {
         expectThrows(IllegalArgumentException.class, () -> evaluate(new float[] { Float.NaN }, new float[] { 0 }));
         expectThrows(IllegalArgumentException.class, () -> evaluate(new float[] { Float.POSITIVE_INFINITY }, new float[] { 0 }));
-    }
-
-    public void test128To255KeepTheirBitPattern() {
-        float[] right = new float[] { 0, 1, 2 };
-        assertEquals(evaluate(new float[] { 1, -56, 3 }, right), evaluate(new float[] { 1, 200, 3 }, right), 0f);
-        assertEquals(0f, evaluate(new float[] { 255 }, new float[] { -1 }), 0f);
+        expectThrows(IllegalArgumentException.class, () -> evaluate(new float[] { Float.NEGATIVE_INFINITY }, new float[] { 0 }));
     }
 
     public void testBoundariesAreAccepted() {
-        evaluate(new float[] { -128, 255, 0 }, new float[] { 127, 0, 0 });
+        assertEquals(8f, evaluate(new float[] { -128, 127, 0 }, new float[] { 127, 127, 0 }), 0f);
+    }
+
+    public void testFloatSimilarityFunctionFailsWithClientError() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> Hamming.SIMILARITY_FUNCTION.calculateSimilarity(new float[] { 1, 2, 3 }, new float[] { 1, 2, 3 })
+        );
+        assertThat(e.getMessage(), containsString("not supported for float vectors"));
     }
 }

@@ -27,32 +27,36 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.BiFunction;
 
-import static org.hamcrest.Matchers.containsString;
-
 /**
- * Unit tests for {@link VectorSimilarityFunction#tryPushToFieldLoading}: query vectors pushed down to byte-element fields
- * must be validated rather than silently narrowed, and Hamming on float fields must fail with a client error.
+ * Unit tests for {@link VectorSimilarityFunction#tryPushToFieldLoading}: query vectors that cannot be losslessly
+ * represented as signed bytes must skip pushdown rather than silently narrowing, and {@link Hamming} must not push
+ * down to float-element fields.
  */
 public class VectorSimilarityPushdownTests extends ESTestCase {
 
     private static final String FIELD = "vec";
 
-    /**
-     * {@link SearchStats} that reports every field as an indexed dense_vector of the given element type. A small subclass of the
-     * real {@link DisabledSearchStats} is used because no real index is available in a unit test.
-     */
-    private static SearchStats statsFor(ElementType elementType) {
-        MappedFieldType fieldType = new DenseVectorFieldMapper.DenseVectorFieldType(
+    private static DenseVectorFieldMapper.DenseVectorFieldType fieldType(ElementType elementType) {
+        int dims = elementType == ElementType.BIT ? 3 * Byte.SIZE : 3;
+        return new DenseVectorFieldMapper.DenseVectorFieldType(
             FIELD,
             IndexVersion.current(),
             elementType,
-            3,
+            dims,
             true,
             DenseVectorFieldMapper.VectorSimilarity.L2_NORM,
             null,
             Collections.emptyMap(),
             false
         );
+    }
+
+    /**
+     * {@link SearchStats} that reports every field as an indexed dense_vector of the given element type. A small subclass of the
+     * real {@link DisabledSearchStats} is used because no real index is available in a unit test.
+     */
+    private static SearchStats statsFor(ElementType elementType) {
+        MappedFieldType fieldType = fieldType(elementType);
         return new DisabledSearchStats() {
             @Override
             public boolean isIndexed(FieldAttribute.FieldName field) {
@@ -90,56 +94,80 @@ public class VectorSimilarityPushdownTests extends ESTestCase {
         ElementType elementType,
         Literal literal
     ) {
-        return function.apply(field(), literal).tryPushToFieldLoading(statsFor(elementType));
+        return push(function, elementType, literal, false);
     }
 
-    public void testDotProductByteOutOfRangeThrows() {
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> push(DOT_PRODUCT, ElementType.BYTE, vector(256f, 1f, 2f))
-        );
-        assertThat(e.getMessage(), containsString("[-128, 127]"));
+    private static PushedBlockLoaderExpression push(
+        BiFunction<Expression, Expression, VectorSimilarityFunction> function,
+        ElementType elementType,
+        Literal literal,
+        boolean literalOnLeft
+    ) {
+        Expression expr = literalOnLeft ? function.apply(literal, field()) : function.apply(field(), literal);
+        return ((VectorSimilarityFunction) expr).tryPushToFieldLoading(statsFor(elementType));
     }
 
-    public void testDotProductByteDecimalThrows() {
-        expectThrows(IllegalArgumentException.class, () -> push(DOT_PRODUCT, ElementType.BYTE, vector(1.5f, 1f, 2f)));
+    public void testDotProductByteAndBitOutOfRangeSkipsPushdown() {
+        ElementType type = randomFrom(ElementType.BYTE, ElementType.BIT);
+        assertNull(push(DOT_PRODUCT, type, vector(256f, 1f, 2f)));
+        assertNull(push(DOT_PRODUCT, type, vector(128f, 1f, 2f)));
+        assertNull(push(DOT_PRODUCT, type, vector(-129f, 1f, 2f)));
+        assertNull(push(DOT_PRODUCT, type, vector(256f, 1f, 2f), true));
     }
 
-    public void testDotProductByteValidVectorPushesDown() {
-        PushedBlockLoaderExpression pushed = push(DOT_PRODUCT, ElementType.BYTE, vector(1f, 2f, 3f));
+    public void testDotProductByteAndBitDecimalAndNonFiniteSkipPushdown() {
+        ElementType type = randomFrom(ElementType.BYTE, ElementType.BIT);
+        assertNull(push(DOT_PRODUCT, type, vector(1.5f, 1f, 2f)));
+        assertNull(push(DOT_PRODUCT, type, vector(Float.NaN, 1f, 2f)));
+        assertNull(push(DOT_PRODUCT, type, vector(Float.POSITIVE_INFINITY, 1f, 2f)));
+        assertNull(push(DOT_PRODUCT, type, vector(Float.NEGATIVE_INFINITY, 1f, 2f)));
+    }
+
+    public void testDotProductByteAndBitValidVectorPushesDown() {
+        ElementType type = randomFrom(ElementType.BYTE, ElementType.BIT);
+        boolean literalOnLeft = randomBoolean();
+        PushedBlockLoaderExpression pushed = push(DOT_PRODUCT, type, vector(-128f, 2f, 127f), literalOnLeft);
         assertNotNull(pushed);
         VectorSimilarityFunctionConfig config = (VectorSimilarityFunctionConfig) pushed.config();
-        assertArrayEquals(new byte[] { 1, 2, 3 }, config.vectorAsBytes());
+        assertArrayEquals(new byte[] { -128, 2, 127 }, config.vectorAsBytes());
     }
 
-    public void testHammingByteAbove127KeepsBitPattern() {
-        PushedBlockLoaderExpression pushed = push(HAMMING, ElementType.BYTE, vector(200f, 1f, 2f));
-        assertNotNull(pushed);
-        VectorSimilarityFunctionConfig config = (VectorSimilarityFunctionConfig) pushed.config();
-        assertArrayEquals(new byte[] { -56, 1, 2 }, config.vectorAsBytes());
-    }
-
-    public void testHammingByteOutOfRangeThrows() {
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> push(HAMMING, ElementType.BYTE, vector(456f, 1f, 2f))
-        );
-        assertThat(e.getMessage(), containsString("456"));
-    }
-
-    public void testHammingByteDecimalThrows() {
-        expectThrows(IllegalArgumentException.class, () -> push(HAMMING, ElementType.BYTE, vector(1.5f, 1f, 2f)));
-    }
-
-    public void testHammingOnFloatFieldFailsWithClientError() {
+    public void testDotProductFloatAndBFloat16PushDownAnyFloatVector() {
         ElementType type = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
-        PushedBlockLoaderExpression pushed = push(HAMMING, type, vector(1f, 2f, 3f));
+        PushedBlockLoaderExpression pushed = push(DOT_PRODUCT, type, vector(256.5f, -129.25f, 0f));
         assertNotNull(pushed);
         VectorSimilarityFunctionConfig config = (VectorSimilarityFunctionConfig) pushed.config();
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> config.similarityFunction().calculateSimilarity(new float[] { 1, 2, 3 }, new float[] { 1, 2, 3 })
-        );
-        assertThat(e.getMessage(), containsString("not supported for float vectors"));
+        assertArrayEquals(new float[] { 256.5f, -129.25f, 0f }, config.vector(), 0f);
+    }
+
+    public void testHammingByteAndBitOutOfRangeSkipsPushdown() {
+        ElementType type = randomFrom(ElementType.BYTE, ElementType.BIT);
+        assertNull(push(HAMMING, type, vector(128f, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(200f, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(456f, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(-129f, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(200f, 1f, 2f), true));
+    }
+
+    public void testHammingByteAndBitDecimalAndNonFiniteSkipPushdown() {
+        ElementType type = randomFrom(ElementType.BYTE, ElementType.BIT);
+        assertNull(push(HAMMING, type, vector(1.5f, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(Float.NaN, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(Float.POSITIVE_INFINITY, 1f, 2f)));
+        assertNull(push(HAMMING, type, vector(Float.NEGATIVE_INFINITY, 1f, 2f)));
+    }
+
+    public void testHammingByteAndBitValidVectorPushesDown() {
+        ElementType type = randomFrom(ElementType.BYTE, ElementType.BIT);
+        boolean literalOnLeft = randomBoolean();
+        PushedBlockLoaderExpression pushed = push(HAMMING, type, vector(-128f, 1f, 127f), literalOnLeft);
+        assertNotNull(pushed);
+        VectorSimilarityFunctionConfig config = (VectorSimilarityFunctionConfig) pushed.config();
+        assertArrayEquals(new byte[] { -128, 1, 127 }, config.vectorAsBytes());
+    }
+
+    public void testHammingOnFloatAndBFloat16SkipsPushdown() {
+        ElementType type = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
+        assertNull(push(HAMMING, type, vector(1f, 2f, 3f)));
     }
 }

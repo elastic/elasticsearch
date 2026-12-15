@@ -232,45 +232,60 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
         List<?> vectorList = (List<?>) literal.value();
         DenseVectorFieldMapper.ElementType elementType = null;
         var fieldType = stats.fieldType(field.fieldName());
-        if (fieldType instanceof DenseVectorFieldMapper.DenseVectorFieldType) {
-            elementType = ((DenseVectorFieldMapper.DenseVectorFieldType) fieldType).getElementType();
+        if (fieldType instanceof DenseVectorFieldMapper.DenseVectorFieldType dvFieldType) {
+            elementType = dvFieldType.getElementType();
         }
-        if (elementType == null
-            || elementType == DenseVectorFieldMapper.ElementType.FLOAT
-            || elementType == DenseVectorFieldMapper.ElementType.BFLOAT16) {
-            float[] floatVector = new float[vectorList.size()];
-            for (int i = 0; i < vectorList.size(); i++) {
-                floatVector[i] = ((Number) vectorList.get(i)).floatValue();
-            }
+        float[] floatVector = new float[vectorList.size()];
+        for (int i = 0; i < vectorList.size(); i++) {
+            floatVector[i] = ((Number) vectorList.get(i)).floatValue();
+        }
+        if (elementType == null) {
             return new PushedBlockLoaderExpression(
                 field,
                 new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), floatVector)
             );
-        } else {
-            float[] floatVector = new float[vectorList.size()];
-            for (int i = 0; i < vectorList.size(); i++) {
-                floatVector[i] = ((Number) vectorList.get(i)).floatValue();
-            }
-            // Fail loudly rather than silently wrapping out-of-range or decimal values when narrowing to bytes.
-            checkByteQueryVector(floatVector);
-            byte[] byteVector = new byte[floatVector.length];
-            for (int i = 0; i < floatVector.length; i++) {
-                byteVector[i] = (byte) floatVector[i];
-            }
-            return new PushedBlockLoaderExpression(
-                field,
-                new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), byteVector)
-            );
         }
+        return switch (elementType) {
+            case FLOAT, BFLOAT16 -> {
+                if (supportsFloatVectorPushdown() == false) {
+                    yield null;
+                }
+                yield new PushedBlockLoaderExpression(
+                    field,
+                    new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), floatVector)
+                );
+            }
+            case BYTE, BIT -> {
+                // Skip pushdown rather than silently narrowing out-of-range or decimal values to bytes.
+                if (isValidByteVector(floatVector) == false) {
+                    yield null;
+                }
+                byte[] byteVector = new byte[floatVector.length];
+                for (int i = 0; i < floatVector.length; i++) {
+                    byteVector[i] = (byte) floatVector[i];
+                }
+                yield new PushedBlockLoaderExpression(
+                    field,
+                    new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), byteVector)
+                );
+            }
+        };
     }
 
     /**
-     * Validates a query vector before it is narrowed to {@code byte[]} for pushdown to a byte-element field. Throws
-     * {@link IllegalArgumentException} if the vector is not valid. By default this applies the same check as indexing
-     * and kNN on {@code element_type: byte} fields.
+     * Whether this function can be pushed down to {@code float} or {@code bfloat16} vector fields.
      */
-    protected void checkByteQueryVector(float[] vector) {
-        DenseVectorFieldMapper.BYTE_ELEMENT.checkVectorBounds(vector);
+    protected boolean supportsFloatVectorPushdown() {
+        return true;
+    }
+
+    private static boolean isValidByteVector(float[] vector) {
+        for (float value : vector) {
+            if (Float.isFinite(value) == false || value % 1.0f != 0.0f || value < Byte.MIN_VALUE || value > Byte.MAX_VALUE) {
+                return false;
+            }
+        }
+        return true;
     }
 
     interface VectorValueProvider extends Releasable {

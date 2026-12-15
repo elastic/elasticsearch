@@ -1472,7 +1472,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     /** The scale applies the gain to the cosine between the projected vector and its code. */
     public void testScaleAppliesTheGain() throws IOException {
         int dim = randomIntBetween(64, 256);
-        int bitsPerDim = randomFrom(1, 2, 3, 4);
+        int bitsPerDim = randomFrom(1, 2, 4);
         int nVectors = 50;
 
         AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(

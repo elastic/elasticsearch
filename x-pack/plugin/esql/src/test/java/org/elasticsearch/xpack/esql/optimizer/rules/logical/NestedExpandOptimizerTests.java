@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -208,7 +207,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testLocalOptimizerKeepsAChildNestedAnyReads() {
-        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         LogicalPlan local = localPlan(optimize(analyze("FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id", NestedPredicate.VERSION)));
         assertThat(fieldNames(local), hasItem("items.qty"));
     }

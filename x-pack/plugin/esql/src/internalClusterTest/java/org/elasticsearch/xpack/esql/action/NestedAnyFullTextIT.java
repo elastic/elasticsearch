@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -32,7 +31,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
     @Before
     public void createNotes() {
-        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         assertAcked(
             prepareCreate("notes").setSettings(
                 Settings.builder()

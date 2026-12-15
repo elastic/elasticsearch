@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.index.Index;
@@ -725,8 +724,7 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     }
 
     private TestPlannerOptimizer nestedPlannerOptimizer() {
-        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         return new TestPlannerOptimizer(config, nestedAnalyzer(NestedPredicate.VERSION).configuration(config).buildAnalyzer());
     }
 

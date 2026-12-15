@@ -20,7 +20,6 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
@@ -165,28 +164,19 @@ public class IVFKnnFloatVectorQuery extends AbstractIVFKnnVectorQuery {
 
     @Override
     boolean canSplitLeaves() {
-        return getClass() == IVFKnnFloatVectorQuery.class; // a subclass has to opt in
+        return true;
     }
 
     @Override
     SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         float[] leafQuery = segmentQuery(ctx, usePrecondition);
-        IVFVectorsReader<?> postingListsReader = postingListsReader(ctx.reader(), field);
-        SetOnce<AcceptDocs> plannedFilterDocs = new SetOnce<>();
-        return new SegmentPartSearch(collector -> {
-            AcceptDocs acceptDocs = leafAcceptDocs(ctx, filterWeight);
-            if (acceptDocs != null) {
-                plannedFilterDocs.set(acceptDocs);
-                if (postingListsReader != null) {
-                    postingListsReader.planSegmentScan(field, leafQuery, collector, acceptDocs);
-                }
-            }
-        }, collector -> {
-            AcceptDocs acceptDocs = filterWeight == null ? leafAcceptDocs(ctx, null) : plannedFilterDocs.get();
-            if (acceptDocs != null) {
-                ctx.reader().searchNearestVectors(field, leafQuery, collector, acceptDocs);
-            }
-        });
+        IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
+        return segmentPartSearch(
+            ctx,
+            filterWeight,
+            (collector, acceptDocs) -> postingLists.planSegmentScan(field, leafQuery, collector, acceptDocs),
+            (collector, acceptDocs) -> ctx.reader().searchNearestVectors(field, leafQuery, collector, acceptDocs)
+        );
     }
 
     private TopDocs approximateSearch(

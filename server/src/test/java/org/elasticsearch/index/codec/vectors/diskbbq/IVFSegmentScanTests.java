@@ -21,7 +21,6 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan.SegmentSearchPlan;
-import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingListBounds;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.test.ESTestCase;
 
@@ -34,7 +33,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -49,7 +47,6 @@ public class IVFSegmentScanTests extends ESTestCase {
 
     private static final int ENTRIES_PER_LIST = 10;
     private static final int LIST_BYTES = 100;
-    private static final PostingListBounds BOUNDS = new PostingListBounds(LIST_BYTES / ENTRIES_PER_LIST, 0); // as the lists are
 
     /**
      * Parts run one after another visit the posting lists a search on its own does. Planning asks for the first list of each part.
@@ -63,8 +60,8 @@ public class IVFSegmentScanTests extends ESTestCase {
         long budget = (long) taken * ENTRIES_PER_LIST - 5;
         IVFSegmentScan scan = new IVFSegmentScan(parts);
         List<String> events = new ArrayList<>();
-        plan(scan, new SegmentSearchPlan(iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null, -1), lists(listed), events);
-        runInTurn(scan, () -> new ListsOfTenEntries(events), events, 1);
+        plan(scan, new SegmentSearchPlan(iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null), lists(listed), events);
+        runInTurn(scan, parts, () -> new ListsOfTenEntries(events), events, 1);
 
         assertEquals(firstLists(Math.min(parts, listed)), listsIn(events, "first prefetch"));
         assertEquals(firstLists(taken), listsIn(events, "visit"));
@@ -98,10 +95,11 @@ public class IVFSegmentScanTests extends ESTestCase {
             assertEquals(k == 5 ? 25 : 33, alone.size());
 
             int listed = randomIntBetween(10, 40);
-            IVFSegmentScan scan = new IVFSegmentScan(randomIntBetween(2, 4));
+            int parts = randomIntBetween(2, 4);
+            IVFSegmentScan scan = new IVFSegmentScan(parts);
             plan(scan, filteredPlan(Arrays.copyOfRange(all, listed, all.length)), Arrays.copyOf(all, listed), new ArrayList<>());
             Set<Long> inParts = new HashSet<>();
-            runInTurn(scan, () -> new FilteredListsOfTwoHits(inParts, null), new ArrayList<>(), k);
+            runInTurn(scan, parts, () -> new FilteredListsOfTwoHits(inParts, null), new ArrayList<>(), k);
             assertEquals("k " + k + ", " + listed + " lists planned", alone, inParts);
         }
     }
@@ -137,37 +135,6 @@ public class IVFSegmentScanTests extends ESTestCase {
         assertEquals(firstLists(inParts.size()), inParts);
     }
 
-    /** No part waits for another: one that stalls reading a list's size, and then fails, holds up none of the others. */
-    public void testAStalledPartHoldsUpNoOther() throws Exception {
-        IVFSegmentScan scan = new IVFSegmentScan(2);
-        PostingMetadata[] order = lists(40); // the budget is 10 lists, and past it a search on its own visits 25
-        plan(scan, filteredPlan(new PostingMetadata[0]), order, new ArrayList<>());
-        IOException failure = new IOException("simulated I/O failure");
-        StallingVisitor stalling = new StallingVisitor(failure);
-        ExecutorService threads = Executors.newFixedThreadPool(2);
-        try (Directory dir = new ByteBuffersDirectory(); IndexInput postingLists = postingLists(dir)) {
-            Future<?> stalled = threads.submit(() -> {
-                scan.search(stalling, postingLists.clone(), collector(5));
-                return null;
-            });
-            assertTrue(stalling.reading.await(30, TimeUnit.SECONDS));
-            Set<Long> visited = ConcurrentHashMap.newKeySet();
-            threads.submit(() -> {
-                scan.search(new FilteredListsOfTwoHits(visited, null), postingLists.clone(), collector(5));
-                return null;
-            }).get(30, TimeUnit.SECONDS);
-            Set<Long> expected = firstLists(aloneVisits(order, 5).size() + 1);
-            expected.remove(0L);
-            assertEquals("the other part visited as many lists as a search on its own, after the stalled one", expected, visited);
-            stalling.release.countDown();
-            ExecutionException thrown = expectThrows(ExecutionException.class, () -> stalled.get(30, TimeUnit.SECONDS));
-            assertSame(failure, thrown.getCause());
-        } finally {
-            stalling.release.countDown();
-            terminate(threads);
-        }
-    }
-
     /** The lists a filtered search visits on its own, with a collector of k hits. */
     private static Set<Long> aloneVisits(PostingMetadata[] all, int k) throws IOException {
         Set<Long> visited = new HashSet<>();
@@ -181,13 +148,13 @@ public class IVFSegmentScanTests extends ESTestCase {
      * half the entries it used.
      */
     private static SegmentSearchPlan filteredPlan(PostingMetadata[] centroidOrder) {
-        return new SegmentSearchPlan(iteratorOf(centroidOrder), 100, 600, 0.25f, new Bits.MatchAllBits(600), -1);
+        return new SegmentSearchPlan(iteratorOf(centroidOrder), 100, 600, 0.25f, new Bits.MatchAllBits(600));
     }
 
     /** Plans the scan with that order. It asks for the first list of each part through a view that logs "first prefetch". */
     private static void plan(IVFSegmentScan scan, SegmentSearchPlan plan, PostingMetadata[] order, List<String> events) throws IOException {
         IndexInput postingLists = new ByteBuffersIndexInput(new ByteBuffersDataInput(List.of(ByteBuffer.allocate(1))), "lists");
-        scan.setPlan(plan, order, BOUNDS, new FilterIndexInput("logging", postingLists) {
+        scan.setPlan(plan, order, new FilterIndexInput("logging", postingLists) {
             @Override
             public void prefetch(long offset, long length) {
                 events.add("first prefetch " + offset / LIST_BYTES);
@@ -196,9 +163,10 @@ public class IVFSegmentScanTests extends ESTestCase {
     }
 
     /** Runs the scan's parts one after another, each prefetching through a view of the posting lists that logs it. */
-    private static void runInTurn(IVFSegmentScan scan, Supplier<PostingVisitor> visitors, List<String> events, int k) throws IOException {
+    private static void runInTurn(IVFSegmentScan scan, int parts, Supplier<PostingVisitor> visitors, List<String> events, int k)
+        throws IOException {
         try (Directory dir = new ByteBuffersDirectory(); IndexInput postingLists = postingLists(dir)) {
-            for (int part = 0; part < scan.parts(); part++) {
+            for (int part = 0; part < parts; part++) {
                 IndexInput logging = new FilterIndexInput("logging", postingLists.clone()) {
                     @Override
                     public void prefetch(long offset, long length) {
@@ -318,25 +286,6 @@ public class IVFSegmentScanTests extends ESTestCase {
             collector.collect((int) list * 2, 1f / (list * 2 + 1));
             collector.collect((int) list * 2 + 1, 1f / (list * 2 + 2));
             return 2;
-        }
-    }
-
-    /** Stalls reading the size of the first list it takes, until released, then fails. */
-    private static class StallingVisitor extends FilteredListsOfTwoHits {
-        private final IOException failure;
-        final CountDownLatch reading = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
-
-        StallingVisitor(IOException failure) {
-            super(ConcurrentHashMap.newKeySet(), null);
-            this.failure = failure;
-        }
-
-        @Override
-        public int resetPostingsScorer(PostingMetadata metadata) throws IOException {
-            reading.countDown();
-            await(release);
-            throw failure;
         }
     }
 

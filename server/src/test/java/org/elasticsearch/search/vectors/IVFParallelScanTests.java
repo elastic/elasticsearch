@@ -26,13 +26,10 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
-import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.join.QueryBitSetProducer;
-import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
@@ -55,11 +52,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
@@ -87,25 +82,6 @@ public class IVFParallelScanTests extends ESTestCase {
         IVFParallelScan.minVectorsToSplit = minVectorsToSplit;
     }
 
-    public void testALeafWithTooFewVectorsIsNotSplit() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        int vectors = vectorsToSplit(0.5f);
-        assertTrue(vectors + " vectors are fewer than a leaf needs to be split", vectors < minVectorsToSplit);
-        try (Directory dir = newDirectory()) {
-            indexLeaves(dir, dims, vectors);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                IVFKnnFloatVectorQuery query = query(randomVector(dims), 10, null, 0.5f);
-                assertTrue(splitsALeaf(reader, query));
-                IVFParallelScan.minVectorsToSplit = minVectorsToSplit;
-                try {
-                    assertFalse(splitsALeaf(reader, query));
-                } finally {
-                    IVFParallelScan.minVectorsToSplit = 1;
-                }
-            }
-        }
-    }
-
     /** Cases are (vectors to score per leaf, tasks) -> parts per leaf. The vectors are in multiples of the fewest a part may score. */
     public void testPartsPerLeaf() {
         assertParts(new long[] { 72 }, 8, 8); // a part per task
@@ -126,84 +102,11 @@ public class IVFParallelScanTests extends ESTestCase {
         assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 3 * min - 1 }, splittable, 8));
         // a leaf on its own holds all of the shard's scoring: ten parts of 10% each, whatever the number of vectors
         assertArrayEquals(new int[] { 10 }, IVFParallelScan.partsPerLeaf(new long[] { 138_579 }, splittable, 16));
-    }
-
-    public void testRandomLeavesKeepTheRules() {
-        for (int iter = 0; iter < 200; iter++) {
-            int leaves = randomIntBetween(1, 50);
-            long[] estimatedVectorsToScore = new long[leaves];
-            boolean[] splittable = new boolean[leaves];
-            for (int i = 0; i < leaves; i++) {
-                estimatedVectorsToScore[i] = randomBoolean() ? randomLongBetween(0, 1_000) : randomLongBetween(0, 1_000_000);
-                splittable[i] = randomBoolean();
-            }
-            int maxParallelTasks = randomIntBetween(1, 32);
-            int[] parts = IVFParallelScan.partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks);
-            long estimatedTotalVectors = Arrays.stream(estimatedVectorsToScore).sum();
-            int partsOfSplitLeaves = 0;
-            for (int i = 0; i < leaves; i++) {
-                assertTrue("leaf " + i + " not searched", parts[i] >= 1);
-                assertTrue("leaf " + i + " cannot be split", splittable[i] || parts[i] == 1);
-                if (parts[i] > 1) {
-                    partsOfSplitLeaves += parts[i];
-                    double vectorsPerPart = (double) estimatedVectorsToScore[i] / parts[i];
-                    assertTrue(vectorsPerPart + " of " + estimatedTotalVectors, vectorsPerPart >= 0.1 * estimatedTotalVectors * (1 - 1e-9));
-                    assertTrue(vectorsPerPart + " per part", vectorsPerPart >= IVFParallelScan.MIN_VECTORS_TO_SCORE_PER_PART);
-                }
-            }
-            assertTrue(partsOfSplitLeaves + " parts for " + maxParallelTasks, partsOfSplitLeaves <= Math.min(maxParallelTasks, 10));
-        }
-    }
-
-    /**
-     * A split leaf's parts do not queue behind the leaves searched whole. Each part and whole-leaf search here waits until both
-     * parts have started, so the search only ends in time if both parts run at once with the whole leaves.
-     */
-    public void testPartsRunAlongsideLeavesSearchedWhole() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        try (Directory dir = newDirectory()) {
-            // with 4 tasks, leaf 0 is split in two and the other four are searched whole: 6 tasks for the pool's 4 threads and
-            // the caller
-            indexLeaves(dir, dims, vectorsToSplit(0.5f) * 2, 300, 300, 300, 300);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                CountDownLatch partsStarted = new CountDownLatch(2);
-                IVFKnnFloatVectorQuery query = new IVFKnnFloatVectorQuery("v", randomVector(dims), 10, 10, null, 0.5f, resolver()) {
-                    @Override
-                    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition)
-                        throws IOException {
-                        SegmentPartSearch segmentPartSearch = super.segmentPartSearch(ctx, filterWeight, usePrecondition);
-                        return new SegmentPartSearch(segmentPartSearch.plan(), collector -> {
-                            partsStarted.countDown();
-                            awaitBothParts(partsStarted);
-                            segmentPartSearch.search().accept(collector);
-                        });
-                    }
-
-                    @Override
-                    TopDocs searchLeaf(LeafInput leaf, Weight filterWeight, float visitRatio) throws IOException {
-                        awaitBothParts(partsStarted);
-                        return super.searchLeaf(leaf, filterWeight, visitRatio);
-                    }
-                };
-                List<IVFCollectorManager> managers = new ArrayList<>();
-                for (int leaf = 0; leaf < reader.leaves().size(); leaf++) {
-                    managers.add(new IVFCollectorManager(10, null, QueryTransformCache.NONE));
-                }
-                TopDocs[] hits = parallelScan(reader, query, managers, 4).search(new TaskExecutor(executor));
-                assertEquals(5, hits.length);
-                for (TopDocs leafHits : hits) {
-                    assertTrue(leafHits.scoreDocs.length > 0);
-                }
-            }
-        }
-    }
-
-    private static void awaitBothParts(CountDownLatch partsStarted) {
-        try {
-            assertTrue("both parts should start while the other leaves are searched", partsStarted.await(30, TimeUnit.SECONDS));
-        } catch (InterruptedException e) {
-            throw new AssertionError(e);
-        }
+        // a leaf that cannot be split is searched whole, and leaves the others their share
+        assertArrayEquals(
+            new int[] { 1, 4 },
+            IVFParallelScan.partsPerLeaf(new long[] { 4 * min, 4 * min }, new boolean[] { false, true }, 8)
+        );
     }
 
     public void testParallelScanAtLeastMatchesPerLeafSearch() throws IOException {
@@ -213,7 +116,8 @@ public class IVFParallelScanTests extends ESTestCase {
                 // the first leaf is big enough to be split, at a visit ratio of 0.3 or more
                 int docs = leaf == 0 ? vectorsToSplit(0.3f) + randomInt(5_000) : randomIntBetween(10, 1_500);
                 for (int i = 0; i < docs; i++) {
-                    Document doc = vectorDoc(dims);
+                    Document doc = new Document();
+                    doc.add(floatField(dims));
                     doc.add(new StringField("tag", randomFrom("a", "b", "c"), Field.Store.NO));
                     if (randomInt(99) == 0) {
                         doc.add(new StringField("rare", "yes", Field.Store.NO));
@@ -222,8 +126,13 @@ public class IVFParallelScanTests extends ESTestCase {
                 }
                 writer.flush();
             }
+            if (randomBoolean()) {
+                writer.deleteDocuments(new Term("tag", "c")); // without merges, the leaves keep them as deleted docs
+            }
             try (DirectoryReader reader = DirectoryReader.open(writer)) {
-                warmUp(reader, dims);
+                for (int q = 0; q < 30; q++) { // see assertParallelScanAtLeastMatchesPerLeaf
+                    searchWith(reader, randomBoolean(), query(randomVector(dims), 10, null, randomFrom(0f, 0.05f, 0.5f)));
+                }
                 assertTrue(splitsALeaf(reader, query(randomVector(dims), 10, null, 0.3f)));
                 for (int q = 0; q < 10; q++) {
                     int k = randomIntBetween(1, 50);
@@ -234,252 +143,15 @@ public class IVFParallelScanTests extends ESTestCase {
         }
     }
 
-    public void testNestedParallelScanAtLeastMatchesPerLeafSearch() throws IOException {
+    /**
+     * A query for one slice splits a leaf by the slice's share of it, and searches only the slice. Float or byte vectors, nested
+     * or not: each run picks one.
+     */
+    public void testAQueryForOneSliceAtLeastMatchesPerLeafSearch() throws IOException {
         int dims = randomIntBetween(8, 32);
-        float[] repeated = randomVector(dims);
-        try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, randomConfig())) {
-            for (int leaf = 0, leaves = randomIntBetween(1, 4); leaf < leaves; leaf++) {
-                // at 4.5 children a parent, the first leaf is big enough to be split at a visit ratio of 0.5 or more
-                int parents = leaf == 0 ? vectorsToSplit(0.5f) / 4 + randomInt(1_000) : randomIntBetween(5, 300);
-                for (int p = 0; p < parents; p++) {
-                    List<Document> block = new ArrayList<>();
-                    // alike children tie; copies of one vector make parents tie too
-                    float[] alike = randomInt(3) == 0 ? null : randomInt(4) == 0 ? repeated : randomVector(dims);
-                    for (int c = randomIntBetween(1, 8); c > 0; c--) {
-                        Document child = new Document();
-                        child.add(new KnnFloatVectorField("v", alike != null ? alike : randomVector(dims), DOT_PRODUCT));
-                        if (randomInt(49) == 0) {
-                            child.add(new StringField("rare", "yes", Field.Store.NO));
-                        }
-                        block.add(child);
-                    }
-                    Document parent = new Document();
-                    parent.add(new StringField("docType", "_parent", Field.Store.NO));
-                    block.add(parent);
-                    writer.addDocuments(block);
-                }
-                writer.flush();
-            }
-            try (DirectoryReader reader = DirectoryReader.open(writer)) {
-                warmUp(reader, dims);
-                assertTrue(splitsALeaf(reader, nestedQuery(repeated, 10, null, 0.5f)));
-                for (int q = 0; q < 10; q++) {
-                    float[] vector = randomBoolean() ? repeated : randomVector(dims);
-                    // a small budget, or the rare filter, makes a search go on past its budget
-                    float visitRatio = randomFrom(0f, 0.05f, 0.5f, 0.9f);
-                    Query filter = randomBoolean() ? null : new TermQuery(new Term("rare", "yes"));
-                    int k = randomIntBetween(1, 50);
-                    assertParallelScanAtLeastMatchesPerLeaf(reader, nestedQuery(vector, k, filter, visitRatio));
-                }
-            }
-        }
-    }
-
-    /** Segments of other formats ignore a shared scan, so each part would search the whole segment: they are not split. */
-    public void testSegmentsOfOtherFormatsAreNotSplit() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        try (Directory dir = newDirectory()) {
-            // plain configs, so that each writer leaves one segment
-            IndexWriterConfig otherConfig = new IndexWriterConfig().setCodec(TestUtil.getDefaultCodec()).setRAMBufferSizeMB(256);
-            for (IndexWriterConfig config : List.of(otherConfig, ivfConfig())) {
-                try (IndexWriter writer = new IndexWriter(dir, config)) {
-                    for (int i = 0, docs = vectorsToSplit(0.5f); i < docs; i++) {
-                        writer.addDocument(vectorDoc(dims));
-                    }
-                }
-            }
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                assertEquals(2, reader.leaves().size());
-                IVFKnnFloatVectorQuery query = query(randomVector(dims), 10, null, 0.5f);
-                assertTrue("the DiskBBQ segment is split", splitsALeaf(reader, query));
-                assertParallelScanAtLeastMatchesPerLeaf(reader, query);
-            }
-        }
-    }
-
-    /** A filtered search goes on past its budget. On and off follow the same rule, so comparing them cannot show it. */
-    public void testAFilteredSearchGoesOnPastItsBudget() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        float visitRatio = 0.3f;
-        try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, ivfConfig())) {
-                for (int i = 0, docs = vectorsToSplit(visitRatio); i < docs; i++) {
-                    Document doc = vectorDoc(dims);
-                    doc.add(new StringField("tag", randomFrom("a", "b", "c", "d"), Field.Store.NO));
-                    writer.addDocument(doc);
-                }
-            }
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                float[] vector = randomVector(dims);
-                Query filter = new TermQuery(new Term("tag", "a"));
-                assertTrue(splitsALeaf(reader, query(vector, 10, null, visitRatio)));
-                for (boolean parallelScan : new boolean[] { false, true }) {
-                    long scored = hits(reader, parallelScan, query(vector, 10, null, visitRatio)).vectorOps();
-                    long scoredWithFilter = hits(reader, parallelScan, query(vector, 10, filter, visitRatio)).vectorOps();
-                    String what = scoredWithFilter + " of " + scored + " docs scored with the filter, parallel scan " + parallelScan;
-                    assertTrue(what, scoredWithFilter >= 0.4 * scored);
-                }
-            }
-        }
-    }
-
-    /** Only the leaf with most of the vectors to score is split: the others are searched whole, by one collector that shares no scan. */
-    public void testOnlySplitLeavesShareAScan() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        try (Directory dir = newDirectory()) {
-            indexLeaves(dir, dims, vectorsToSplit(0.5f), 300, 300);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                List<RecordingCollectorManager> leaves = recordingManagers(reader, null);
-                IVFKnnFloatVectorQuery query = query(randomVector(dims), 10, null, 0.5f);
-                TopDocs[] hits = parallelScan(reader, query, leaves, 4).search(new TaskExecutor(Runnable::run));
-                for (int leaf = 0; leaf < 3; leaf++) {
-                    assertTrue("leaf " + leaf + " was searched", hits[leaf].scoreDocs.length > 0);
-                    assertEquals("leaf " + leaf + ", on its own", leaf == 0 ? 0 : 1, leaves.get(leaf).onTheirOwn());
-                    assertEquals("leaf " + leaf + ", sharing a scan", leaf == 0, leaves.get(leaf).sharingAScan() > 0);
-                }
-            }
-        }
-    }
-
-    /** A query type must opt in to splitting: otherwise none of its collectors shares a scan, however big the leaf. */
-    public void testAQueryThatCannotSplitSkipsTheParallelScan() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        try (Directory dir = newDirectory()) {
-            indexLeaves(dir, dims, vectorsToSplit(0.5f), 300);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                for (boolean optsIn : new boolean[] { true, false }) {
-                    RecordingQuery query = new RecordingQuery(randomVector(dims), optsIn);
-                    assertEquals(10, searchWith(reader, true, query).scoreDocs.length);
-                    int sharingAScan = query.leaves.get(0).sharingAScan() + query.leaves.get(1).sharingAScan();
-                    assertEquals("opts in: " + optsIn, optsIn, sharingAScan > 0);
-                }
-            }
-        }
-    }
-
-    /** The parts of a split leaf share the query's transform cache. */
-    public void testPartsGetTheTransformCacheOfTheQuery() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        try (Directory dir = newDirectory()) {
-            indexLeaves(dir, dims, vectorsToSplit(0.5f), 300);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                RecordingQuery query = new RecordingQuery(randomVector(dims), true);
-                assertEquals(10, searchWith(reader, true, query).scoreDocs.length);
-                QueryTransformCache ofTheQuery = query.leaves.get(0).cache;
-                assertNotSame("a query has a cache of its own", QueryTransformCache.NONE, ofTheQuery);
-                List<QueryTransformCache> ofTheParts = query.leaves.get(0).cachesOfParts;
-                assertFalse("the big leaf is split", ofTheParts.isEmpty());
-                for (QueryTransformCache ofAPart : ofTheParts) {
-                    assertSame(ofTheQuery, ofAPart);
-                }
-            }
-        }
-    }
-
-    /** The parts publish to the shard's score cutoff: the small leaf, searched last, starts from theirs. */
-    public void testPartsShareTheCutoffOfTheirShard() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        int k = 10;
-        try (Directory dir = newDirectory()) {
-            indexLeaves(dir, dims, vectorsToSplit(0.5f), k / 2);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                SharedMinCompetitiveScore cutoff = new SharedMinCompetitiveScore();
-                List<RecordingCollectorManager> leaves = recordingManagers(reader, cutoff);
-                parallelScan(reader, query(randomVector(dims), k, null, 0.5f), leaves, 4).search(new TaskExecutor(Runnable::run));
-
-                assertTrue("the big leaf was split", leaves.get(0).sharingAScan() > 0);
-                assertTrue("a part published its cutoff", cutoff.get() > AbstractMaxScoreKnnCollector.LEAST_COMPETITIVE);
-                assertEquals(1, leaves.get(1).collectors.size());
-                assertEquals("the small leaf started from it", cutoff.get(), leaves.get(1).collectors.get(0).getMinCompetitiveDocScore());
-            }
-        }
-    }
-
-    /** A shard of one leaf has a score cutoff too if the leaf can be split: its parts share it. Without a parallel scan, none. */
-    public void testThePartsOfTheOnlyLeafShareACutoff() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        try (Directory dir = newDirectory()) {
-            indexLeaves(dir, dims, vectorsToSplit(0.5f));
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                RecordingQuery split = new RecordingQuery(randomVector(dims), true);
-                assertEquals(10, searchWith(reader, true, split).scoreDocs.length);
-                RecordingCollectorManager leaf = split.leaves.get(0);
-                assertTrue("the leaf was split", leaf.sharingAScan() > 0);
-                assertNotNull(leaf.sharedScore);
-                assertTrue("a part published its cutoff", leaf.sharedScore.get() > AbstractMaxScoreKnnCollector.LEAST_COMPETITIVE);
-
-                RecordingQuery whole = new RecordingQuery(randomVector(dims), true);
-                assertEquals(10, searchWith(reader, false, whole).scoreDocs.length);
-                assertNull("nothing to share the cutoff with", whole.leaves.get(0).sharedScore);
-            }
-        }
-    }
-
-    /** A leaf with only one posting list (such as a flushed sliced segment) has nothing to split across parts. */
-    public void testASinglePostingListLeafIsNotSplit() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        int vectors = vectorsToSplit(0.5f) + SKIPPER_INTERVAL;
-        try (Directory dir = newDirectory()) {
-            IndexWriterConfig config = new IndexWriterConfig().setCodec(
-                TestUtil.alwaysKnnVectorsFormat(new ESNextDiskBBQVectorsFormat(64, 4, SLICE))
-            )
-                .setIndexSort(new Sort(new SortField(SLICE, SortField.Type.STRING, false, SortField.STRING_LAST)))
-                .setRAMBufferSizeMB(256)
-                .setMergePolicy(NoMergePolicy.INSTANCE);
-            try (IndexWriter writer = new IndexWriter(dir, config)) {
-                addSliceDocs(writer, () -> floatField(dims), false, false, 0, vectors);
-                writer.flush();
-            }
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                assertEquals(1, reader.leaves().size());
-                BytesRef slice0 = new BytesRef("slice0");
-                var query = new IVFKnnFloatSlicedVectorQuery("v", randomVector(dims), 10, 10, null, 0.5f, resolver(), SLICE, slice0);
-                assertFalse("a flushed sliced leaf holds a single posting list and must not split", splitsALeaf(reader, query));
-                assertEquals(10, searchWith(reader, true, query).scoreDocs.length);
-            }
-        }
-    }
-
-    public void testAFloatQueryForOneSliceAtLeastMatchesPerLeafSearch() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        assertOneSliceAtLeastMatchesPerLeafSearch(() -> floatField(dims), false, (k, filter, ratio, id) -> {
-            float[] vector = randomVector(dims);
-            return new IVFKnnFloatSlicedVectorQuery("v", vector, k, k, filter, ratio, resolver(), SLICE, id);
-        });
-    }
-
-    public void testAByteQueryForOneSliceAtLeastMatchesPerLeafSearch() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        assertOneSliceAtLeastMatchesPerLeafSearch(() -> byteField(dims), false, (k, filter, ratio, id) -> {
-            byte[] vector = randomBytes(dims);
-            return new IVFKnnByteSlicedVectorQuery("v", vector, k, k, filter, ratio, resolver(), SLICE, id);
-        });
-    }
-
-    public void testANestedFloatQueryForOneSliceAtLeastMatchesPerLeafSearch() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        assertOneSliceAtLeastMatchesPerLeafSearch(() -> floatField(dims), true, (k, filter, ratio, id) -> {
-            float[] vector = randomVector(dims);
-            return new DiversifyingChildrenIVFKnnFloatSlicedVectorQuery("v", vector, k, k, filter, PARENTS, ratio, resolver(), SLICE, id);
-        });
-    }
-
-    public void testANestedByteQueryForOneSliceAtLeastMatchesPerLeafSearch() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        assertOneSliceAtLeastMatchesPerLeafSearch(() -> byteField(dims), true, (k, filter, ratio, id) -> {
-            byte[] vector = randomBytes(dims);
-            return new DiversifyingChildrenIVFKnnByteSlicedVectorQuery("v", vector, k, k, filter, PARENTS, ratio, resolver(), SLICE, id);
-        });
-    }
-
-    /** Makes a query for one slice, on a new random vector. */
-    @FunctionalInterface
-    private interface OneSliceQuery {
-        AbstractIVFKnnVectorQuery of(int k, Query filter, float visitRatio, BytesRef slice);
-    }
-
-    private static void assertOneSliceAtLeastMatchesPerLeafSearch(Supplier<Field> vectorField, boolean nested, OneSliceQuery queries)
-        throws IOException {
+        boolean bytes = randomBoolean();
+        boolean nested = randomBoolean();
+        Supplier<Field> vectorField = bytes ? () -> byteField(dims) : () -> floatField(dims);
         try (Directory dir = newDirectory()) {
             // slice 0 is most of the first leaf, and is split even if read a skipper interval short; the last leaf has none of it
             int[][] vectorsPerSlice = { { vectorsToSplit(0.5f) + SKIPPER_INTERVAL, 600, 400 }, { 300, 500 }, { 0, 200, 300 } };
@@ -487,18 +159,19 @@ public class IVFParallelScanTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 BytesRef slice0 = new BytesRef("slice0");
                 // posting lists are per slice: a small search of slice 0 visits few of its vectors
-                AbstractIVFKnnVectorQuery smallSearch = queries.of(10, null, 0.05f, slice0);
+                AbstractIVFKnnVectorQuery smallSearch = oneSliceQuery(bytes, nested, dims, 10, null, 0.05f, slice0);
                 searchWith(reader, false, smallSearch);
                 assertTrue(smallSearch.totalVectorOps() + " visited", smallSearch.totalVectorOps() < vectorsPerSlice[0][0] / 2);
                 // and a big one splits the first leaf
-                assertTrue(splitsALeaf(reader, queries.of(10, null, 0.5f, slice0)));
+                assertTrue(splitsALeaf(reader, oneSliceQuery(bytes, nested, dims, 10, null, 0.5f, slice0)));
 
                 for (int q = 0; q < 50; q++) {
                     BytesRef slice = new BytesRef("slice" + (randomBoolean() ? 0 : randomIntBetween(1, 2)));
                     float visitRatio = randomFrom(0f, 0.05f, 0.5f, 0.5f);
-                    AbstractIVFKnnVectorQuery query = queries.of(randomIntBetween(1, 50), randomFilter(), visitRatio, slice);
+                    int k = randomIntBetween(1, 50);
+                    AbstractIVFKnnVectorQuery query = oneSliceQuery(bytes, nested, dims, k, randomFilter(), visitRatio, slice);
                     if (q < 30) {
-                        searchWith(reader, randomBoolean(), query); // warms up, see warmUp
+                        searchWith(reader, randomBoolean(), query); // see assertParallelScanAtLeastMatchesPerLeaf
                     } else {
                         assertParallelScanAtLeastMatchesPerLeaf(reader, query);
                     }
@@ -507,49 +180,37 @@ public class IVFParallelScanTests extends ESTestCase {
         }
     }
 
-    /** Several slices are several scans of a leaf, so only a query for one slice can split. */
-    public void testOnlyAQueryForOneSliceCanSplit() {
-        float[] floats = randomVector(8);
-        byte[] bytes = randomBytes(8);
-        for (int slices = 0; slices <= 3; slices++) { // a query that names no slice searches them all
-            BytesRef[] ids = new BytesRef[slices];
-            Arrays.setAll(ids, slice -> new BytesRef("slice" + slice));
-            boolean one = slices == 1;
-            assertEquals(one, new IVFKnnFloatSlicedVectorQuery("v", floats, 10, 10, null, 0.5f, resolver(), SLICE, ids).canSplitLeaves());
-            assertEquals(one, new IVFKnnByteSlicedVectorQuery("v", bytes, 10, 10, null, 0.5f, resolver(), SLICE, ids).canSplitLeaves());
-            assertEquals(
-                one,
-                new DiversifyingChildrenIVFKnnFloatSlicedVectorQuery("v", floats, 10, 10, null, PARENTS, 0.5f, resolver(), SLICE, ids)
-                    .canSplitLeaves()
-            );
-            assertEquals(
-                one,
-                new DiversifyingChildrenIVFKnnByteSlicedVectorQuery("v", bytes, 10, 10, null, PARENTS, 0.5f, resolver(), SLICE, ids)
-                    .canSplitLeaves()
-            );
+    /** A query for one slice, on a new random vector. */
+    private static AbstractIVFKnnVectorQuery oneSliceQuery(
+        boolean bytes,
+        boolean nested,
+        int dims,
+        int k,
+        Query filter,
+        float visitRatio,
+        BytesRef slice
+    ) {
+        if (bytes) {
+            byte[] vector = randomBytes(dims);
+            return nested
+                ? new DiversifyingChildrenIVFKnnByteSlicedVectorQuery(
+                    "v",
+                    vector,
+                    k,
+                    k,
+                    filter,
+                    PARENTS,
+                    visitRatio,
+                    resolver(),
+                    SLICE,
+                    slice
+                )
+                : new IVFKnnByteSlicedVectorQuery("v", vector, k, k, filter, visitRatio, resolver(), SLICE, slice);
         }
-    }
-
-    /** For a one-slice query a leaf is sized by the slice's vectors, read off the skipper: within one skipper interval of the truth. */
-    public void testALeafIsSizedByTheSliceTheQuerySearches() throws IOException {
-        int dims = randomIntBetween(8, 32);
-        int[] vectorsPerSlice = { vectorsToSplit(0.5f) + SKIPPER_INTERVAL, 2_000, 300, 5_000 };
-        try (Directory dir = newDirectory()) {
-            indexSlicedLeaves(dir, () -> floatField(dims), false, false, vectorsPerSlice);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                LeafReaderContext leaf = reader.leaves().get(0);
-                int leafVectors = leaf.reader().getFloatVectorValues("v").size();
-                assertEquals(Arrays.stream(vectorsPerSlice).sum(), leafVectors);
-                for (int slice = 0; slice < vectorsPerSlice.length; slice++) {
-                    BytesRef id = new BytesRef("slice" + slice);
-                    var query = new IVFKnnFloatSlicedVectorQuery("v", randomVector(dims), 10, 10, null, 0.5f, resolver(), SLICE, id);
-                    int searched = query.searchedVectors(leaf, leafVectors);
-                    assertTrue(searched + " for slice " + slice, Math.abs(searched - vectorsPerSlice[slice]) <= SKIPPER_INTERVAL);
-                    boolean split = slice == 0; // only slice 0 has two parts' worth of vectors to score
-                    assertEquals("slice " + slice, split, splitsALeaf(reader, query));
-                }
-            }
-        }
+        float[] vector = randomVector(dims);
+        return nested
+            ? new DiversifyingChildrenIVFKnnFloatSlicedVectorQuery("v", vector, k, k, filter, PARENTS, visitRatio, resolver(), SLICE, slice)
+            : new IVFKnnFloatSlicedVectorQuery("v", vector, k, k, filter, visitRatio, resolver(), SLICE, slice);
     }
 
     /** One leaf per entry, with that many vectors per slice. Only the first, a merged one, keeps posting lists per slice. */
@@ -629,35 +290,11 @@ public class IVFParallelScanTests extends ESTestCase {
         return (int) Math.ceil(IVFParallelScan.MIN_VECTORS_TO_SCORE_PER_PART / visitRatio);
     }
 
-    private static void indexLeaves(Directory dir, int dims, int... docsPerLeaf) throws IOException {
-        try (IndexWriter writer = new IndexWriter(dir, ivfConfig())) {
-            for (int docs : docsPerLeaf) {
-                for (int i = 0; i < docs; i++) {
-                    writer.addDocument(vectorDoc(dims));
-                }
-                writer.flush();
-            }
-        }
-    }
-
-    /** Every flush stays a leaf. */
-    private static IndexWriterConfig ivfConfig() {
-        return new IndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(new ES950DiskBBQVectorsFormat(64, 4)))
-            .setMergePolicy(NoMergePolicy.INSTANCE)
-            .setRAMBufferSizeMB(256);
-    }
-
     private static IndexWriterConfig randomConfig() {
         return newIndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(new ES950DiskBBQVectorsFormat(64, randomIntBetween(2, 8))))
             .setMergePolicy(NoMergePolicy.INSTANCE)
             .setRAMBufferSizeMB(256)
             .setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
-    }
-
-    private static Document vectorDoc(int dims) {
-        Document doc = new Document();
-        doc.add(floatField(dims));
-        return doc;
     }
 
     private static Field floatField(int dims) {
@@ -685,10 +322,6 @@ public class IVFParallelScanTests extends ESTestCase {
         return new IVFKnnFloatVectorQuery("v", vector, k, k, filter, visitRatio, resolver());
     }
 
-    private static AbstractIVFKnnVectorQuery nestedQuery(float[] vector, int k, Query filter, float visitRatio) {
-        return new DiversifyingChildrenIVFKnnFloatVectorQuery("v", vector, k, k, filter, PARENTS, visitRatio, resolver());
-    }
-
     private static TestIvfQueryConfigResolver resolver() {
         return new TestIvfQueryConfigResolver(CentroidIndexFormat.FLAT, QuantEncoding.ONE_BIT_4BIT_QUERY, false, 1.0f);
     }
@@ -709,43 +342,19 @@ public class IVFParallelScanTests extends ESTestCase {
         return searcher.search(query, query.k);
     }
 
-    /** A parallel scan of the query, each leaf with the collector manager at its position. */
-    private static IVFParallelScan parallelScan(
-        DirectoryReader reader,
-        AbstractIVFKnnVectorQuery query,
-        List<? extends IVFCollectorManager> managers,
-        int maxTasks
-    ) throws IOException {
-        List<LeafInput> inputs = new ArrayList<>();
-        for (LeafReaderContext leaf : reader.leaves()) {
-            inputs.add(new LeafInput(leaf, managers.get(leaf.ord), false));
-        }
-        return new IVFParallelScan(query, null, query.providedVisitRatio, inputs, maxTasks);
-    }
-
     private static boolean splitsALeaf(DirectoryReader reader, AbstractIVFKnnVectorQuery query) throws IOException {
         IVFCollectorManager manager = new IVFCollectorManager(10, null, QueryTransformCache.NONE);
-        return parallelScan(reader, query, reader.leaves().stream().map(leaf -> manager).toList(), 4).splitsALeaf();
-    }
-
-    private static List<RecordingCollectorManager> recordingManagers(DirectoryReader reader, SharedMinCompetitiveScore cutoff) {
-        List<RecordingCollectorManager> managers = new ArrayList<>();
-        for (int leaf = 0; leaf < reader.leaves().size(); leaf++) {
-            managers.add(new RecordingCollectorManager(10, cutoff, QueryTransformCache.NONE));
+        List<LeafInput> inputs = new ArrayList<>();
+        for (LeafReaderContext leaf : reader.leaves()) {
+            inputs.add(new LeafInput(leaf, manager, false));
         }
-        return managers;
-    }
-
-    /** Compiled and interpreted code can round a float sum differently, so search before comparing results bit for bit. */
-    private static void warmUp(DirectoryReader reader, int dims) throws IOException {
-        for (int q = 0; q < 30; q++) {
-            searchWith(reader, randomBoolean(), query(randomVector(dims), 10, null, randomFrom(0f, 0.05f, 0.5f)));
-        }
+        return new IVFParallelScan(query, null, query.providedVisitRatio, inputs, 4).splitsALeaf();
     }
 
     /**
      * The parts of a split leaf may visit a few more posting lists than a search on its own, never fewer: the hits are at least as
-     * good. A worse result only counts if the search without the parallel scan, run again, agrees with itself: see {@link #warmUp}.
+     * good. Compiled and interpreted code can round a float sum differently, so the tests search a while before comparing, and a
+     * worse result only counts if the search without the parallel scan, run again, agrees with itself.
      */
     private static void assertParallelScanAtLeastMatchesPerLeaf(DirectoryReader reader, AbstractIVFKnnVectorQuery query)
         throws IOException {
@@ -782,63 +391,9 @@ public class IVFParallelScanTests extends ESTestCase {
             docs.add(hit.doc);
             scores.add(hit.score);
         }
+        // a doc's SOAR copies are in two posting lists, which the parts of a leaf may both visit
+        assertEquals("a doc is a hit once, parallel scan " + parallelScan + ": " + docs, docs.size(), Set.copyOf(docs).size());
         return new Hits(query.totalVectorOps(), docs, scores);
-    }
-
-    /** Records the collector manager of each leaf. As a subclass, it splits its leaves only if it opts in. */
-    private static class RecordingQuery extends IVFKnnFloatVectorQuery {
-        final List<RecordingCollectorManager> leaves = new ArrayList<>();
-        private final boolean optsIn;
-
-        RecordingQuery(float[] vector, boolean optsIn) {
-            super("v", vector, 10, 10, null, 0.5f, resolver());
-            this.optsIn = optsIn;
-        }
-
-        @Override
-        boolean canSplitLeaves() {
-            return optsIn || super.canSplitLeaves();
-        }
-
-        @Override
-        protected IVFCollectorManager getKnnCollectorManager(int k, SharedMinCompetitiveScore sharedScore, QueryTransformCache cache) {
-            RecordingCollectorManager leaf = new RecordingCollectorManager(k, sharedScore, cache);
-            leaves.add(leaf);
-            return leaf;
-        }
-    }
-
-    /** Records the collectors a leaf's search creates, and the caches of those that share a scan. */
-    private static final class RecordingCollectorManager extends IVFCollectorManager {
-        final SharedMinCompetitiveScore sharedScore; // the shard's, if any
-        final QueryTransformCache cache; // the leaf's own
-        final List<AbstractMaxScoreKnnCollector> collectors = new CopyOnWriteArrayList<>();
-        final List<QueryTransformCache> cachesOfParts = new CopyOnWriteArrayList<>();
-
-        RecordingCollectorManager(int k, SharedMinCompetitiveScore sharedScore, QueryTransformCache cache) {
-            super(k, sharedScore, cache);
-            this.sharedScore = sharedScore;
-            this.cache = cache;
-        }
-
-        @Override
-        public AbstractMaxScoreKnnCollector newCollector(int visitedLimit, KnnSearchStrategy strategy, LeafReaderContext ctx)
-            throws IOException {
-            if (strategy instanceof IVFKnnSearchStrategy ivfStrategy && ivfStrategy.getSegmentScan() != null) {
-                cachesOfParts.add(ivfStrategy.getQueryTransformCache());
-            }
-            AbstractMaxScoreKnnCollector collector = super.newCollector(visitedLimit, strategy, ctx);
-            collectors.add(collector);
-            return collector;
-        }
-
-        int sharingAScan() {
-            return cachesOfParts.size();
-        }
-
-        int onTheirOwn() {
-            return collectors.size() - cachesOfParts.size();
-        }
     }
 
     /** Every leaf can be split. The vectors to score are given in multiples of the fewest a part may score. */

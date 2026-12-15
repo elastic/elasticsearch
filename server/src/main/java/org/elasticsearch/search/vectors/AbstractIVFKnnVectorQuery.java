@@ -40,6 +40,7 @@ import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.IOConsumer;
 import org.apache.lucene.util.IOSupplier;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.Nullable;
@@ -364,7 +365,11 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         boolean usePrecondition
     ) throws IOException;
 
-    /** Whether a leaf's search may be split into parts sharing one scan. A query type opts in if it scans a leaf once. */
+    /**
+     * Whether a leaf's search may be split into parts sharing one scan, which {@link #segmentPartSearch} then sets up. A query
+     * type can split if it scans a leaf once. Nested queries can too: each part keeps its best child per parent, and the scan
+     * gathers them into one collector before it counts parents.
+     */
     boolean canSplitLeaves() {
         return false;
     }
@@ -375,14 +380,49 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
      */
     record SegmentPartSearch(IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
 
+    /** Searches a leaf, or plans the scan its parts share, with the query vector for the leaf's segment. */
+    @FunctionalInterface
+    interface LeafVectorSearch {
+        void search(KnnCollector collector, AcceptDocs acceptDocs) throws IOException;
+    }
+
     /**
-     * Works out the search of a leaf's parts, once. A filter is read once, by the plan, and the parts reuse its accepted docs,
-     * of which they only read what the plan has already computed. Without a filter, the plan and each part build their own, on
-     * their own thread: Lucene's test readers check that live docs are read by the thread that acquired them. Only called when
-     * {@link #canSplitLeaves()}, for a leaf with posting lists ({@link #postingListsReader}).
+     * Works out the search of a leaf's parts, once. Only called when {@link #canSplitLeaves()}, for a leaf with posting lists
+     * ({@link #postingListsReader}). A query type that can split implements it with {@link #segmentPartSearch(LeafReaderContext,
+     * Weight, LeafVectorSearch, LeafVectorSearch)}.
      */
     SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * The search of a leaf's parts, which {@code plan} and {@code search} run with the leaf's accepted docs
+     * ({@link #splitLeafAcceptDocs}). A filter is read once, by the plan, and the parts reuse its accepted docs, of which they only
+     * read what the plan has already computed. Without a filter, the plan and each part build their own, on their own thread:
+     * Lucene's test readers check that live docs are read by the thread that acquired them.
+     */
+    final SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, LeafVectorSearch plan, LeafVectorSearch search) {
+        SetOnce<AcceptDocs> planned = new SetOnce<>(); // the plan's, which the parts reuse if there is a filter
+        return new SegmentPartSearch(collector -> {
+            AcceptDocs acceptDocs = splitLeafAcceptDocs(ctx, filterWeight);
+            if (acceptDocs != null) {
+                planned.set(acceptDocs);
+                plan.search(collector, acceptDocs);
+            }
+        }, collector -> {
+            AcceptDocs acceptDocs = filterWeight == null ? splitLeafAcceptDocs(ctx, null) : planned.get();
+            if (acceptDocs != null) {
+                search.search(collector, acceptDocs);
+            }
+        });
+    }
+
+    /**
+     * The docs the search of a split leaf may match: those of {@link #leafAcceptDocs}, unless the query searches a data slice.
+     * Null if there are none.
+     */
+    AcceptDocs splitLeafAcceptDocs(LeafReaderContext ctx, Weight filterWeight) throws IOException {
+        return leafAcceptDocs(ctx, filterWeight);
     }
 
     /**
@@ -573,20 +613,28 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
          * @param searchesQueryVector whether the leaf searches with the query's own vector
          */
         IVFKnnSearchStrategy newSearchStrategy(float visitRatio, int numCands, int queryK, boolean searchesQueryVector) {
+            return newSearchStrategy(visitRatio, numCands, queryK, searchesQueryVector, null);
+        }
+
+        /**
+         * As {@link #newSearchStrategy(float, int, int, boolean)}, for one part of the leaf's search.
+         * @param segmentScan shared by the parts of the leaf's search, or null if the leaf is searched whole
+         */
+        IVFKnnSearchStrategy newSearchStrategy(
+            float visitRatio,
+            int numCands,
+            int queryK,
+            boolean searchesQueryVector,
+            @Nullable IVFSegmentScan segmentScan
+        ) {
             return new IVFKnnSearchStrategy(
                 visitRatio,
                 numCands,
                 queryK,
                 sharedScore,
-                searchesQueryVector ? queryTransformCache : QueryTransformCache.NONE
+                searchesQueryVector ? queryTransformCache : QueryTransformCache.NONE,
+                segmentScan
             );
-        }
-
-        /** As {@link #newSearchStrategy}, for one part of the leaf's search: with the scan its parts share. */
-        IVFKnnSearchStrategy newPartSearchStrategy(float visitRatio, int numCands, int queryK, IVFSegmentScan scan) {
-            // always the query's cache: only ASH reads it, and an ASH segment is never preconditioned, so it searches with the
-            // query's own vector
-            return new IVFKnnSearchStrategy(visitRatio, numCands, queryK, sharedScore, queryTransformCache, scan);
         }
 
         @Override

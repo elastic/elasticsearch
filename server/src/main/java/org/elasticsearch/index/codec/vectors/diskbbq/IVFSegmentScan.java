@@ -11,13 +11,10 @@ package org.elasticsearch.index.codec.vectors.diskbbq;
 
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
-import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingListBounds;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryQuantizerResult;
-import org.elasticsearch.search.vectors.BulkKnnCollector;
 
 import java.io.IOException;
 import java.util.Queue;
@@ -40,25 +37,16 @@ public final class IVFSegmentScan {
     /**
      * What any search of a segment needs before it visits a posting list. The budget is in posting list entries.
      * @param centroidOrder the segment's posting lists, best centroid first
-     * @param sliceOrd the data slice searched, or -1 for the whole segment
      */
-    record SegmentSearchPlan(
-        CentroidIterator centroidOrder,
-        long budget,
-        int numVectors,
-        float percentFiltered,
-        Bits acceptBits,
-        int sliceOrd
-    ) {}
+    record SegmentSearchPlan(CentroidIterator centroidOrder, long budget, int numVectors, float percentFiltered, Bits acceptBits) {}
 
     private static final PostingMetadata[] NO_LISTS = new PostingMetadata[0];
 
-    private final int parts;
+    private final int parts; // as many posting lists are prefetched ahead, one for each part to take next
     private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache = new ConcurrentHashMap<>();
     // set once, before the parts start
     private volatile SegmentSearchPlan plan; // null if the segment has nothing to search
     private volatile PostingMetadata[] order; // the posting lists the parts take, best first; null until planned
-    private volatile PostingListBounds bounds; // what the order was listed by
 
     private final AtomicInteger nextList = new AtomicInteger(); // the place in the order of the next list to take
     private final AtomicLong budgetUsed = new AtomicLong(); // entries of the lists taken within the budget
@@ -74,11 +62,6 @@ public final class IVFSegmentScan {
         this.partsRunning = new AtomicInteger(parts);
     }
 
-    /** How many parts share the scan. That many posting lists are prefetched ahead, one for each part to take next. */
-    public int parts() {
-        return parts;
-    }
-
     /** The query quantized per centroid, shared so that each centroid's is computed once. */
     public ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache() {
         return quantizedQueryCache;
@@ -87,15 +70,13 @@ public final class IVFSegmentScan {
     /**
      * Plans the scan, once, before the parts start ({@code IVFVectorsReader#planSegmentScan}): they take posting lists from
      * {@code order}, then the rest of the plan's centroid order. The first list each part takes is prefetched here.
-     * @param bounds the fewest entries a list holds, by its length, that the order was listed by: checked as the parts read lists
      */
-    void setPlan(SegmentSearchPlan plan, PostingMetadata[] order, PostingListBounds bounds, IndexInput postingLists) throws IOException {
+    void setPlan(SegmentSearchPlan plan, PostingMetadata[] order, IndexInput postingLists) throws IOException {
         assert this.order == null : "a scan is planned once";
         for (int list = 0; list < Math.min(parts, order.length); list++) {
             postingLists.prefetch(order[list].offset(), order[list].length());
         }
         this.plan = plan;
-        this.bounds = bounds;
         this.order = order; // last: a part that reads it sees the plan
     }
 
@@ -176,11 +157,7 @@ public final class IVFSegmentScan {
         if (list + parts < order.length) {
             postingLists.prefetch(order[list + parts].offset(), order[list + parts].length());
         }
-        long entries = visitor.resetPostingsScorer(order[list]);
-        // a list with fewer entries than its bounds say would leave the order short of the budget: only slower, so asserted here
-        assert entries >= bounds.fewestEntries(order[list].length())
-            : "a posting list of [" + order[list].length() + "] bytes holds [" + entries + "] entries, fewer than its format's bounds";
-        return entries;
+        return visitor.resetPostingsScorer(order[list]);
     }
 
     private void scoreList(PostingVisitor visitor, KnnCollector collector) throws IOException {
@@ -273,30 +250,11 @@ public final class IVFSegmentScan {
     private void gatherHitsInto(KnnCollector collector) {
         for (KnnCollector other : collectors) {
             if (other != collector) {
-                TopDocs hits = other instanceof BulkKnnCollector bulk ? bulk.unsortedTopK() : other.topDocs();
-                if (hits != null) {
-                    collect(collector, hits.scoreDocs);
+                for (ScoreDoc hit : other.topDocs().scoreDocs) {
+                    collector.collect(hit.doc, hit.score);
                 }
             }
         }
         finalCollector = collector;
-    }
-
-    private static void collect(KnnCollector collector, ScoreDoc[] hits) {
-        if (hits.length > 0 && collector instanceof BulkKnnCollector bulk) {
-            int[] docs = new int[hits.length];
-            float[] scores = new float[hits.length];
-            float best = Float.NEGATIVE_INFINITY;
-            for (int i = 0; i < hits.length; i++) {
-                docs[i] = hits[i].doc;
-                scores[i] = hits[i].score;
-                best = Math.max(best, scores[i]);
-            }
-            bulk.bulkCollect(docs, scores, hits.length, best);
-        } else {
-            for (ScoreDoc hit : hits) {
-                collector.collect(hit.doc, hit.score);
-            }
-        }
     }
 }

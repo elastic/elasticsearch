@@ -388,7 +388,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     /**
      * Returns true if this field has an IVF structure (centroids), false if it should fall back to the raw delegate.
      */
-    public boolean hasIvfStructure(String field) {
+    private boolean hasIvfStructure(String field) {
         return numPostingLists(field) > 0;
     }
 
@@ -464,7 +464,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             ? budget
             : filteredContinuationBudget(budget, plan.percentFiltered(), knnCollector.k());
         final PostingListBounds bounds = postingListBounds(query.fieldInfo(), query.entry());
-        segmentScan.setPlan(plan, postingOrder(plan.centroidOrder(), listed, bounds), bounds, query.entry().postingListSlice(ivfClusters));
+        segmentScan.setPlan(plan, postingOrder(plan.centroidOrder(), listed, bounds), query.entry().postingListSlice(ivfClusters));
     }
 
     /** A query of the segment's field: what planning a search and visiting posting lists both need. */
@@ -548,9 +548,6 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (plan == null) {
             return; // no vectors in this segment / slice
         }
-        // the order and budget are the plan's slice's: a part of another slice would visit lists outside its own
-        assert sliceOrd(query.esAcceptDocs()) == plan.sliceOrd()
-            : "a part searches slice [" + sliceOrd(query.esAcceptDocs()) + "] of a scan planned for slice [" + plan.sliceOrd() + "]";
         // own live docs per part (Lucene's test readers check that the acquiring thread reads them); a filter's are shared
         Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
         PostingVisitor visitor = postingVisitor(query, visitorBits);
@@ -621,12 +618,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             visitRatio
         );
         long budget = maxVectorsToVisit(entry, visitRatio, numVectors);
-        return new SegmentSearchPlan(centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits(), sliceOrd(esAcceptDocs));
-    }
-
-    /** The data slice a search is of, or -1 for the whole segment. */
-    private static int sliceOrd(ESAcceptDocs esAcceptDocs) {
-        return esAcceptDocs == null ? -1 : esAcceptDocs.sliceOrd();
+        return new SegmentSearchPlan(centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
     }
 
     /**

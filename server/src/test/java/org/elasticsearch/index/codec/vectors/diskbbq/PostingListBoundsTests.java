@@ -32,6 +32,8 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingLis
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.search.vectors.QueryTransformCache;
@@ -42,49 +44,19 @@ import java.io.IOException;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
-public class IVFVectorsReaderBudgetTests extends ESTestCase {
+/**
+ * A split segment's scan lists the posting lists its budget can reach by their lengths ({@link IVFVectorsReader#postingOrder}), with
+ * the fewest entries each format says a list of that length holds. A format that overstated it would leave the list short: the
+ * last part of the scan would go on alone, with the same hits, but slower.
+ */
+public class PostingListBoundsTests extends ESTestCase {
 
     private static final String FIELD = "vector";
-
-    public void testDefaultBudgetOfAMillionVectorSegment() {
-        // k=10 with the default num_candidates of 15 scans about 1% of the vectors
-        assertEquals(0.00976f, IVFVectorsReader.segmentVisitRatio(15, 10, 1_000_000), 1e-5f);
-        // twice the ratio in posting list entries: SOAR puts a vector in up to two posting lists
-        assertEquals(1_000_000, IVFVectorsReader.visitBudget(0.5f, 1_000_000));
-    }
-
-    /**
-     * Lists are listed until the fewest entries they hold reach the budget: their length, less the overhead, over the most bytes
-     * an entry takes.
-     */
-    public void testListsAreListedUntilTheFewestEntriesTheyHoldReachTheBudget() throws IOException {
-        PostingListBounds bounds = new PostingListBounds(30, 10); // at least (100 - 10) / 30 = 3 entries a list of 100 bytes
-        assertEquals(1, IVFVectorsReader.postingOrder(centroidOrder(listsOf(6, 100)), 1, bounds).length);
-        assertEquals(1, IVFVectorsReader.postingOrder(centroidOrder(listsOf(6, 100)), 3, bounds).length);
-        assertEquals(2, IVFVectorsReader.postingOrder(centroidOrder(listsOf(6, 100)), 4, bounds).length);
-        assertEquals(4, IVFVectorsReader.postingOrder(centroidOrder(listsOf(6, 100)), 10, bounds).length); // 9 entries in three
-        assertEquals(6, IVFVectorsReader.postingOrder(centroidOrder(listsOf(6, 100)), 1_000, bounds).length); // as many as there are
-        assertEquals(6, IVFVectorsReader.postingOrder(centroidOrder(listsOf(6, 10)), 1, bounds).length); // no entry is sure in any
-    }
-
-    /**
-     * A filtered search goes on past its budget until it scored twice the filter's share of the budget, at most half the budget
-     * and at least k docs. Its parts take lists past the budget too: the entries it is expected to visit, if the filter's matches
-     * are spread evenly, and at least the budget.
-     */
-    public void testAFilteredSearchListsTheEntriesItIsExpectedToVisit() {
-        assertEquals(1_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0f, 10)); // nothing passes the filter
-        assertEquals(2_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.1f, 10)); // 200 docs scored at 10%: 2,000 entries
-        assertEquals(2_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.25f, 10)); // half the budget: 500 docs, 2,000 entries
-        assertEquals(1_250, IVFVectorsReader.filteredContinuationBudget(1_000, 0.4f, 10)); // half the budget at 40%: 1,250 entries
-        assertEquals(1_000, IVFVectorsReader.filteredContinuationBudget(1_000, 1f, 10)); // within the budget: at least the budget
-        assertEquals(20_000, IVFVectorsReader.filteredContinuationBudget(10_000, 0.001f, 10)); // 20 docs at 0.1%: 20,000 entries
-        assertEquals(100_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.001f, 100)); // k docs at 0.1%: 100,000 entries
-    }
 
     /**
      * A scan's plan goes by what its format says of the fewest entries a posting list holds, by its length: that holds for every
      * list of a segment, whatever its format, quantization, similarity, doc ids and whether it was flushed or merged.
+     * Merged sliced segments write their lists as unsliced ones do.
      */
     public void testPostingListBoundsHoldForEveryList() throws IOException {
         int dims = randomIntBetween(8, 300);
@@ -95,16 +67,9 @@ public class IVFVectorsReaderBudgetTests extends ESTestCase {
         int vectors = randomIntBetween(1_000, 3_000);
         int docsPerVector = randomFrom(1, 1, 3, 50); // gaps between the doc ids of a list
         boolean byteVectors = randomBoolean();
-        KnnVectorsFormat format = byteVectors
-            ? new ESNextDiskBBQVectorsFormat(randomFrom(QuantEncoding.values()), randomIntBetween(64, 128), randomIntBetween(2, 8), null)
-            : randomFormat();
+        KnnVectorsFormat format = randomFormat(byteVectors);
         // one flushed segment, unless it is merged
         IndexWriterConfig config = new IndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(format)).setRAMBufferSizeMB(256);
-        // segment,
-        // unless
-        // it
-        // is
-        // merged
         int checked = 0;
         try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, config)) {
             boolean merge = randomBoolean();
@@ -141,7 +106,7 @@ public class IVFVectorsReaderBudgetTests extends ESTestCase {
             vectorsReader = perField.getFieldReader(FIELD);
         }
         IVFVectorsReader<?> reader = (IVFVectorsReader<?>) vectorsReader;
-        if (reader.hasIvfStructure(FIELD) == false) {
+        if (reader.numPostingLists(FIELD) == 0) {
             return 0; // its vectors are searched flat
         }
         return checkEveryList(reader, leaf.getFieldInfos().fieldInfo(FIELD), leaf.maxDoc(), dims);
@@ -190,11 +155,19 @@ public class IVFVectorsReaderBudgetTests extends ESTestCase {
         return listed;
     }
 
-    private static KnnVectorsFormat randomFormat() {
+    /** A DiskBBQ format: any for float vectors, one that indexes them for byte vectors. */
+    private static KnnVectorsFormat randomFormat(boolean byteVectors) {
         int vectorsPerCluster = randomIntBetween(64, 128);
-        return switch (randomIntBetween(0, 4)) {
-            case 0 -> new ES920DiskBBQVectorsFormat(vectorsPerCluster, randomIntBetween(2, 8));
-            case 1 -> new ES940DiskBBQVectorsFormat(
+        int centroidsPerParent = randomIntBetween(2, 8);
+        QuantEncoding encoding = randomFrom(QuantEncoding.values());
+        int formats = byteVectors ? 2 : 7;
+        return switch (randomInt(formats - 1)) {
+            case 0 -> new ESNextDiskBBQVectorsFormat(encoding, vectorsPerCluster, centroidsPerParent, null);
+            case 1 -> new ES970DiskBBQVectorsFormat(encoding, vectorsPerCluster, centroidsPerParent, null);
+            case 2 -> new ESNextDiskASHVectorsFormat(vectorsPerCluster, centroidsPerParent, null);
+            case 3 -> new ES970DiskASHVectorsFormat(vectorsPerCluster, centroidsPerParent, null);
+            case 4 -> new ES950DiskBBQVectorsFormat(encoding, vectorsPerCluster, centroidsPerParent);
+            case 5 -> new ES940DiskBBQVectorsFormat(
                 randomFrom(
                     ES940DiskBBQVectorsFormat.QuantEncoding.ONE_BIT_4BIT_QUERY,
                     ES940DiskBBQVectorsFormat.QuantEncoding.TWO_BIT_4BIT_QUERY_PACKED,
@@ -202,36 +175,10 @@ public class IVFVectorsReaderBudgetTests extends ESTestCase {
                     ES940DiskBBQVectorsFormat.QuantEncoding.SEVEN_BIT_SYMMETRIC
                 ),
                 vectorsPerCluster,
-                randomIntBetween(2, 8)
+                centroidsPerParent
             );
-            case 2 -> new ES950DiskBBQVectorsFormat(randomFrom(QuantEncoding.values()), vectorsPerCluster, randomIntBetween(2, 8));
-            case 3 -> new ESNextDiskBBQVectorsFormat(randomFrom(QuantEncoding.values()), vectorsPerCluster, randomIntBetween(2, 8), null);
-            case 4 -> new ESNextDiskASHVectorsFormat(vectorsPerCluster, randomIntBetween(2, 8), null);
+            case 6 -> new ES920DiskBBQVectorsFormat(vectorsPerCluster, centroidsPerParent);
             default -> throw new AssertionError();
-        };
-    }
-
-    private static PostingMetadata[] listsOf(int lists, long length) {
-        PostingMetadata[] order = new PostingMetadata[lists];
-        for (int i = 0; i < lists; i++) {
-            order[i] = new PostingMetadata(i * length, length, PostingMetadata.NO_ORDINAL, 0f);
-        }
-        return order;
-    }
-
-    private static CentroidIterator centroidOrder(PostingMetadata[] lists) {
-        return new CentroidIterator() {
-            private int next;
-
-            @Override
-            public boolean hasNext() {
-                return next < lists.length;
-            }
-
-            @Override
-            public PostingMetadata nextPosting() {
-                return lists[next++];
-            }
         };
     }
 

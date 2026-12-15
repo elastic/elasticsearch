@@ -202,18 +202,12 @@ final class IVFSlicedSearchHelper {
     }
 
     /**
-     * Searches the only slice a query asks for, in this leaf, into {@code collector}. Each part of a split leaf calls this on
-     * its own thread, so everything read from the leaf here belongs to the calling thread.
+     * The docs a search of the only slice a query asks for may match in this leaf: the slice's live docs, within the filter's.
+     * Null if the leaf has no doc of the slice, or the filter matches none. Each part of a split leaf without a filter calls this
+     * on its own thread, so everything read from the leaf here belongs to the calling thread.
      */
-    static void searchOnlySlice(
-        LeafReaderContext ctx,
-        Weight filterWeight,
-        KnnCollector collector,
-        String field,
-        String sliceField,
-        SliceKeys sliceKeys,
-        SliceSearcher sliceSearcher
-    ) throws IOException {
+    static AcceptDocs onlySliceAcceptDocs(LeafReaderContext ctx, Weight filterWeight, String sliceField, SliceKeys sliceKeys)
+        throws IOException {
         assert sliceKeys.isSingle();
         final LeafReader reader = ctx.reader();
         final SortedDocValues sortedDocValues = reader.getSortedDocValues(sliceField);
@@ -223,31 +217,19 @@ final class IVFSlicedSearchHelper {
         }
         final int sliceOrd = sortedDocValues.lookupTerm(sliceKeys.keys()[0]);
         if (sliceOrd < 0) {
-            return; // the leaf has no doc of the slice
+            return null; // the leaf has no doc of the slice
         }
         IOSupplier<DocIdSetIterator> filterDocs = null;
         LongSupplier filterCost = null;
         if (filterWeight != null) {
             ScorerSupplier supplier = filterWeight.scorerSupplier(ctx);
             if (supplier == null) {
-                return; // the filter matches nothing in the leaf
+                return null; // the filter matches nothing in the leaf
             }
             filterDocs = () -> supplier.get(Long.MAX_VALUE).iterator(); // pulled once, as there is only one slice
             filterCost = supplier::cost;
         }
-        searchOneSlice(
-            sortedDocValues,
-            skipper,
-            sliceOrd,
-            collector,
-            filterDocs,
-            filterCost,
-            reader.getLiveDocs(),
-            reader.maxDoc(),
-            ctx,
-            field,
-            sliceSearcher
-        );
+        return sliceAcceptDocs(sortedDocValues, skipper, sliceOrd, filterDocs, filterCost, reader.getLiveDocs(), reader.maxDoc());
     }
 
     /**
@@ -373,27 +355,38 @@ final class IVFSlicedSearchHelper {
         String field,
         SliceSearcher sliceSearcher
     ) throws IOException {
+        AcceptDocs acceptDocs = sliceAcceptDocs(sortedDocValues, skipper, sliceOrd, docIdIteratorSupplier, costSupplier, liveDocs, maxDoc);
+        sliceSearcher.search(context, field, knnCollector, acceptDocs);
+    }
+
+    /** The docs of one slice a search may match: its live docs, within the filter's if {@code docIdIteratorSupplier} is set. */
+    private static AcceptDocs sliceAcceptDocs(
+        SortedDocValues sortedDocValues,
+        DocValuesSkipper skipper,
+        int sliceOrd,
+        IOSupplier<DocIdSetIterator> docIdIteratorSupplier,
+        LongSupplier costSupplier,
+        Bits liveDocs,
+        int maxDoc
+    ) {
         final IOSupplier<ESAcceptDocs.SliceAcceptDocs> sliceAcceptDocsSupplier = () -> getSliceAcceptDocsSupplier(
             sortedDocValues,
             skipper,
             sliceOrd
         );
-        final AcceptDocs acceptDocs;
         if (docIdIteratorSupplier == null) {
-            acceptDocs = liveDocs == null
+            return liveDocs == null
                 ? new ESAcceptDocs.ESAcceptDocsAll(sliceOrd, sliceAcceptDocsSupplier)
                 : new ESAcceptDocs.BitsAcceptDocs(liveDocs, maxDoc, sliceOrd, sliceAcceptDocsSupplier);
-        } else {
-            acceptDocs = new ESAcceptDocs.ScorerSupplierAcceptDocs(
-                docIdIteratorSupplier,
-                costSupplier,
-                liveDocs,
-                maxDoc,
-                sliceOrd,
-                sliceAcceptDocsSupplier
-            );
         }
-        sliceSearcher.search(context, field, knnCollector, acceptDocs);
+        return new ESAcceptDocs.ScorerSupplierAcceptDocs(
+            docIdIteratorSupplier,
+            costSupplier,
+            liveDocs,
+            maxDoc,
+            sliceOrd,
+            sliceAcceptDocsSupplier
+        );
     }
 
     /**

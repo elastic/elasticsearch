@@ -10,11 +10,27 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.DoubleArray;
+import org.elasticsearch.common.util.IntArray;
+import org.elasticsearch.common.util.LongArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ConstantDoubleVector;
+import org.elasticsearch.compute.data.ConstantIntVector;
+import org.elasticsearch.compute.data.ConstantLongVector;
+import org.elasticsearch.compute.data.DoubleArrayVector;
+import org.elasticsearch.compute.data.DoubleBigArrayVector;
+import org.elasticsearch.compute.data.DoubleVectorBlock;
+import org.elasticsearch.compute.data.IntArrayVector;
+import org.elasticsearch.compute.data.IntBigArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVectorBlock;
+import org.elasticsearch.compute.data.LongArrayVector;
+import org.elasticsearch.compute.data.LongBigArrayVector;
+import org.elasticsearch.compute.data.LongVectorBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -43,6 +59,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
@@ -53,10 +70,12 @@ import org.junit.Before;
 
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntPredicate;
 
 /**
  * Tests for the evaluateFilter path in {@link ParquetPushedExpressions}, which evaluates
@@ -2912,6 +2931,409 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
                 new ParquetPushedExpressions(List.of(mv)).evaluateFilter(blocks, 3, new WordMask())
             );
         }
+    }
+
+    public void testNumericComparisonVectorFastPathsProperty() {
+        WordMask reusable = new WordMask();
+        int[] boundaryRowCounts = { 0, 1, 63, 64, 65, 128, 191 };
+        int iterations = scaledRandomIntBetween(28, 42);
+        for (int iter = 0; iter < iterations; iter++) {
+            int rowCount = iter < boundaryRowCounts.length
+                ? boundaryRowCounts[iter]
+                : (randomBoolean() ? boundaryRowCounts[randomInt(boundaryRowCounts.length - 1)] : randomIntBetween(0, 300));
+            for (int shape = 0; shape < 4; shape++) {
+                verifyIntPropertyCase(rowCount, shape, reusable);
+                verifyLongPropertyCase(rowCount, shape, reusable);
+                verifyDoublePropertyCase(rowCount, shape, reusable);
+            }
+        }
+
+        // Pinned 65-row constant-vector IEEE cases so coverage does not depend on the seed.
+        verifyPinnedDoubleConstantCase(Double.NaN, Double.NaN, 65, reusable);
+        verifyPinnedDoubleConstantCase(-0.0, 0.0, 65, reusable);
+
+        // LongVectorBlock must still return null when the literal is not a Number.
+        Block longVecBlock = blockFactory.newLongArrayVector(new long[] { 1L, 2L, 3L }, 3).asBlock();
+        assertTrue(longVecBlock instanceof LongVectorBlock);
+        EsqlBinaryComparison badLitCmp = new Equals(
+            Source.EMPTY,
+            attr("l", DataType.LONG),
+            lit(new BytesRef("not-a-number"), DataType.KEYWORD),
+            null
+        );
+        assertNull(ParquetPushedExpressions.evaluateComparison(badLitCmp, longVecBlock, "not-a-number", 3, null));
+        longVecBlock.close();
+    }
+
+    private void verifyPinnedDoubleConstantCase(double constVal, double litVal, int rowCount, WordMask reusable) {
+        Block block = blockFactory.newConstantDoubleBlockWith(constVal, rowCount);
+        assertTrue(block instanceof DoubleVectorBlock dvb && dvb.asVector() instanceof ConstantDoubleVector);
+        try {
+            Attribute col = attr("c", DataType.DOUBLE);
+            Literal litExpr = lit(litVal, DataType.DOUBLE);
+            for (int op = 0; op < 6; op++) {
+                EsqlBinaryComparison cmp = comparisonForOp(op, col, litExpr);
+                int opIdx = op;
+                boolean[] expected = computeOracleMask(rowCount, null, i -> evalPrimitiveDouble(constVal, litVal, opIdx));
+                assertComparisonAndNotParity(cmp, col.name(), block, litVal, rowCount, reusable, expected);
+            }
+        } finally {
+            block.close();
+        }
+    }
+
+    private void verifyIntPropertyCase(int rowCount, int shape, WordMask reusable) {
+        int[] specials = { Integer.MIN_VALUE, Integer.MAX_VALUE, -1, 0, 1 };
+        int[] values = new int[rowCount];
+        BitSet nulls = new BitSet(rowCount);
+        int constVal = randomBoolean() ? specials[randomInt(specials.length - 1)] : randomInt();
+        boolean useRange = shape == 2 && randomBoolean();
+        for (int i = 0; i < rowCount; i++) {
+            if (shape == 1) {
+                values[i] = constVal;
+            } else if (useRange) {
+                values[i] = i;
+            } else {
+                values[i] = randomBoolean() ? specials[randomInt(specials.length - 1)] : randomInt();
+            }
+            if (shape == 3 && randomInt(3) == 0) {
+                nulls.set(i);
+            }
+        }
+        if (shape == 3 && rowCount >= 1) {
+            nulls.set(randomInt(rowCount - 1));
+            if (rowCount >= 2) {
+                int nonNullIdx = randomInt(rowCount - 1);
+                if (nulls.cardinality() == rowCount) {
+                    nulls.clear(nonNullIdx);
+                }
+            }
+        }
+
+        Block block = buildIntBlockForShape(shape, values, nulls, rowCount, constVal, useRange);
+        try {
+            int litVal = (rowCount > 0 && randomBoolean())
+                ? values[randomInt(rowCount - 1)]
+                : (randomBoolean() ? specials[randomInt(specials.length - 1)] : randomInt());
+            Attribute col = attr("c", DataType.INTEGER);
+            Literal litExpr = lit(litVal, DataType.INTEGER);
+            for (int op = 0; op < 6; op++) {
+                EsqlBinaryComparison cmp = comparisonForOp(op, col, litExpr);
+                int opIdx = op;
+                boolean[] expected = computeOracleMask(
+                    rowCount,
+                    shape == 3 ? nulls : null,
+                    i -> evalPrimitiveInt(values[i], litVal, opIdx)
+                );
+                assertComparisonAndNotParity(cmp, col.name(), block, litVal, rowCount, reusable, expected);
+            }
+        } finally {
+            block.close();
+        }
+    }
+
+    private void verifyLongPropertyCase(int rowCount, int shape, WordMask reusable) {
+        long[] specials = { Long.MIN_VALUE, Long.MAX_VALUE, -1L, 0L, 1L, (1L << 53) + 1L };
+        long[] values = new long[rowCount];
+        BitSet nulls = new BitSet(rowCount);
+        long constVal = randomBoolean() ? specials[randomInt(specials.length - 1)] : randomLong();
+        for (int i = 0; i < rowCount; i++) {
+            values[i] = shape == 1 ? constVal : (randomBoolean() ? specials[randomInt(specials.length - 1)] : randomLong());
+            if (shape == 3 && randomInt(3) == 0) {
+                nulls.set(i);
+            }
+        }
+        if (shape == 3 && rowCount >= 1) {
+            nulls.set(randomInt(rowCount - 1));
+            if (rowCount >= 2 && nulls.cardinality() == rowCount) {
+                nulls.clear(randomInt(rowCount - 1));
+            }
+        }
+
+        Block block = buildLongBlockForShape(shape, values, nulls, rowCount, constVal);
+        try {
+            long litVal = (rowCount > 0 && randomBoolean())
+                ? values[randomInt(rowCount - 1)]
+                : (randomBoolean() ? specials[randomInt(specials.length - 1)] : randomLong());
+            Attribute col = attr("c", DataType.LONG);
+            Literal litExpr = lit(litVal, DataType.LONG);
+            for (int op = 0; op < 6; op++) {
+                EsqlBinaryComparison cmp = comparisonForOp(op, col, litExpr);
+                int opIdx = op;
+                boolean[] expected = computeOracleMask(
+                    rowCount,
+                    shape == 3 ? nulls : null,
+                    i -> evalPrimitiveLong(values[i], litVal, opIdx)
+                );
+                assertComparisonAndNotParity(cmp, col.name(), block, litVal, rowCount, reusable, expected);
+            }
+        } finally {
+            block.close();
+        }
+    }
+
+    private void verifyDoublePropertyCase(int rowCount, int shape, WordMask reusable) {
+        double[] specials = {
+            -0.0,
+            0.0,
+            -1.0,
+            1.0,
+            Double.NaN,
+            Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY,
+            -Double.MAX_VALUE,
+            Double.MAX_VALUE,
+            -Double.MIN_VALUE,
+            Double.MIN_VALUE };
+        double[] values = new double[rowCount];
+        BitSet nulls = new BitSet(rowCount);
+        double constVal = randomBoolean() ? specials[randomInt(specials.length - 1)] : randomDouble() * 1e6;
+        for (int i = 0; i < rowCount; i++) {
+            values[i] = shape == 1
+                ? constVal
+                : (randomBoolean() ? specials[randomInt(specials.length - 1)] : (randomDouble() * 2.0 - 1.0) * 1e6);
+            if (shape == 3 && randomInt(3) == 0) {
+                nulls.set(i);
+            }
+        }
+        if (shape == 3 && rowCount >= 1) {
+            nulls.set(randomInt(rowCount - 1));
+            if (rowCount >= 2 && nulls.cardinality() == rowCount) {
+                nulls.clear(randomInt(rowCount - 1));
+            }
+        }
+
+        Block block = buildDoubleBlockForShape(shape, values, nulls, rowCount, constVal);
+        try {
+            double litVal = (rowCount > 0 && randomBoolean())
+                ? values[randomInt(rowCount - 1)]
+                : (randomBoolean() ? specials[randomInt(specials.length - 1)] : (randomDouble() * 2.0 - 1.0) * 1e6);
+            Attribute col = attr("c", DataType.DOUBLE);
+            Literal litExpr = lit(litVal, DataType.DOUBLE);
+            for (int op = 0; op < 6; op++) {
+                EsqlBinaryComparison cmp = comparisonForOp(op, col, litExpr);
+                int opIdx = op;
+                boolean[] expected = computeOracleMask(
+                    rowCount,
+                    shape == 3 ? nulls : null,
+                    i -> evalPrimitiveDouble(values[i], litVal, opIdx)
+                );
+                assertComparisonAndNotParity(cmp, col.name(), block, litVal, rowCount, reusable, expected);
+            }
+        } finally {
+            block.close();
+        }
+    }
+
+    private Block buildIntBlockForShape(int shape, int[] values, BitSet nulls, int rowCount, int constVal, boolean useRange) {
+        if (shape == 0) {
+            Block b = blockFactory.newIntArrayVector(values, rowCount).asBlock();
+            assertTrue(b instanceof IntVectorBlock ivb && ivb.asVector() instanceof IntArrayVector);
+            return b;
+        }
+        if (shape == 1) {
+            Block b = blockFactory.newConstantIntBlockWith(constVal, rowCount);
+            assertTrue(b instanceof IntVectorBlock ivb && ivb.asVector() instanceof ConstantIntVector);
+            return b;
+        }
+        if (shape == 2) {
+            Block b;
+            if (useRange) {
+                b = blockFactory.newIntRangeVector(0, rowCount).asBlock();
+            } else {
+                IntArray bigArr = BigArrays.NON_RECYCLING_INSTANCE.newIntArray(rowCount, false);
+                for (int i = 0; i < rowCount; i++) {
+                    bigArr.set(i, values[i]);
+                }
+                b = new IntBigArrayVector(bigArr, rowCount, blockFactory).asBlock();
+            }
+            assertTrue(b instanceof IntVectorBlock ivb && (ivb.asVector() instanceof IntArrayVector) == false);
+            assertFalse(((IntVectorBlock) b).asVector() instanceof ConstantIntVector);
+            return b;
+        }
+        Block b = blockFactory.newIntArrayBlock(values, rowCount, null, nulls, Block.MvOrdering.UNORDERED);
+        assertFalse(b instanceof IntVectorBlock);
+        return b;
+    }
+
+    private Block buildLongBlockForShape(int shape, long[] values, BitSet nulls, int rowCount, long constVal) {
+        if (shape == 0) {
+            Block b = blockFactory.newLongArrayVector(values, rowCount).asBlock();
+            assertTrue(b instanceof LongVectorBlock lvb && lvb.asVector() instanceof LongArrayVector);
+            return b;
+        }
+        if (shape == 1) {
+            Block b = blockFactory.newConstantLongBlockWith(constVal, rowCount);
+            assertTrue(b instanceof LongVectorBlock lvb && lvb.asVector() instanceof ConstantLongVector);
+            return b;
+        }
+        if (shape == 2) {
+            LongArray bigArr = BigArrays.NON_RECYCLING_INSTANCE.newLongArray(rowCount, false);
+            for (int i = 0; i < rowCount; i++) {
+                bigArr.set(i, values[i]);
+            }
+            Block b = new LongBigArrayVector(bigArr, rowCount, blockFactory).asBlock();
+            assertTrue(b instanceof LongVectorBlock lvb && (lvb.asVector() instanceof LongArrayVector) == false);
+            assertFalse(((LongVectorBlock) b).asVector() instanceof ConstantLongVector);
+            return b;
+        }
+        Block b = blockFactory.newLongArrayBlock(values, rowCount, null, nulls, Block.MvOrdering.UNORDERED);
+        assertFalse(b instanceof LongVectorBlock);
+        return b;
+    }
+
+    private Block buildDoubleBlockForShape(int shape, double[] values, BitSet nulls, int rowCount, double constVal) {
+        if (shape == 0) {
+            Block b = blockFactory.newDoubleArrayVector(values, rowCount).asBlock();
+            assertTrue(b instanceof DoubleVectorBlock dvb && dvb.asVector() instanceof DoubleArrayVector);
+            return b;
+        }
+        if (shape == 1) {
+            Block b = blockFactory.newConstantDoubleBlockWith(constVal, rowCount);
+            assertTrue(b instanceof DoubleVectorBlock dvb && dvb.asVector() instanceof ConstantDoubleVector);
+            return b;
+        }
+        if (shape == 2) {
+            DoubleArray bigArr = BigArrays.NON_RECYCLING_INSTANCE.newDoubleArray(rowCount, false);
+            for (int i = 0; i < rowCount; i++) {
+                bigArr.set(i, values[i]);
+            }
+            Block b = new DoubleBigArrayVector(bigArr, rowCount, blockFactory).asBlock();
+            assertTrue(b instanceof DoubleVectorBlock dvb && (dvb.asVector() instanceof DoubleArrayVector) == false);
+            assertFalse(((DoubleVectorBlock) b).asVector() instanceof ConstantDoubleVector);
+            return b;
+        }
+        Block b = blockFactory.newDoubleArrayBlock(values, rowCount, null, nulls, Block.MvOrdering.UNORDERED);
+        assertFalse(b instanceof DoubleVectorBlock);
+        return b;
+    }
+
+    private static EsqlBinaryComparison comparisonForOp(int op, Attribute col, Literal lit) {
+        return switch (op) {
+            case 0 -> new Equals(Source.EMPTY, col, lit, null);
+            case 1 -> new NotEquals(Source.EMPTY, col, lit, null);
+            case 2 -> new LessThan(Source.EMPTY, col, lit, null);
+            case 3 -> new LessThanOrEqual(Source.EMPTY, col, lit, null);
+            case 4 -> new GreaterThan(Source.EMPTY, col, lit, null);
+            case 5 -> new GreaterThanOrEqual(Source.EMPTY, col, lit, null);
+            default -> throw new AssertionError("unexpected op " + op);
+        };
+    }
+
+    private static boolean evalPrimitiveInt(int v, int lit, int op) {
+        return switch (op) {
+            case 0 -> v == lit;
+            case 1 -> v != lit;
+            case 2 -> v < lit;
+            case 3 -> v <= lit;
+            case 4 -> v > lit;
+            case 5 -> v >= lit;
+            default -> throw new AssertionError("unexpected op " + op);
+        };
+    }
+
+    private static boolean evalPrimitiveLong(long v, long lit, int op) {
+        return switch (op) {
+            case 0 -> v == lit;
+            case 1 -> v != lit;
+            case 2 -> v < lit;
+            case 3 -> v <= lit;
+            case 4 -> v > lit;
+            case 5 -> v >= lit;
+            default -> throw new AssertionError("unexpected op " + op);
+        };
+    }
+
+    private static boolean evalPrimitiveDouble(double v, double lit, int op) {
+        return switch (op) {
+            case 0 -> v == lit;
+            case 1 -> v != lit;
+            case 2 -> v < lit;
+            case 3 -> v <= lit;
+            case 4 -> v > lit;
+            case 5 -> v >= lit;
+            default -> throw new AssertionError("unexpected op " + op);
+        };
+    }
+
+    private static boolean[] computeOracleMask(int rowCount, @Nullable BitSet nulls, IntPredicate nonNullPredicate) {
+        boolean[] expected = new boolean[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            expected[i] = (nulls == null || nulls.get(i) == false) && nonNullPredicate.test(i);
+        }
+        return expected;
+    }
+
+    private static void assertComparisonAndNotParity(
+        EsqlBinaryComparison cmp,
+        String colName,
+        Block block,
+        Object litVal,
+        int rowCount,
+        WordMask reusable,
+        boolean[] expected
+    ) {
+        int[] expectedPositions = toPositions(expected);
+
+        // Check raw evaluateComparison mask directly (including trailing bits before WordMask#and).
+        WordMask rawMask = ParquetPushedExpressions.evaluateComparison(cmp, block, litVal, rowCount, null);
+        assertNotNull(rawMask);
+        assertRawTrailingBitsZero(rawMask, rowCount);
+        assertEquals(expectedPositions.length == 0, rawMask.isEmpty());
+        assertEquals(expectedPositions.length == rowCount, rawMask.isAll());
+        assertArrayEquals(expectedPositions, rawMask.survivingPositions());
+
+        Map<String, Block> blocks = Map.of(colName, block);
+        WordMask filterMask = pushed(cmp).evaluateFilter(blocks, rowCount, reusable);
+        if (filterMask == null) {
+            assertEquals(rowCount, expectedPositions.length);
+        } else {
+            assertRawTrailingBitsZero(filterMask, rowCount);
+            assertEquals(expectedPositions.length == 0, filterMask.isEmpty());
+            assertEquals(expectedPositions.length == rowCount, filterMask.isAll());
+            assertArrayEquals(expectedPositions, filterMask.survivingPositions());
+        }
+
+        // Under NOT, non-null rows flip while null rows remain false (SQL TVL).
+        boolean[] expectedNot = new boolean[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            expectedNot[i] = block.isNull(i) == false && expected[i] == false;
+        }
+        int[] expectedNotPositions = toPositions(expectedNot);
+        WordMask notMask = pushed(new Not(Source.EMPTY, cmp)).evaluateFilter(blocks, rowCount, reusable);
+        if (notMask == null) {
+            assertEquals(rowCount, expectedNotPositions.length);
+        } else {
+            assertRawTrailingBitsZero(notMask, rowCount);
+            assertEquals(expectedNotPositions.length == 0, notMask.isEmpty());
+            assertEquals(expectedNotPositions.length == rowCount, notMask.isAll());
+            assertArrayEquals(expectedNotPositions, notMask.survivingPositions());
+        }
+    }
+
+    private static void assertRawTrailingBitsZero(WordMask mask, int rowCount) {
+        int trailing = rowCount & 63;
+        if (trailing != 0) {
+            long lastWord = mask.wordAt(mask.wordCount() - 1);
+            assertEquals("Trailing bits above rowCount=" + rowCount + " must be 0", 0L, lastWord & ~((1L << trailing) - 1));
+        }
+    }
+
+    private static int[] toPositions(boolean[] mask) {
+        int count = 0;
+        for (boolean b : mask) {
+            if (b) {
+                count++;
+            }
+        }
+        int[] positions = new int[count];
+        int pos = 0;
+        for (int i = 0; i < mask.length; i++) {
+            if (mask[i]) {
+                positions[pos++] = i;
+            }
+        }
+        return positions;
     }
 
     private static void assertSurvivors(

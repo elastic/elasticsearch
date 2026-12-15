@@ -573,7 +573,7 @@ public class MetadataRolloverService {
         final SystemDataStreamDescriptor descriptor,
         Instant now
     ) {
-        Settings settings = descriptor != null ? Settings.EMPTY : HIDDEN_INDEX_SETTINGS;
+        Settings settings = descriptor != null && descriptor.isAutomaticallyManaged() ? Settings.EMPTY : HIDDEN_INDEX_SETTINGS;
         return prepareCreateIndexRequest(projectId, targetIndexName, targetIndexName, "rollover_data_stream", createIndexRequest, settings)
             .dataStreamName(dataStreamName)
             .nameResolvedInstant(now.toEpochMilli())

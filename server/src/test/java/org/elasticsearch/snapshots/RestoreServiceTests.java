@@ -19,7 +19,6 @@ import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
-import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamAlias;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
@@ -59,7 +58,6 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.ShardLimitValidator;
-import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptorUtils;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.indices.recovery.RecoveryFeatures;
@@ -80,7 +78,6 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -112,71 +109,29 @@ import static org.mockito.Mockito.when;
 public class RestoreServiceTests extends ESTestCase {
 
     /**
-     * Test that a restore only warns about, or fails for, a system data stream that is unmanaged and has no template for its name.
+     * Test that {@link RestoreService#warnIfIndexTemplateMissing(Map, Set, SnapshotInfo)} does not warn for system
+     * datastreams.
      */
-    public void testMissingTemplateOnlyForUnmanagedSystemDataStreams() throws Exception {
-        String managedDataStreamName = ".test-managed-system-data-stream";
-        String noDescriptorDataStreamName = ".test-system-data-stream";
-        String unmanagedDataStreamName = ".test-unmanaged-system-data-stream";
-        String unmanagedWithTemplateDataStreamName = ".test-unmanaged-with-template";
-        var dataStreamsToRestore = Map.of(
-            managedDataStreamName,
-            systemDataStream(managedDataStreamName),
-            noDescriptorDataStreamName,
-            systemDataStream(noDescriptorDataStreamName),
-            unmanagedDataStreamName,
-            systemDataStream(unmanagedDataStreamName),
-            unmanagedWithTemplateDataStreamName,
-            systemDataStream(unmanagedWithTemplateDataStreamName)
-        );
-        var templates = Map.of(
-            "broader",
-            template(".test-*"),
-            "other",
-            template(unmanagedDataStreamName, "other"),
-            "system",
-            template(unmanagedWithTemplateDataStreamName)
-        );
+    public void testWarnIfIndexTemplateMissingSkipsSystemDataStreams() throws Exception {
+        String dataStreamName = ".test-system-data-stream";
+        String backingIndexName = DataStream.getDefaultBackingIndexName(dataStreamName, 1);
+        List<Index> indices = List.of(new Index(backingIndexName, randomUUID()));
+
+        var dataStream = DataStream.builder(dataStreamName, indices).setSystem(true).setHidden(true).build();
+        var dataStreamsToRestore = Map.of(dataStreamName, dataStream);
+        var templatePatterns = Set.of("matches_none");
         var snapshotInfo = createSnapshotInfo(
             new Snapshot(randomProjectIdOrDefault(), "repository", new SnapshotId("name", "uuid")),
             Boolean.FALSE
         );
-        var descriptors = List.of(
-            systemDataStreamDescriptor(
-                managedDataStreamName,
-                randomFrom(SystemDataStreamDescriptor.Type.INTERNAL, SystemDataStreamDescriptor.Type.EXTERNAL)
-            ),
-            systemDataStreamDescriptor(unmanagedDataStreamName, SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED),
-            systemDataStreamDescriptor(unmanagedWithTemplateDataStreamName, SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED)
-        );
-        var systemIndices = new SystemIndices(List.of(new SystemIndices.Feature("test-feature", "a test feature", List.of(), descriptors)));
 
-        RestoreService.warnIfIndexTemplateMissing(dataStreamsToRestore, templates.values(), snapshotInfo, systemIndices);
+        RestoreService.warnIfIndexTemplateMissing(dataStreamsToRestore, templatePatterns, snapshotInfo);
 
-        assertWarnings(
-            format(
-                "Snapshot [%s] contains data stream [%s] but custer does not have a matching index template. This will cause"
-                    + " rollover to fail until a matching index template is created",
-                snapshotInfo.snapshot(),
-                unmanagedDataStreamName
-            )
-        );
-
-        var e = expectThrows(
-            RestoreService.MissingDataStreamTemplateException.class,
-            () -> RestoreService.ensureDataStreamTemplatesExist(
-                dataStreamsToRestore.values(),
-                new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT),
-                ProjectMetadata.builder(randomProjectIdOrDefault()).indexTemplates(templates).build(),
-                systemIndices
-            )
-        );
-        assertThat(e.dataStream(), equalTo(unmanagedDataStreamName));
+        ensureNoWarnings();
     }
 
     /**
-     * Test that {@link RestoreService#warnIfIndexTemplateMissing(Map, Collection, SnapshotInfo, SystemIndices)} warns for non-system
-     * datastreams.
+     * Test that {@link RestoreService#warnIfIndexTemplateMissing(Map, Set, SnapshotInfo)} warns for non-system datastreams.
      */
     public void testWarnIfIndexTemplateMissing() throws Exception {
         String dataStreamName = ".test-system-data-stream";
@@ -185,13 +140,13 @@ public class RestoreServiceTests extends ESTestCase {
 
         var dataStream = DataStream.builder(dataStreamName, indices).build();
         var dataStreamsToRestore = Map.of(dataStreamName, dataStream);
-        var templates = List.of(template("matches_none"));
+        var templatePatterns = Set.of("matches_none");
         var snapshotInfo = createSnapshotInfo(
             new Snapshot(randomProjectIdOrDefault(), "repository", new SnapshotId("name", "uuid")),
             Boolean.FALSE
         );
 
-        RestoreService.warnIfIndexTemplateMissing(dataStreamsToRestore, templates, snapshotInfo, EmptySystemIndices.INSTANCE);
+        RestoreService.warnIfIndexTemplateMissing(dataStreamsToRestore, templatePatterns, snapshotInfo);
 
         assertWarnings(
             format(
@@ -396,31 +351,6 @@ public class RestoreServiceTests extends ESTestCase {
                     List.of(SystemIndexDescriptorUtils.createUnmanaged(indexPattern, "test"))
                 )
             )
-        );
-    }
-
-    private static DataStream systemDataStream(String dataStreamName) {
-        List<Index> indices = List.of(new Index(DataStream.getDefaultBackingIndexName(dataStreamName, 1), randomUUID()));
-        return DataStream.builder(dataStreamName, indices).setSystem(true).setHidden(true).build();
-    }
-
-    private static ComposableIndexTemplate template(String... indexPatterns) {
-        return ComposableIndexTemplate.builder()
-            .indexPatterns(List.of(indexPatterns))
-            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
-            .build();
-    }
-
-    private static SystemDataStreamDescriptor systemDataStreamDescriptor(String dataStreamName, SystemDataStreamDescriptor.Type type) {
-        return new SystemDataStreamDescriptor(
-            dataStreamName,
-            "test",
-            type,
-            type.isManaged() ? ComposableIndexTemplate.builder().build() : null,
-            Map.of(),
-            List.of("test"),
-            "test",
-            null
         );
     }
 

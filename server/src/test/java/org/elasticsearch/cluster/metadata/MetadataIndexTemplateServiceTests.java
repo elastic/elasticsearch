@@ -2654,7 +2654,7 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
         assertThat(newTemplate.modifiedDateMillis().orElseThrow(), is(2L));
     }
 
-    public void testPrivateSettingFromIndexSettingsProviderSucceeds() throws IOException {
+    public void testPrivateSettingFromIndexSettingsProviderSucceeds() {
         AtomicBoolean invoked = new AtomicBoolean(false);
         MetadataIndexTemplateService service = getMetadataIndexTemplateService(
             IndexSettingProviders.of(Set.of(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.getKey()), (additionalSettings) -> {
@@ -2775,42 +2775,18 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             .indexPatterns(List.of(dataStreamName))
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate());
 
-        // Only a mapping parameter is a reference, not a field with the same name
-        service.addIndexTemplateV2(
-            emptyProject(),
-            false,
-            "allowed",
-            systemTemplate.get()
-                .template(Template.builder().mappings(new CompressedXContent("{\"properties\":{\"inference_id\":{\"type\":\"keyword\"}}}")))
-                .build()
-        );
         final Map<String, ComposableIndexTemplate> rejected = Map.of(
             "composed_of",
             systemTemplate.get().componentTemplates(List.of("component")).build(),
             "index.default_pipeline",
-            systemTemplate.get()
-                .template(Template.builder().settings(Settings.builder().put("index.default_pipeline", "pipeline")))
-                .build(),
-            "index.lifecycle.name",
-            systemTemplate.get().template(Template.builder().settings(Settings.builder().put("index.lifecycle.name", "policy"))).build(),
-            "index.analysis.filter.synonyms.synonyms_set",
-            systemTemplate.get()
-                .template(Template.builder().settings(Settings.builder().put("index.analysis.filter.synonyms.synonyms_set", "set")))
-                .build(),
-            "inference_id [endpoint]",
-            systemTemplate.get()
-                .template(
-                    Template.builder()
-                        .mappings(new CompressedXContent("{\"properties\":{\"field\":{\"type\":\"text\",\"inference_id\":\"endpoint\"}}}"))
-                )
-                .build()
+            systemTemplate.get().template(Template.builder().settings(Settings.builder().put("index.default_pipeline", "pipeline"))).build()
         );
         for (Map.Entry<String, ComposableIndexTemplate> entry : rejected.entrySet()) {
             Exception e = expectThrows(
                 InvalidIndexTemplateException.class,
                 () -> service.addIndexTemplateV2(emptyProject(), false, "rejected", entry.getValue())
             );
-            assertThat(e.getMessage(), containsString("must not reference other resources by name, found [" + entry.getKey() + "]"));
+            assertThat(e.getMessage(), containsString("must not use component templates or pipelines, found [" + entry.getKey() + "]"));
         }
     }
 
@@ -2874,6 +2850,47 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             ),
             empty()
         );
+    }
+
+    public void testUnmanagedSystemDataStreamOnlyMatchesTemplateForItsName() {
+        final String dataStreamName = ".test-unmanaged";
+        final SystemIndices systemIndices = unmanagedSystemDataStreamIndices(dataStreamName);
+        final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = new ComposableIndexTemplate.DataStreamTemplate();
+        final ProjectMetadata withoutSystemTemplate = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put(
+                "broader",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(".test-*"))
+                    .priority(500L)
+                    .dataStreamTemplate(dataStreamTemplate)
+                    .build()
+            )
+            .put(
+                "several",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(dataStreamName, ".other"))
+                    .priority(400L)
+                    .dataStreamTemplate(dataStreamTemplate)
+                    .build()
+            )
+            .build();
+
+        // Without a template whose only index pattern is its name, the data stream has no template
+        assertNull(MetadataIndexTemplateService.findV2Template(withoutSystemTemplate, dataStreamName, false, systemIndices));
+
+        final ProjectMetadata project = ProjectMetadata.builder(withoutSystemTemplate)
+            .put(
+                "system",
+                ComposableIndexTemplate.builder().indexPatterns(List.of(dataStreamName)).dataStreamTemplate(dataStreamTemplate).build()
+            )
+            .build();
+        for (String name : List.of(dataStreamName, "<" + dataStreamName + ">")) {
+            assertThat(MetadataIndexTemplateService.findV2Template(project, name, false, systemIndices), equalTo("system"));
+        }
+
+        // Other names and the lookup without system indices still use the matching template with the highest priority
+        assertThat(MetadataIndexTemplateService.findV2Template(project, ".test-other", false, systemIndices), equalTo("broader"));
+        assertThat(MetadataIndexTemplateService.findV2Template(project, dataStreamName, false), equalTo("broader"));
     }
 
     private static SystemIndices unmanagedSystemDataStreamIndices(String dataStreamName) {

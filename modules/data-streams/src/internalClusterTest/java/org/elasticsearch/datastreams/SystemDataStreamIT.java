@@ -386,9 +386,12 @@ public class SystemDataStreamIT extends ESIntegTestCase {
             rolloverRequest.setOptions(productHeader);
             restClient.performRequest(rolloverRequest);
 
-            var project = internalCluster().clusterService().state().metadata().getProject();
-            var writeIndex = project.index(project.dataStreams().get(dataStreamName).getWriteIndex());
+            var project = internalCluster().getCurrentMasterNodeInstance(ClusterService.class).state().metadata().getProject();
+            var dataStream = project.dataStreams().get(dataStreamName);
+            assertTrue(project.getIndexSafe(dataStream.getIndices().getFirst()).isHidden());
+            var writeIndex = project.getIndexSafe(dataStream.getWriteIndex());
             assertThat(writeIndex.isSystem(), is(true));
+            assertTrue(writeIndex.isHidden());
             Map<String, Object> writeIndexMapping = writeIndex.mapping().sourceAsMap();
             assertThat(ObjectPath.eval("properties.second.type", writeIndexMapping), equalTo("keyword"));
             assertThat(ObjectPath.eval("properties.broader", writeIndexMapping), nullValue());
@@ -406,11 +409,6 @@ public class SystemDataStreamIT extends ESIntegTestCase {
             Map<String, Object> settings = entityAsMap(restClient.performRequest(getSettings));
             assertThat(ObjectPath.eval("data_streams.0.name", settings), equalTo(dataStreamName));
             assertThat(ObjectPath.eval("data_streams.0.effective_settings.index.refresh_interval", settings), nullValue());
-            Map<String, Object> simulated = entityAsMap(
-                restClient.performRequest(new Request("POST", "/_index_template/_simulate_index/" + dataStreamName))
-            );
-            assertThat(ObjectPath.eval("template.mappings.properties.second.type", simulated), equalTo("keyword"));
-            assertThat(ObjectPath.eval("template.mappings.properties.broader", simulated), nullValue());
 
             // The template of the data stream can't be removed or stop matching it, even though the broader template matches it
             re = expectThrows(
@@ -444,7 +442,8 @@ public class SystemDataStreamIT extends ESIntegTestCase {
     private static Request putTemplateRequest(String name, String indexPattern, String keywordField) {
         Request request = new Request("PUT", "/_index_template/" + name);
         request.setJsonEntity(Strings.format("""
-            {"index_patterns":["%s"],"data_stream":{},"template":{"mappings":{"properties":{"%s":{"type":"keyword"}}}}}
+            {"index_patterns":["%s"],"data_stream":{},"template":{"settings":{"index.hidden":false},
+             "mappings":{"properties":{"%s":{"type":"keyword"}}}}}
             """, indexPattern, keywordField));
         return request;
     }

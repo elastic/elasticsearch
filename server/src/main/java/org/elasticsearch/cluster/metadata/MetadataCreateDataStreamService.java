@@ -294,14 +294,16 @@ public class MetadataCreateDataStreamService {
         final ComposableIndexTemplate template = usesDescriptorTemplate
             ? systemDataStreamDescriptor.getComposableIndexTemplate()
             : lookupTemplateForDataStream(dataStreamName, currentProject, metadataCreateIndexService.getSystemIndices());
-        final Map<String, ComponentTemplate> componentTemplates = usesDescriptorTemplate
-            ? systemDataStreamDescriptor.getComponentTemplates()
-            : currentProject.componentTemplates();
         // The initial backing index and the initial failure store index will have the same initial generation.
         // This is not a problem as both have different prefixes (`.ds-` vs `.fs-`) and both will be using the same `generation` field
         // when rolling over in the future.
         final long initialGeneration = 1;
-        final DataStreamOptions dataStreamOptions = resolveDataStreamOptions(template, componentTemplates);
+        final DataStreamOptions dataStreamOptions = resolveDataStreamOptions(
+            currentProject,
+            systemDataStreamDescriptor,
+            template,
+            usesDescriptorTemplate
+        );
 
         // If we need to create a failure store, do so first. Do not reroute during the creation since we will do
         // that as part of creating the backing index if required. N.B. This is done if initializeFailureStore,
@@ -356,7 +358,12 @@ public class MetadataCreateDataStreamService {
         dsBackingIndices.add(writeIndex.getIndex());
         boolean hidden = isSystem || template.getDataStreamTemplate().isHidden();
         final IndexMode indexMode = newProject.retrieveIndexModeFromTemplate(template);
-        final DataStreamLifecycle lifecycle = resolveDataStreamLifecycle(template, componentTemplates);
+        final DataStreamLifecycle lifecycle = resolveDataStreamLifecycle(
+            currentProject,
+            systemDataStreamDescriptor,
+            template,
+            usesDescriptorTemplate
+        );
         List<Index> failureIndices = failureStoreIndex == null ? List.of() : List.of(failureStoreIndex.getIndex());
         DataStream newDataStream = new DataStream(
             dataStreamName,
@@ -591,18 +598,26 @@ public class MetadataCreateDataStreamService {
     }
 
     private static DataStreamOptions resolveDataStreamOptions(
+        ProjectMetadata project,
+        SystemDataStreamDescriptor systemDataStreamDescriptor,
         ComposableIndexTemplate template,
-        Map<String, ComponentTemplate> componentTemplates
+        boolean usesDescriptorTemplate
     ) {
-        DataStreamOptions.Builder builder = MetadataIndexTemplateService.resolveDataStreamOptions(template, componentTemplates);
+        DataStreamOptions.Builder builder = usesDescriptorTemplate
+            ? MetadataIndexTemplateService.resolveDataStreamOptions(template, systemDataStreamDescriptor.getComponentTemplates())
+            : MetadataIndexTemplateService.resolveDataStreamOptions(template, project.componentTemplates());
         return builder == null ? null : builder.build();
     }
 
     private static DataStreamLifecycle resolveDataStreamLifecycle(
+        ProjectMetadata project,
+        SystemDataStreamDescriptor systemDataStreamDescriptor,
         ComposableIndexTemplate template,
-        Map<String, ComponentTemplate> componentTemplates
+        boolean usesDescriptorTemplate
     ) {
-        DataStreamLifecycle.Builder builder = MetadataIndexTemplateService.resolveLifecycle(template, componentTemplates);
+        DataStreamLifecycle.Builder builder = usesDescriptorTemplate
+            ? MetadataIndexTemplateService.resolveLifecycle(template, systemDataStreamDescriptor.getComponentTemplates())
+            : MetadataIndexTemplateService.resolveLifecycle(template, project.componentTemplates());
         return builder == null ? null : builder.build();
     }
 }

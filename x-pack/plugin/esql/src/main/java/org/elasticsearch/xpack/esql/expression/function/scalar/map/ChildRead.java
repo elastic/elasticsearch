@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
 
+import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.DEFAULT;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
 
@@ -113,7 +115,7 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
         if (childrenResolved() == false) {
             return new TypeResolution("Unresolved children");
         }
-        return isType(
+        TypeResolution resolution = isType(
             map,
             // isType accepts the null type by itself
             t -> hasChild(MapLike.of(t)),
@@ -121,6 +123,24 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
             DEFAULT,
             "a map with a child [" + path + "]"
         );
+        if (resolution.unresolved()) {
+            return resolution;
+        }
+        // The type of this expression is the one it was made with. A map whose type knows the type of the child has to agree
+        MapLike type = MapLike.of(map.dataType());
+        if (type != null && type.childType(path) != dataType) {
+            return new TypeResolution(
+                format(
+                    null,
+                    "[{}] of [{}] is of type [{}], not [{}]",
+                    path,
+                    Expressions.name(map),
+                    type.childType(path).typeName(),
+                    dataType.typeName()
+                )
+            );
+        }
+        return TypeResolution.TYPE_RESOLVED;
     }
 
     private boolean hasChild(@Nullable MapLike type) {

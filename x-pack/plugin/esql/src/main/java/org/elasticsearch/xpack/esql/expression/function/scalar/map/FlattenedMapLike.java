@@ -42,8 +42,9 @@ final class FlattenedMapLike implements MapLike {
     }
 
     /**
-     * A {@code flattened} value is a JSON object with the keys of the field, where a key with dots is one key. A value that is no
-     * object holds no key. Each value is read up to the key: JSON that cannot be parsed on the way there is a failure for the
+     * A {@code flattened} value is a JSON object with the keys of the field, where a key with dots is one key. A value that does
+     * not start as an object holds no key, whatever else it is: another JSON value, nothing at all, or the start of one. Each
+     * value is read up to the key: JSON that cannot be parsed on the way there is a failure for the
      * row, and what follows the key is not looked at. See {@link FieldExtract#collectTopLevelKey} for what the value of a key
      * is read as.
      * <p>

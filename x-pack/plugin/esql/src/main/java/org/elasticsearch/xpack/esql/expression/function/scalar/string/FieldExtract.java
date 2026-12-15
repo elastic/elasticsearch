@@ -256,15 +256,15 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * <p>
      * What is added is what {@link #appendValueAtCurrentToken} emits: one value for a scalar, the scalar leaves of an array,
      * and nothing for a JSON {@code null} or a JSON object. {@code str} is only read up to the key, so JSON that cannot be
-     * parsed after it goes unnoticed.
+     * parsed after it goes unnoticed. Nothing is added either when {@code str} does not start as a JSON object or does not
+     * hold {@code key}.
      *
-     * @return {@code false} when {@code str} is no JSON object or does not hold {@code key}
      * @throws IllegalArgumentException when {@code str} cannot be parsed up to the key
      */
-    public static boolean collectTopLevelKey(BytesRef str, String key, List<BytesRef> values) {
+    public static void collectTopLevelKey(BytesRef str, String key, List<BytesRef> values) {
         try (XContentParser parser = jsonParser(str)) {
             if (advanceToTopLevelKey(parser, key) == false) {
-                return false;
+                return;
             }
             XContentParser.Token token = parser.currentToken();
             switch (token) {
@@ -277,7 +277,6 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
                 case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, values, key);
                 default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
             }
-            return true;
         } catch (IOException | XContentParseException e) {
             throw new IllegalArgumentException("invalid JSON input");
         }

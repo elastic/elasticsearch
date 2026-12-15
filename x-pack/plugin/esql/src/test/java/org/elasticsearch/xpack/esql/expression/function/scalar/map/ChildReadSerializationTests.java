@@ -16,7 +16,7 @@ import java.io.IOException;
 public class ChildReadSerializationTests extends AbstractExpressionSerializationTests<ChildRead> {
     @Override
     protected ChildRead createTestInstance() {
-        return new ChildRead(randomSource(), randomChild(), randomAlphaOfLength(5), randomFrom(DataType.types()));
+        return new ChildRead(randomSource(), randomChild(), randomAlphaOfLength(5), randomType());
     }
 
     @Override
@@ -27,9 +27,16 @@ public class ChildReadSerializationTests extends AbstractExpressionSerialization
         switch (between(0, 2)) {
             case 0 -> map = randomValueOtherThan(map, AbstractExpressionSerializationTests::randomChild);
             case 1 -> path = randomValueOtherThan(path, () -> randomAlphaOfLength(5));
-            case 2 -> dataType = randomValueOtherThan(dataType, () -> randomFrom(DataType.types()));
+            case 2 -> dataType = randomValueOtherThan(dataType, ChildReadSerializationTests::randomType);
             default -> throw new AssertionError("unreachable");
         }
         return new ChildRead(instance.source(), map, path, dataType);
+    }
+
+    /**
+     * A type that this build can write: a type that is under construction is only written by a snapshot build.
+     */
+    private static DataType randomType() {
+        return randomValueOtherThanMany(t -> false == t.supportedVersion().supportedLocally(), () -> randomFrom(DataType.types()));
     }
 }

@@ -27,8 +27,8 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 public interface MapLike {
 
     /**
-     * The type of the child at {@code path}, or {@code null} when the type has no such child. A type with an open set of children,
-     * like {@code flattened}, has one at every path.
+     * The type of the child at {@code path}, or {@code null} when the type has no child of that name. A type with an open set of
+     * children, like {@code flattened}, has one for every name that can be a child.
      */
     @Nullable
     DataType childType(String path);

@@ -4864,7 +4864,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
      * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. With {@code describeElements}, a
-     * {@code LIST<STRUCT>} attribute carries the element's fields as its children.
+     * {@code LIST<STRUCT>} attribute that holds one list per row carries the element's fields as its children, when they
+     * fit what the cap leaves and their names are distinct.
      *
      * <p>VARIANT is deliberately not descended into. Its children are the Variant encoding's own
      * internals ({@code metadata}, {@code value}, and {@code typed_value.*} when shredded), not
@@ -4901,7 +4902,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             FlattenedSchema flattened = new FlattenedSchema();
             for (Type field : schema.getFields()) {
                 boolean required = field.isRepetition(Type.Repetition.REQUIRED);
-                collectAttributes(field, field.getName(), 1, required, describeElements, flattened, budget);
+                collectAttributes(field, field.getName(), 1, required, describeElements && single(field), flattened, budget);
             }
             return flattened.columns;
         }
@@ -4912,7 +4913,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         private final List<DatasetField> columns = new ArrayList<>();
         /**
          * Element fields described under list columns so far. They never cause a refusal, which counts columns alone; they
-         * only leave a later list less room to describe its element.
+         * only leave a later list less room to describe its element. Columns that follow a described list are still
+         * admitted up to the cap, so columns and element fields together can pass it, by less than the cap.
          */
         private int elementFields;
 
@@ -5000,6 +5002,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 children = describeElement(element, dottedPath, depth, allowance, budget);
             }
             if (children.isEmpty()) {
+                if (element != null) {
+                    logger.debug(
+                        "Parquet list [{}] is left without its element's fields: they exceed what the field cap [{}] leaves, "
+                            + "or two of them flatten to one name",
+                        dottedPath,
+                        schemaMaxFields
+                    );
+                }
                 out.columns.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
                 return;
             }
@@ -5009,8 +5019,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
-            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, describeElements, out, budget);
+            // A list below a repeated group is one list per entry of that group, not one per row, so it is not described.
+            boolean describeChild = describeElements && single(child);
+            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, describeChild, out, budget);
         }
+    }
+
+    /** Whether {@code field} holds at most one value where it sits. */
+    private static boolean single(Type field) {
+        return field.isRepetition(Type.Repetition.REPEATED) == false;
     }
 
     private static boolean isListMapOrVariant(GroupType group) {

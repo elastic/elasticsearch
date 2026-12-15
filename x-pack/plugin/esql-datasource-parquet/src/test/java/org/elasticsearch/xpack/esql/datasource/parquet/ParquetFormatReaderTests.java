@@ -6951,6 +6951,42 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
+    /**
+     * A list below a repeated group is one list per entry of that group, so a row holds several: it describes no element,
+     * while the same list below a plain struct does.
+     */
+    public void testListOfStructsBelowARepeatedGroupDescribesNoElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              repeated group tp {
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional int64 n;
+                    }
+                  }
+                }
+              }
+              optional group st {
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional int64 n;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.value("tp.items", DataType.UNSUPPORTED, true),
+                new DatasetField("st.items", DataType.UNSUPPORTED, true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+            ),
+            schema
+        );
+    }
+
     /** An element field holds one value per element, so a repeated field inside the element is one unsupported child. */
     public void testRepeatedFieldInsideElementIsAnUnsupportedChild() throws Exception {
         List<DatasetField> schema = schemaOf("""

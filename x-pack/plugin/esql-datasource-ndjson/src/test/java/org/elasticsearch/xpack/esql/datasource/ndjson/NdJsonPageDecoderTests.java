@@ -23,11 +23,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -40,6 +40,7 @@ import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -736,6 +737,27 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    /** A line that fails before Jackson reads its first token is charged once, so one bad line fits {@code max_errors: 1}. */
+    public void testStreamingSkipRowChargesAFirstTokenFailureOnce() throws IOException {
+        for (String bad : List.of("/", "@", "\\")) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":3}\n";
+            try (
+                Page page = decodePage(
+                    ndjson,
+                    List.of(attribute("v", DataType.LONG)),
+                    new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 1, 0.0, false)
+                )
+            ) {
+                assertNotNull(bad, page);
+                assertEquals(bad, 2, page.getPositionCount());
+                LongBlock v = page.getBlock(0);
+                assertEquals(1L, v.getLong(v.getFirstValueIndex(0)));
+                assertEquals(3L, v.getLong(v.getFirstValueIndex(1)));
+            }
+            drainWarnings();
+        }
+    }
+
     /**
      * A heterogeneous array on a node that is both a leaf and a prefix fills both columns, from whichever
      * elements address them, and the element order does not change the answer. Both entries are opened, so
@@ -796,7 +818,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     public void testPoisonedArrayWithRefusedReopenRollsBackCleanly() throws IOException {
         String ndjson = "{\"a.b\":\"notanumber\",\"a\":[{\"b\":1,\"c\":\"alsobad\"}],\"id\":10}\n"
             + "{\"a.b\":2,\"a\":[{\"c\":3}],\"id\":20}\n";
-        List<Attribute> attributes = List.of(
+        List<DatasetField> attributes = List.of(
             attribute("a.b", DataType.LONG),
             attribute("a.c", DataType.LONG),
             attribute("id", DataType.LONG)
@@ -1170,7 +1192,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertRepeatedKeyRejectedUnderStrict("{\"a\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("a.b", DataType.LONG)));
     }
 
-    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<Attribute> projection) {
+    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<DatasetField> projection) {
         ParsingException e = expectThrows(ParsingException.class, () -> {
             try (Page page = decodePage(ndjson, projection)) {
                 assertNull("unreachable: the repeat must fail before a page is returned", page);
@@ -1391,11 +1413,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes) throws IOException {
         return decodePage(ndjson, attributes, ErrorPolicy.STRICT);
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes, ErrorPolicy errorPolicy) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes, ErrorPolicy errorPolicy) throws IOException {
         try (
             NdJsonPageDecoder decoder = new NdJsonPageDecoder(
                 new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
@@ -1645,7 +1667,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         return messages;
     }
 
-    private static Attribute attribute(String name, DataType type) {
+    private static DatasetField attribute(String name, DataType type) {
         return NdJsonSchemaInferrer.attribute(name, type, true);
     }
 
@@ -1884,7 +1906,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         String ndjson = "{\"a\":[{\"b\":1,\"c\":\"bad\"},{\"b\":2,\"c\":3}],\"id\":10}\n"
             + "{\"a\":[{\"b\":4,\"c\":\"bad\"}],\"a.c\":5,\"id\":20}\n"
             + "{\"a.c\":6,\"a\":[{\"b\":7,\"c\":\"bad\"}],\"id\":30}\n";
-        List<Attribute> attributes = List.of(
+        List<DatasetField> attributes = List.of(
             attribute("a.b", DataType.LONG),
             attribute("a.c", DataType.LONG),
             attribute("id", DataType.LONG)
@@ -2293,9 +2315,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * The streaming path recovers through {@code NdJsonUtils.moveToNextLine} rather than by re-anchoring in a
-     * byte array. Two good lines follow the bad one so the assertion fails if recovery lands anywhere but the
-     * very next record.
+     * The streaming path recovers by rescanning its line-aligned chunk from the failed record's first byte. Two good
+     * lines follow the bad one so the assertion fails if recovery lands anywhere but the very next record.
      */
     public void testConstraintViolationRecoversOnStreamingPath() throws IOException {
         String ndjson = "{\"v\":1}\n" + oversizedNumberRecord() + "\n{\"v\":3}\n{\"v\":4}\n";
@@ -2462,7 +2483,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testBareNumberDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} rather than {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, as the streaming path now does.
      */
     public void testBareNumberDropsSelfByteArray() throws IOException {
         String ndjson = "{\"v\":1}\n42\n{\"v\":2}\n{\"v\":3}\n";
@@ -2496,9 +2517,243 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    private NdJsonPageDecoder framingDecoder(
+        String ndjson,
+        boolean byteArray,
+        ErrorPolicy policy,
+        NdJsonReaderCounters counters,
+        List<String> warnings,
+        int chunkSize
+    ) throws IOException {
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        if (byteArray) {
+            return new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10_000,
+                blockFactory,
+                policy,
+                "test://framing-bytes",
+                counters,
+                warnings::add
+            );
+        }
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            new ByteArrayInputStream(bytes),
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10_000,
+            blockFactory,
+            policy,
+            "test://framing-stream",
+            counters,
+            warnings::add
+        );
+        if (chunkSize > 0) {
+            decoder.setChunkSizeForTesting(chunkSize);
+        }
+        return decoder;
+    }
+
+    private void assertFramingDrops(String ndjson, List<Long> expected, boolean byteArray) throws IOException {
+        for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
+            NdJsonReaderCounters counters = new NdJsonReaderCounters();
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(ndjson, byteArray, policy, counters, warnings, 0);
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(policy.modeName() + ": page must not be null", page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals(policy.modeName(), expected, actual);
+            }
+            assertEquals(policy.modeName() + ": the line is charged exactly once", 1L, counters.snapshot().parseErrors());
+            assertThat(warnings.get(warnings.size() - 1), Matchers.containsString("row [2]: "));
+        }
+    }
+
+    private static final String VALUE_SPANS_LINES = "{\"v\":1}\n{\"a\":\n{\"v\":3}\n";
+    private static final String TRAILING_CONTENT = "{\"v\":1}\n{\"v\":2} x\n{\"v\":3}\n";
+    private static final String TWO_VALUES_ON_A_LINE = "{\"v\":1}\n{\"v\":8}{\"v\":9}\n{\"v\":3}\n";
+
+    /** The chunk buffer's breaker charge comes back even when closing the input fails. */
+    public void testChunkBufferChargeReturnedWhenInputCloseFails() throws IOException {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        InputStream failingClose = new ByteArrayInputStream("{\"v\":1}\n".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("close failed");
+            }
+        };
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            failingClose,
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10,
+            trackingFactory,
+            ErrorPolicy.STRICT,
+            "test://close-fails",
+            new NdJsonReaderCounters()
+        );
+        try (Page page = decoder.decodePage()) {
+            assertNotNull(page);
+        }
+        expectThrows(IOException.class, decoder::close);
+        assertEquals("chunk buffer charge must be released", 0L, breaker.used());
+    }
+
+    /** The framing rules hold for every line terminator the splitter accepts, on both read paths. */
+    public void testFramingFaultsUnderEveryLineTerminator() throws IOException {
+        for (String terminator : List.of("\n", "\r", "\r\n")) {
+            for (boolean byteArray : new boolean[] { false, true }) {
+                assertFramingDrops(VALUE_SPANS_LINES.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TRAILING_CONTENT.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TWO_VALUES_ON_A_LINE.replace("\n", terminator), List.of(1L, 3L), byteArray);
+            }
+        }
+    }
+
+    /** A value that runs onto the next line drops its own line, and the record on that next line is read. */
+    public void testValueSpanningALineTerminatorDropsSelf() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), false);
+    }
+
+    public void testValueSpanningALineTerminatorDropsSelfByteArray() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), true);
+    }
+
+    /** Content after a complete record is that line's fault, not the next row's. */
+    public void testTrailingContentDropsItsLine() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), false);
+    }
+
+    public void testTrailingContentDropsItsLineByteArray() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), true);
+    }
+
+    /** Two records on one line are one malformed record, not two rows. */
+    public void testTwoValuesOnOneLineDropsTheLine() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), false);
+    }
+
+    public void testTwoValuesOnOneLineDropsTheLineByteArray() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), true);
+    }
+
+    public void testTrailingContentNamesItsOwnRow() throws IOException {
+        for (boolean byteArray : new boolean[] { false, true }) {
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    TRAILING_CONTENT,
+                    byteArray,
+                    ErrorPolicy.LENIENT,
+                    new NdJsonReaderCounters(),
+                    warnings,
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+            }
+            assertEquals("one summary + one detail warning", 2, warnings.size());
+            assertEquals("row [2]: mis-framed record", warnings.get(1));
+
+            ParsingException e = expectThrows(ParsingException.class, () -> {
+                try (
+                    NdJsonPageDecoder decoder = framingDecoder(
+                        TRAILING_CONTENT,
+                        byteArray,
+                        ErrorPolicy.STRICT,
+                        new NdJsonReaderCounters(),
+                        new ArrayList<>(),
+                        0
+                    );
+                    Page ignored = decoder.decodePage()
+                ) {
+                    fail("strict mode must not read past the mis-framed line");
+                }
+            });
+            assertThat(e.getMessage(), Matchers.containsString("row [2]: mis-framed record"));
+        }
+    }
+
+    /** A pretty-printed object is not one record per line, so it reads as nothing and the next real record survives. */
+    public void testPrettyPrintedObjectIsDroppedAndNextRecordSurvives() throws IOException {
+        String ndjson = "{\n  \"v\": 1\n}\n{\"v\":2}\n";
+        for (boolean byteArray : new boolean[] { false, true }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson,
+                    byteArray,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                LongBlock block = page.getBlock(0);
+                assertEquals(1, block.getPositionCount());
+                assertEquals(2L, block.getLong(0));
+            }
+        }
+    }
+
+    /** The chunk the streaming path feeds the parser must not change what is read, wherever the boundary falls. */
+    public void testChunkSizeDoesNotChangeWhatIsRead() throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        List<Long> expected = new ArrayList<>();
+        int records = between(50, 200);
+        for (int i = 0; i < records; i++) {
+            String terminator = randomFrom("\n", "\r\n", "\r");
+            if (i % 17 == 5) {
+                ndjson.append("{\"v\":").append(i).append("}{\"v\":0}").append(terminator);
+            } else if (i % 13 == 7) {
+                ndjson.append("{\"a\":").append(terminator);
+            } else {
+                ndjson.append("{\"v\":").append(i).append("}").append(randomFrom("", " ", "\t")).append(terminator);
+                expected.add((long) i);
+            }
+        }
+        for (int chunkSize : new int[] { 1, 3, 8, randomIntBetween(9, 64), randomIntBetween(65, 1024), 1 << 20 }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson.toString(),
+                    false,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    chunkSize
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull("chunkSize=" + chunkSize, page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals("chunkSize=" + chunkSize, expected, actual);
+            }
+        }
+    }
+
     /**
-     * The line-number comparison in {@link NdJsonUtils#moveToNextLine} detects that Jackson already crossed a line
-     * boundary while tokenizing a bare number. Jackson increments its line counter on {@code '\n'} and bare
+     * Jackson can already have crossed a line boundary while tokenizing a bare number, which is why recovery
+     * restarts from the failed record's own first byte. Jackson increments its line counter on {@code '\n'} and bare
      * {@code '\r'}, so the detection works for LF, CR, and CRLF line endings.
      * <p>
      * CR risk: a bare CR followed by {@code '\n'} (CRLF) could leave a dangling {@code '\n'} in the
@@ -2676,8 +2931,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * An invalid bare token (not a JSON object; one whose tokenizer advances past the line terminator without
      * bumping Jackson's line counter) must drop only itself, not the following record. Exercises the streaming
-     * path, which uses {@link NdJsonUtils#moveToNextLine} with the {@link NdJsonUtils.LineTerminatorTrackingStream}
-     * guard for tokenizer line-terminator handling.
+     * path, whose chunk rescan restarts at the line after the failed record's first byte, wherever the tokenizer stopped.
      * <p>
      * Tokens covered: every identifier-like token whose rejection path in Jackson consumes the newline as the
      * first non-{@link Character#isJavaIdentifierPart} byte, plus the lone {@code -} case that goes through
@@ -2722,8 +2976,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testInvalidBareTokenDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} (already anchored to the token location) rather than
-     * {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, which the streaming path now shares.
      */
     public void testInvalidBareTokenDropsSelfByteArray() throws IOException {
         //
@@ -2770,8 +3023,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Two consecutive invalid bare tokens between valid records. Each recovery creates a fresh
-     * {@link NdJsonUtils.LineTerminatorTrackingStream}, so the ring must not carry stale state
-     * from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
+     * parser, so no state may carry from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
      * in the spec.
      */
     public void testConsecutiveInvalidBareTokensDropThemselves() throws IOException {
@@ -2889,8 +3141,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * An invalid bare token at EOF (no trailing newline) must drop only itself and leave the last committed
-     * record intact. The forward scan in {@link NdJsonUtils#moveToNextLine} runs (the last consumed byte is
-     * not a terminator), hits EOF, and exits cleanly.
+     * record intact. The rescan finds no terminator after the record's start, reaches EOF
+     * and exits cleanly.
      */
     public void testInvalidBareTokenAtEofDropsSelf() throws IOException {
         //
@@ -3102,9 +3354,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * Batch size for the scratch-sizing tests. Large enough that one page-sized builder reservation
      * ({@code batchSize * Long.BYTES}) is unmistakable next to the tens of bytes a record-sized scratch
-     * builder reserves.
+     * builder reserves, and larger than the streaming chunk buffer ({@link NdJsonPageDecoder#DEFAULT_CHUNK_SIZE}), which
+     * is charged to the same breaker.
      */
-    private static final int LENIENT_BATCH_SIZE = 32 * 1024;
+    private static final int LENIENT_BATCH_SIZE = 64 * 1024;
 
     /** What a LONG builder charges for a page-sized backing array. */
     private static final long PAGE_SIZED_BYTES = (long) LENIENT_BATCH_SIZE * Long.BYTES;

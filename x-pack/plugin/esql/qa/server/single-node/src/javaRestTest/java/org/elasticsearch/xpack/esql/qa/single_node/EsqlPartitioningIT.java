@@ -67,11 +67,10 @@ public class EsqlPartitioningIT extends ESRestTestCase {
                     new Case("| WHERE a == 1", "SHARD"),
                     new Case("| STATS SUM(a)", "DOC"),
                     new Case("| MV_EXPAND a | STATS SUM(a)", "DOC"),
-                    // The visitor walks past IndexSortSortedNumericDocValuesRangeQuery into its
-                    // PointRangeQuery fallback — `== 1` is now classified as costly (SEGMENT),
-                    // matching the behavior of `>= 1`.
+                    // A point range is not costly for a scan without a limit, so the cost threshold decides.
+                    // A point set still is: each DOC slice would build it over the whole segment again.
                     new Case("| WHERE a == 1 | STATS SUM(a)", "SEGMENT"),
-                    new Case("| WHERE a >= 1  | STATS SUM(a)", "SEGMENT"),
+                    new Case("| WHERE a >= 1  | STATS SUM(a)", "DOC"),
                     new Case("| WHERE a >= 0  | STATS SUM(a)", "DOC"),
                     new Case("| WHERE a == 1 | MV_EXPAND a | STATS SUM(a)", "SEGMENT"),
                     new Case("| WHERE a IN (1,2, 3) | MV_EXPAND a | STATS SUM(a)", "SEGMENT"),

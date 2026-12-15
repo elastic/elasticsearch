@@ -100,8 +100,9 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  1169302b - added single valued flag to EsField (1 byte per field)
          *  1169303b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
          *  1169904b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
+         *  1169905b - added pruning conditions to EsRelation (1 byte for empty list)
          */
-        testManyTypeConflicts(false, ByteSizeValue.ofBytes(1169904L));
+        testManyTypeConflicts(false, ByteSizeValue.ofBytes(1169905L));
     }
 
     /**
@@ -133,8 +134,10 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  2320925b - added single valued flag to EsField (1 byte per field)
          *  2320926b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
          *  2321527b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
+         *  1916213b - send only the leaf name of FieldAttributes that have a parent
+         *  1916214b - added pruning conditions to EsRelation (1 byte for empty list)
          */
-        testManyTypeConflicts(true, ByteSizeValue.ofBytes(2321527L));
+        testManyTypeConflicts(true, ByteSizeValue.ofBytes(1916214L));
     }
 
     private void testManyTypeConflicts(boolean withParent, ByteSizeValue expected) throws IOException {
@@ -164,6 +167,8 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  44451460b - added single valued flag to EsField (1 byte per field)
          *  44451461b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
          *  8008959b - reduced childrenPerLevel from 8 to 6 (299593 -> 55987 fields) so the test fits in the test heap #167380
+         *  4383584b - send only the leaf name of FieldAttributes that have a parent
+         *  4383585b - added pruning conditions to EsRelation (1 byte for empty list)
          */
 
         // Keep this mapping modest: the test holds the plan, its serialized bytes and the deserialized copy on the heap at once.
@@ -171,7 +176,7 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
         int childrenPerLevel = 6;
 
         EsIndex index = deeplyNestedIndex(depth, childrenPerLevel);
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(8008959L));
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(4383585L));
     }
 
     /**
@@ -195,6 +200,8 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  356b - added passthrough flag to EsField
          *  357b - added single valued flag to EsField (1 byte per field)
          *  358b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
+         *  283b - send only the leaf name of FieldAttributes that have a parent
+         *  284b - added pruning conditions to EsRelation (1 byte for empty list)
          */
 
         // The serialized size does not depend on the number of children, but building attributes for the whole mapping does use heap.
@@ -202,7 +209,7 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
         int childrenPerLevel = 5;
 
         EsIndex index = deeplyNestedIndex(depth, childrenPerLevel);
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(358), false);
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(284), false);
     }
 
     /**
@@ -221,6 +228,7 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          * 5499b - use the current index version (4-byte VInt per index)
          * 5500b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
          * 5600b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
+         * 5601b - added pruning conditions to EsRelation (1 byte for empty list)
          */
 
         var index = EsIndexGenerator.esIndex(
@@ -230,7 +238,7 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
                 .mapToObj(i -> "partial-.ds-index-service-logs-2025.01.01-000" + i)
                 .collect(toMap(Function.identity(), i -> IndexMode.STANDARD))
         );
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(5600));
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(5601));
     }
 
     /**

@@ -12,6 +12,12 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsResponse;
 
 import java.util.Arrays;
 import java.util.List;
@@ -53,6 +59,46 @@ public class AnalyzeRetryRequestFilterIT extends AbstractEsqlIntegTestCase {
 
     private void indexJson(String index, String id, String json) {
         client().prepareIndex(index).setId(id).setSource(json, XContentType.JSON).get();
+    }
+
+    /**
+     * A query with a request filter is analyzed again without it when analysis fails, so the verifier sees it twice. The query that the
+     * {@code esql.query.max_fillnull_fields} cap rejects fails both times, and is counted as rejected once.
+     */
+    public void testFillNullRejectionIsCountedOnceForAQueryThatIsAnalyzedAgain() throws Exception {
+        assumeTrue("requires FILLNULL", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        createIndex("fillnull_cap", "{ \"properties\": { \"a\": { \"type\": \"keyword\" }, \"b\": { \"type\": \"keyword\" } } }");
+        indexJson("fillnull_cap", "1", "{ \"a\": \"x\", \"b\": \"y\" }");
+        refresh("fillnull_cap");
+
+        updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey(), 1));
+        try {
+            long before = fillNullRejections();
+            // A string fills both keyword columns, so ON * counts two against the cap of one.
+            // Not through run(): it may parse the query in the test, with the default flags and not the cap that the setting configures.
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM fillnull_cap | FILLNULL \"z\" ON *").pragmas(randomPragmas());
+            request.filter(QueryBuilders.existsQuery("a"));
+            expectThrows(
+                VerificationException.class,
+                containsString("exceeding the limit of 1 set by the [esql.query.max_fillnull_fields]"),
+                () -> client().execute(EsqlQueryAction.INSTANCE, request).actionGet(DEFAULT_REQUEST_TIMEOUT).close()
+            );
+            assertThat("counted once, not once per analysis attempt", fillNullRejections() - before, equalTo(1L));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey()));
+        }
+    }
+
+    /** Sums the {@code fillnull.rejected} counter over every node: the node that coordinated a query counts it. */
+    private long fillNullRejections() throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        long total = 0;
+        for (EsqlStatsResponse.NodeStatsResponse node : client().execute(EsqlStatsAction.INSTANCE, request).get().getNodes()) {
+            Counters stats = node.getStats();
+            total += stats == null ? 0 : stats.get("fillnull.rejected");
+        }
+        return total;
     }
 
     /**

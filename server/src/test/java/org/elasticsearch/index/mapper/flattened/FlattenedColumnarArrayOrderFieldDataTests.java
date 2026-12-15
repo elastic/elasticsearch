@@ -16,6 +16,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
@@ -23,6 +25,7 @@ import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
@@ -39,8 +42,13 @@ import java.util.List;
 public class FlattenedColumnarArrayOrderFieldDataTests extends MapperServiceTestCase {
 
     private MapperService columnarMapperService() throws IOException {
+        return columnarMapperService(IndexVersion.current());
+    }
+
+    private MapperService columnarMapperService(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         return createMapperService(
+            version,
             settings,
             mapping(b -> b.startObject("field").field("type", "flattened").field("preserve_leaf_arrays", "exact").endObject())
         );
@@ -132,10 +140,19 @@ public class FlattenedColumnarArrayOrderFieldDataTests extends MapperServiceTest
      * Exercises the {@link org.elasticsearch.lucene.queries.ScanningBinaryDocValuesTermQuery} with
      * {@code keyedInlineNull=true} end-to-end: indexes multiple documents and verifies that
      * {@link org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueSeparateCountBinaryDocValuesReader#matchKeyedInlineNull}
-     * correctly skips null slots and matches only the target value.
+     * correctly skips null slots and matches only the target value. An index created at the current version drops the null, so the
+     * null slot is only written in one created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}.
      */
     public void testTermQueryMatchesCorrectDocuments() throws IOException {
-        MapperService mapperService = columnarMapperService();
+        assertTermQueryMatchesCorrectDocuments(IndexVersion.current());
+    }
+
+    public void testTermQueryMatchesCorrectDocumentsOnLegacyIndex() throws IOException {
+        assertTermQueryMatchesCorrectDocuments(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+    }
+
+    private void assertTermQueryMatchesCorrectDocuments(IndexVersion version) throws IOException {
+        MapperService mapperService = columnarMapperService(version);
         // doc0: two values for "k"; doc1: scalar; doc2: array with an inline null slot.
         withLuceneIndex(mapperService, iw -> {
             iw.addDocument(

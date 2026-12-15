@@ -87,8 +87,10 @@ public final class DataSourceUsageAccumulator {
     public static final int OP_UPDATED = 1;
     public static final int OP_DELETED = 2;
     public static final int OP_REJECTED = 3;
-    public static final int OP_COUNT = 4;
-    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected");
+    public static final int OP_OPENED = 4;
+    public static final int OP_CLOSED = 5;
+    public static final int OP_COUNT = 6;
+    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected", "opened", "closed");
 
     // ---- failure error-type vocabulary (queries.failures.by_error_type / discovery.failures.by_error_type) ----
 
@@ -102,6 +104,8 @@ public final class DataSourceUsageAccumulator {
     public static final String ERROR_TYPE_CIRCUIT_BREAKER = "circuit_breaker";
     public static final String ERROR_TYPE_TIMEOUT = "timeout";
     public static final String ERROR_TYPE_RESOURCE_LIMIT = "resource_limit";
+    /** The query named a dataset that an admin closed, or whose data source is closed. Not a query mistake, and not {@code other}. */
+    public static final String ERROR_TYPE_CLOSED = "closed";
     public static final String ERROR_TYPE_OTHER = "other";
     /** The closed set of failure categories. Anything else is a programming error, never a runtime value. */
     public static final List<String> ERROR_TYPE_NAMES = List.of(
@@ -115,6 +119,7 @@ public final class DataSourceUsageAccumulator {
         ERROR_TYPE_CIRCUIT_BREAKER,
         ERROR_TYPE_TIMEOUT,
         ERROR_TYPE_RESOURCE_LIMIT,
+        ERROR_TYPE_CLOSED,
         ERROR_TYPE_OTHER
     );
     public static final int ERROR_TYPE_COUNT = ERROR_TYPE_NAMES.size();
@@ -253,7 +258,7 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[] queryTimeToFirstRow = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryDuration = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryFilesScanned = adders(BUCKET_COUNT);
-    private final LongAdder[] discoveryBytesScanned = adders(BUCKET_COUNT);
+    private final LongAdder[] discoveryBytesListed = adders(BUCKET_COUNT);
     private final LongAdder[] parseDuration = adders(BUCKET_COUNT);
     private final LongAdder[] parseSplitsScanned = adders(BUCKET_COUNT);
 
@@ -363,10 +368,14 @@ public final class DataSourceUsageAccumulator {
         bucketTime(queryTimeToFirstRow, Math.max(0L, millis));
     }
 
-    public void recordDiscovery(long durationMillis, long filesScanned, long bytesScanned) {
+    /**
+     * @param bytesListed total size of the files the listing found, before any pruning, projection or early stop: what
+     *                    discovery saw, not what a query read (that is {@link #recordBytes})
+     */
+    public void recordDiscovery(long durationMillis, long filesScanned, long bytesListed) {
         bucketTime(discoveryDuration, Math.max(0L, durationMillis));
         bucketCount(discoveryFilesScanned, Math.max(0L, filesScanned));
-        bucketCount(discoveryBytesScanned, Math.max(0L, bytesScanned));
+        bucketCount(discoveryBytesListed, Math.max(0L, bytesListed));
     }
 
     public void recordDiscoveryFailure() {
@@ -407,7 +416,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind {@code datasources} or {@code datasets}
-     * @param op {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      */
     public void recordConfigChange(String kind, String op) {
         recordConfigChange(kind, op, Type.UNKNOWN, null);
@@ -415,7 +424,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind   {@code datasources} or {@code datasets}
-     * @param op     {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op     {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      * @param type   the storage / data-source type the change applies to
      * @param reason one of {@link #REJECT_REASON_NAMES}; only used when {@code op} is {@code rejected}, where {@code null}
      *               counts as {@code other} so the per-reason counters always sum to the {@code rejected} op counter
@@ -613,9 +622,9 @@ public final class DataSourceUsageAccumulator {
         return discoveryFilesScanned[bucket].sum();
     }
 
-    public long discoveryBytesScanned(int bucket) {
+    public long discoveryBytesListed(int bucket) {
         checkBucketIndex(bucket);
-        return discoveryBytesScanned[bucket].sum();
+        return discoveryBytesListed[bucket].sum();
     }
 
     public long parseDuration(int bucket) {
@@ -648,6 +657,8 @@ public final class DataSourceUsageAccumulator {
             case "updated" -> OP_UPDATED;
             case "deleted" -> OP_DELETED;
             case "rejected" -> OP_REJECTED;
+            case "opened" -> OP_OPENED;
+            case "closed" -> OP_CLOSED;
             default -> throw new IllegalArgumentException("unexpected op: " + op);
         };
     }

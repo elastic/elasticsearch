@@ -13,7 +13,6 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.admin.cluster.state.TransportAwaitClusterStateVersionAppliedAction;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -151,14 +150,7 @@ public class SplitTargetServiceTests extends ESTestCase {
     public void testWaitingRefreshesAreAnsweredWhenSplitIsCancelled() {
         var threadPool = mock(ThreadPool.class);
         var clusterService = mock(ClusterService.class);
-        var reshardIndexService = new ReshardIndexService(
-            mock(IndicesService.class),
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            clusterService,
-            null,
-            null
-        );
+        var reshardIndexService = new ReshardIndexService(mock(IndicesService.class), ReshardMetrics.NOOP, clusterService, null, null);
         var sts = new SplitTargetService(Settings.EMPTY, new NoOpClient(threadPool), clusterService, reshardIndexService);
 
         var split = dummySplit();

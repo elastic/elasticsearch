@@ -229,6 +229,26 @@ public class SourceFunctionResolver {
     }
 
     private static void checkShapes(List<UnresolvedSourceFunctionRelation> leaves, List<SourceFunction> functions, LeafPlan[] relations) {
+        // A page is built while the query is planned, so nothing downstream releases one refused here. One on the
+        // factory whose breaker is exactly the no-op one holds no reservation; a subclass may count, so any other is
+        // released and refused, and first, so that a refusal below does not leave it held either.
+        IllegalStateException charged = null;
+        for (int i = 0; i < leaves.size(); i++) {
+            if (relations[i] instanceof LocalRelation local) {
+                Page page = local.supplier().peek();
+                if (page != null && chargedToABreaker(page)) {
+                    page.releaseBlocks();
+                    if (charged == null) {
+                        charged = new IllegalStateException(
+                            "[" + functions.get(i).name() + "] returned a page whose blocks are charged to a circuit breaker"
+                        );
+                    }
+                }
+            }
+        }
+        if (charged != null) {
+            throw charged;
+        }
         for (int i = 0; i < leaves.size(); i++) {
             // First, because everything after it dereferences the relation. A function that completes with
             // nothing is an author's mistake, and one worth naming here rather than as a null somewhere later.
@@ -238,20 +258,16 @@ public class SourceFunctionResolver {
             if (relations[i] instanceof UnresolvedSourceFunctionRelation) {
                 throw new IllegalStateException("[" + leaves.get(i).call().name() + "] returned another source function call");
             }
-            // A page is built while the query is planned, so nothing on a failure path releases it. One on the
-            // factory whose breaker is exactly the no-op one holds no reservation to leak; a subclass may count, so
-            // anything else is refused before use.
-            if (relations[i] instanceof LocalRelation local) {
-                Page page = local.supplier().peek();
-                for (int b = 0; page != null && b < page.getBlockCount(); b++) {
-                    if (page.getBlock(b).blockFactory().breaker().getClass() != NoopCircuitBreaker.class) {
-                        throw new IllegalStateException(
-                            "[" + functions.get(i).name() + "] returned a page whose blocks are charged to a circuit breaker"
-                        );
-                    }
-                }
+        }
+    }
+
+    private static boolean chargedToABreaker(Page page) {
+        for (int b = 0; b < page.getBlockCount(); b++) {
+            if (page.getBlock(b).blockFactory().breaker().getClass() != NoopCircuitBreaker.class) {
+                return true;
             }
         }
+        return false;
     }
 
     private static LogicalPlan substitute(

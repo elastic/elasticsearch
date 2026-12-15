@@ -686,12 +686,14 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /**
      * A page charged to a circuit breaker is refused before it is used: it is built while the query is planned, so a
-     * failure anywhere after would leave its reservation held with nothing to release it.
+     * failure anywhere after would leave its reservation held with nothing to release it. The refusal is itself such a
+     * failure, so the page is released before it.
      */
-    public void testAPageChargedToABreakerIsRefused() {
+    public void testAPageChargedToABreakerIsRefusedAndReleased() {
         Accounted function = new Accounted();
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(function, named("accounted")));
         assertThat(e.getMessage(), containsString("[accounted] returned a page whose blocks are charged to a circuit breaker"));
+        assertThat(function.breaker.getUsed(), equalTo(0L));
     }
 
     /**

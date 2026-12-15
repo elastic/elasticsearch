@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
@@ -97,10 +98,12 @@ public class InferenceService {
                 new GetInferenceModelAction.Request(inferenceId, TaskType.ANY),
                 new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION), ActionListener.wrap(r -> {
                     var endpoint = r.getEndpoints().getFirst();
+                    RerankCapability rerankCapability = endpoint.getEndpointMetadataOrEmpty().capabilities().rerank();
                     ResolvedInference resolvedInference = new ResolvedInference(
                         inferenceId,
                         endpoint.getTaskType(),
-                        endpoint.getServiceSettings().similarity()
+                        endpoint.getServiceSettings().similarity(),
+                        rerankCapability == null ? null : rerankCapability.scoring()
                     );
                     inferenceResolutionBuilder.withResolvedInference(resolvedInference);
                     countdownListener.onResponse(null);

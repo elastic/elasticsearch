@@ -10,7 +10,9 @@ package org.elasticsearch.xpack.esql.plan.physical.inference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -41,6 +43,12 @@ public class RerankExec extends InferenceExec {
     private final List<Alias> rerankFields;
     private final Attribute scoreAttribute;
     private final TimeValue timeout;
+    /**
+     * How the inference endpoint's reranker scores documents, or {@code null} when the endpoint doesn't say. See
+     * {@link Rerank#scoring()}.
+     */
+    @Nullable
+    private final RerankScoring scoring;
     private volatile List<Attribute> lazyOutput;
 
     public RerankExec(
@@ -63,11 +71,25 @@ public class RerankExec extends InferenceExec {
         Attribute scoreAttribute,
         TimeValue timeout
     ) {
+        this(source, child, inferenceId, queryText, rerankFields, scoreAttribute, timeout, null);
+    }
+
+    public RerankExec(
+        Source source,
+        PhysicalPlan child,
+        Expression inferenceId,
+        Expression queryText,
+        List<Alias> rerankFields,
+        Attribute scoreAttribute,
+        TimeValue timeout,
+        @Nullable RerankScoring scoring
+    ) {
         super(source, child, inferenceId);
         this.queryText = queryText;
         this.rerankFields = rerankFields;
         this.scoreAttribute = scoreAttribute;
         this.timeout = timeout;
+        this.scoring = scoring;
     }
 
     public RerankExec(StreamInput in) throws IOException {
@@ -78,7 +100,8 @@ public class RerankExec extends InferenceExec {
             in.readNamedWriteable(Expression.class),
             in.readCollectionAsList(Alias::new),
             in.readNamedWriteable(Attribute.class),
-            in.getTransportVersion().supports(InferencePlan.ESQL_INFERENCE_ACCEPT_TIMEOUT) ? in.readOptionalTimeValue() : null
+            in.getTransportVersion().supports(InferencePlan.ESQL_INFERENCE_ACCEPT_TIMEOUT) ? in.readOptionalTimeValue() : null,
+            in.getTransportVersion().supports(InferencePlan.ESQL_RERANK_SCORING) ? in.readOptionalEnum(RerankScoring.class) : null
         );
     }
 
@@ -98,6 +121,11 @@ public class RerankExec extends InferenceExec {
         return timeout;
     }
 
+    @Nullable
+    public RerankScoring scoring() {
+        return scoring;
+    }
+
     @Override
     public String getWriteableName() {
         return ENTRY.name;
@@ -112,16 +140,19 @@ public class RerankExec extends InferenceExec {
         if (out.getTransportVersion().supports(InferencePlan.ESQL_INFERENCE_ACCEPT_TIMEOUT)) {
             out.writeOptionalTimeValue(timeout);
         }
+        if (out.getTransportVersion().supports(InferencePlan.ESQL_RERANK_SCORING)) {
+            out.writeOptionalEnum(scoring);
+        }
     }
 
     @Override
     protected NodeInfo<? extends PhysicalPlan> info() {
-        return NodeInfo.create(this, RerankExec::new, child(), inferenceId(), queryText, rerankFields, scoreAttribute, timeout);
+        return NodeInfo.create(this, RerankExec::new, child(), inferenceId(), queryText, rerankFields, scoreAttribute, timeout, scoring);
     }
 
     @Override
     public UnaryExec replaceChild(PhysicalPlan newChild) {
-        return new RerankExec(source(), newChild, inferenceId(), queryText, rerankFields, scoreAttribute, timeout);
+        return new RerankExec(source(), newChild, inferenceId(), queryText, rerankFields, scoreAttribute, timeout, scoring);
     }
 
     @Override
@@ -146,11 +177,12 @@ public class RerankExec extends InferenceExec {
         return Objects.equals(queryText, rerank.queryText)
             && Objects.equals(rerankFields, rerank.rerankFields)
             && Objects.equals(scoreAttribute, rerank.scoreAttribute)
-            && Objects.equals(timeout, rerank.timeout);
+            && Objects.equals(timeout, rerank.timeout)
+            && scoring == rerank.scoring;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), queryText, rerankFields, scoreAttribute, timeout);
+        return Objects.hash(super.hashCode(), queryText, rerankFields, scoreAttribute, timeout, scoring);
     }
 }

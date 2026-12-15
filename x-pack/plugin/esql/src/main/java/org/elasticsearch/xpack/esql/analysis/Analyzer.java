@@ -4107,6 +4107,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return denseVector.withEndpointTaskType(resolvedInference.taskType());
             }
 
+            // RERANK may only split its documents across requests when the endpoint scores each one on its own, so record how
+            // the endpoint scores on the node for the planner.
+            if (plan instanceof Rerank rerank) {
+                return rerank.withScoring(resolvedInference.rerankScoring());
+            }
+
             return plan;
         }
 

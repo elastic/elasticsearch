@@ -11,7 +11,9 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.action.RerankAction;
@@ -29,10 +31,36 @@ import java.util.List;
  * Dispatch routes to {@link InferenceService#executeRerankInference} via an overridden
  * {@code dispatchInferenceRequest}.
  * </p>
+ * <p>
+ * Batches are formed within each input page and sent concurrently, so scores from different batches are only comparable
+ * for pointwise rerankers. {@link Factory} therefore uses {@link SingleRequestRerankOperator} instead for endpoints that
+ * need every document in one request (see {@link #requiresSingleRequest}).
+ * </p>
  */
 public class RerankOperator extends InferenceOperator {
 
     public static final int DEFAULT_BATCH_SIZE = 10;
+
+    /**
+     * Whether an endpoint must get every document in one request for its scores to be comparable with each other.
+     * <ul>
+     *   <li>A {@link RerankScoring#POINTWISE} reranker scores each document on its own, so the documents can be split
+     *   across requests.</li>
+     *   <li>A {@link RerankScoring#LISTWISE} reranker scores each document relative to the others in the same request, so
+     *   these rerankers must get all documents in a single request.</li>
+     *   <li>{@link RerankScoring#UNKNOWN} is a scoring this node doesn't know about. It's treated like listwise, in the
+     *   interest of correctness.</li>
+     *   <li>{@code null} means the endpoint doesn't say how it scores. These endpoints get batched requests since that
+     *   used to be the behavior for all endpoints.</li>
+     * </ul>
+     */
+    static boolean requiresSingleRequest(@Nullable RerankScoring scoring) {
+        return switch (scoring) {
+            case LISTWISE, UNKNOWN -> true;
+            case POINTWISE -> false;
+            case null -> false;
+        };
+    }
 
     private final String queryText;
 
@@ -86,7 +114,12 @@ public class RerankOperator extends InferenceOperator {
     }
 
     /**
-     * Factory for creating {@link RerankOperator} instances.
+     * Factory for the {@code RERANK} operator. Creates a {@link SingleRequestRerankOperator} for endpoints that need every
+     * document in one request (see {@link #requiresSingleRequest}), and a batched {@link RerankOperator} for every other
+     * endpoint.
+     *
+     * @param batchSize The number of documents per request for the batched operator. Ignored for the single-request one.
+     * @param scoring   How the endpoint's reranker scores documents, or {@code null} when the endpoint doesn't say.
      */
     public record Factory(
         InferenceService inferenceService,
@@ -95,7 +128,8 @@ public class RerankOperator extends InferenceOperator {
         List<ExpressionEvaluator.Factory> inputEvaluatorFactories,
         int scoreChannel,
         int batchSize,
-        TimeValue timeout
+        TimeValue timeout,
+        @Nullable RerankScoring scoring
     ) implements OperatorFactory {
 
         @Override
@@ -105,6 +139,17 @@ public class RerankOperator extends InferenceOperator {
 
         @Override
         public Operator get(DriverContext driverContext) {
+            if (requiresSingleRequest(scoring)) {
+                return new SingleRequestRerankOperator(
+                    driverContext,
+                    inferenceService,
+                    inferenceId,
+                    queryText,
+                    inputEvaluators(driverContext),
+                    scoreChannel,
+                    timeout
+                );
+            }
             return new RerankOperator(
                 driverContext,
                 inferenceService,

@@ -198,7 +198,8 @@ public class MapperUtils {
                 rerank.queryText(),
                 rerank.rerankFields(),
                 rerank.scoreAttribute(),
-                rerank.timeout()
+                rerank.timeout(),
+                rerank.scoring()
             );
         }
 

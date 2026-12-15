@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.inference;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.test.AbstractWireTestCase;
 import org.elasticsearch.test.ESTestCase;
 
@@ -19,26 +20,33 @@ public class ResolvedInferenceTests extends AbstractWireTestCase<ResolvedInferen
 
     @Override
     protected ResolvedInference createTestInstance() {
-        return new ResolvedInference(randomIdentifier(), randomTaskType(), randomBoolean() ? null : randomFrom(SimilarityMeasure.values()));
+        return new ResolvedInference(
+            randomIdentifier(),
+            randomTaskType(),
+            randomBoolean() ? null : randomFrom(SimilarityMeasure.values()),
+            randomRerankScoring()
+        );
     }
 
     @Override
     protected ResolvedInference mutateInstance(ResolvedInference instance) throws IOException {
-        if (randomBoolean()) {
-            return new ResolvedInference(randomValueOtherThan(instance.inferenceId(), ESTestCase::randomIdentifier), instance.taskType());
+        String inferenceId = instance.inferenceId();
+        TaskType taskType = instance.taskType();
+        SimilarityMeasure similarity = instance.similarity();
+        RerankScoring rerankScoring = instance.rerankScoring();
+
+        switch (between(0, 3)) {
+            case 0 -> inferenceId = randomValueOtherThan(inferenceId, ESTestCase::randomIdentifier);
+            case 1 -> taskType = randomValueOtherThan(taskType, this::randomTaskType);
+            case 2 -> similarity = randomValueOtherThan(similarity, () -> randomFrom(SimilarityMeasure.values()));
+            case 3 -> rerankScoring = randomValueOtherThan(rerankScoring, ResolvedInferenceTests::randomRerankScoring);
+            default -> throw new AssertionError("unexpected mutation");
         }
-        if (randomBoolean()) {
-            return new ResolvedInference(
-                instance.inferenceId(),
-                randomValueOtherThan(instance.taskType(), this::randomTaskType),
-                instance.similarity()
-            );
-        }
-        return new ResolvedInference(
-            instance.inferenceId(),
-            instance.taskType(),
-            randomValueOtherThan(instance.similarity(), () -> randomFrom(SimilarityMeasure.values()))
-        );
+        return new ResolvedInference(inferenceId, taskType, similarity, rerankScoring);
+    }
+
+    private static RerankScoring randomRerankScoring() {
+        return randomBoolean() ? null : randomFrom(RerankScoring.values());
     }
 
     @Override

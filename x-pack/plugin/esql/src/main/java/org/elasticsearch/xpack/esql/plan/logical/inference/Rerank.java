@@ -11,8 +11,10 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -53,6 +55,13 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
     private final Attribute scoreAttribute;
     private final Expression queryText;
     private final List<Alias> rerankFields;
+    /**
+     * How the resolved inference endpoint's reranker scores documents. This is {@code null} until the analyzer resolves
+     * the endpoint. It is also null after endpoint resolution in the case when the endpoint doesn't provide
+     * the relevant metadata.
+     */
+    @Nullable
+    private final RerankScoring scoring;
     private volatile List<Attribute> lazyOutput;
 
     public Rerank(
@@ -88,10 +97,25 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
         Attribute scoreAttribute,
         TimeValue timeout
     ) {
+        this(source, child, inferenceId, rowLimit, queryText, rerankFields, scoreAttribute, timeout, null);
+    }
+
+    public Rerank(
+        Source source,
+        LogicalPlan child,
+        Expression inferenceId,
+        Expression rowLimit,
+        Expression queryText,
+        List<Alias> rerankFields,
+        Attribute scoreAttribute,
+        TimeValue timeout,
+        @Nullable RerankScoring scoring
+    ) {
         super(source, child, inferenceId, rowLimit, timeout);
         this.queryText = queryText;
         this.rerankFields = rerankFields;
         this.scoreAttribute = scoreAttribute;
+        this.scoring = scoring;
     }
 
     public Rerank(StreamInput in) throws IOException {
@@ -103,7 +127,8 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
             in.readNamedWriteable(Expression.class),
             in.readCollectionAsList(Alias::new),
             in.readNamedWriteable(Attribute.class),
-            in.getTransportVersion().supports(ESQL_INFERENCE_ACCEPT_TIMEOUT) ? in.readOptionalTimeValue() : null
+            in.getTransportVersion().supports(ESQL_INFERENCE_ACCEPT_TIMEOUT) ? in.readOptionalTimeValue() : null,
+            in.getTransportVersion().supports(ESQL_RERANK_SCORING) ? in.readOptionalEnum(RerankScoring.class) : null
         );
     }
 
@@ -115,6 +140,9 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
         out.writeNamedWriteable(scoreAttribute);
         if (out.getTransportVersion().supports(ESQL_INFERENCE_ACCEPT_TIMEOUT)) {
             out.writeOptionalTimeValue(timeout());
+        }
+        if (out.getTransportVersion().supports(ESQL_RERANK_SCORING)) {
+            out.writeOptionalEnum(scoring);
         }
     }
 
@@ -135,6 +163,18 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
         return scoreAttribute;
     }
 
+    @Nullable
+    public RerankScoring scoring() {
+        return scoring;
+    }
+
+    public Rerank withScoring(@Nullable RerankScoring newScoring) {
+        if (scoring == newScoring) {
+            return this;
+        }
+        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, rerankFields, scoreAttribute, timeout(), newScoring);
+    }
+
     @Override
     public TaskType taskType() {
         return TaskType.RERANK;
@@ -150,7 +190,7 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
         if (inferenceId().equals(newInferenceId)) {
             return this;
         }
-        return new Rerank(source(), child(), newInferenceId, rowLimit(), queryText, rerankFields, scoreAttribute, timeout());
+        return new Rerank(source(), child(), newInferenceId, rowLimit(), queryText, rerankFields, scoreAttribute, timeout(), scoring);
     }
 
     public Rerank withRerankFields(List<Alias> newRerankFields) {
@@ -158,7 +198,7 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
             return this;
         }
 
-        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, newRerankFields, scoreAttribute, timeout());
+        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, newRerankFields, scoreAttribute, timeout(), scoring);
     }
 
     public Rerank withScoreAttribute(Attribute newScoreAttribute) {
@@ -166,7 +206,7 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
             return this;
         }
 
-        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, rerankFields, newScoreAttribute, timeout());
+        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, rerankFields, newScoreAttribute, timeout(), scoring);
     }
 
     @Override
@@ -174,12 +214,12 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
         if (Objects.equals(timeout(), newTimeout)) {
             return this;
         }
-        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, rerankFields, scoreAttribute, newTimeout);
+        return new Rerank(source(), child(), inferenceId(), rowLimit(), queryText, rerankFields, scoreAttribute, newTimeout, scoring);
     }
 
     @Override
     public UnaryPlan replaceChild(LogicalPlan newChild) {
-        return new Rerank(source(), newChild, inferenceId(), rowLimit(), queryText, rerankFields, scoreAttribute, timeout());
+        return new Rerank(source(), newChild, inferenceId(), rowLimit(), queryText, rerankFields, scoreAttribute, timeout(), scoring);
     }
 
     @Override
@@ -202,7 +242,8 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
             queryText,
             rerankFields,
             this.renameScoreAttribute(newNames.get(0)),
-            timeout()
+            timeout(),
+            scoring
         );
     }
 
@@ -235,7 +276,18 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
 
     @Override
     protected NodeInfo<? extends LogicalPlan> info() {
-        return NodeInfo.create(this, Rerank::new, child(), inferenceId(), rowLimit(), queryText, rerankFields, scoreAttribute, timeout());
+        return NodeInfo.create(
+            this,
+            Rerank::new,
+            child(),
+            inferenceId(),
+            rowLimit(),
+            queryText,
+            rerankFields,
+            scoreAttribute,
+            timeout(),
+            scoring
+        );
     }
 
     @Override
@@ -270,12 +322,13 @@ public class Rerank extends InferencePlan<Rerank> implements PostAnalysisVerific
         Rerank rerank = (Rerank) o;
         return Objects.equals(queryText, rerank.queryText)
             && Objects.equals(rerankFields, rerank.rerankFields)
-            && Objects.equals(scoreAttribute, rerank.scoreAttribute);
+            && Objects.equals(scoreAttribute, rerank.scoreAttribute)
+            && scoring == rerank.scoring;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), queryText, rerankFields, scoreAttribute);
+        return Objects.hash(super.hashCode(), queryText, rerankFields, scoreAttribute, scoring);
     }
 
     @Override

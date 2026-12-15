@@ -15,6 +15,7 @@ import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.RandomBlock;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
+import org.elasticsearch.xpack.core.inference.results.CompletionResults;
 import org.elasticsearch.xpack.core.inference.results.RankedDocsResults;
 import org.elasticsearch.xpack.esql.inference.InferenceOperator.BulkInferenceResponseItem;
 
@@ -349,6 +350,33 @@ public class RerankOutputBuilderTests extends ComputeTestCase {
         allBreakersEmpty();
     }
 
+    public void testWrongResultTypeThrows() throws Exception {
+        try (Page inputPage = randomInputPage(1, 1)) {
+            RerankOutputBuilder outputBuilder = new RerankOutputBuilder(blockFactory(), 0);
+            InferenceAction.Response response = new InferenceAction.Response(
+                new CompletionResults(List.of(new CompletionResults.Result("not a score")))
+            );
+            List<BulkInferenceResponseItem> responses = List.of(new BulkInferenceResponseItem(response, new int[] { 1 }, 0));
+
+            IllegalStateException exception = expectThrows(
+                IllegalStateException.class,
+                () -> outputBuilder.buildOutputPage(inputPage, responses)
+            );
+            assertThat(
+                exception.getMessage(),
+                equalTo(
+                    "Inference result has wrong type. Got ["
+                        + CompletionResults.class.getName()
+                        + "] while expecting ["
+                        + RankedDocsResults.class.getName()
+                        + "]"
+                )
+            );
+        }
+
+        allBreakersEmpty();
+    }
+
     /**
      * Tests that positions with mixed position value counts (including zeros) are handled correctly.
      */
@@ -380,6 +408,22 @@ public class RerankOutputBuilderTests extends ComputeTestCase {
             assertThat(scoreBlock.getDouble(scoreBlock.getFirstValueIndex(2)), equalTo((double) 0.7f)); // max(0.7, 0.6)
 
             assertTrue(scoreBlock.isNull(3)); // Position with value count 0
+        }
+
+        allBreakersEmpty();
+    }
+
+    public void testBuildOutputFromScoresAtOffset() throws Exception {
+        final int scoreChannel = 1;
+        RerankOutputBuilder outputBuilder = new RerankOutputBuilder(blockFactory(), scoreChannel);
+        // The page's documents start at index 2: the scores before belong to an earlier page and the last one to a later page
+        double[] scores = { 0.1, 0.2, 0.9, 0.3, 0.4, 0.5 };
+
+        try (Page outputPage = outputBuilder.buildOutputPage(randomInputPage(3, 2), scores, 2, new int[] { 1, 0, 2 })) {
+            DoubleBlock scoreBlock = outputPage.getBlock(scoreChannel);
+            assertThat(scoreBlock.getDouble(scoreBlock.getFirstValueIndex(0)), equalTo(0.9));
+            assertTrue(scoreBlock.isNull(1));
+            assertThat(scoreBlock.getDouble(scoreBlock.getFirstValueIndex(2)), equalTo(0.4));
         }
 
         allBreakersEmpty();

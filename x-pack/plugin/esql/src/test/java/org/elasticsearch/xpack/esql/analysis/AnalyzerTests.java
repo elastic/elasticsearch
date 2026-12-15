@@ -22,6 +22,7 @@ import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.metadata.EndpointMetadata.RerankScoring;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
@@ -5099,6 +5100,25 @@ public class AnalyzerTests extends AnalyzerTestCase {
                 | RERANK "italian food recipe" ON title WITH { "inference_id" : "unknown-inference-id" }
                 """, containsString("unresolved inference [unknown-inference-id]"));
         }
+    }
+
+    public void testResolveRerankScoring() {
+        RerankScoring scoring = randomFrom(RerankScoring.values());
+        LogicalPlan plan = books().addRerankInferenceResolution("scoring-inference-id", scoring).query("""
+            FROM books METADATA _score
+            | RERANK "italian food recipe" ON title WITH { "inference_id" : "scoring-inference-id" }
+            """);
+        Rerank rerank = as(as(plan, Limit.class).child(), Rerank.class);
+        assertThat(rerank.scoring(), equalTo(scoring));
+    }
+
+    public void testResolveRerankWithoutScoring() {
+        LogicalPlan plan = books().query("""
+            FROM books METADATA _score
+            | RERANK "italian food recipe" ON title WITH { "inference_id" : "reranking-inference-id" }
+            """);
+        Rerank rerank = as(as(plan, Limit.class).child(), Rerank.class);
+        assertThat(rerank.scoring(), nullValue());
     }
 
     public void testResolveRerankFields() {

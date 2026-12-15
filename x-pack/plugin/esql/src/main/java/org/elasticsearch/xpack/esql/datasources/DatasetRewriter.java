@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator.BoundDataset;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
@@ -646,11 +647,12 @@ public final class DatasetRewriter {
         if (dataset == null) {
             return false;
         }
-        if (dataset.enabled() == false) {
-            return true;
-        }
-        DataSource parent = dataSources.get(dataset.dataSource().getName());
-        return parent != null && parent.enabled() == false;
+        return isClosed(dataset, dataSources.get(dataset.dataSource().getName()));
+    }
+
+    /** The same answer for a dataset already bound to its data source, as one written in the query is. */
+    public static boolean isClosed(Dataset dataset, @Nullable DataSource parent) {
+        return dataset.enabled() == false || (parent != null && parent.enabled() == false);
     }
 
     private static LogicalPlan buildDatasetBranch(
@@ -673,12 +675,21 @@ public final class DatasetRewriter {
     }
 
     /**
+     * The relation a definition that was never registered is read through. It names no dataset: the definition was
+     * validated as a registration, which requires a name, so its {@code Dataset} carries a placeholder that this
+     * keeps out of the relation and its config.
+     */
+    public static UnresolvedExternalRelation inlineRelation(Source source, BoundDataset bound, List<NamedExpression> metadataFields) {
+        return datasetRelation(source, bound.dataSource(), bound.dataset(), null, metadataFields);
+    }
+
+    /**
      * The relation a dataset is read through, whether it was registered or written in the query: its resource as the
      * path, the config {@link #datasetConfig(DataSource, Dataset, String)} builds, and its declared mapping.
      *
      * @param datasetName the registered dataset's name, or {@code null} for a read with no dataset name
      */
-    public static UnresolvedExternalRelation datasetRelation(
+    private static UnresolvedExternalRelation datasetRelation(
         Source source,
         DataSource parent,
         Dataset dataset,
@@ -704,11 +715,9 @@ public final class DatasetRewriter {
      * The same config, told what to call the read.
      *
      * @param datasetName the name a diagnostic and a telemetry label report, or {@code null} when there is no
-     *                    registered dataset to name. A definition a query supplied is validated as a registration,
-     *                    which requires a name, so its {@code Dataset} carries the data source's as a placeholder,
-     *                    and a placeholder must not reach anything a user reads.
+     *                    registered dataset to name
      */
-    public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset, @Nullable String datasetName) {
+    static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset, @Nullable String datasetName) {
         Map<String, Object> merged = mergeSettings(parent, dataset, datasetName);
         // Everything cached about this dataset's files is derived from these two definitions, so it is
         // addressed by a version of them. An edit to either takes the derived entries out of reach
@@ -805,7 +814,7 @@ public final class DatasetRewriter {
         }
         context.put("datasource", parent.name());
         context.put("type", parent.type());
-        merged.put(ExternalSourceResolver.DATASET_CONTEXT_KEY, context);
+        merged.put(ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.copyOf(context));
         return merged;
     }
 

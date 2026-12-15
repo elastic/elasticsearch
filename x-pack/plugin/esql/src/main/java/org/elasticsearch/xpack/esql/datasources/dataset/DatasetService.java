@@ -96,9 +96,9 @@ public class DatasetService {
      * on missing parent, unknown validator, or validation failure.
      */
     Dataset validatePutDataset(ProjectMetadata projectMetadata, PutDatasetAction.Request request) {
-        // Before the collision check below, which is the order the one message-per-cause set has always had: a
-        // request naming no registered data source is told that, not that some index already holds the name.
-        final DataSource parent = definitionValidator.requireDataSource(projectMetadata, request.dataSource());
+        // Before the collision check below: a request naming no registered data source is told that, not that some
+        // index already holds the name.
+        final DataSource parent = DatasetDefinitionValidator.requireDataSource(projectMetadata, request.dataSource());
         final IndexAbstraction conflicting = projectMetadata.getIndicesLookup().get(request.name());
         if (conflicting != null && conflicting.getType() != IndexAbstraction.Type.DATASET) {
             throw new ResourceAlreadyExistsException(

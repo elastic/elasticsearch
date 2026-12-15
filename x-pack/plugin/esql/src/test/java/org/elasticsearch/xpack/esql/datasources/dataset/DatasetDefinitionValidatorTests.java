@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.dataset;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
@@ -25,6 +26,7 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.datasources.DataSourceLimits.MAX_DESCRIPTION_LENGTH;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 /**
  * A definition carried by a query, through {@link DatasetDefinitionValidator#validateInline}. Most of what it is held
@@ -63,11 +65,34 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("dataset setting [secret_key] shadows a secret data-source setting"));
     }
 
-    /** The data source is the function's first argument, so a definition naming one as well is ambiguous. */
+    /** The data source is given separately, so a definition naming one as well is ambiguous. */
     public void testDefinitionNamingItsOwnDataSourceIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "data_source", "somewhere_else"));
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validator().validateInline(project(), inline));
-        assertThat(e.getMessage(), containsString("takes its data source from its first argument"));
+        assertThat(e.getMessage(), containsString("is given separately; remove [data_source] from the definition"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
+    }
+
+    /** A resource written on its own means the definition whose only field is that resource. */
+    public void testAResourceAloneIsTheDefinitionOfThatResource() {
+        DatasetDefinitionValidator.BoundDataset bound = validator().validateInline(
+            project(),
+            InlineDataset.ofResource(DATA_SOURCE, RESOURCE)
+        );
+        assertThat(bound.dataset().resource(), equalTo(RESOURCE));
+    }
+
+    /** The values are the caller's text, so what a log line renders is the field names alone. */
+    public void testAnInlineDatasetRendersItsFieldNamesOnly() {
+        InlineDataset inline = new InlineDataset(
+            DATA_SOURCE,
+            Map.of("resource", "s3://private/key", "settings", Map.of("a", "secret-ish"))
+        );
+        String rendered = inline.toString();
+        assertThat(rendered, containsString("resource"));
+        assertThat(rendered, containsString("settings"));
+        assertThat(rendered, not(containsString("s3://private/key")));
+        assertThat(rendered, not(containsString("secret-ish")));
     }
 
     /** A field a registration body has no slot for is refused by the registration parser, which this reuses. */
@@ -75,13 +100,15 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "formt", "csv"));
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("[formt]"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     /** A definition with no resource cannot name anything to read; the registration body's own requirement. */
     public void testDefinitionWithNoResourceIsRefused() {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("settings", Map.of("accepted", "value")));
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
-        assertThat(e.getMessage(), containsString("resource"));
+        assertThat(e.getMessage(), containsString("[resource]"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     /**
@@ -94,6 +121,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", ""));
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset resource is missing or empty"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     /** The description limit is the request's too, and reaches an inline definition by the same one call. */
@@ -104,6 +132,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
         );
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset description is too large"));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     /**

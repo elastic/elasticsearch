@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.Dataset;
+import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -32,6 +33,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
@@ -57,11 +59,13 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecure
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class DatasetRewriterTests extends ESTestCase {
 
@@ -184,6 +188,37 @@ public class DatasetRewriterTests extends ESTestCase {
         assertThat(unnamed, not(hasKey("dataset")));
         assertThat(unnamed.get("datasource"), equalTo("s3_parent"));
         assertThat(unnamed.get("type"), equalTo(parent.type()));
+    }
+
+    /**
+     * A definition read inline is validated as a registration, which requires a name, so its {@code Dataset} carries a
+     * placeholder. The relation it is read through names no dataset, in the relation or in its context, and still
+     * carries the definition's mapping.
+     */
+    public void testAnInlineRelationNamesNoDataset() {
+        DataSource parent = dataSource("s3_parent", Map.of("endpoint", new DataSourceSetting("https://s3.example", false)));
+        DatasetMapping mapping = new DatasetMapping((DatasetMapping.Mappings) null);
+        Dataset dataset = new Dataset(
+            "placeholder",
+            new DataSourceReference("s3_parent"),
+            "s3://logs/*.parquet",
+            null,
+            Map.of("format", "parquet"),
+            mapping
+        );
+
+        UnresolvedExternalRelation out = DatasetRewriter.inlineRelation(
+            Source.EMPTY,
+            new DatasetDefinitionValidator.BoundDataset(parent, dataset),
+            List.of()
+        );
+
+        assertThat(out.datasetName(), nullValue());
+        assertThat(out.mapping(), sameInstance(mapping));
+        Map<?, ?> context = (Map<?, ?>) out.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY);
+        assertThat(context, not(hasKey("dataset")));
+        assertThat(context.get("datasource"), equalTo("s3_parent"));
+        assertThat(out.config().values(), not(hasItem("placeholder")));
     }
 
     public void testStoredFirstFileWinsIsNotHydratedToUnionByName() {

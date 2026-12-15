@@ -53,10 +53,9 @@ import static org.mockito.Mockito.when;
 public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
 
     /**
-     * The coverage counts match the cluster, and each search node that has reported demand publishes CPU and thread deflection with
-     * its node id and name. The index node is absent.
+     * Two search nodes have reported their own demand and their capacity. Both copies should be charged that measurement.
      */
-    public void testPublishesCoverageTotalsAndDeflectionAttributes() {
+    public void testSearchNodesReportingDemand() {
         final Fixture fixture = measuredSearchNodes(2);
 
         fixture.metrics.onNewInfo(fixture.clusterInfo);
@@ -100,10 +99,10 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
     }
 
     /**
-     * An update with no demand or capacity still reports the search node that has not reported capacity, and charges its started
-     * search copy an equal share. There is no deflection.
+     * This test has a search node with no reported capacity. After an update with no demand and no capacity, we expect the metrics
+     * to remain the same, with the search copy charged an average search demand and the missing shard demand metric to be 1
      */
-    public void testEmptyClusterInfoPublishesMissingCapacityAndEqualShare() {
+    public void testSearchNodeWithNoCapacity() {
         final Fixture fixture = searchNodeWithoutCapacity();
 
         fixture.metrics.onNewInfo(ClusterInfo.EMPTY);
@@ -137,8 +136,8 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
     }
 
-    /** A second poll before the next update records nothing. The first poll already recorded the previous reading. */
-    public void testSecondCollectWithoutNewInfoRecordsNothing() {
+    /** Tests the metrics updating within the same cluster state update, and we expect no difference in metrics */
+    public void testMetricsShouldNotChangeWithinSameClusterInfo() {
         final Fixture fixture = measuredSearchNodes(1);
 
         fixture.metrics.onNewInfo(fixture.clusterInfo);
@@ -168,8 +167,10 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
     }
 
-    /** A later update that no longer contains a node replaces the previous reading. The removed node is not in the next sample. */
-    public void testLaterClusterInfoDropsRemovedNode() {
+    /**
+     * Between metric calls, a search node leaves. We expect the new metrics to only list the nodes that remain
+     * */
+    public void testSearchNodeLeaves() {
         final Fixture first = measuredSearchNodes(2);
         final MeasuredNode kept = first.searchNodes.get(0);
         final MeasuredNode removed = first.searchNodes.get(1);
@@ -187,7 +188,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final List<Measurement> cpu = deflection(first, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME);
         assertThat(nodeIds(cpu), not(hasItem(removed.node.getId())));
         assertThat(cpu, hasSize(1));
-        assertDeflection(cpu, kept.node, cpuDeflection(second.shardTotal, second.replicas, second.searchNodes.get(0).measured));
+        assertDeflection(cpu, kept.node, cpuDeflection(second.shardTotal, second.replicas, second.searchNodes.getFirst().measured));
         assertThat(
             onlyCount(
                 measurements(first, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_MEASUREMENT_METRIC_NAME)
@@ -196,8 +197,8 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         );
     }
 
-    /** An update received before the cluster service has started is ignored. */
-    public void testClusterServiceNotStartedLeavesGaugesEmpty() {
+    /** An update that arrives before the node has started is ignored, so nothing is recorded. */
+    public void testUpdateArrivesBeforeTheNodeHasStarted() {
         final Fixture fixture = measuredSearchNodes(1);
         when(fixture.clusterService.lifecycleState()).thenReturn(randomFrom(Lifecycle.State.INITIALIZED, Lifecycle.State.STOPPED));
 
@@ -217,12 +218,11 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
     }
 
     /**
-     * Gauges that have not yet recorded keep the reading already given to them. An update that arrives in the middle of a poll is
-     * used only on the next round.
+     * A newer update that arrives while the first reading is still being written down waits.
      */
-    public void testGaugesShareOneSnapshotWhenANewClusterInfoArrivesMidPoll() {
+    public void testNewerUpdateArrivesWhileRecordingTheFirstReading() {
         final Fixture fixture = measuredSearchNodes(1);
-        final MeasuredNode searchNode = fixture.searchNodes.get(0);
+        final MeasuredNode searchNode = fixture.searchNodes.getFirst();
         final SearchCopyDemand replacement = new SearchCopyDemand(
             randomValueOtherThan(searchNode.measured.cpuDemand(), () -> randomDoubleBetween(0d, 1_000d, true)),
             randomDoubleBetween(0d, 1_000d, true)
@@ -245,9 +245,9 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         fixture.metrics.recordThreadsDeflection((value, attributes) -> threads.add(new Recorded(value, attributes)));
 
         assertThat(cpu, hasSize(1));
-        assertThat(cpu.get(0).value, equalTo(firstCpu));
+        assertThat(cpu.getFirst().value, equalTo(firstCpu));
         assertThat(threads, hasSize(1));
-        assertThat(threads.get(0).value, equalTo(threadDeflection(fixture.shardTotal, fixture.replicas, searchNode.measured)));
+        assertThat(threads.getFirst().value, equalTo(threadDeflection(fixture.shardTotal, fixture.replicas, searchNode.measured)));
     }
 
     private Fixture measuredSearchNodes(int startedCopies) {
@@ -409,8 +409,8 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
 
     private static long onlyCount(List<Measurement> measurements) {
         assertThat(measurements, hasSize(1));
-        assertThat(measurements.get(0).attributes(), anEmptyMap());
-        return measurements.get(0).getLong();
+        assertThat(measurements.getFirst().attributes(), anEmptyMap());
+        return measurements.getFirst().getLong();
     }
 
     private static void assertDeflection(List<Measurement> measurements, DiscoveryNode node, double expected) {

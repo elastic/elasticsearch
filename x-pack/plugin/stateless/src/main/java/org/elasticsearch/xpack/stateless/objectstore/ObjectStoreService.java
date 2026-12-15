@@ -1534,6 +1534,10 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         var referencedFilesByBlob = new HashMap<BccBlob, ReferencedFilesAndMaxBlobOffset>();
         for (var commitFile : commitFiles.entrySet()) {
             var blobLocation = commitFile.getValue();
+            // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+            if (blobLocation.blob() instanceof MergeBlob) {
+                continue;
+            }
             referencedFilesByBlob.compute(blobLocation.bccBlob(), (ignored, existing) -> {
                 long maxBlobOffset = blobLocation.offset();
                 if (existing == null) {

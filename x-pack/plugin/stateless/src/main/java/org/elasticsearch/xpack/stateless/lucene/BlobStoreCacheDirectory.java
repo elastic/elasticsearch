@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 
 import java.io.FileNotFoundException;
@@ -175,6 +176,10 @@ public abstract class BlobStoreCacheDirectory extends ByteSizeDirectory {
                     continue;
                 }
                 final var file = entry.getValue();
+                // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+                if (file.blobLocation().blob() instanceof MergeBlob) {
+                    continue;
+                }
                 long bccGen = file.getBatchedCompoundCommitTermAndGeneration().generation();
                 int startRegion = cacheService.getRegion(file.fileOffset());
                 int endRegion = cacheService.getEndingRegion(file.fileOffset() + file.fileLength());
@@ -192,6 +197,10 @@ public abstract class BlobStoreCacheDirectory extends ByteSizeDirectory {
             final long maxBccGen = maxBccGeneration;
             cacheService.forceEvict(shardId, (key, region) -> {
                 final String blobName = key.fileName();
+                // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+                if (MergeBlob.startsWithPrefix(blobName)) {
+                    return false;
+                }
                 final long bccGeneration = BccBlob.parseGenerationFromBlobName(blobName);
 
                 BitSet activeRegions = activeRegionsByBccGen.get(bccGeneration);

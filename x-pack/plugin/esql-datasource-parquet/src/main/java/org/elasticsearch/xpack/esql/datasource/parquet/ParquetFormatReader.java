@@ -54,7 +54,6 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
-import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
@@ -5070,7 +5069,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /** The fields of a struct inside a list's element, by name. Each counts towards the field cap as a column does. */
     private static Map<String, DatasetField> elementFields(GroupType struct, int depth, SchemaBudget budget) {
-        Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(struct.getFieldCount());
+        // Not sized from the struct's field count: a struct wider than the cap is refused part-way through.
+        Map<String, DatasetField> fields = new HashMap<>();
         for (Type field : struct.getFields()) {
             budget.visit(field.getName());
             budget.fieldAdded();

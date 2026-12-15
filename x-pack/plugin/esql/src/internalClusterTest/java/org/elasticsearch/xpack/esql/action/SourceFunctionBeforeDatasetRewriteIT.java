@@ -44,10 +44,10 @@ import static org.hamcrest.Matchers.hasSize;
  * read off the code.
  * <p>
  * Resolution runs before the rewrite, so a name a function hands back is a name the rewrite still sees, and can
- * therefore be a dataset. Run the two the other way round -- which is how this branch had them until the move --
- * and the rewrite has finished by the time the function is asked, so the same name comes back as an unknown index
- * and a function could never return a dataset at all. Nothing else in the tree notices the difference: every other test of this facility
- * returns rows or an index, and the whole dataset suite names its datasets in the query.
+ * therefore be a dataset. Run the two the other way round and the rewrite has finished by the time the function is
+ * asked, so the same name comes back as an unknown index and a function could never return a dataset at all. Nothing
+ * else in the tree notices the difference: every other test of this facility returns rows or an index, and the whole
+ * dataset suite names its datasets in the query.
  * <p>
  * Single-node, as every dataset IT is: the subject is the resolution order, not cluster-state propagation.
  */
@@ -126,11 +126,6 @@ public class SourceFunctionBeforeDatasetRewriteIT extends AbstractExternalDataSo
     @Override
     protected QueryPragmas getPragmas() {
         return QueryPragmas.EMPTY;
-    }
-
-    @Before
-    public void requireSourceFunctions() {
-        assumeTrue("source functions are snapshot-only", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
     }
 
     @Before

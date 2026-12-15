@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -328,6 +329,26 @@ public class FileSplitTests extends ESTestCase {
         FileSplit deserialized = new FileSplit(in);
         assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(DatasetField::name).toList());
         assertEquals(expected, wireHex(deserialized, version));
+    }
+
+    /** A column count larger than the bytes that follow is refused before the schema list is sized from it. */
+    public void testReadSchemaCountPastTheStreamIsRefused() throws IOException {
+        TransportVersion version = TransportVersion.current();
+        StoragePath path = StoragePath.of("s3://b/f.csv");
+        String withoutSchema = wireHex(FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, null), version);
+        BytesStreamOutput field = new BytesStreamOutput();
+        DatasetFieldSerializer.writeField(field, datasetColumn("a", DataType.KEYWORD, true), true);
+        int fieldBytes = field.bytes().length();
+        // A schema follows, of 1 << 20 columns, and then a single column.
+        String hex = withoutSchema.substring(0, withoutSchema.length() - 2)
+            + "01"
+            + "808040"
+            + HexFormat.of().formatHex(BytesReference.toBytes(field.bytes()));
+
+        StreamInput in = StreamInput.wrap(HexFormat.of().parseHex(hex));
+        in.setTransportVersion(version);
+        EOFException e = expectThrows(EOFException.class, () -> new FileSplit(in));
+        assertEquals("tried to read: " + (1 << 20) + " bytes but only " + fieldBytes + " remaining", e.getMessage());
     }
 
     /** A read schema whose fields carry children, two levels deep, round-trips at the current version. */

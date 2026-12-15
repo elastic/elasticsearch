@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170066
+summary: Reduce Parquet projection reads for filtered LIMIT
+type: enhancement

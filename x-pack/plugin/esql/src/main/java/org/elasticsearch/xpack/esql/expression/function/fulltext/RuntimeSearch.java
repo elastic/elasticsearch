@@ -116,8 +116,8 @@ public final class RuntimeSearch {
                 // The value holds a matching term as a whole token.
                 return true;
             }
-            // The analyzed token stream is matched directly; queries with options (or phrase queries under a
-            // non-standard analyzer, where position gaps matter) take the Lucene MemoryIndex path instead.
+            // The analyzed token stream is matched directly; queries with non-redundant options (or phrase queries
+            // under a non-standard analyzer, where position gaps matter) take the Lucene MemoryIndex path instead.
             try (TokenStream stream = analyzer.tokenStream(CONTENT_FIELD, scratch.utf8ToString())) {
                 stream.reset();
                 foundMatch = matcher.matches(stream);

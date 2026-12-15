@@ -9,14 +9,15 @@ package org.elasticsearch.xpack.esql.expression.function.fulltext;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
-import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.unit.Fuzziness;
+import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
@@ -33,6 +34,7 @@ import org.elasticsearch.index.mapper.TokenStreamMatching;
 import org.elasticsearch.index.query.Operator;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.ZeroTermsQueryOption;
+import org.elasticsearch.index.query.support.QueryParsers;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -72,6 +74,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static java.util.Map.entry;
@@ -562,8 +565,9 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         if (query() instanceof Literal) {
             // Validate that the options produce a valid MatchQueryBuilder at plan-verification time rather than at execution time.
             try {
-                new MatchQuery(source(), RuntimeSearch.CONTENT_FIELD, queryAsObject(), opts).toQueryBuilder();
-            } catch (IllegalArgumentException e) {
+                validateRuntimeOptions(opts);
+            } catch (IllegalArgumentException | ElasticsearchException e) {
+                // A bad zero_terms_query throws ElasticsearchException, the other options IllegalArgumentException
                 failures.add(
                     Failure.fail(
                         function,
@@ -607,18 +611,34 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
     }
 
     /**
+     * Throws on an invalid option value of a runtime match. Builds the query, which checks most values, and also
+     * parses {@code fuzzy_rewrite}: the builder only stores it, and the token-stream path never builds the Lucene query.
+     */
+    private void validateRuntimeOptions(Map<String, Object> opts) {
+        new MatchQuery(source(), RuntimeSearch.CONTENT_FIELD, queryAsObject(), opts).toQueryBuilder();
+        Object fuzzyRewrite = opts.get(FUZZY_REWRITE_FIELD.getPreferredName());
+        if (fuzzyRewrite != null) {
+            QueryParsers.parseRewriteMethod(BytesRefs.toString(fuzzyRewrite), null, LoggingDeprecationHandler.INSTANCE);
+        }
+    }
+
+    /**
      * Whether a runtime {@code match} on a {@code text} expression uses the token-stream path
      * ({@link TokenStreamMatching.AnyTerm}) instead of the Lucene-query path, which builds a {@code MemoryIndex} per row.
      * <p>
-     * True without options, or when every option is redundant (see {@link #isRedundantOption}) and the query passes
-     * {@link #queryTermsSitOneToAPosition} check.
+     * True without options, or when every option is redundant (see {@link #isRedundantOption}) and the query terms
+     * do not overlap (see {@link #queryTermsDoNotOverlap}).
      * For instance {@code {"operator": "OR"}} costs the same as no options. Any other operator option keeps the Lucene-query path.
+     * <p>
+     * Throws on an invalid option value before routing, so both paths reject the same queries.
      */
     private boolean matchesWithTokenStream(ToEvaluator toEvaluator) {
         if (options() == null) {
             return true;
         }
         Map<String, Object> opts = matchQueryOptions();
+        // Fails on an invalid option value, as the Lucene-query path does, so the rules below only see valid values.
+        validateRuntimeOptions(opts);
         boolean fuzzy = opts.containsKey(Fuzziness.FIELD.getPreferredName());
         String valuesAnalyzerName = valuesAnalyzerName();
         for (Map.Entry<String, Object> option : opts.entrySet()) {
@@ -626,7 +646,7 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
                 return false;
             }
         }
-        return queryTermsSitOneToAPosition(toEvaluator);
+        return queryTermsDoNotOverlap(toEvaluator);
     }
 
     /** Evaluates whether one option's value is redundant for the token-stream path. */
@@ -640,20 +660,20 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         boolean test(Object value, boolean fuzzy, @Nullable String valuesAnalyzerName);
     }
 
-    /** Fuzzy-only options change nothing unless {@code fuzziness} is set to true */
+    /** Fuzzy-only options change nothing unless {@code fuzziness} is set. */
     private static final RedundancyRule INERT_WITHOUT_FUZZINESS = (value, fuzzy, valuesAnalyzerName) -> fuzzy == false;
 
     /**
-     * An option that does not match REDUNDANCY_RULES triggers a Lucene-query path.
      * This option only matters when the query analyzes into a token graph. Any value can be considered redundant, but only
-     * together with {@link #queryTermsSitOneToAPosition}.
+     * together with {@link #queryTermsDoNotOverlap}.
      */
-    private static final RedundancyRule INERT_WHEN_ONE_TERM_PER_POSITION = (value, fuzzy, valuesAnalyzerName) -> true;
+    private static final RedundancyRule INERT_WITHOUT_OVERLAPPING_TERMS = (value, fuzzy, valuesAnalyzerName) -> true;
 
     /**
      * One rule per option the token-stream path can ignore. That path matches any query term (OR), scores each matched
      * term 1.0, matches nothing for a query without terms and analyzes both sides with the values analyzer. An option
-     * is redundant when its value asks for exactly that. The values are hard-coded here, not read from
+     * is redundant when its value asks for exactly that. An option with no rule, or a value that is not redundant,
+     * keeps the Lucene-query path. The values are hard-coded here, not read from
      * {@code MatchQueryBuilder}; a unit test checks they equal its defaults.
      * <p>
      * {@code fuzziness} and {@code minimum_should_match} have no rule: they change what is matched.
@@ -665,18 +685,21 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
      * a wrong result.
      */
     private static final Map<String, RedundancyRule> REDUNDANCY_RULES = Map.ofEntries(
-        entry(OPERATOR_FIELD.getPreferredName(), (value, fuzzy, analyzer) -> Operator.fromString(BytesRefs.toString(value)) == Operator.OR),
+        entry(
+            OPERATOR_FIELD.getPreferredName(),
+            (value, fuzzy, analyzer) -> Operator.OR.name().equalsIgnoreCase(BytesRefs.toString(value))
+        ),
         entry(
             ZERO_TERMS_QUERY_FIELD.getPreferredName(),
-            (value, fuzzy, analyzer) -> ZeroTermsQueryOption.readFromString(BytesRefs.toString(value)) == ZeroTermsQueryOption.NONE
+            (value, fuzzy, analyzer) -> ZeroTermsQueryOption.NONE.name().equalsIgnoreCase(BytesRefs.toString(value))
         ),
         entry(BOOST_FIELD.getPreferredName(), (value, fuzzy, analyzer) -> value instanceof Float boost && boost == DEFAULT_BOOST),
         entry(LENIENT_FIELD.getPreferredName(), (value, fuzzy, analyzer) -> Boolean.TRUE.equals(value)),
         entry(
             ANALYZER_FIELD.getPreferredName(),
-            (value, fuzzy, analyzer) -> BytesRefs.toString(value).equals(analyzer == null ? "standard" : analyzer)
+            (value, fuzzy, analyzer) -> Objects.equals(BytesRefs.toString(value), analyzer == null ? "standard" : analyzer)
         ),
-        entry(GENERATE_SYNONYMS_PHRASE_QUERY.getPreferredName(), INERT_WHEN_ONE_TERM_PER_POSITION),
+        entry(GENERATE_SYNONYMS_PHRASE_QUERY.getPreferredName(), INERT_WITHOUT_OVERLAPPING_TERMS),
         entry(PREFIX_LENGTH_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS),
         entry(MAX_EXPANSIONS_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS),
         entry(FUZZY_TRANSPOSITIONS_FIELD.getPreferredName(), INERT_WITHOUT_FUZZINESS),
@@ -685,43 +708,31 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
 
     /**
      * Whether setting {@code option} to {@code value} is redundant for the token-stream path, see
-     * {@link #REDUNDANCY_RULES}. An option without a rule is never redundant.
+     * {@link #REDUNDANCY_RULES}. An option without a rule is never redundant. The value is already validated
+     * (see {@link #matchesWithTokenStream}), so a rule never sees an invalid value.
      *
      * @param fuzzy whether the {@code fuzziness} option is set; the fuzzy-only options do nothing without it
      * @param valuesAnalyzerName the values analyzer declared for the field, or {@code null} for the standard analyzer
      */
     static boolean isRedundantOption(String option, Object value, boolean fuzzy, @Nullable String valuesAnalyzerName) {
         RedundancyRule rule = REDUNDANCY_RULES.get(option);
-        if (rule == null) {
-            return false;
-        }
-        try {
-            return rule.test(value, fuzzy, valuesAnalyzerName);
-        } catch (IllegalArgumentException e) {
-            // An invalid value is reported by the verifier
-            // the Lucene-query path fails the same way.
-            return false;
-        }
+        return rule != null && rule.test(value, fuzzy, valuesAnalyzerName);
     }
 
     /**
-     * Whether every query token advances the position by one. A multi-word synonym leaves a gap or an overlap: the
-     * Lucene-query path turns it into a phrase query, the token-stream path treats each token as a term. So options
-     * only keep the token-stream path when this holds. {@link MatchPhrase} makes the same test.
+     * Whether no two query tokens share or span a position. A multi-word synonym overlaps tokens: the Lucene-query
+     * path turns it into a phrase or synonym query, the token-stream path treats each token as a term. So options only
+     * keep the token-stream path when this holds. A dropped stop word leaves a gap, which is fine: with {@code OR} the
+     * Lucene-query path also matches any one term.
      */
-    private boolean queryTermsSitOneToAPosition(ToEvaluator toEvaluator) {
-        String valuesAnalyzerName = valuesAnalyzerName();
-        String query = queryAsObject().toString();
+    private boolean queryTermsDoNotOverlap(ToEvaluator toEvaluator) {
         try {
-            if (valuesAnalyzerName == null) {
-                try (Analyzer standard = new StandardAnalyzer()) {
-                    return TokenStreamMatching.termsSitOneToAPosition(standard, RuntimeSearch.CONTENT_FIELD, query);
-                }
-            }
-            return TokenStreamMatching.termsSitOneToAPosition(
-                RuntimeSearch.resolveNamedAnalyzer(valuesAnalyzerName, toEvaluator),
+            // The analyzer the token-stream path matches with. Never closed: a registry analyzer is shared, and a new
+            // standard analyzer is left to the GC.
+            return TokenStreamMatching.termsDoNotOverlap(
+                resolveValuesAnalyzer(toEvaluator),
                 RuntimeSearch.CONTENT_FIELD,
-                query
+                queryAsObject().toString()
             );
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to tokenize query string", e);
@@ -809,7 +820,8 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
     /**
      * The scoring counterpart of {@link #runtimeTextEvaluator}: analyzes each row with the same analyzer the
      * boolean evaluator uses — the declared values analyzer, standard by default; this is only used when scoring a
-     * runtime match query _without_ options, so there is no query-side override — and sums the weights of the
+     * runtime match query without options or with only redundant ones (see {@link #matchesWithTokenStream}), so there
+     * is no query-side override — and sums the weights of the
      * distinct query terms it contains, where a query term repeated N times weighs N — i.e. the same thing
      * {@link RuntimeSearch#textScoreEvaluatorForQuery} would yield for the same query.
      */

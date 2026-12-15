@@ -87,7 +87,7 @@ public class AzureBlobStoreToFluxTests extends ESTestCase {
                 final long seed = randomLong();
                 final RecordingSubscriber subscriber = new RecordingSubscriber(first + i, eventLoop, done);
                 subscribers.add(subscriber);
-                AzureBlobStore.toFlux(() -> new SelfDescribingStream(length, seed), length, BUFFER_SIZE).subscribe(subscriber);
+                AzureBlobStore.toFlux(new SelfDescribingStream(length, seed), length, BUFFER_SIZE).subscribe(subscriber);
             }
             assertTrue("uploads did not complete", done.await(60, TimeUnit.SECONDS));
             for (RecordingSubscriber subscriber : subscribers) {
@@ -217,6 +217,7 @@ public class AzureBlobStoreToFluxTests extends ESTestCase {
         private final long length;
         private final Random random;
         private long position;
+        private long markedPosition;
 
         SelfDescribingStream(long length, long seed) {
             this.length = length;
@@ -239,6 +240,22 @@ public class AzureBlobStoreToFluxTests extends ESTestCase {
             }
             final long mixed = (offset + 1) * 0x9E3779B97F4A7C15L;
             return (byte) (mixed >>> 56);
+        }
+
+        // 9.5's toFlux takes the stream itself (not a supplier that reopens it) and marks/resets it to support retries
+        @Override
+        public boolean markSupported() {
+            return true;
+        }
+
+        @Override
+        public synchronized void mark(int readLimit) {
+            markedPosition = position;
+        }
+
+        @Override
+        public synchronized void reset() {
+            position = markedPosition;
         }
 
         @Override

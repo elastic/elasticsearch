@@ -21,7 +21,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
-import java.io.EOFException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -282,32 +281,6 @@ public class FileSplitTests extends ESTestCase {
      * written shows up here rather than as a mixed-cluster failure.
      */
     public void testReadSchemaWireBytes() throws IOException {
-        String schemaBytes = "01" // a read schema follows
-            + "03" // of three columns
-            + "0161076b6579776f726401" // a, keyword, nullable
-            + "0000" // kind VALUE, no children
-            + "0162046c6f6e6700" // b, long, not nullable
-            + "0000" // kind VALUE, no children
-            + "016306646f75626c6501" // c, double, nullable
-            + "0000"; // kind VALUE, no children
-        assertReadSchemaWireBytes(TransportVersion.current(), schemaBytes);
-    }
-
-    /** Pins the {@code readSchema} wire bytes sent to a node predating children: the columns exactly as before. */
-    public void testReadSchemaWireBytesBeforeChildrenVersion() throws IOException {
-        String schemaBytes = "01" // a read schema follows
-            + "03" // of three columns
-            + "0161076b6579776f726401" // a, keyword, nullable
-            + "0162046c6f6e6700" // b, long, not nullable
-            + "016306646f75626c6501"; // c, double, nullable
-        assertReadSchemaWireBytes(TransportVersionUtils.getPreviousVersion(FileSplit.ESQL_DATASET_FIELD_CHILDREN), schemaBytes);
-    }
-
-    /**
-     * Asserts a split with the three-column schema {@code a, b, c} writes {@code schemaBytes} at {@code version} where a split
-     * without a read schema writes false, and reads back to the same bytes.
-     */
-    private static void assertReadSchemaWireBytes(TransportVersion version, String schemaBytes) throws IOException {
         List<DatasetField> schema = List.of(
             datasetColumn("a", DataType.KEYWORD, true),
             datasetColumn("b", DataType.LONG, false),
@@ -315,173 +288,30 @@ public class FileSplitTests extends ESTestCase {
         );
         StoragePath path = StoragePath.of("s3://b/f.csv");
         FileSplit split = FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, schema);
+        String schemaBytes = "01" // a read schema follows
+            + "03" // of three columns
+            + "0161076b6579776f726401" // a, keyword, nullable
+            + "0162046c6f6e6700" // b, long, not nullable
+            + "016306646f75626c6501"; // c, double, nullable
         // The read schema is written last, where a split without one writes false.
-        String withoutSchema = wireHex(FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, null), version);
+        String withoutSchema = wireHex(FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, null));
         String expected = withoutSchema.substring(0, withoutSchema.length() - 2) + schemaBytes;
 
-        assertEquals(expected, wireHex(split, version));
+        assertEquals(expected, wireHex(split));
 
         BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(version);
+        out.setTransportVersion(TransportVersion.current());
         split.writeTo(out);
         StreamInput in = out.bytes().streamInput();
-        in.setTransportVersion(version);
+        in.setTransportVersion(TransportVersion.current());
         FileSplit deserialized = new FileSplit(in);
         assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(DatasetField::name).toList());
-        assertEquals(expected, wireHex(deserialized, version));
+        assertEquals(expected, wireHex(deserialized));
     }
 
-    /** A column count larger than the bytes that follow is refused before the schema list is sized from it. */
-    public void testReadSchemaCountPastTheStreamIsRefused() throws IOException {
-        TransportVersion version = TransportVersion.current();
-        StoragePath path = StoragePath.of("s3://b/f.csv");
-        String withoutSchema = wireHex(FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, null), version);
-        BytesStreamOutput field = new BytesStreamOutput();
-        DatasetFieldSerializer.writeField(field, datasetColumn("a", DataType.KEYWORD, true), true);
-        int fieldBytes = field.bytes().length();
-        // A schema follows, of 1 << 20 columns, and then a single column.
-        String hex = withoutSchema.substring(0, withoutSchema.length() - 2)
-            + "01"
-            + "808040"
-            + HexFormat.of().formatHex(BytesReference.toBytes(field.bytes()));
-
-        StreamInput in = StreamInput.wrap(HexFormat.of().parseHex(hex));
-        in.setTransportVersion(version);
-        EOFException e = expectThrows(EOFException.class, () -> new FileSplit(in));
-        assertEquals("tried to read: " + (1 << 20) + " bytes but only " + fieldBytes + " remaining", e.getMessage());
-    }
-
-    /** A read schema whose fields carry children, two levels deep, round-trips at the current version. */
-    public void testReadSchemaWithChildrenRoundTrips() throws IOException {
-        List<DatasetField> schema = readSchemaWithChildren();
-        FileSplit original = FileSplit.withReadSchema(
-            "file",
-            StoragePath.of("s3://b/f.parquet"),
-            0,
-            10,
-            ".parquet",
-            Map.of(),
-            Map.of(),
-            null,
-            schema
-        );
-
+    private static String wireHex(FileSplit split) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
-        out.writeNamedWriteable(original);
-        StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), registry);
-        FileSplit deserialized = (FileSplit) in.readNamedWriteable(ExternalSplit.class);
-
-        assertEquals(original, deserialized);
-        assertEquals(schema, deserialized.readSchema());
-    }
-
-    /** A random read schema, some fields with children, round-trips at the current version. */
-    public void testRandomReadSchemaWithChildrenRoundTrips() throws IOException {
-        List<DatasetField> schema = DatasetFieldSerializerTests.randomlyWithChildren(
-            List.of(
-                datasetColumn("a", DataType.KEYWORD, true),
-                datasetColumn("b", DataType.LONG, false),
-                datasetColumn("c", DataType.DOUBLE, true)
-            )
-        );
-        FileSplit original = FileSplit.withReadSchema(
-            "file",
-            StoragePath.of("s3://b/f.parquet"),
-            0,
-            10,
-            ".parquet",
-            Map.of(),
-            Map.of(),
-            null,
-            schema
-        );
-        BytesStreamOutput out = new BytesStreamOutput();
-        out.writeNamedWriteable(original);
-        StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), registry);
-        assertEquals(original, in.readNamedWriteable(ExternalSplit.class));
-    }
-
-    /** A node predating children is sent today's bytes, and reads the schema back without children. */
-    public void testReadSchemaChildrenDroppedBeforeChildrenVersion() throws IOException {
-        TransportVersion before = TransportVersionUtils.getPreviousVersion(FileSplit.ESQL_DATASET_FIELD_CHILDREN);
-        List<DatasetField> schema = readSchemaWithChildren();
-        StoragePath path = StoragePath.of("s3://b/f.parquet");
-        FileSplit split = FileSplit.withReadSchema("file", path, 0, 10, ".parquet", Map.of(), Map.of(), null, schema);
-        FileSplit childless = FileSplit.withReadSchema(
-            "file",
-            path,
-            0,
-            10,
-            ".parquet",
-            Map.of(),
-            Map.of(),
-            null,
-            DatasetFieldSerializerTests.withoutChildren(schema)
-        );
-
-        BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(before);
-        split.writeTo(out);
-        BytesStreamOutput childlessOut = new BytesStreamOutput();
-        childlessOut.setTransportVersion(before);
-        childless.writeTo(childlessOut);
-        assertEquals(childlessOut.bytes(), out.bytes());
-
-        StreamInput in = out.bytes().streamInput();
-        in.setTransportVersion(before);
-        FileSplit deserialized = new FileSplit(in);
-        assertEquals(childless, deserialized);
-        assertEquals(-1, in.read());
-    }
-
-    /**
-     * The same split through both wire forms. The form before children carries the columns of the form with them: the
-     * same names, types and nullability in the same order, each without what is below it. A schema of plain values
-     * reads back the same through either.
-     */
-    public void testWireFormsBeforeAndWithChildrenCarryTheSameColumns() throws IOException {
-        TransportVersion before = TransportVersionUtils.getPreviousVersion(FileSplit.ESQL_DATASET_FIELD_CHILDREN);
-        List<DatasetField> schema = readSchemaWithChildren();
-        StoragePath path = StoragePath.of("s3://b/f.parquet");
-        FileSplit split = FileSplit.withReadSchema("file", path, 0, 10, ".parquet", Map.of(), Map.of(), null, schema);
-
-        FileSplit withChildren = throughTheWire(split, TransportVersion.current());
-        FileSplit beforeChildren = throughTheWire(split, before);
-        assertEquals(split, withChildren);
-        assertEquals(DatasetFieldSerializerTests.withoutChildren(withChildren.readSchema()), beforeChildren.readSchema());
-
-        List<DatasetField> plainSchema = DatasetFieldSerializerTests.withoutChildren(schema);
-        FileSplit plain = FileSplit.withReadSchema("file", path, 0, 10, ".parquet", Map.of(), Map.of(), null, plainSchema);
-        assertEquals(plain, throughTheWire(plain, TransportVersion.current()));
-        assertEquals(plain, throughTheWire(plain, before));
-        // A split written before children is read the same by a node that knows them: the forms differ only in what follows.
-        assertEquals(beforeChildren, throughTheWire(beforeChildren, TransportVersion.current()));
-    }
-
-    private static FileSplit throughTheWire(FileSplit split, TransportVersion version) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(version);
-        split.writeTo(out);
-        StreamInput in = out.bytes().streamInput();
-        in.setTransportVersion(version);
-        FileSplit read = new FileSplit(in);
-        assertEquals(-1, in.read());
-        return read;
-    }
-
-    private static List<DatasetField> readSchemaWithChildren() {
-        DatasetField dims = listOfStructs(
-            "dims",
-            true,
-            Map.of("w", datasetColumn("w", DataType.DOUBLE, true), "h", datasetColumn("h", DataType.DOUBLE, false))
-        );
-        DatasetField items = listOfStructs("items", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true), "dims", dims));
-        return List.of(datasetColumn("id", DataType.LONG, false), items);
-    }
-
-    private static String wireHex(FileSplit split, TransportVersion version) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(version);
+        out.setTransportVersion(TransportVersion.current());
         split.writeTo(out);
         return HexFormat.of().formatHex(BytesReference.toBytes(out.bytes()));
     }
@@ -612,9 +442,5 @@ public class FileSplitTests extends ESTestCase {
         assertEquals(legacyPath, legacy.partitionValues().get(FileMetadataColumns.PATH));
         assertEquals(new BytesRef(path.objectName()), legacyRead.partitionValues().get(FileMetadataColumns.NAME));
         assertEquals(new BytesRef(path.parentDirectory().toString()), legacyRead.partitionValues().get(FileMetadataColumns.DIRECTORY));
-    }
-
-    private static DatasetField listOfStructs(String name, boolean nullable, Map<String, DatasetField> fields) {
-        return DatasetField.list(name, nullable, DatasetField.struct("element", true, fields));
     }
 }

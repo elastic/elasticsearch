@@ -12,11 +12,13 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,7 +41,6 @@ public class FileSplit implements ExternalSplit {
 
     static final TransportVersion ESQL_SPLIT_STATS_COMPACT = TransportVersion.fromName("esql_split_stats_compact");
     private static final TransportVersion ESQL_EXTERNAL_SOURCE_READ_SCHEMA = TransportVersion.fromName("esql_external_source_read_schema");
-    static final TransportVersion ESQL_DATASET_FIELD_CHILDREN = TransportVersion.fromName("esql_dataset_field_children");
     /**
      * Survivor maps no longer store {@code _file.path}, {@code _file.name}, or {@code _file.directory}.
      * Readers at this version derive them from {@link #path}. Older nodes still read those keys from the map.
@@ -321,9 +322,15 @@ public class FileSplit implements ExternalSplit {
         }
         if (in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (in.readBoolean()) {
-                boolean withChildren = in.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN);
-                // The collection read checks the count against the bytes left before sizing the list from it.
-                List<DatasetField> attrs = in.readCollectionAsList(i -> DatasetFieldSerializer.readField(i, withChildren));
+                int count = in.readVInt();
+                List<DatasetField> attrs = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    String name = in.readString();
+                    // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
+                    DataType type = DataType.readFrom(in.readString());
+                    boolean nullable = in.readBoolean();
+                    attrs.add(DatasetField.value(name, type, nullable));
+                }
                 // Local list never escapes; wrap rather than copy.
                 this.readSchema = Collections.unmodifiableList(attrs);
             } else {
@@ -378,13 +385,13 @@ public class FileSplit implements ExternalSplit {
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (readSchema != null) {
                 out.writeBoolean(true);
-                // writeNamedWriteableCollection can't be used: FileSplit travels on RecyclerBytesStreamOutput, not
-                // PlanStreamOutput. DatasetFieldSerializer writes each field's components directly.
+                // Primitive (name, typeName, nullable). writeNamedWriteableCollection can't be used:
+                // FileSplit travels on RecyclerBytesStreamOutput, not PlanStreamOutput.
                 out.writeVInt(readSchema.size());
-                boolean withChildren = out.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN);
-                // A peer without children support has no code that reads them, so it sees each column as before.
                 for (DatasetField attr : readSchema) {
-                    DatasetFieldSerializer.writeField(out, attr, withChildren);
+                    out.writeString(attr.name());
+                    out.writeString(attr.dataType().typeName());
+                    out.writeBoolean(attr.nullable());
                 }
             } else {
                 out.writeBoolean(false);

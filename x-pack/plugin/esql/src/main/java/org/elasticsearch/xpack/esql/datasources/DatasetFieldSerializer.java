@@ -20,11 +20,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The wire encoding of a {@link DatasetField}: (name, type name, nullable), then, toward a peer that reads them, its
- * kind and its children, as a count followed by each child encoded the same way. Child order is not carried.
- * <p>
- * On a plan stream the name is a cached string and the type is written by {@link DataType#writeTo}, as {@code EsField}
- * writes its own.
+ * The encoding of a {@link DatasetField} in a plan: name, type, nullable, kind, then its children as a count followed by
+ * each child encoded the same way. The name is a cached string and the type is written by {@link DataType#writeTo}, as
+ * {@code EsField} writes its own. Child order is not carried.
  */
 public final class DatasetFieldSerializer {
 
@@ -35,58 +33,26 @@ public final class DatasetFieldSerializer {
 
     private DatasetFieldSerializer() {}
 
-    /** Writes {@code field} with its children. */
     public static void writeField(StreamOutput out, DatasetField field) throws IOException {
-        writeField(out, field, true);
-    }
-
-    /** Reads a field written by {@link #writeField(StreamOutput, DatasetField)}. */
-    public static DatasetField readField(StreamInput in) throws IOException {
-        return readField(in, true);
-    }
-
-    /** Writes {@code field}, and its children if {@code withChildren}. */
-    static void writeField(StreamOutput out, DatasetField field, boolean withChildren) throws IOException {
-        if (out instanceof PlanStreamOutput plan) {
-            plan.writeCachedString(field.name());
-            // Refuses a type the peer's version does not know.
-            field.dataType().writeTo(plan);
-        } else {
-            out.writeString(field.name());
-            out.writeString(field.dataType().typeName());
-        }
+        ((PlanStreamOutput) out).writeCachedString(field.name());
+        field.dataType().writeTo(out);
         out.writeBoolean(field.nullable());
-        if (withChildren) {
-            out.writeByte(kindByte(field.kind()));
-            out.writeVInt(field.children().size());
-            for (DatasetField child : field.children().values()) {
-                writeField(out, child, true);
-            }
+        out.writeByte(kindByte(field.kind()));
+        out.writeVInt(field.children().size());
+        for (DatasetField child : field.children().values()) {
+            writeField(out, child);
         }
     }
 
-    /** Reads a field written by {@link #writeField} with the same {@code withChildren}. */
-    static DatasetField readField(StreamInput in, boolean withChildren) throws IOException {
-        return readField(in, withChildren, 1);
+    public static DatasetField readField(StreamInput in) throws IOException {
+        return readField(in, 1);
     }
 
     /** {@code depth} is the level of the field being read: 1 for a column. */
-    private static DatasetField readField(StreamInput in, boolean withChildren, int depth) throws IOException {
-        String name;
-        DataType type;
-        if (in instanceof PlanStreamInput plan) {
-            name = plan.readCachedString();
-            type = DataType.readFrom(plan);
-        } else {
-            name = in.readString();
-            // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
-            type = DataType.readFrom(in.readString());
-        }
+    private static DatasetField readField(StreamInput in, int depth) throws IOException {
+        String name = ((PlanStreamInput) in).readCachedString();
+        DataType type = DataType.readFrom(in);
         boolean nullable = in.readBoolean();
-        if (withChildren == false) {
-            // A peer that carries no structure sends each field as a value, as before.
-            return DatasetField.value(name, type, nullable);
-        }
         byte kind = in.readByte();
         Map<String, DatasetField> children = readChildren(in, depth + 1);
         DatasetField field = switch (kind) {
@@ -112,17 +78,17 @@ public final class DatasetFieldSerializer {
         return field;
     }
 
-    /** {@code depth} is the level of the children being read. Inference describes nothing below {@link DatasetField#MAX_DEPTH}. */
+    /** {@code depth} is the level of the children being read. Inference describes nothing deeper than one past its limit. */
     private static Map<String, DatasetField> readChildren(StreamInput in, int depth) throws IOException {
         if (depth > DatasetField.MAX_DEPTH + 1) {
-            // Past the limit only "no children" is read, and it is refused before anything is sized from the count.
+            // Only "no children" is read here, and anything else is refused before the count sizes a collection.
             if (in.readVInt() != 0) {
                 throw new IOException("dataset field children nest deeper than [" + DatasetField.MAX_DEPTH + "] levels");
             }
             return Map.of();
         }
         // The collection read checks the count against the bytes left, so a corrupt count cannot size the map.
-        List<DatasetField> read = in.readCollectionAsList(i -> readField(i, true, depth));
+        List<DatasetField> read = in.readCollectionAsList(i -> readField(i, depth));
         if (read.isEmpty()) {
             return Map.of();
         }

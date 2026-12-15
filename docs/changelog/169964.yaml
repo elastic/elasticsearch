@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 169964
-summary: Send what a dataset list, map or struct column holds to the data nodes
-type: enhancement

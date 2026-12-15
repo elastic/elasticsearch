@@ -247,6 +247,18 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         return withoutNulls;
     }
 
+    public void testASmallColumnIsCopiedWithoutBeingHeld() throws IOException {
+        final BytesRef[] pool = PlainSkipTestValues.sortedPool(10);
+        final BytesRef[][] docSlots = withoutNullSlots(column(Shape.DESCENDING, 50, pool));
+        final StringColumnOptions options = plain(false, sizes(128, 4096)).withAdaptivePlainSkipIndex(true);
+        final Counter held = new Counter();
+        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held, false), options, (metadata, reader) -> {
+            assertNull(((StringColumnMetadata.Plain) metadata).skipper());
+            StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 10);
+        });
+        assertEquals(0, held.get());
+    }
+
     public void testValuesLongerThanAChunkAreCopiedWithoutBeingHeld() throws IOException {
         final int chunkBytes = 4096;
         final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];

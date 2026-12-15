@@ -221,7 +221,7 @@ instances:
 When your YAML file is ready, you can use the `elasticsearch-certutil` command to generate certificates or certificate signing requests. Simply use the `--in` parameter to specify the location of the file. For example:
 
 ```sh
-bin/elasticsearch-certutil cert --silent --in instances.yml --out test1.zip --pass testpassword --ca elastic-stack-ca.p12
+bin/elasticsearch-certutil cert --silent --in instances.yml --out test1.zip --pass <password> --ca elastic-stack-ca.p12
 ```
 
 This command generates a compressed `test1.zip` file. After you decompress the output file, there is a directory for each instance that was listed in the `instances.yml` file. Each instance directory contains a single PKCS#12 (`.p12`) file, which contains the instance certificate, instance private key, and CA certificate.
@@ -229,7 +229,7 @@ This command generates a compressed `test1.zip` file. After you decompress the o
 You can also use the YAML file to generate certificate signing requests. For example:
 
 ```sh
-bin/elasticsearch-certutil csr --silent --in instances.yml --out test2.zip --pass testpassword
+bin/elasticsearch-certutil csr --silent --in instances.yml --out test2.zip --pass <password>
 ```
 
 This command generates a compressed file, which contains a directory for each instance. Each instance directory contains a certificate signing request (`*.csr` file) and private key (`*.key` file).

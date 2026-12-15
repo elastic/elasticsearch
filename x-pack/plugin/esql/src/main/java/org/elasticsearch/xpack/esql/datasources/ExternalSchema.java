@@ -26,7 +26,8 @@ import java.util.Set;
  * Coordinator-only carrier for the four-schema-model units (File, Unified, Query, Per-file Query —
  * see {@link SchemaReconciliation}) inside the datasources subsystem. Pairs a positional
  * {@code List<DatasetField>} with a name-to-type index built eagerly at construction, for O(1)
- * membership tests at the prune / skip / map-filter seams and for the type of a column by name. Not a wire form — schemas that travel across nodes go
+ * membership tests at the prune / skip / map-filter seams and for the type of a column by name.
+ * Not a wire form — schemas that travel across nodes go
  * through their own paths (post-prune {@code attributes} on {@code ExternalSourceExec} via the
  * planner contract, and {@code FileSplit.readSchema} via primitive {@code (name, type, nullable)}
  * tuples). It also hosts {@link #fieldsOf}, the stateless conversion of schema attributes to

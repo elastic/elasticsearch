@@ -27,8 +27,8 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.junit.After;
 import org.junit.Before;
 
@@ -153,7 +153,7 @@ public class FlightResultCursorTests extends ESTestCase {
     }
 
     public void testToAttributesMapsCorrectTypes() {
-        List<Attribute> attrs = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+        List<DatasetField> attrs = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
         assertEquals(6, attrs.size());
         assertEquals(DataType.INTEGER, attrs.get(0).dataType());
         assertEquals(DataType.KEYWORD, attrs.get(1).dataType());

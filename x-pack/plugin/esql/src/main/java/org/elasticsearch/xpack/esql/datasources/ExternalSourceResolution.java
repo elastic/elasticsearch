@@ -6,9 +6,6 @@
  */
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.xpack.esql.analysis.Analyzer;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -41,8 +38,7 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
         ExternalSourceMetadata metadata,
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-        DeclaredReadSpec declaredReadSpec,
-        List<Attribute> attributes
+        DeclaredReadSpec declaredReadSpec
     ) {
         /** Compact overload defaulting {@link #declaredReadSpec} to {@link DeclaredReadSpec#NONE}. */
         public ResolvedSource(
@@ -53,22 +49,9 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
             this(metadata, fileList, schemaMap, DeclaredReadSpec.NONE);
         }
 
-        /**
-         * Reads of one dataset share these attributes, as they did before plan attributes were built from schema fields.
-         * Nothing depends on the sharing any more; it is to be removed in favour of one set of attributes per read.
-         */
-        public ResolvedSource(
-            ExternalSourceMetadata metadata,
-            FileList fileList,
-            Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-            DeclaredReadSpec declaredReadSpec
-        ) {
-            this(metadata, fileList, schemaMap, declaredReadSpec, Analyzer.datasetFieldsAsAttributes(Source.EMPTY, metadata.schema()));
-        }
-
         /** Returns a copy carrying the given declared read-instructions. */
         public ResolvedSource withDeclaredReadSpec(DeclaredReadSpec spec) {
-            return new ResolvedSource(metadata, fileList, schemaMap, spec, attributes);
+            return new ResolvedSource(metadata, fileList, schemaMap, spec);
         }
     }
 

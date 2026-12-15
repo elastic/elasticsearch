@@ -8275,10 +8275,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * LIST columns have no page reader, so they are still cast over the whole window before the
-     * filter: under {@code fail_fast} an unparseable element on a row the filter rejects fails the read.
+     * LIST columns decode and cast only surviving rows via {@code readListColumnSurvivors}: under
+     * {@code fail_fast} an unparseable element on a row the filter rejects is skipped without failing.
      */
-    public void testFailFastStillFailsOnUnparseableListElementOnFilteredOutRow() throws Exception {
+    public void testFailFastSkipsUnparseableListElementOnFilteredOutRow() throws Exception {
         Type listType = Types.optionalList()
             .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -8300,18 +8300,28 @@ public class ParquetFormatReaderTests extends ESTestCase {
             datasetColumn("vals", DataType.DATETIME, false),
             datasetColumn("keep", DataType.LONG, false)
         );
+        List<Long> survived = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(parquetData),
                 new RangeReadContext(List.of("vals", "keep"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
             )
         ) {
-            expectThrows(InvalidArgumentException.class, () -> {
-                while (it.hasNext()) {
-                    it.next().releaseBlocks();
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    LongBlock vals = page.getBlock(0);
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        assertEquals(1, vals.getValueCount(i));
+                        survived.add(vals.getLong(vals.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    page.releaseBlocks();
                 }
-            });
+            }
         }
+        assertEquals(List.of(Instant.parse("2000-10-10T20:55:36Z").toEpochMilli()), survived);
+        assertTrue(drainWarnings().isEmpty());
     }
 
     private record LongBlockValues(List<Long> values) {}

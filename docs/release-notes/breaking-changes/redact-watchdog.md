@@ -14,7 +14,7 @@ The [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watc
 
 ## Impact [redact-watchdog-impact]
 
-Slow Redact patterns that previously completed can now fail with `Grok pattern matching timed out`. The watchdog interrupts each individual search for a pattern match that exceeds `ingest.grok.watchdog.max_execution_time`, which defaults to `1s`. The limit applies to each search, rather than the total time spent redacting a field or processing a document.
+Slow Redact patterns that completed in earlier versions can fail with `Grok pattern matching timed out`. The watchdog interrupts each individual search for a pattern match that exceeds `ingest.grok.watchdog.max_execution_time`, which defaults to `1s`. The limit applies to each search, rather than the total time spent redacting a field or processing a document.
 
 Unless the pipeline handles the failure, indexing the affected document fails. Review your pipeline's [failure handling](docs-content://manage-data/ingest/transform-enrich/ingest-pipelines.md#handling-pipeline-failures) so that a redaction failure does not result in indexing sensitive text without redacting it.
 

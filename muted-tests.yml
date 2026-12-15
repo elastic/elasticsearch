@@ -5,12 +5,6 @@ tests:
 - class: org.elasticsearch.xpack.profiling.action.GetStatusActionIT
   method: testWaitsUntilResourcesAreCreated
   issue: https://github.com/elastic/elasticsearch/issues/129486
-- class: org.elasticsearch.xpack.inference.action.filter.ShardBulkInferenceActionFilterBasicLicenseIT
-  method: testLicenseInvalidForInference {p0=true}
-  issue: https://github.com/elastic/elasticsearch/issues/137690
-- class: org.elasticsearch.xpack.inference.action.filter.ShardBulkInferenceActionFilterBasicLicenseIT
-  method: testLicenseInvalidForInference {p0=false}
-  issue: https://github.com/elastic/elasticsearch/issues/137691
 - class: org.elasticsearch.xpack.autoscaling.storage.ReactiveStorageIT
   tasks:
   - :x-pack:plugin:autoscaling:internalClusterTest

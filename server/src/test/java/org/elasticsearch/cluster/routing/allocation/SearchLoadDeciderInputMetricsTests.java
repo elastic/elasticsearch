@@ -136,13 +136,16 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
     }
 
-    /** Tests the metrics updating within the same cluster state update, and we expect no difference in metrics */
+    /** A second look of the same update records nothing */
     public void testMetricsShouldNotChangeWithinSameClusterInfo() {
-        final Fixture fixture = measuredSearchNodes(1);
+        final Fixture fixture = randomBoolean() ? measuredSearchNodes(0) : measuredSearchNodes(1);
 
         fixture.metrics.onNewInfo(fixture.clusterInfo);
         fixture.registry.getRecorder().collect();
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), hasSize(1));
+        assertThat(
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
+            hasSize(1)
+        );
 
         fixture.registry.getRecorder().resetCalls();
         fixture.registry.getRecorder().collect();

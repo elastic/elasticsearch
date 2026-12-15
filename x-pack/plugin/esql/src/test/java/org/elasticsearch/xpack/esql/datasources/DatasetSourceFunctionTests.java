@@ -146,7 +146,7 @@ public class DatasetSourceFunctionTests extends ESTestCase {
      */
     public void testAnUnregisteredDataSourceIsAnsweredAsOneWhateverItsName() {
         Exception e = expectThrows(Exception.class, () -> bind(FUNCTION, project(true), call(string("MyDs"), string(RESOURCE))));
-        assertThat(e.getMessage(), containsString("data source [MyDs] not found"));
+        assertThat(e.getMessage(), containsString("unknown data source [MyDs]"));
     }
 
     private static LeafPlan bind(DatasetSourceFunction function, ProjectMetadata project, SourceFunctionInvocation call) {

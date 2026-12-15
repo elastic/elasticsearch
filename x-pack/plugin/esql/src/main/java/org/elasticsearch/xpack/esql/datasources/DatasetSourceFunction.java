@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.FeatureFlag;
-import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -122,14 +121,7 @@ public final class DatasetSourceFunction implements SourceFunction {
             throw DatasetClosedException.ofDataSource(inline.dataSource());
         }
         federationLicense.isAllowed(); // records feature usage, now that the query reads through an open data source
-        return new UnresolvedExternalRelation(
-            call.source(),
-            Literal.keyword(call.source(), bound.dataset().resource()),
-            DatasetRewriter.datasetConfig(bound.dataSource(), bound.dataset(), null),
-            metadataFields,
-            null,
-            bound.dataset().mapping()
-        );
+        return DatasetRewriter.datasetRelation(call.source(), bound.dataSource(), bound.dataset(), null, metadataFields);
     }
 
     /**

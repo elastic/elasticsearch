@@ -64,8 +64,11 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * </p>
  */
 public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
-    private static final BytesRef TRUE_BYTES = new BytesRef("true");
-    private static final BytesRef FALSE_BYTES = new BytesRef("false");
+    /**
+     * What a JSON {@code true} and {@code false} are read as. Shared, so never to be changed.
+     */
+    public static final BytesRef TRUE_BYTES = new BytesRef("true");
+    public static final BytesRef FALSE_BYTES = new BytesRef("false");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,

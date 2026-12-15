@@ -586,36 +586,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.expandInForkBranchesAfterRenamingParent}
-  issue: https://github.com/elastic/elasticsearch/issues/170018
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.dropParentBeforeExpand}
-  issue: https://github.com/elastic/elasticsearch/issues/170020
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.statsByParentRenamedBeforeExpand}
-  issue: https://github.com/elastic/elasticsearch/issues/170022
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_any.renameParentBeforeNestedAny}
-  issue: https://github.com/elastic/elasticsearch/issues/170024
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.filterOnParentRenamedBeforeExpand}
-  issue: https://github.com/elastic/elasticsearch/issues/170026
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.twoCollectionsAfterRenamingParent}
-  issue: https://github.com/elastic/elasticsearch/issues/170028
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest

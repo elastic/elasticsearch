@@ -1223,7 +1223,7 @@ public class SearchTransportService {
         public void handleException(TransportException e) {
             if (reservation != null) {
                 // The listener then gets the trip too, and must not count it as a shard failure.
-                reservation.reportTrip();
+                reservation.reportTrip(e);
             }
             super.handleException(e);
             decConnectionCount();

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -17,6 +18,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportResponseHandler;
 
 import java.util.ArrayList;
@@ -42,8 +44,9 @@ public class ShardResponseReservationTests extends ESTestCase {
      */
     static CircuitBreakingException tripWhileArriving(ShardResponseReservation reservation, ActionListener<?> listener) {
         CircuitBreakingException trip = expectThrows(CircuitBreakingException.class, () -> reservation.reserve(OVER_LIMIT_BYTES));
-        assertTrue(reservation.reportTrip());
-        listener.onFailure(new RemoteTransportException("rejected", trip));
+        RemoteTransportException failure = new RemoteTransportException("rejected", trip);
+        assertTrue(reservation.reportTrip(failure));
+        listener.onFailure(failure);
         return trip;
     }
 
@@ -67,7 +70,7 @@ public class ShardResponseReservationTests extends ESTestCase {
         Releasables.close(first, second);
         assertThat(breaker.getUsed(), equalTo(0L));
 
-        assertFalse(reservation.reportTrip());
+        assertFalse(reservation.reportTrip(new RemoteTransportException("remote failed", new ElasticsearchException("boom"))));
         assertThat(trips, empty());
     }
 
@@ -85,8 +88,27 @@ public class ShardResponseReservationTests extends ESTestCase {
 
         // Reported only once the handler gets the failure, after the transport is done with the response
         assertThat(trips, empty());
-        assertTrue(reservation.reportTrip());
+        assertTrue(reservation.reportTrip(new RemoteTransportException("rejected", trip)));
         assertThat(trips, contains(sameInstance(trip)));
+    }
+
+    /**
+     * A trip on this node while the request is written is reported to the search as well, while the same trip on the other node, or a
+     * request that could not be sent for another reason, is not.
+     */
+    public void testReportsTripWhileTheRequestIsWritten() {
+        CircuitBreaker breaker = newLimitedBreaker(TRIPPING_LIMIT);
+        List<Exception> trips = new ArrayList<>();
+        ShardResponseReservation reservation = new ShardResponseReservation(breaker, ShardResponseReservation.BREAKER_LABEL, trips::add);
+        CircuitBreakingException trip = new CircuitBreakingException("no room for the request", CircuitBreaker.Durability.TRANSIENT);
+
+        assertFalse(reservation.reportTrip(new RemoteTransportException("rejected by the other node", trip)));
+        assertFalse(reservation.reportTrip(new SendRequestTransportException(null, "action", new ElasticsearchException("boom"))));
+        assertThat(trips, empty());
+
+        assertTrue(reservation.reportTrip(new SendRequestTransportException(null, "action", trip)));
+        assertThat(trips, contains(sameInstance(trip)));
+        assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     public void testReservedTotalCountsOnlyWhatWasReserved() {

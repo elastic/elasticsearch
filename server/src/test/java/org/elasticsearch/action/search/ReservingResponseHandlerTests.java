@@ -18,6 +18,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportException;
 
 import java.util.concurrent.atomic.AtomicReference;
@@ -54,6 +55,21 @@ public class ReservingResponseHandlerTests extends ESTestCase {
         TransportException failure = new RemoteTransportException("remote failed", new ElasticsearchException("boom"));
         handler.handleException(failure);
         assertSame(failure, otherFailure.get());
+    }
+
+    /**
+     * A trip on this node while the request is written reaches the listener as the trip itself as well, so that a CCS search fails with
+     * it rather than skipping the cluster as if the cluster had failed.
+     */
+    public void testReportsItsOwnTripWhileTheRequestIsWritten() {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        var handler = handler(
+            ActionListener.wrap(r -> fail("unexpected response"), failure::set),
+            newLimitedBreaker(ByteSizeValue.ofKb(1))
+        );
+        CircuitBreakingException trip = new CircuitBreakingException("no room for the request", CircuitBreaker.Durability.TRANSIENT);
+        handler.handleException(new SendRequestTransportException(null, "action", trip));
+        assertSame(trip, failure.get());
     }
 
     private static ReservingResponseHandler<SearchResponse> handler(ActionListener<SearchResponse> listener, CircuitBreaker breaker) {

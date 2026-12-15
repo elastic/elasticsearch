@@ -32,6 +32,7 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
@@ -100,30 +101,26 @@ public class TransportExplainAction extends TransportSingleShardAction<ExplainRe
             request.nowInMillis
         );
 
-        ActionListener<QueryBuilder> rewriteListener = listener.delegateFailureAndWrap((l, rewrittenQuery) -> {
-            request.query(rewrittenQuery);
-            super.doExecute(task, request, l);
-        });
-
         // Set cluster alias to null because this request targets a single shard and thus there cannot be any multi-cluster resource
         // conflicts. This is also consistent with the cluster alias value set downstream in the SearchExecutionContext used in this
         // code path.
         // Set CCS minimize round-trips to false because this transport implementation runs coordinator rewrite only on the local cluster.
         assert request.query() != null;
         LongSupplier timeProvider = () -> request.nowInMillis;
-        Rewriteable.rewriteAndFetch(
-            request.query(),
-            searchService.getRewriteContext(
-                timeProvider,
-                clusterService.state().getMinTransportVersion(),
-                null,
-                resolvedIndices,
-                null,
-                false
-            ),
-            threadPool.executor(ThreadPool.Names.GET),
-            rewriteListener
+        QueryRewriteContext rewriteContext = searchService.getRewriteContext(
+            timeProvider,
+            clusterService.state().getMinTransportVersion(),
+            null,
+            resolvedIndices,
+            null,
+            false
         );
+        ActionListener<QueryBuilder> rewriteListener = rewriteContext.holdLookupsUntilCompleted(listener)
+            .delegateFailureAndWrap((l, rewrittenQuery) -> {
+                request.query(rewrittenQuery);
+                super.doExecute(task, request, l);
+            });
+        Rewriteable.rewriteAndFetch(request.query(), rewriteContext, threadPool.executor(ThreadPool.Names.GET), rewriteListener);
     }
 
     @Override

@@ -45,8 +45,18 @@ public final class DatasetFieldSerializer {
         return new DatasetField(name, type, nullable, children);
     }
 
+    /** Writes {@code field} with its children. */
+    public static void writeField(StreamOutput out, DatasetField field) throws IOException {
+        writeField(out, field, true);
+    }
+
+    /** Reads a field written by {@link #writeField(StreamOutput, DatasetField)}. */
+    public static DatasetField readField(StreamInput in) throws IOException {
+        return readField(in, true);
+    }
+
     /** Writes {@code field}'s children, recursively. A field without children writes a zero count. */
-    public static void writeChildren(StreamOutput out, DatasetField field) throws IOException {
+    static void writeChildren(StreamOutput out, DatasetField field) throws IOException {
         out.writeVInt(field.children().size());
         for (DatasetField child : field.children().values()) {
             writeField(out, child, true);
@@ -54,7 +64,7 @@ public final class DatasetFieldSerializer {
     }
 
     /** Reads children written by {@link #writeChildren}, keyed by name. */
-    public static Map<String, DatasetField> readChildren(StreamInput in) throws IOException {
+    static Map<String, DatasetField> readChildren(StreamInput in) throws IOException {
         int count = in.readVInt();
         if (count == 0) {
             return Map.of();

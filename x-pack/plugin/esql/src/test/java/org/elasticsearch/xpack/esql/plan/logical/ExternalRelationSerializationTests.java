@@ -293,11 +293,13 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(roundTripped.output().get(1), instanceOf(ExternalMetadataAttribute.class));
         assertThat(roundTripped.output(), equalTo(output));
 
+        // A peer that predates field children is sent the slot as attributes
+        TransportVersion attributeSlot = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_dataset_field_children"));
         BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(TransportVersion.current());
+        out.setTransportVersion(attributeSlot);
         new PlanStreamOutput(out, configuration()).writeNamedWriteable(original);
         StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), getNamedWriteableRegistry());
-        in.setTransportVersion(TransportVersion.current());
+        in.setTransportVersion(attributeSlot);
         PlanStreamInput pin = new PlanStreamInput(in, in.namedWriteableRegistry(), configuration(), new TestNameIdMapper());
         assertThat(pin.readString(), equalTo(ExternalRelation.ENTRY.name));
         Source.readFrom(pin);
@@ -444,7 +446,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(roundTripped, equalTo(original));
     }
 
-    /** A node predating children is sent today's bytes, and reads the schema back without children. */
+    /** A node predating children is sent the schema as attributes, and reads it back without children. */
     public void testSchemaChildrenDroppedBeforeChildrenVersion() throws IOException {
         TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_dataset_field_children"));
         ExternalRelation original = relationWithChildren();

@@ -258,10 +258,16 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // contract is "positional column layout for the source", which is the file's actual schema —
         // not the projection. Reusing {@code output} here would mis-align readSchema for any query
         // that triggers projection pushdown on the external source.
-        // A sender without the schema slot falls back to {@code output}, less the virtual columns the metadata bind added.
-        List<DatasetField> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
-            ? ExternalSchema.fieldsOf(in.readNamedWriteableCollectionAsList(Attribute.class))
-            : ExternalSchema.dataAttributesOf(output).attributes();
+        // The slot holds the fields themselves, children included. An older sender wrote them as attributes, which have no
+        // children, and one without the slot falls back to {@code output}, less the virtual columns the metadata bind added.
+        List<DatasetField> sourceSchema;
+        if (in.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN)) {
+            sourceSchema = in.readCollectionAsList(DatasetFieldSerializer::readField);
+        } else if (in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
+            sourceSchema = ExternalSchema.fieldsOf(in.readNamedWriteableCollectionAsList(Attribute.class));
+        } else {
+            sourceSchema = ExternalSchema.dataAttributesOf(output).attributes();
+        }
         String datasetName = in.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME) ? in.readOptionalString() : null;
         DeclaredReadSpec declaredReadSpec = in.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)
             ? DeclaredReadSpec.readFrom(in)
@@ -270,9 +276,6 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         PruningConditions pruningConditions = in.getTransportVersion().supports(ESQL_SOURCE_PRUNING_CONDITIONS)
             ? PruningConditions.readFrom(in)
             : PruningConditions.EMPTY;
-        if (carriesChildren(in.getTransportVersion())) {
-            sourceSchema = withChildren(sourceSchema, in);
-        }
         var metadata = new SimpleSourceMetadata(sourceSchema, sourceType, sourcePath, null, null, sourceMetadata, config);
         ExternalRelation relation = new ExternalRelation(
             source,
@@ -298,7 +301,10 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeGenericValue(metadata.config());
         out.writeGenericValue(metadata.sourceMetadata());
         // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
-        if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
+        // A peer without children support has no code that reads them, so it gets each column as an attribute, as before.
+        if (out.getTransportVersion().supports(ESQL_DATASET_FIELD_CHILDREN)) {
+            out.writeCollection(metadata.schema(), DatasetFieldSerializer::writeField);
+        } else if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             out.writeNamedWriteableCollection(schemaAttributes());
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
@@ -322,32 +328,6 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         if (out.getTransportVersion().supports(ESQL_SOURCE_PRUNING_CONDITIONS)) {
             pruningConditions.writeTo(out);
         }
-        // A peer without children support has no code that reads them, so it sees each column as before.
-        if (carriesChildren(out.getTransportVersion())) {
-            for (DatasetField field : metadata.schema()) {
-                DatasetFieldSerializer.writeChildren(out, field);
-            }
-        }
-    }
-
-    /**
-     * Children are sent only alongside the schema slot, so they are never read against the fallback fields built from
-     * {@code output}.
-     */
-    private static boolean carriesChildren(TransportVersion version) {
-        return version.supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA) && version.supports(ESQL_DATASET_FIELD_CHILDREN);
-    }
-
-    /**
-     * The schema slot carries attributes, which have no children, so each field's children follow at the end of the
-     * stream, one entry per schema field in the same order.
-     */
-    private static List<DatasetField> withChildren(List<DatasetField> fields, StreamInput in) throws IOException {
-        List<DatasetField> result = new ArrayList<>(fields.size());
-        for (DatasetField field : fields) {
-            result.add(new DatasetField(field.name(), field.dataType(), field.nullable(), DatasetFieldSerializer.readChildren(in)));
-        }
-        return result;
     }
 
     /**

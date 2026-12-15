@@ -1,0 +1,103 @@
+"""Client-side prototype for elastic/elasticsearch#170399.
+
+Two-stage replacement fallback using the existing _search API. The deadline
+is best-effort across HTTP calls, not a hard server/inference resource limit.
+"""
+import copy
+import json
+import time
+import urllib.parse
+import urllib.request
+
+
+def request(base_url, method, path, body, *, timeout, headers=None):
+    req = urllib.request.Request(
+        base_url.rstrip("/") + path,
+        data=json.dumps(body, allow_nan=False).encode(), method=method,
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.load(response)
+
+
+def adaptive_search(call, index, primary, fallback, *, timeout_ms=500,
+                    min_results=5, max_results=100, on_budget="return_available",
+                    clock=time.monotonic):
+    """call(method, path, body, timeout=seconds) performs authenticated search.
+
+    A fallback replaces primary results; no cross-retriever score merging.
+    HTTP/security/validation errors propagate, not silently trigger fallback.
+    """
+    if not isinstance(index, str) or not index or index in (".", ".."):
+        raise ValueError("invalid index")
+    if not 1 <= timeout_ms <= 60000 or not 0 <= min_results <= max_results <= 1000:
+        raise ValueError("invalid budget or result limits")
+    if on_budget not in ("return_available", "fail"):
+        raise ValueError("unsupported budget exhaustion policy")
+    for stage in (primary, fallback):
+        if not isinstance(stage, dict):
+            raise ValueError("search stage must be an object")
+        if any(key in stage for key in ("pit", "scroll", "search_after", "aggs",
+                                        "aggregations", "suggest", "collapse")):
+            raise ValueError("unsupported stage option")
+        size = stage.get("size", 10)
+        if type(size) is not int or not 0 <= size <= max_results:
+            raise ValueError("stage size exceeds result budget")
+        if stage.get("from", 0) != 0:
+            raise ValueError("offset pagination is unsupported")
+    deadline = clock() + timeout_ms / 1000
+    path = "/" + urllib.parse.quote(index, safe="") + "/_search?allow_partial_search_results=false"
+    diagnostics = []
+
+    def remaining():
+        return deadline - clock()
+
+    def execute(name, stage):
+        budget = remaining()
+        if budget <= 0:
+            return None
+        body = copy.deepcopy(stage)
+        # Cap search timeout at remaining budget. Do not accept a conflicting
+        # stage timeout; callers express the shared budget in timeout_ms.
+        if "timeout" in body:
+            raise ValueError("use shared timeout_ms instead of stage timeout")
+        body["timeout"] = str(max(1, int(budget * 1000))) + "ms"
+        started = clock()
+        response = call("POST", path, body, timeout=budget)
+        hits = response["hits"]["hits"]
+        partial = bool(response.get("timed_out")) or bool(
+            response.get("_shards", {}).get("failed", 0)
+        )
+        diagnostics.append({
+            "stage": name, "status": "executed", "results": len(hits),
+            "partial": partial, "duration_ms": max(0, int((clock()-started)*1000)),
+        })
+        if partial:
+            raise RuntimeError("incomplete search stage: " + name)
+        return response
+
+    def exhausted(available):
+        if on_budget == "fail" or available is None:
+            raise TimeoutError("retrieval budget exhausted")
+        diagnostics.append({"stage": "fallback", "status": "skipped",
+                            "reason": "budget_exhausted"})
+        return {"search": available, "status": "budget_exhausted",
+                "stages": diagnostics}
+
+    first = execute("primary", primary)
+    if first is None:
+        return exhausted(None)
+    if len(first["hits"]["hits"]) >= min_results:
+        diagnostics.append({"stage": "fallback", "status": "skipped",
+                            "reason": "minimum_results_satisfied"})
+        return {"search": first, "status": "completed" if remaining() > 0 else
+                "budget_exhausted", "stages": diagnostics}
+    if remaining() <= 0:
+        return exhausted(first)
+    second = execute("fallback", fallback)
+    if second is None:
+        return exhausted(first)
+    if remaining() <= 0 and on_budget == "fail":
+        raise TimeoutError("retrieval deadline exceeded")
+    return {"search": second, "status": "completed" if remaining() > 0 else
+            "budget_exhausted", "stages": diagnostics}

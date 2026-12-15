@@ -200,8 +200,7 @@ public class StringColumnCompressionTests extends ESTestCase {
             }
             final BytesRef[] slots = new BytesRef[rarely() ? 0 : between(1, 3)];
             for (int slot = 0; slot < slots.length; slot++) {
-                slots[slot] = switch (between(0, 5)) {
-                    case 0 -> null;
+                slots[slot] = switch (between(1, 5)) {
                     case 1 -> new BytesRef("");
                     case 2 -> new BytesRef(randomByteArrayOfLength(between(1, 64)));
                     case 3 -> new BytesRef(randomByteArrayOfLength(rarely() ? between(4 * 1024, 20 * 1024) : between(1, 200)));

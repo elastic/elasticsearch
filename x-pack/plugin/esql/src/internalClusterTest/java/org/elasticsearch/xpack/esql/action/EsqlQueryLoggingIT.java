@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
@@ -118,6 +119,18 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(FailingFieldPlugin.class);
         return plugins;
+    }
+
+    /**
+     * Turns the shard routing wait off. {@link #testLoggingPartialShardFailure} stops a node of an index without replicas, so a stale
+     * coordinator would wait the full timeout, as long as the request timeout of {@link #run}, for a copy that never comes.
+     */
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT.getKey(), TimeValue.ZERO)
+            .build();
     }
 
     @Before

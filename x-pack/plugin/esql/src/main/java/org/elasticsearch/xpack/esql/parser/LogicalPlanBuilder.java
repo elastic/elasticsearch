@@ -623,17 +623,10 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
         if (ctx.constant() != null) {
             Expression value = expression(ctx.constant());
-            // A parameter the request never bound arrives as MISSING_PARAMETER, a null literal, and is carried as
-            // one: visitSingleStatement drains the recorded "Unknown query parameter" error as soon as the plan is
-            // built, and nothing between here and there reads an argument's value, so that cause is what the user
-            // reads. The payload needs its own skip for the same sentinel because foldNamedValues refuses a null
-            // value on the spot, which would preempt the real cause; there is no such check in this position.
-            // Not every alternative of the constant rule folds to a Literal, though: the rule admits a parameter,
-            // and ExpressionBuilder#visitParam builds an UnresolvedNamePattern or an UnresolvedAttribute for one
-            // whose request classified it as a pattern or an identifier. So a request can write this, and it is
-            // refused against the argument rather than escaping as an IllegalStateException the REST layer turns
-            // into a 500. The wording is the inverse of unresolvedAttributeNameInParam's, which refuses the
-            // mirror fault where a name is wanted.
+            // An unbound parameter arrives as a null literal and is carried as one, so the "Unknown query
+            // parameter" error plan() raises once the plan is built is what the user reads. A
+            // parameter the request declared as a pattern or an identifier is not a Literal, and is refused here
+            // against the argument rather than reaching the REST layer as a 500.
             if ((value instanceof Literal) == false) {
                 String invalidParam = "Query parameter [{}]{}, cannot be used as a value";
                 if (value instanceof UnresolvedNamePattern pattern) {

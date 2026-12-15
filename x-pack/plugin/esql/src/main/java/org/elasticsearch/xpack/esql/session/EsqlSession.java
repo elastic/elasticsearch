@@ -2268,10 +2268,7 @@ public class EsqlSession {
                         throw remoteSource;
                     }
                 }
-                // Declared here rather than above the binds so the span still opens where the rewrite begins.
-                // It measured the rewrite alone before this pass was moved ahead of it and it measures the
-                // rewrite alone now -- the binds are outside it either way, so no profile a query already
-                // reported changes meaning.
+                // Declared here rather than above the binds, so the span measures the rewrite alone.
                 TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
                 datasetResolutionProfile.start();
                 // Then rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution

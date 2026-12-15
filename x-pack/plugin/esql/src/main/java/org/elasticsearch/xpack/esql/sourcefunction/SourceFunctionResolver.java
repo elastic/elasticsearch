@@ -61,17 +61,11 @@ import java.util.concurrent.Executor;
 public class SourceFunctionResolver {
 
     /**
-     * The most calls one query may make, counted over the whole plan once views have been expanded — and counted
-     * per place a call appears rather than per call written, because a call under a {@code FORK} is asked once per
-     * branch and that is what the cluster is being asked to serve.
-     * <p>
-     * Checked here because nothing later checks it in time: the configurable {@code max_branch_count} is applied
-     * to the <i>optimized</i> plan, long after every call in this query has been made, and the parser's own width
-     * check only covers the {@code Fork} node. Calls go out together rather than in turn, so a wide source list
-     * spends one query string on that many concurrent requests.
-     * <p>
-     * Set to {@link QueryPragmas#MAX_PARSED_BRANCH_COUNT} for its value and not for its reach: it is the number
-     * already chosen for how wide a parsed plan may get, so there is one here rather than a second to drift from it.
+     * The most calls one query may make, counted per place a call appears once views are expanded, since a call
+     * under a {@code FORK} is asked once per branch. Calls go out together, so without it one query string could
+     * start any number of concurrent requests, and nothing later checks in time: {@code max_branch_count} applies
+     * to the optimized plan, after every call has been made. The value is the one already chosen for how wide a
+     * parsed plan may get, {@link QueryPragmas#MAX_PARSED_BRANCH_COUNT}.
      */
     static final int MAX_CALLS_PER_QUERY = QueryPragmas.MAX_PARSED_BRANCH_COUNT;
 

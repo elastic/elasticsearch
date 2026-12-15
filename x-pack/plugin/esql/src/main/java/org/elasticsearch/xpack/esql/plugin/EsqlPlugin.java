@@ -651,8 +651,6 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
-        // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
-        // registry acquiring one on every function's behalf.
         ViewResolver viewResolver = new ViewResolver(
             services.threadPool(),
             services.clusterService(),
@@ -660,6 +658,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             services.client(),
             services.crossProjectModeDecider()
         );
+        // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
+        // registry acquiring one on every function's behalf.
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(sourceFunctions(), snapshotSourceFunctions()),
             services.threadPool().executor(ThreadPool.Names.SEARCH),

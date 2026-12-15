@@ -63,40 +63,26 @@ public interface SourceFunction {
      * Completes {@code listener} with the {@link LeafPlan} this invocation denotes.
      * <p>
      * Asynchronous because some functions cannot answer without I/O; one needing none completes inline. Called
-     * after the shape has been checked and {@link #validate} has passed for every call in the query, not just
-     * this one.
+     * after the shape has been checked and {@link #validate} has passed for every call in the query. Nothing hands
+     * a function the query's task, so it cannot be cancelled: a function must complete its listener.
      * <p>
-     * Asked once for every place a call appears, which is not the same as once per call the user wrote: a plan
-     * can reach one leaf from several parents, and each of those places is asked on its own. {@code FORK} is the
-     * common way to get there — every branch is handed the one plan above it — but not the only one:
-     * {@code LetResolver} splices a bound plan in <i>by reference</i>, so a {@code LET} naming a call and
-     * referenced twice reaches this the same way.
+     * Asked once for every place a call appears rather than once per call written: {@code FORK} hands every branch
+     * the plan above it, and {@code LetResolver} splices a bound plan in by reference, so one leaf can be reached
+     * from several parents. As with an index under a fork, each place is answered separately, so a function
+     * reading something that changes underneath it may hand two places different rows, and one whose answer has
+     * to be stable across a query owns making it so.
      * <p>
-     * Asking per place is what the rest of the pipeline already does with a fork, where every branch is planned
-     * into its own fragment and an index above one is scanned per branch. So a function that does I/O pays a
-     * round trip per place, and what comes back is installed as it came rather than shared between places.
-     * <p>
-     * Which makes the first line of this javadoc a requirement and not a description: a function <i>of</i> an
-     * invocation. Two branches over one written call are answered separately, so a function reading something
-     * that changes underneath it may hand them different rows — no more and no less than two branches over an
-     * index may see different documents. A function whose answer has to be stable across one query owns making
-     * it so.
-     * <p>
-     * And every place has to come back with its own relation. A function whose rows follow from its arguments is
-     * the one tempted to answer twice from a cached instance, and a relation the engine does not complete cannot
-     * stand in two places: one block is released by whichever consumer reads it first, and one set of attribute
-     * ids would sit under two parents. Both are checked rather than taken on trust: the same block, or the vector a
-     * block's {@code asVector()} returns, at two places is refused, naming the function, whatever its reference count
-     * -- a block shared under {@code incRef} is refused by rule. The check goes no deeper, so a function must not hold
-     * anything a block it returns would close.
-     * That holds for a relation the engine completes as well: what runs downstream keys a leaf by identity and pairs
-     * it with a scope that varies per place, so one object at two places is resolved once and the other place
-     * inherits that answer.
+     * Every place comes back with its own relation. One block is released by whichever consumer reads it first,
+     * and one set of attribute ids cannot sit under two parents, so the same block, or the vector its
+     * {@code asVector()} returns, at two places is refused, naming the function, whatever its reference count. The
+     * check goes no deeper, so a function must not hold anything a block it returns would close. A relation the
+     * engine completes is no different: what runs downstream keys a leaf by identity and pairs it with a scope that
+     * varies per place.
      * <p>
      * A function that materializes its rows builds the page on a block factory whose breaker is a no-op, such as
-     * {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, and the facility refuses any other. The page is built while
-     * the query is still being planned rather than by the operator that will read it, so an accounted one could
-     * outlive anything that would release its circuit-breaker reservation.
+     * {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, and the facility refuses and releases any other. The page is
+     * built while the query is planned rather than by the operator that will read it, so an accounted one could
+     * outlive anything that would release its reservation.
      *
      * @param metadataFields the names from the user's {@code METADATA} clause, threaded to every leaf in the source
      *                       list. A leaf that binds its own metadata consumes them; one that does not may ignore

@@ -70,6 +70,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -1920,6 +1921,30 @@ public class StatementParserTests extends AbstractStatementParserTests {
         if (EsqlCapabilities.Cap.EXPLAIN.isEnabled()) {
             expectError("explain ( from foo ) metadata _index", "line 1:22: token recognition error at: 'm'");
         }
+    }
+
+    /**
+     * The parser leaves every {@code METADATA} name unresolved, a known one, an unknown one and a pattern alike, in the order written.
+     */
+    public void testMetadataNamesParseUnresolved() {
+        List<UnresolvedRelation> relations = query("FROM x METADATA _index, _bogus, _ind*").collect(UnresolvedRelation.class);
+        assertThat(relations, hasSize(1));
+        List<String> patterns = new ArrayList<>();
+        for (NamedExpression field : relations.get(0).metadataFields()) {
+            patterns.add(as(field, UnresolvedMetadataAttributeExpression.class).pattern());
+        }
+        assertThat(patterns, contains("_index", "_bogus", "_ind*"));
+    }
+
+    /**
+     * The parsed plan prints with its {@code METADATA} names unresolved, as {@code EXPLAIN} and the anonymized failure log print it.
+     */
+    public void testParsedPlanWithMetadataPrints() {
+        LogicalPlan plan = query("FROM x METADATA _index, _bogus, _ind*");
+        assertThat(plan.toString(), containsString("_index,_bogus,_ind*"));
+        String json = PlanJsonLog.toJsonOrNull(plan);
+        assertThat(json, notNullValue());
+        assertThat(json, containsString("_bogus"));
     }
 
     public void testMetadataFieldMultipleDeclarations() {

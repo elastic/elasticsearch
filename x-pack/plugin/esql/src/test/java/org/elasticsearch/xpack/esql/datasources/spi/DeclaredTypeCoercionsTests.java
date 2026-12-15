@@ -1649,18 +1649,30 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
     }
 
     /**
-     * BigDecimal.toBigInteger() throws ArithmeticException -- not an IllegalArgumentException -- when the decimal
-     * exponent is large enough that expanding it would overflow BigInteger. Escaping this method, it would bypass
+     * BigDecimal.toBigInteger() throws ArithmeticException -- not an IllegalArgumentException -- when the positive
+     * decimal exponent is large enough that expanding it would overflow BigInteger. "1e2147483647" also guards the
+     * below-one short-circuit against int overflow. Escaping this method, it would bypass
      * every reader's per-cell error policy and hard-fail the whole read. It is remapped to the ordinary
      * out-of-range failure at the one place that parses.
      */
     public void testCoerceToUnsignedLongExoticExponentIsOutOfRangeNotArithmetic() {
-        for (String token : List.of("1e999999999", "1e-999999999")) {
+        for (String token : List.of("1e999999999", "1e2147483647")) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
                 () -> DeclaredTypeCoercions.coerceToUnsignedLong(token)
             );
             assertThat(e.getMessage(), containsString("out of range for an unsigned_long"));
+        }
+    }
+
+    /**
+     * A magnitude below one truncates toward zero, however extreme its exponent. BigDecimal.toBigInteger() throws for
+     * "1e-999999999" on JDKs up to 27 and returns zero on later ones, so the result must not depend on it.
+     */
+    public void testCoerceToUnsignedLongTinyExponentTruncatesToZero() {
+        long zero = DeclaredTypeCoercions.coerceToUnsignedLong("0");
+        for (String token : List.of("1e-999999999", "-1e-999999999", "12e-999999999", "1e-2147483647", "0.5", "-0.5")) {
+            assertThat(token, DeclaredTypeCoercions.coerceToUnsignedLong(token), equalTo(zero));
         }
     }
 

@@ -5110,7 +5110,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private static boolean collectElementFields(Type field, String name, int depth, String listPath, ElementWalk out, SchemaBudget budget) {
         boolean withinDepth = depth <= MAX_STRUCT_FLATTENING_DEPTH;
         // An element field holds one value per element, so a repeated one is neither typed nor flattened through.
-        boolean single = field.isRepetition(Type.Repetition.REPEATED) == false;
+        boolean single = single(field);
         if (withinDepth && single && field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false) {
             for (Type child : field.asGroupType().getFields()) {
                 if (collectElementFields(child, name + "." + child.getName(), depth + 1, listPath, out, budget) == false) {

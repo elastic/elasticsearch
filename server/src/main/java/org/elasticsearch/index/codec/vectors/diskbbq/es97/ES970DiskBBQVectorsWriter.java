@@ -112,7 +112,6 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
     public ES970DiskBBQVectorsWriter(
         SegmentWriteState state,
         String rawVectorFormatName,
-
         FlatVectorsWriter rawVectorDelegate,
         CentroidIndexFormat centroidIndexFormat,
         QuantEncoding encoding,
@@ -127,18 +126,58 @@ public class ES970DiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         IvfFlushConfigSource flushConfigSource,
         IvfMergeConfigResolver mergeConfigResolver
     ) throws IOException {
+        this(
+            state,
+            rawVectorFormatName,
+            rawVectorDelegate,
+            centroidIndexFormat,
+            encoding,
+            vectorPerCluster,
+            centroidsPerParentCluster,
+            mergeExec,
+            numMergeWorkers,
+            blockDimension,
+            doPrecondition,
+            flatVectorThreshold,
+            sliceField,
+            flushConfigSource,
+            mergeConfigResolver,
+            ES970DiskBBQVectorsFormat.VERSION_CURRENT
+        );
+    }
+
+    /** Writes segments of {@code writeVersion}, for tests reading segments of earlier versions. */
+    ES970DiskBBQVectorsWriter(
+        SegmentWriteState state,
+        String rawVectorFormatName,
+        FlatVectorsWriter rawVectorDelegate,
+        CentroidIndexFormat centroidIndexFormat,
+        QuantEncoding encoding,
+        int vectorPerCluster,
+        int centroidsPerParentCluster,
+        TaskExecutor mergeExec,
+        int numMergeWorkers,
+        int blockDimension,
+        boolean doPrecondition,
+        int flatVectorThreshold,
+        String sliceField,
+        IvfFlushConfigSource flushConfigSource,
+        IvfMergeConfigResolver mergeConfigResolver,
+        int writeVersion
+    ) throws IOException {
         super(
             state,
             rawVectorFormatName,
             rawVectorDelegate,
-            ES970DiskBBQVectorsFormat.VERSION_CURRENT,
+            writeVersion,
             ES970DiskBBQVectorsFormat.NAME,
             ES970DiskBBQVectorsFormat.IVF_META_EXTENSION,
             ES970DiskBBQVectorsFormat.CENTROID_EXTENSION,
             ES970DiskBBQVectorsFormat.CLUSTER_EXTENSION,
-            false,
+            // versions before VERSION_NO_DIRECT_IO record each field's direct I/O options (written as off); readers skip them
+            writeVersion < ES970DiskBBQVectorsFormat.VERSION_NO_DIRECT_IO,
             flatVectorThreshold,
-            false
+            writeVersion >= ES970DiskBBQVectorsFormat.VERSION_ON_DISK_MERGE && writeVersion < ES970DiskBBQVectorsFormat.VERSION_NO_DIRECT_IO
         );
         this.vectorPerCluster = vectorPerCluster;
         this.centroidIndexFormat = centroidIndexFormat;

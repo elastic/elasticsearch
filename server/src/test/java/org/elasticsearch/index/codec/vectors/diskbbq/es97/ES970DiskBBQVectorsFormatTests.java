@@ -12,6 +12,7 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.FilterCodec;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.KnnVectorsWriter;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -27,6 +28,7 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -50,6 +52,7 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.codec.vectors.ESBaseKnnVectorsFormatTestCase;
+import org.elasticsearch.index.codec.vectors.diskbbq.ES920DiskBBQVectorsFormatTests;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
@@ -926,4 +929,15 @@ public class ES970DiskBBQVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
         }
     }
 
+    /** Segments of the version that recorded each field's direct I/O options still read back, every field of them. */
+    public void testDirectIOBackwardsCompatibleRead() throws IOException {
+        for (int version : new int[] { ES970DiskBBQVectorsFormat.VERSION_START, ES970DiskBBQVectorsFormat.VERSION_ON_DISK_MERGE }) {
+            ES920DiskBBQVectorsFormatTests.assertReadsBack(new ES970DiskBBQVectorsFormat() {
+                @Override
+                public KnnVectorsWriter fieldsWriter(SegmentWriteState state) throws IOException {
+                    return fieldsWriterForVersion(state, version);
+                }
+            });
+        }
+    }
 }

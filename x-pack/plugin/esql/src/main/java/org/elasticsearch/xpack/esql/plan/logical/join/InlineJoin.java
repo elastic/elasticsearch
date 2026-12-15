@@ -139,6 +139,11 @@ public class InlineJoin extends Join implements SubPlanJoin, SortPreserving {
         return false;
     }
 
+    @Override
+    public boolean sendsResultToDataNodes() {
+        return true;
+    }
+
     /**
      * Replaces the {@link StubRelation} of the right-hand side with this join's left-hand side. In case the plan was optimized further
      * and the StubRelation was replaced with a LocalRelation, or the right-hand side became a LocalRelation altogether, there is no

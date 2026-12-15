@@ -14,9 +14,14 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class ExternalSchemaTests extends ESTestCase {
 
@@ -39,7 +44,7 @@ public class ExternalSchemaTests extends ESTestCase {
     public void testIteratorPreservesOrder() {
         ExternalSchema s = schema("a", "b", "c");
         StringBuilder sb = new StringBuilder();
-        for (Attribute attr : s) {
+        for (DatasetField attr : s) {
             sb.append(attr.name()).append(',');
         }
         assertEquals("a,b,c,", sb.toString());
@@ -48,9 +53,9 @@ public class ExternalSchemaTests extends ESTestCase {
     public void testEqualityIsContentBased() {
         // Attribute equality includes the per-instance id, so reuse the same Attribute objects
         // on both sides of the equality — schema equality delegates to the list's equals.
-        Attribute name = attr("name");
-        Attribute age = attr("age");
-        Attribute city = attr("city");
+        DatasetField name = datasetColumn("name", DataType.KEYWORD, true);
+        DatasetField age = datasetColumn("age", DataType.KEYWORD, true);
+        DatasetField city = datasetColumn("city", DataType.KEYWORD, true);
         ExternalSchema s1 = new ExternalSchema(List.of(name, age));
         ExternalSchema s2 = new ExternalSchema(List.of(name, age));
         ExternalSchema s3 = new ExternalSchema(List.of(name, city));
@@ -61,11 +66,11 @@ public class ExternalSchemaTests extends ESTestCase {
 
     public void testConstructorDefensiveCopy() {
         // Mutating the input list after construction must not affect the schema.
-        java.util.List<Attribute> mutable = new java.util.ArrayList<>();
-        mutable.add(attr("name"));
-        mutable.add(attr("age"));
+        List<DatasetField> mutable = new ArrayList<>();
+        mutable.add(datasetColumn("name", DataType.KEYWORD, true));
+        mutable.add(datasetColumn("age", DataType.KEYWORD, true));
         ExternalSchema s = new ExternalSchema(mutable);
-        mutable.add(attr("evil"));
+        mutable.add(datasetColumn("evil", DataType.KEYWORD, true));
         assertEquals(2, s.size());
         assertFalse(s.names().contains("evil"));
     }
@@ -79,7 +84,7 @@ public class ExternalSchemaTests extends ESTestCase {
         ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(name, age, index, id));
 
         assertEquals("metadata attributes stripped", 2, filtered.size());
-        assertEquals("relative order preserved", List.of("name", "age"), filtered.attributes().stream().map(Attribute::name).toList());
+        assertEquals("relative order preserved", List.of("name", "age"), filtered.attributes().stream().map(DatasetField::name).toList());
         assertFalse(filtered.names().contains("_index"));
         assertFalse(filtered.names().contains("_id"));
     }
@@ -133,7 +138,7 @@ public class ExternalSchemaTests extends ESTestCase {
         ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, value, year), Set.of("year"));
 
         assertEquals("partition column dropped", 2, filtered.size());
-        assertEquals(List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
+        assertEquals(List.of("id", "value"), filtered.attributes().stream().map(DatasetField::name).toList());
         assertFalse(filtered.names().contains("year"));
     }
 
@@ -147,7 +152,7 @@ public class ExternalSchemaTests extends ESTestCase {
         ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, index, region, value), Set.of("region"));
 
         assertEquals("virtual and partition columns dropped", 2, filtered.size());
-        assertEquals("relative order preserved", List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
+        assertEquals("relative order preserved", List.of("id", "value"), filtered.attributes().stream().map(DatasetField::name).toList());
         assertFalse(filtered.names().contains("_index"));
         assertFalse(filtered.names().contains("region"));
     }
@@ -163,7 +168,7 @@ public class ExternalSchemaTests extends ESTestCase {
         ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, value, yearPartition), Set.of("year"));
 
         assertEquals("colliding partition column excluded", 2, filtered.size());
-        assertEquals(List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
+        assertEquals(List.of("id", "value"), filtered.attributes().stream().map(DatasetField::name).toList());
     }
 
     public void testDataAttributesOfSingleArgEqualsEmptyPartitionSet() {
@@ -183,8 +188,65 @@ public class ExternalSchemaTests extends ESTestCase {
         assertEquals(Set.of("a", "b"), filtered.names());
     }
 
+    public void testWithoutPartitionColumnsEmptyInput() {
+        assertTrue(ExternalSchema.withoutPartitionColumns(List.of(), Set.of("year")).isEmpty());
+    }
+
+    public void testWithoutPartitionColumnsExcludesPartitionColumns() {
+        // Hive partition columns are appended after the data columns by the resolver. The data-only
+        // view must drop them so its width matches the file-backed ColumnMapping.
+        DatasetField id = datasetColumn("id", DataType.KEYWORD, true);
+        DatasetField value = datasetColumn("value", DataType.KEYWORD, true);
+        DatasetField year = datasetColumn("year", DataType.KEYWORD, true);
+
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(List.of(id, value, year), Set.of("year"));
+
+        assertEquals("partition column dropped", 2, filtered.size());
+        assertEquals(List.of("id", "value"), filtered.attributes().stream().map(DatasetField::name).toList());
+        assertFalse(filtered.names().contains("year"));
+    }
+
+    public void testWithoutPartitionColumnsShadowedCollision() {
+        // A physical 'year' shadowed by the partition key 'year', plus the partition 'year' itself: both are dropped
+        // by name, and the remaining columns keep their order.
+        DatasetField id = datasetColumn("id", DataType.KEYWORD, true);
+        DatasetField yearPhysical = datasetColumn("year", DataType.KEYWORD, true);
+        DatasetField value = datasetColumn("value", DataType.KEYWORD, true);
+        DatasetField yearPartition = datasetColumn("year", DataType.KEYWORD, true);
+
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(List.of(id, yearPhysical, value, yearPartition), Set.of("year"));
+
+        assertEquals(List.of(id, value), filtered.attributes());
+    }
+
+    public void testWithoutPartitionColumnsUnmatchedSetKeepsAllData() {
+        // A partition-column set that does not match any attribute name leaves the data columns intact.
+        List<DatasetField> attributes = List.of(datasetColumn("a", DataType.KEYWORD, true), datasetColumn("b", DataType.KEYWORD, true));
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(attributes, Set.of("does_not_exist"));
+        assertEquals(2, filtered.size());
+        assertEquals(Set.of("a", "b"), filtered.names());
+    }
+
+    public void testFieldsOfKeepsNameTypeNullabilityAndOrder() {
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "z", DataType.KEYWORD, Nullability.TRUE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.FALSE, null, false)
+        );
+        assertEquals(
+            List.of(DatasetField.value("z", DataType.KEYWORD, true), DatasetField.value("a", DataType.LONG, false)),
+            ExternalSchema.fieldsOf(attributes)
+        );
+        assertEquals(List.of(), ExternalSchema.fieldsOf(List.of()));
+    }
+
+    /** An attribute without a nullability becomes a nullable field. */
+    public void testFieldsOfMissingNullabilityIsNullable() {
+        Attribute attribute = new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, null, null, false);
+        assertEquals(List.of(DatasetField.value("a", DataType.LONG, true)), ExternalSchema.fieldsOf(List.of(attribute)));
+    }
+
     private static ExternalSchema schema(String... names) {
-        return new ExternalSchema(java.util.Arrays.stream(names).<Attribute>map(ExternalSchemaTests::attr).toList());
+        return new ExternalSchema(Arrays.stream(names).map(name -> datasetColumn(name, DataType.KEYWORD, true)).toList());
     }
 
     private static Attribute attr(String name) {

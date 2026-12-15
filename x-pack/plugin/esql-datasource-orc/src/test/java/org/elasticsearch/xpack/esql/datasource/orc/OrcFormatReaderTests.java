@@ -50,15 +50,14 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -96,6 +95,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.everyItem;
@@ -425,7 +425,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
 
         SourceMetadata metadata = reader.metadata(storageObject);
-        List<Attribute> attributes = metadata.schema();
+        List<DatasetField> attributes = metadata.schema();
 
         assertEquals(4, attributes.size());
 
@@ -443,7 +443,7 @@ public class OrcFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Regression: every attribute produced from an ORC schema must be {@link Nullability#TRUE} regardless of the column shape.
+     * Regression: every attribute produced from an ORC schema must be nullable regardless of the column shape.
      * ORC's {@code TypeDescription} encodes no non-null guarantee at the schema level — per-file non-null observations live
      * only in footer statistics — so defaulting attributes to non-nullable would cause planner rules (e.g. {@code COALESCE}
      * simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to drop legitimate null rows. The schema below covers
@@ -468,10 +468,10 @@ public class OrcFormatReaderTests extends ESTestCase {
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
 
-        List<Attribute> attributes = reader.metadata(storageObject).schema();
+        List<DatasetField> attributes = reader.metadata(storageObject).schema();
         assertEquals(schema.getFieldNames().size(), attributes.size());
-        for (Attribute attr : attributes) {
-            assertEquals("attribute [" + attr.name() + "] should be nullable", Nullability.TRUE, attr.nullable());
+        for (DatasetField attr : attributes) {
+            assertTrue("attribute [" + attr.name() + "] should be nullable", attr.nullable());
         }
     }
 
@@ -525,7 +525,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         TypeDescription schema = TypeDescription.createStruct().addField("payload", TypeDescription.createBinary());
         byte[] orcData = createOrcFile(schema, batch -> { batch.size = 0; });
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
-        List<Attribute> attributes = reader.metadata(createStorageObject(orcData)).schema();
+        List<DatasetField> attributes = reader.metadata(createStorageObject(orcData)).schema();
         assertEquals(1, attributes.size());
         assertEquals(DataType.UNSUPPORTED, attributes.get(0).dataType());
     }
@@ -1910,7 +1910,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = (OrcFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "dd/MMM/yyyy:HH:mm:ss Z"));
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("ts", DataType.DATETIME, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -1941,7 +1941,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("id");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.DATETIME));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("id", DataType.DATETIME, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -1968,7 +1968,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             ((LongColumnVector) batch.cols[0]).vector[0] = token;
         });
         StorageObject storageObject = createStorageObject(orcData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<DatasetField> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
 
         OrcFormatReader withFormat = (OrcFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "epoch_second"));
         try (
@@ -2000,7 +2000,7 @@ public class OrcFormatReaderTests extends ESTestCase {
      */
     public void testLongDeclaredDateNanosReadsMillisOrDeclaredSeconds() throws Exception {
         long expectedNanos = 1_719_828_000_000_000_000L; // 2024-07-01T10:00:00Z
-        List<Attribute> asDateNanos = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS));
+        List<DatasetField> asDateNanos = List.of(datasetColumn("ts", DataType.DATE_NANOS, false));
         TypeDescription schema = TypeDescription.createStruct().addField("ts", TypeDescription.createLong());
         record Cell(long raw, Map<String, String> formats) {}
         for (Cell cell : List.of(new Cell(1_719_828_000_000L, Map.of()), new Cell(1_719_828_000L, Map.of("ts", "epoch_second")))) {
@@ -2073,7 +2073,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             col.vector[1] = overflow;
             col.vector[2] = good;
         });
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<DatasetField> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
 
         // null_field: the overflow cell nulls, both good rows survive, one Warning per bad cell.
         OrcFormatReader nullFieldReader = (OrcFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "epoch_second"));
@@ -2152,7 +2152,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         long expectedMaxMillis = 1374436797000L; // 2013-07-21T19:59:57Z
 
         OrcFormatReader reader = (OrcFormatReader) declaredReader("EventTime").withDeclaredDateFormats(Map.of("EventTime", "epoch_second"));
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "EventTime", DataType.DATETIME));
+        List<DatasetField> asDatetime = List.of(datasetColumn("EventTime", DataType.DATETIME, false));
         long count = 0;
         long min = Long.MAX_VALUE;
         long max = Long.MIN_VALUE;
@@ -2192,7 +2192,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -2221,7 +2221,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = new OrcFormatReader(blockFactory); // PLAIN reader: no declaredTypeColumns => inferred
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.INTEGER));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.INTEGER, false));
         List<String> warnings = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -2256,7 +2256,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.DOUBLE));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("v", DataType.DOUBLE, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -2290,11 +2290,11 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("s_long", "s_double", "s_bool", "s_ip");
-        List<Attribute> plannerSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "s_long", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "s_double", DataType.DOUBLE),
-            new ReferenceAttribute(Source.EMPTY, "s_bool", DataType.BOOLEAN),
-            new ReferenceAttribute(Source.EMPTY, "s_ip", DataType.IP)
+        List<DatasetField> plannerSchema = List.of(
+            datasetColumn("s_long", DataType.LONG, false),
+            datasetColumn("s_double", DataType.DOUBLE, false),
+            datasetColumn("s_bool", DataType.BOOLEAN, false),
+            datasetColumn("s_ip", DataType.IP, false)
         );
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -2360,10 +2360,7 @@ public class OrcFormatReaderTests extends ESTestCase {
 
         SearchArgument sarg = SearchArgumentFactory.newBuilder().startNot().lessThanEquals("id", PredicateLeaf.Type.LONG, 0L).end().build();
         OrcFormatReader reader = (OrcFormatReader) declaredReader("n").withPushedFilter(sarg);
-        List<Attribute> plannerSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG)
-        );
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false), datasetColumn("id", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(orcData),
@@ -2401,7 +2398,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("n");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         List<String> warnings = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -2436,7 +2433,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("n");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -2466,7 +2463,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("n");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -2507,10 +2504,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("n");
-        List<Attribute> plannerSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD)
-        );
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false), datasetColumn("tag", DataType.KEYWORD, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -2542,7 +2536,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             ((BytesColumnVector) batch.cols[0]).setVal(1, "also-nope".getBytes(StandardCharsets.UTF_8));
         });
         OrcFormatReader reader = declaredReader("n");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(orcData),
@@ -2571,7 +2565,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(orcData);
         OrcFormatReader reader = declaredReader("n");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         ErrorPolicy budget = new ErrorPolicy(1L, false);
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -2612,7 +2606,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             ((BytesColumnVector) batch.cols[0]).setVal(1, "42".getBytes(StandardCharsets.UTF_8));
             ((BytesColumnVector) batch.cols[0]).setVal(2, "43".getBytes(StandardCharsets.UTF_8));
         });
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("n", DataType.LONG, false));
         List<Long> got = new ArrayList<>();
         try (
             CloseableIterator<Page> it = declaredReader("n").readRange(
@@ -2655,7 +2649,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             listCol.lengths[2] = 1;
             child.setVal(3, "45".getBytes(StandardCharsets.UTF_8));
         });
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("x", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = declaredReader("x").readRange(
                 createStorageObject(orcData),
@@ -2691,7 +2685,7 @@ public class OrcFormatReaderTests extends ESTestCase {
                 col.setVal(i, ("not-a-date-" + i).getBytes(StandardCharsets.UTF_8));
             }
         });
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("ts", DataType.DATETIME, false));
         List<String> sink = new ArrayList<>();
         try (
             CloseableIterator<Page> it = declaredReader("ts").readRange(
@@ -2729,7 +2723,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             ((BytesColumnVector) batch.cols[0]).setVal(2, "2000-10-10T20:55:38Z".getBytes(StandardCharsets.UTF_8));
         });
         OrcFormatReader reader = declaredReader("ts");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("ts", DataType.DATETIME, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(orcData),
@@ -2785,7 +2779,7 @@ public class OrcFormatReaderTests extends ESTestCase {
             child.setVal(2, "2000-10-10T20:55:38Z".getBytes(StandardCharsets.UTF_8));
         });
         OrcFormatReader reader = declaredReader("vals");
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.DATETIME));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("vals", DataType.DATETIME, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(orcData),
@@ -2839,9 +2833,9 @@ public class OrcFormatReaderTests extends ESTestCase {
             id.vector[1] = 2;
         });
         OrcFormatReader reader = declaredReader("flag");
-        List<Attribute> plannerSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "flag", DataType.BOOLEAN),
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+        List<DatasetField> plannerSchema = List.of(
+            datasetColumn("flag", DataType.BOOLEAN, false),
+            datasetColumn("id", DataType.INTEGER, false)
         );
         String location = createStorageObject(orcData).path().objectName();
 
@@ -2950,9 +2944,9 @@ public class OrcFormatReaderTests extends ESTestCase {
         List<SplitRange> ranges = reader.discoverSplitRanges(storageObject);
         assertTrue("the fixture must span several stripes", ranges.size() >= 2);
         SplitRange first = ranges.get(0);
-        List<Attribute> plannerSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "flag", DataType.BOOLEAN),
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+        List<DatasetField> plannerSchema = List.of(
+            datasetColumn("flag", DataType.BOOLEAN, false),
+            datasetColumn("id", DataType.INTEGER, false)
         );
         List<String> warnings = new ArrayList<>();
 
@@ -3158,7 +3152,7 @@ public class OrcFormatReaderTests extends ESTestCase {
                     );
                 }
                 byte[] orcData = createOrcFile(schema, populator);
-                List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "x", to));
+                List<DatasetField> plannerSchema = List.of(datasetColumn("x", to, false));
                 OrcFormatReader reader = declaredReader("x");
                 try (
                     CloseableIterator<Page> it = reader.readRange(
@@ -3351,7 +3345,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         });
         OrcFormatReader reader = new OrcFormatReader(blockFactory);
         SourceMetadata metadata = reader.metadata(createStorageObject(orcData));
-        List<Attribute> attrs = metadata.schema();
+        List<DatasetField> attrs = metadata.schema();
         assertEquals(4, attrs.size());
         assertEquals("id", attrs.get(0).name());
         assertEquals(DataType.LONG, attrs.get(0).dataType());

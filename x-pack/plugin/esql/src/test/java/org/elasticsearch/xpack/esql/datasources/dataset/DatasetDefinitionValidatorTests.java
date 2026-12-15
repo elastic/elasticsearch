@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.dataset;
 
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
@@ -22,15 +23,40 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.datasources.DataSourceLimits.MAX_DESCRIPTION_LENGTH;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 /**
- * The checks that only reach a definition carried by a query. What a registration is held to is the same code and is
- * covered by {@code DatasetServiceTests}; these are the ones with no transport layer in front of them.
+ * A definition carried by a query, through {@link DatasetDefinitionValidator#validateInline}. Most of what it is held
+ * to is what a registration is held to, which {@code DatasetServiceTests} covers through the registration; these run
+ * the same checks with no transport layer in front of them, plus the ones only an inline definition reaches.
  */
 public class DatasetDefinitionValidatorTests extends ESTestCase {
 
     private static final String DATA_SOURCE = "parent";
     private static final String RESOURCE = "s3://bucket/*.csv";
+
+    /** A valid definition binds to its data source, with the settings the source's validator kept. */
+    public void testAValidDefinitionIsBoundToItsDataSource() {
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "settings", Map.of("accepted", "value")));
+        DatasetDefinitionValidator.BoundDataset bound = validator().validateInline(project(), inline);
+        assertThat(bound.dataSource().name(), equalTo(DATA_SOURCE));
+        assertThat(bound.dataset().resource(), equalTo(RESOURCE));
+        assertThat(bound.dataset().settings(), equalTo(Map.of("accepted", "value")));
+    }
+
+    /** Checked before anything else, so a registration's name rules never answer for a data source that does not exist. */
+    public void testAMissingDataSourceIsRefusedByName() {
+        InlineDataset inline = new InlineDataset("nowhere", Map.of("resource", RESOURCE));
+        ResourceNotFoundException e = expectThrows(ResourceNotFoundException.class, () -> validator().validateInline(project(), inline));
+        assertThat(e.getMessage(), containsString("data source [nowhere] not found"));
+    }
+
+    /** A setting naming one of the source's secrets is refused as a shadow, before the source's validator sees it. */
+    public void testASettingShadowingASecretIsRefused() {
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "settings", Map.of("secret_key", "x")));
+        ValidationException e = expectThrows(ValidationException.class, () -> validator().validateInline(project(), inline));
+        assertThat(e.getMessage(), containsString("dataset setting [secret_key] shadows a secret data-source setting"));
+    }
 
     /** The data source is the function's first argument, so a definition naming one as well is ambiguous. */
     public void testDefinitionNamingItsOwnDataSourceIsRefused() {

@@ -104,18 +104,19 @@ public final class DatasetDefinitionValidator {
             request.resource(),
             request.rawSettings()
         );
-
-        // Shape-only validation of the declared mapping (no file I/O): declarable types and rename name collisions.
-        // A `path` column rename is honored by all formats (translation is centralized at the reader boundary).
-        DeclaredSchemaValidator.validate(request.mapping());
-        Map<String, Object> settings = PartitionSpec.alignWithMapping(validatedSettings, request.mapping());
-        // Over the map the Dataset carries: catches a validator that RETURNS a shadowing key the request never sent.
-        for (String key : settings.keySet()) {
+        // Over what the validator returned: catches one that RETURNS a shadowing key the request never sent. Before the
+        // mapping is looked at, as registration always ran it; aligning with the mapping changes no key.
+        for (String key : validatedSettings.keySet()) {
             DataSourceSetting parentSetting = parent.settings().get(key);
             if (parentSetting != null && parentSetting.secret()) {
                 throwShadowError(key);
             }
         }
+
+        // Shape-only validation of the declared mapping (no file I/O): declarable types and rename name collisions.
+        // A `path` column rename is honored by all formats (translation is centralized at the reader boundary).
+        DeclaredSchemaValidator.validate(request.mapping());
+        Map<String, Object> settings = PartitionSpec.alignWithMapping(validatedSettings, request.mapping());
         return new BoundDataset(
             parent,
             new Dataset(

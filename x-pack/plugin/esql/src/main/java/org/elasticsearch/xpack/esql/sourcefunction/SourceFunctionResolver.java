@@ -216,10 +216,14 @@ public class SourceFunctionResolver {
                 // notifyOnce around the ref: a function that completes and THEN throws would otherwise release it
                 // twice, answering this listener before the other leaves are bound.
                 int slot = i;
-                ActionListener<LeafPlan> bind = ActionListener.notifyOnce(refs.acquire(relation -> {
-                    relations[slot] = relation;
-                    raised.set(slot, threadContext.getResponseHeaders());
-                }));
+                // The headers are read whichever way the function completes: a failed query's response carries the
+                // warnings a function raised on its way to failing too.
+                ActionListener<LeafPlan> bind = ActionListener.notifyOnce(
+                    ActionListener.runBefore(
+                        refs.acquire(relation -> relations[slot] = relation),
+                        () -> raised.set(slot, threadContext.getResponseHeaders())
+                    )
+                );
                 ActionListener.run(bind, l -> function.toRelation(leaf.call(), leaf.metadataFields(), projectMetadata, l));
             }
             raised.set(leaves.size(), threadContext.getResponseHeaders());
@@ -436,31 +440,42 @@ public class SourceFunctionResolver {
      */
     private void refuseViews(List<SourceFunction> functions, LeafPlan[] relations, String projectRouting, ActionListener<Void> listener) {
         // One lookup per relation, not one for all of them: view resolution applies an exclusion to every name before
-        // it in the list, so one call's "-v" would otherwise hide the view another call named.
-        try (var refs = new RefCountingListener(listener)) {
+        // it in the list, so one call's "-v" would otherwise hide the view another call named. The answers are kept by
+        // slot and checked in order once all are in, so the call refused is the first that named a view, whichever
+        // lookup finished first.
+        List<Map<String, String>> found = new ArrayList<>(Collections.nCopies(relations.length, null));
+        try (var refs = new RefCountingListener(listener.delegateFailureAndWrap((l, ignored) -> {
             for (int i = 0; i < relations.length; i++) {
-                if (relations[i] instanceof UnresolvedRelation unresolved) {
-                    String[] patterns = unresolved.indexPattern().indexPattern().split(",");
-                    int slot = i;
-                    views.viewsNamedIn(patterns, projectRouting, refs.acquire(found -> {
-                        for (String pattern : patterns) {
-                            String view = found.get(pattern.trim());
-                            if (view != null) {
-                                // A ParsingException rather than an IllegalStateException, because a user reaches this: a
-                                // function that hands its argument back as the pattern is refused for the name the user
-                                // wrote. Raised against the relation's own source, which for such a function is the call.
-                                throw new ParsingException(
-                                    relations[slot].source(),
-                                    "source function [{}] cannot read view [{}]: nothing after this point expands a view,"
-                                        + " so a function returns the relation it wants read rather than a view standing for one",
-                                    functions.get(slot).name(),
-                                    view
-                                );
-                            }
-                        }
-                    }));
+                if (found.get(i) == null) {
+                    continue;
+                }
+                for (String pattern : ((UnresolvedRelation) relations[i]).indexPattern().indexPattern().split(",")) {
+                    String view = found.get(i).get(pattern.trim());
+                    if (view != null) {
+                        // A ParsingException rather than an IllegalStateException, because a user reaches this: a
+                        // function that hands its argument back as the pattern is refused for the name the user
+                        // wrote. Raised against the relation's own source, which for such a function is the call.
+                        throw new ParsingException(
+                            relations[i].source(),
+                            "source function [{}] cannot read view [{}]: nothing after this point expands a view,"
+                                + " so a function returns the relation it wants read rather than a view standing for one",
+                            functions.get(i).name(),
+                            view
+                        );
+                    }
                 }
             }
+            l.onResponse(null);
+        }))) {
+            for (int i = 0; i < relations.length; i++) {
+                if (relations[i] instanceof UnresolvedRelation unresolved) {
+                    int slot = i;
+                    String[] patterns = unresolved.indexPattern().indexPattern().split(",");
+                    views.viewsNamedIn(patterns, projectRouting, refs.acquire(answer -> found.set(slot, answer)));
+                }
+            }
+            // As for the binds: closing refs can hand planning to the thread the last lookup answered on.
+            PlanningCpuTracker.checkpointCurrentThread();
         }
     }
 

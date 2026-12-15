@@ -541,6 +541,46 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(seen.get(), contains("left warned"));
     }
 
+    /**
+     * A function that warns and then fails keeps its warning even when another function completes after it on a
+     * different thread, so the failing thread is not the one whose headers the restored context keeps.
+     */
+    public void testAFailingFunctionsOwnWarningSurvives() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        Deferred failing = new Deferred("left");
+        Deferred later = new Deferred("right");
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(failing, later)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            threadContext,
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        AtomicReference<List<String>> seen = new AtomicReference<>();
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+
+        try (var ignored = threadContext.stashContext()) {
+            resolver.resolveSourceFunctions(
+                new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of()),
+                null,
+                null,
+                ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
+            );
+        }
+        Thread warnsAndFails = new Thread(() -> {
+            threadContext.addResponseHeader("Warning", "left warned");
+            failing.fail(new IllegalArgumentException("left failed"));
+        });
+        warnsAndFails.start();
+        warnsAndFails.join();
+        Thread completesLast = new Thread(later::release);
+        completesLast.start();
+        completesLast.join();
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), equalTo("left failed"));
+        assertThat(seen.get(), contains("left warned"));
+    }
+
     /** A function that warns on the caller's thread and completes on another still has its warning kept. */
     public void testAWarningRaisedBeforeCompletingElsewhereSurvives() throws Exception {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
@@ -1832,6 +1872,36 @@ public class SourceFunctionResolverTests extends ESTestCase {
         resolver.resolveSourceFunctions(plan, null, null, future);
         ParsingException e = expectThrows(ParsingException.class, future::actionGet);
         assertThat(e.getMessage(), containsString("source function [echoing] cannot read view [v]"));
+    }
+
+    /**
+     * When two calls each name a view, the first call is the one refused, whichever lookup answers first: the lookups
+     * run concurrently, and the message should not depend on which finished.
+     */
+    public void testTheFirstCallNamingAViewIsRefusedWhicheverLookupAnswersFirst() {
+        List<Runnable> answers = new ArrayList<>();
+        SourceFunctionResolver.ViewLookup deferred = (patterns, projectRouting, listener) -> answers.add(() -> {
+            Map<String, String> found = new LinkedHashMap<>();
+            for (String pattern : patterns) {
+                if (pattern.trim().equals("v") || pattern.trim().equals("w")) {
+                    found.put(pattern.trim(), pattern.trim());
+                }
+            }
+            listener.onResponse(found);
+        });
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(new Echoing())),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            deferred
+        );
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(new UnionAll(Source.EMPTY, List.of(echo("v"), echo("w")), List.of()), null, null, future);
+        assertThat(answers.size(), equalTo(2));
+        answers.get(1).run();
+        answers.get(0).run();
+        ParsingException e = expectThrows(ParsingException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("cannot read view [v]"));
     }
 
     /** A call whose own exclusion removes the view it named reads nothing that is a view, and is left alone. */

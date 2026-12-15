@@ -336,13 +336,25 @@ public class DriverTests extends ESTestCase {
      * from how often the clocks were read would still match if the {@code ASYNC} update skipped the CPU clock.
      */
     public void testCpuNanosWhenSourceBlocks() {
+        assertCpuNanosWhenSourceBlocks(randomLong());
+    }
+
+    /**
+     * {@link #testCpuNanosWhenSourceBlocks} with a start time so close to {@link Long#MAX_VALUE} that the time of the
+     * next periodic status update wraps around. The driver must not take the wrapped time as already passed and publish
+     * an extra status update.
+     */
+    public void testCpuNanosWhenSourceBlocksAndNextStatusWraps() {
+        assertCpuNanosWhenSourceBlocks(Long.MAX_VALUE - randomLongBetween(0, TimeValue.timeValueDays(10).nanos()));
+    }
+
+    private void assertCpuNanosWhenSourceBlocks(long startNanos) {
         long cpuTickTime = randomLongBetween(1, 10000);
         NowSupplier cpuSupplier = new NowSupplier(randomLongBetween(0, 1_000_000), 0, cpuTickTime);
         DriverContext driverContext = driverContext(new CpuTracker(cpuSupplier));
         List<Page> inPages = randomList(2, 100, DriverTests::randomPage);
         List<Page> outPages = new ArrayList<>();
 
-        long startNanos = randomLong();
         long tickTime = randomLongBetween(1, 10000);
 
         BlockAfterEachPageSourceOperator source = new BlockAfterEachPageSourceOperator(inPages.iterator());

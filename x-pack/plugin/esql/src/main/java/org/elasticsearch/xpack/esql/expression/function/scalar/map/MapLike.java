@@ -8,10 +8,9 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-
-import java.util.List;
 
 /**
  * A data type whose value has children, as a {@code flattened} field has its keys. {@code flattened} is the only such type.
@@ -50,13 +49,15 @@ public interface MapLike {
      */
     interface BytesChildReader {
         /**
-         * Adds the values of the child that {@code map} holds to the end of {@code children}, in their order, and nothing when
-         * it does not hold the child. {@link ChildRead} calls this once for every map of a row with the same list, so what is in
-         * the list stays as it is. The bytes of {@code map} are only valid during the call, so no added value refers to them.
+         * Appends the values of the child that {@code map} holds to {@code children}, in their order, and nothing when it does
+         * not hold the child. {@link ChildRead} has opened a position in {@code children} and calls this once for every map of
+         * the row, so this only appends values: it neither appends a {@code null} nor begins or ends a position. The bytes of
+         * {@code map} are only valid during the call.
          *
-         * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row
+         * @throws IllegalArgumentException when {@code map} cannot be read, which fails the row. What was appended for the
+         *                                  row is taken back.
          */
-        void read(BytesRef map, List<BytesRef> children);
+        void read(BytesRef map, BytesRefBlock.Builder children);
     }
 
     /**

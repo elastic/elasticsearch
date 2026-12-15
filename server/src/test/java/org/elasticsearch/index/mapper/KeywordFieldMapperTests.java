@@ -24,7 +24,6 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.tests.analysis.MockLowerCaseFilter;
 import org.apache.lucene.tests.analysis.MockTokenizer;
 import org.apache.lucene.util.BytesRef;
@@ -33,6 +32,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.search.EagerTermQuery;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -2175,13 +2175,13 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     public void testSearchingForAnEmptyStringIsATermQueryWhenTheSettingIsOff() throws IOException {
         final MapperService mapperService = createMapperService(fieldMapping(b -> b.field("type", "keyword")));
         final SearchExecutionContext context = createSearchExecutionContext(mapperService);
-        assertEquals(new TermQuery(new Term("field", "")), mapperService.fieldType("field").termQuery("", context));
+        assertEquals(new EagerTermQuery(new Term("field", "")), mapperService.fieldType("field").termQuery("", context));
     }
 
     public void testSearchingForAnEmptyStringFindsTheNullValueWhenOneIsConfigured() throws IOException {
         final MapperService mapperService = emptyStringAsNull(b -> b.field("type", "keyword").field("null_value", ""));
         final SearchExecutionContext context = createSearchExecutionContext(mapperService);
-        assertEquals(new TermQuery(new Term("field", "")), mapperService.fieldType("field").termQuery("", context));
+        assertEquals(new EagerTermQuery(new Term("field", "")), mapperService.fieldType("field").termQuery("", context));
     }
 
     public void testEmptyStringAsNullCannotBeUpdated() throws IOException {

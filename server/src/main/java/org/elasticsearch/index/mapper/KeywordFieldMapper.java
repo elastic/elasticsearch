@@ -54,6 +54,7 @@ import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
+import org.elasticsearch.common.lucene.search.EagerTermQuery;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.core.GroupedReleasables;
@@ -957,7 +958,8 @@ public final class KeywordFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (indexType.hasTerms()) {
-                return super.termQuery(value, context);
+                failIfNotIndexed();
+                return new EagerTermQuery(new Term(name(), indexedValueForSearch(value)));
             } else if (usesBinaryDocValues()) {
                 return binaryQueries().term(name(), indexedValueForSearch(value));
             } else {

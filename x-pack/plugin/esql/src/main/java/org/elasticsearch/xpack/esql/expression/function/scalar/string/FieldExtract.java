@@ -379,18 +379,9 @@ public class FieldExtract extends EsqlScalarFunction implements FlattenedKeyExpr
      * Drops JSON nulls, as the caller's multi-value position cannot represent them.
      */
     private static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
-        XContentParser.Token elem;
-        while ((elem = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-            switch (elem) {
-                case VALUE_STRING, VALUE_NUMBER -> elements.add(new BytesRef(parser.text()));
-                case VALUE_BOOLEAN -> elements.add(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-                case VALUE_NULL -> {
-                    // see method-level Javadoc: drop nulls inside multi-value keyword positions.
-                }
-                case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, elements, key);
-                case START_OBJECT -> parser.skipChildren();
-                default -> throw new IllegalArgumentException("unexpected token [" + elem + "] inside array at path [" + key + "]");
-            }
+        while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+            // An element is read like the value of the key itself, see the method-level Javadoc for the nulls that are dropped
+            collectValueAtCurrentToken(parser, elements, key);
         }
     }
 

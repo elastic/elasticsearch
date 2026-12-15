@@ -1067,6 +1067,21 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertThat(columns, not(hasItem("org")));
     }
 
+    /**
+     * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
+     */
+    public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand(
+                "alias_user1",
+                "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)"
+            )
+        );
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
+    }
+
     public void testDocumentLevelSecurityFromStar() throws Exception {
         Response resp = runESQLCommand("user3", "from in*x | stats sum=sum(value)");
         assertOK(resp);

@@ -105,11 +105,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -825,38 +823,6 @@ public class PlannerUtils {
             }
         });
         return relations;
-    }
-
-    /**
-     * The index expressions of {@code relations}, qualified by their cluster. An exclusion also applies to the expressions before
-     * it, so the exclusions of a cluster are kept only when all the relations read it with the same expressions.
-     */
-    public static List<String> snapshotExpressions(List<EsRelation> relations) {
-        Map<String, Set<List<String>>> byCluster = new TreeMap<>();
-        for (EsRelation relation : relations) {
-            relation.originalIndices().forEach((cluster, names) -> byCluster.computeIfAbsent(cluster, c -> new HashSet<>()).add(names));
-        }
-        List<String> expressions = new ArrayList<>();
-        byCluster.forEach((cluster, lists) -> {
-            String alias = cluster.isEmpty() ? null : cluster;
-            if (lists.size() == 1) {
-                // in order and as is: an expression after an exclusion can add back what it excluded
-                for (String name : lists.iterator().next()) {
-                    expressions.add(RemoteClusterAware.buildRemoteIndexName(alias, name));
-                }
-            } else {
-                Set<String> includes = new LinkedHashSet<>();
-                for (List<String> names : lists) {
-                    for (String name : names) {
-                        if (name.startsWith("-") == false) {
-                            includes.add(RemoteClusterAware.buildRemoteIndexName(alias, name));
-                        }
-                    }
-                }
-                expressions.addAll(includes);
-            }
-        });
-        return expressions;
     }
 
     /**

@@ -195,14 +195,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * Whether this node holds the reader {@code readerId}, rather than reopening it.
+     * The reader {@code readerId} if this node holds it, or {@code null} if it has to reopen it.
      */
-    private boolean holdsReader(ShardSearchContextId readerId, ShardSearchRequest request) {
+    @Nullable
+    private ReaderContext heldReader(ShardSearchContextId readerId, ShardSearchRequest request) {
         try {
-            searchService.findReaderContext(readerId, request, request.shardId());
-            return true;
+            return searchService.findReaderContext(readerId, request, request.shardId());
         } catch (SearchContextMissingException e) {
-            return false;
+            return null;
         }
     }
 
@@ -1931,8 +1931,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         if (readerId != null) {
                             // the reader of the query's snapshot, which its owner keeps alive
                             // a reader this copy reopens is freed after this read: the snapshot only closes the ones it holds
-                            boolean reopened = holdsReader(readerId, shardRequest) == false;
-                            ReaderContext readerContext = searchService.createOrGetReaderContext(shardRequest, parentTask);
+                            ReaderContext held = heldReader(readerId, shardRequest);
+                            boolean reopened = held == null;
+                            ReaderContext readerContext = reopened
+                                ? searchService.createOrGetReaderContext(shardRequest, parentTask)
+                                : held;
                             Releasable free = reopened || readerContext.singleSession()
                                 ? () -> searchService.freeReaderContext(readerContext.id())
                                 : () -> {};

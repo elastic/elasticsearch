@@ -289,6 +289,26 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * An index one of two relations excludes isn't resolved, so a read block on it doesn't fail the query.
+     */
+    public void testExcludedIndexWithAReadBlockInOneOfTwoRelations() {
+        assertAcked(prepareCreate("test-blocked").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        prepareIndex("test-blocked").setSource("v", 0).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        assertAcked(prepareCreate("other").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        prepareIndex("other").setSource("v", 0).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_BLOCKS_READ, true), "test-blocked");
+        try {
+            assertThat(
+                values("FROM test*,-test-blocked | WHERE v NOT IN (FROM other | KEEP v) | STATS c = COUNT(*)"),
+                equalTo(List.of((long) DOCS - 1))
+            );
+        } finally {
+            updateIndexSettings(Settings.builder().putNull(IndexMetadata.SETTING_BLOCKS_READ), "test-blocked");
+        }
+        assertNoSnapshotLeft();
+    }
+
+    /**
      * The snapshot of a slice-enabled index opens on the slices the query reads.
      */
     public void testSlices() {

@@ -1141,6 +1141,13 @@ public class EsqlSession {
         }
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(plan, flags, configuration, minimumVersion, request.filter());
         ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
+            Exception denied = snapshot.skippedClusters().values().stream().filter(QuerySnapshots::unauthorized).findFirst().orElse(null);
+            if (denied != null) {
+                // as in any execution, a security failure fails the query even on a cluster that may be skipped
+                QuerySnapshots.close(services.client(), snapshot);
+                l.onFailure(denied);
+                return;
+            }
             executionInfo.querySnapshot(snapshot);
             // a cluster the snapshot skipped is skipped by every execution, rather than read in some of them
             snapshot.skippedClusters()

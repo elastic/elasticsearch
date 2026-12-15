@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
@@ -15,6 +17,7 @@ import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
@@ -40,11 +43,12 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
-import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 
 /**
@@ -72,8 +76,8 @@ public final class QuerySnapshots {
     }
 
     /**
-     * The point in time of the snapshot of {@code plan}, on the index expressions it reads, so it's authorized as the reads are.
-     * See {@link PlannerUtils#snapshotFilter} for the shards it holds.
+     * The point in time of the snapshot of {@code plan}, on the indices its relations resolved to. See
+     * {@link PlannerUtils#snapshotFilter} for the shards it holds.
      */
     public static OpenPointInTimeRequest openRequest(
         LogicalPlan plan,
@@ -83,7 +87,8 @@ public final class QuerySnapshots {
         @Nullable QueryBuilder requestFilter
     ) {
         List<EsRelation> relations = PlannerUtils.snapshotRelations(plan);
-        List<String> indices = PlannerUtils.snapshotExpressions(relations);
+        Set<String> indices = new TreeSet<>();
+        relations.forEach(relation -> indices.addAll(PlannerUtils.qualifiedIndices(relation)));
         QueryBuilder filter = PlannerUtils.snapshotFilter(flags, configuration, minimumVersion, plan, requestFilter);
         OpenPointInTimeRequest request = openRequest(
             indices.toArray(String[]::new),
@@ -99,6 +104,13 @@ public final class QuerySnapshots {
             }
         }
         return request;
+    }
+
+    /**
+     * Whether a remote cluster the snapshot skipped failed on security, which fails a query rather than skipping the cluster.
+     */
+    public static boolean unauthorized(Exception e) {
+        return ExceptionsHelper.unwrapCause(e) instanceof ElasticsearchSecurityException;
     }
 
     /**
@@ -122,8 +134,9 @@ public final class QuerySnapshots {
     }
 
     /**
-     * The point in time of a query's snapshot, on the index expressions it reads, qualified by their cluster, resolved as
-     * {@code FROM} resolves them. can_match skips shards with {@code filter}.
+     * The point in time of a query's snapshot, on the indices it reads, qualified by their cluster. They're resolved strictly, as
+     * each execution resolves them: an index the user isn't authorized for fails rather than being left out. can_match skips
+     * shards with {@code filter}.
      *
      * @param allowPartialResults whether it opens without the shards that fail
      * @param keepAlive           how long a reader lives without a renewal
@@ -134,7 +147,7 @@ public final class QuerySnapshots {
         boolean allowPartialResults,
         TimeValue keepAlive
     ) {
-        OpenPointInTimeRequest request = new OpenPointInTimeRequest(indices).indicesOptions(IndexResolver.DEFAULT_OPTIONS)
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest(indices).indicesOptions(SearchRequest.DEFAULT_INDICES_OPTIONS)
             .keepAlive(keepAlive)
             .allowPartialSearchResults(allowPartialResults);
         request.indexFilter(filter);

@@ -7,10 +7,13 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportService;
@@ -27,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -125,6 +129,30 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
                     equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED)
                 );
             }
+        } finally {
+            clearRules(REMOTE_CLUSTER_1);
+        }
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * A remote cluster the user can't open a point in time on fails the query, even if it may be skipped.
+     */
+    public void testRemoteClusterWithoutThePrivilegesOfAPointInTime() {
+        for (TransportService transportService : cluster(REMOTE_CLUSTER_1).getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).addRequestHandlingBehavior(
+                TransportSearchShardsAction.REMOTE_TYPE.name(),
+                (handler, request, channel, task) -> channel.sendResponse(
+                    new ElasticsearchSecurityException("denied on purpose", RestStatus.FORBIDDEN)
+                )
+            );
+        }
+        try {
+            Exception e = expectThrows(
+                Exception.class,
+                () -> values(INDEX + "," + REMOTE_CLUSTER_1 + ":" + INDEX + " | INLINE STATS c = COUNT(*) | STATS c = MAX(c)")
+            );
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("denied on purpose"));
         } finally {
             clearRules(REMOTE_CLUSTER_1);
         }

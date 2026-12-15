@@ -10,7 +10,7 @@ applies_to:
 
 # Redact processor enforces the Grok watchdog timeout [redact-watchdog-breaking-change]
 
-The [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) enforces the Grok watchdog timeout starting with {{es}} 9.5.9, 9.6.1, and 9.7.0. Previously, Redact pattern matching did not enforce the timeout, despite the documented behavior. This is fixed by [#162786](https://github.com/elastic/elasticsearch/pull/162786).
+The [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) enforces the Grok watchdog timeout starting with {{es}} 9.5.9, 9.6.1, and 9.7.0. Earlier versions did not enforce the timeout, despite the documented behavior. [#162786](https://github.com/elastic/elasticsearch/pull/162786) fixes this.
 
 ## Impact [redact-watchdog-impact]
 

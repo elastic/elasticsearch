@@ -11,6 +11,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -107,6 +108,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     public FormatReader withPushedFilter(Object pushedFilter) {
         FormatReader filtered = inner.withPushedFilter(pushedFilter);
         return filtered == inner ? this : new CompressionDelegatingFormatReader(filtered, codec, maxDecompressionRatio);
+    }
+
+    @Override
+    public FormatReader withPruningConditions(List<Expression> pruningConditions) {
+        FormatReader configured = inner.withPruningConditions(pruningConditions);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
 
     @Override

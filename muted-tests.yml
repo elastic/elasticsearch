@@ -476,3 +476,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/170178
+- class: org.elasticsearch.ingest.iplocation.IngestGeoIpDownloaderIT
+  tasks:
+  - :modules:ingest-ip-location:internalClusterTest
+  method: testExpiredDatabases
+  issue: https://github.com/elastic/elasticsearch/issues/170269

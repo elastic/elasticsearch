@@ -1833,7 +1833,118 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
-    public void testWarmRefillRetryRetainsIncomingListingReservationUntilPlanCompletes() throws Exception {
+    public void testWarmSnapshotLeaseChargesPartitionMetadataPlanningBytes() throws Exception {
+        Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
+        List<DatasetField> schema = new ArrayList<>();
+        StringBuilder prefix = new StringBuilder();
+        for (int k = 0; k < 26; k++) {
+            String c = "p" + k;
+            pTypes.put(c, DataType.INTEGER);
+            schema.add(new DatasetField(c, DataType.INTEGER, true, Map.of()));
+            prefix.append('/').append(c).append("=0");
+        }
+        int totalFiles = FileSplitProvider.SYNTHETIC_PAGE_SIZE + 4;
+        List<StorageEntry> files = IntStream.range(0, totalFiles)
+            .mapToObj(i -> entry("s3://bucket/logs/p0=" + (i % 200) + prefix.substring("/p0=0".length()) + "/part-" + i + ".csv"))
+            .toList();
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING);
+        String pat = "s3://bucket/logs" + "/p*=*".repeat(26) + "/*";
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, pat, "", "", files, pm);
+            FileList cached = cache.getListingIfPresent(key);
+            long estBytes = cached.estimatedBytes();
+            long planBytes = cached.planningBytes();
+            assertTrue("expected planningBytes > estimatedBytes", planBytes > estBytes);
+
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+            SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
+            SplitDiscoveryContext baseCtx = new SplitDiscoveryContext(
+                meta,
+                FileList.EMPTY,
+                Map.of(),
+                FFW,
+                new PartitionMetadata(pTypes, Map.of()),
+                List.of(),
+                new ExternalSchema(schema)
+            ).withPagedListing(true);
+
+            long tightCap = estBytes + (planBytes - estBytes) / 2;
+            AtomicLong tightHeld = new AtomicLong();
+            SplitDiscoveryResult liveP1 = p.discoverSplits(
+                baseCtx.withLive(() -> false, cappedPageMemory(() -> tightCap, tightHeld, new AtomicInteger()))
+            );
+            assertEquals("warm path must decline when planningBytes exceeds headroom", 1, harness.listObjectPages());
+            Releasables.close(liveP1.planningReservation());
+            assertEquals(FileList.LISTING_BYTES_PER_ENTRY, tightHeld.get());
+
+            AtomicLong ampleHeld = new AtomicLong();
+            int pagesBeforeWarm = harness.listObjectPages();
+            SplitDiscoveryResult warmP1 = p.discoverSplits(
+                baseCtx.withLive(() -> false, cappedPageMemory(() -> Long.MAX_VALUE, ampleHeld, new AtomicInteger()))
+            );
+            assertEquals(
+                "warm path must serve without live listing when headroom covers planningBytes",
+                pagesBeforeWarm,
+                harness.listObjectPages()
+            );
+            assertNotNull(warmP1.resume());
+            Releasables.close(warmP1.planningReservation());
+            assertTrue("snapshot lease must include planningBytes, held=" + ampleHeld.get(), ampleHeld.get() >= planBytes);
+            warmP1.resume().fanOut().close();
+            assertEquals(0L, ampleHeld.get());
+        }
+    }
+
+    public void testWarmRefillShrinkReclaimsOversizedSliceBeforeReservingSmallerSlice() throws Exception {
+        int tailFiles = 64;
+        List<StorageEntry> files = csvFiles(FileSplitProvider.SYNTHETIC_PAGE_SIZE + tailFiles);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, PATTERN, "", "", files, null);
+            long snapshotBytes = cache.getListingIfPresent(key).planningBytes();
+            FileSplitProvider p = cachedProvider(reg, ls);
+            AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong();
+            AtomicInteger trips = new AtomicInteger();
+            SplitDiscoveryContext ctx = pagedContext().withLive(() -> false, cappedPageMemory(cap::get, held, trips));
+
+            SplitDiscoveryResult p1 = p.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+            Releasables.close(p1.planningReservation());
+
+            SplitDiscoveryContext nextCtx = ctx.withResume(p1.resume());
+            PlainActionFuture<FileSplitProvider.ListedPage> listedFuture = new PlainActionFuture<>();
+            p.listListingPageAsync(nextCtx, 0, io, null, null, listedFuture);
+            FileSplitProvider.ListedPage listed = listedFuture.actionGet(10, TimeUnit.SECONDS);
+
+            int halfFiles = tailFiles / 2;
+            long retryListingBytes = (long) halfFiles * FileList.LISTING_BYTES_PER_ENTRY;
+            long retryPhase2Bytes = (long) halfFiles * Phase2Reservation.SHELL_BYTES;
+            // After releasing the N-file incoming listingReservation, N/2 listing + N/2 phase-2 fits;
+            // while the N-file reservation stays held, even a 1-file slice cannot fit.
+            cap.set(snapshotBytes + retryListingBytes + retryPhase2Bytes);
+
+            SplitDiscoveryResult p2 = p.planListedPage(nextCtx, listed.toPrefetch(p1.resume()));
+            assertEquals(1, trips.get());
+            assertEquals("shrunk refill slice must be exactly N/2", halfFiles, p2.splits().size());
+            assertEquals(snapshotBytes + retryPhase2Bytes, held.get());
+            Releasables.close(p2.planningReservation(), p1.resume().fanOut());
+            assertEquals("circuit breaker must return to zero", 0L, held.get());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testWarmRefillRetryReleasesIncomingListingReservationBeforeShrink() throws Exception {
         Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
         List<DatasetField> schema = new ArrayList<>();
         StringBuilder prefix = new StringBuilder();
@@ -1857,7 +1968,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         ) {
             DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
             ListingCacheKey key = publishWarm(cache, pat, "", "", files, pm);
-            long snapshotBytes = cache.getListingIfPresent(key).estimatedBytes();
+            long snapshotBytes = cache.getListingIfPresent(key).planningBytes();
             FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
             SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
             AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong(), minHeldDuringRetry = new AtomicLong(Long.MAX_VALUE);
@@ -1896,16 +2007,16 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             PlainActionFuture<FileSplitProvider.ListedPage> listedFuture = new PlainActionFuture<>();
             p.listListingPageAsync(nextCtx, 0, io, null, null, listedFuture);
             FileSplitProvider.ListedPage listed = listedFuture.actionGet(10, TimeUnit.SECONDS);
-            long incomingBytes = 4L * FileList.LISTING_BYTES_PER_ENTRY;
             long retryListingBytes = 2L * FileList.LISTING_BYTES_PER_ENTRY;
             long retryPhase2Bytes = 2L * (Phase2Reservation.perMap(26) + Phase2Reservation.SHELL_BYTES);
-            cap.set(held.get() + retryListingBytes + retryPhase2Bytes);
+            cap.set(snapshotBytes + retryListingBytes + retryPhase2Bytes);
 
             SplitDiscoveryResult p2 = p.planListedPage(nextCtx, listed.toPrefetch(p1.resume()));
             assertEquals(1, trips.get());
-            assertTrue(
-                "incoming listing reservation must stay charged across retry, minHeld=" + minHeldDuringRetry.get(),
-                minHeldDuringRetry.get() >= snapshotBytes + incomingBytes
+            assertEquals(
+                "incoming listing reservation must be released before reserving shrunk slice",
+                snapshotBytes,
+                minHeldDuringRetry.get()
             );
             assertEquals(snapshotBytes + retryPhase2Bytes, held.get());
             Releasables.close(p2.planningReservation(), p1.resume().fanOut());

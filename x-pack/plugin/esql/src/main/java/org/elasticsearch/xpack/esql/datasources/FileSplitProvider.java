@@ -1374,7 +1374,7 @@ public class FileSplitProvider implements SplitProvider {
         throwIfCancelled(handedContext);
         Releasable snapshotLease;
         try {
-            snapshotLease = scanMemory(handedContext).reservePage(cached.estimatedBytes());
+            snapshotLease = scanMemory(handedContext).reservePage(cached.planningBytes());
         } catch (CircuitBreakingException e) {
             return null;
         }
@@ -2298,7 +2298,7 @@ public class FileSplitProvider implements SplitProvider {
 
     @Nullable
     private SplitDiscoveryResult planListedPage(SplitDiscoveryContext ctx, ListedPage listed, @Nullable CachedListingPager warmPager) {
-        Releasable res0 = ctx.resume() == null ? null : listed.listingReservation();
+        Releasable listingReservation = listed.listingReservation();
         Releasable pageReservation = null;
         try {
             FileList pf;
@@ -2310,13 +2310,13 @@ public class FileSplitProvider implements SplitProvider {
                     break;
                 } catch (CircuitBreakingException e) {
                     if (warmPager != null && pf.fileCount() > 1) {
-                        if (listed.listingReservation() != res0) {
-                            Releasables.close(listed.listingReservation());
-                        }
+                        Releasables.close(listingReservation);
+                        listingReservation = null;
                         listed = null;
                         warmPager.shrink(pf.fileCount() / 2);
                         try {
                             listed = warmPager.nextListedPage(ctx, isReducingPagedScan(ctx) ? 0 : CUMULATIVE_DISCOVERED_CAP);
+                            listingReservation = listed.listingReservation();
                             continue;
                         } catch (CircuitBreakingException reSlice) {
                             e = reSlice;
@@ -2350,7 +2350,7 @@ public class FileSplitProvider implements SplitProvider {
             Releasables.close(pageReservation);
             throw e;
         } finally {
-            Releasables.close(res0, listed == null || listed.listingReservation() == res0 ? null : listed.listingReservation());
+            Releasables.close(listingReservation);
         }
     }
 

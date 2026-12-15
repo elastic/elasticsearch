@@ -241,7 +241,7 @@ public class MlLifeCycleService {
         Instant now = clock.instant();
         String localNodeId = state.nodes().getLocalNodeId();
         PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
-        int share = vacateShare(limit - countJobsInFlight(tasks, shutdownNodeIds, localNodeId, now), state, shutdownNodeIds, now);
+        int share = vacateShare(limit - countJobsInFlight(tasks, shutdownNodeIds, localNodeId, now), limit, state, shutdownNodeIds, now);
         // A datafeed that was still starting when its job was vacated is not known to the runner yet, and the callback below
         // runs only once per job. Without this repeat it stays started here after its job opens on another node.
         datafeedRunner.vacateDatafeedsOfJobs(vacateTracker.vacatedJobIds(), reason);
@@ -302,9 +302,10 @@ public class MlLifeCycleService {
      * Splits the free slots between the shutting down nodes that still have jobs, so that nodes looking at the same
      * cluster state vacate disjoint shares. Lower ranks take the remainder. A node whose job count has not changed for
      * {@link #VACATE_NODE_STALE_TIMEOUT} does not take part, so that a node stuck on jobs it already vacates cannot hold
-     * the slots of the nodes behind it until the shutdown times out. The local node always takes part.
+     * the slots of the nodes behind it until the shutdown times out. The local node always takes part. The result is also
+     * capped so that this node alone does not have more than its part of {@code limit} jobs closing.
      */
-    private int vacateShare(int freeSlots, ClusterState state, Collection<String> shutdownNodeIds, Instant now) {
+    private int vacateShare(int freeSlots, int limit, ClusterState state, Collection<String> shutdownNodeIds, Instant now) {
         PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
         String localNodeId = state.nodes().getLocalNodeId();
         Map<String, Integer> jobsByNode = new HashMap<>();
@@ -331,7 +332,11 @@ public class MlLifeCycleService {
             return 0;
         }
         int nodes = ranked.size();
-        return freeSlots / nodes + (rank < freeSlots % nodes ? 1 : 0);
+        int share = freeSlots / nodes + (rank < freeSlots % nodes ? 1 : 0);
+        // A job this node vacated stays OPENED in the cluster state until its state is persisted, so other nodes cannot see it.
+        // Capping each node's own in-flight jobs at its part of the limit keeps all nodes together at the limit.
+        int perNodeLimit = Math.max(1, (limit + nodes - 1) / nodes);
+        return Math.min(share, perNodeLimit - vacateTracker.countVacatedHere(now));
     }
 
     /**
@@ -481,6 +486,16 @@ public class MlLifeCycleService {
                 }
             }
             return count;
+        }
+
+        /**
+         * Counts the jobs this node vacated that are still closing here, except those that timed out.
+         */
+        int countVacatedHere(Instant now) {
+            return (int) jobs.values()
+                .stream()
+                .filter(job -> job.vacatedHere() && job.since().plus(VACATE_IN_FLIGHT_TIMEOUT).isAfter(now))
+                .count();
         }
 
         /**

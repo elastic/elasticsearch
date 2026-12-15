@@ -304,7 +304,12 @@ public class DatafeedRunner {
         }
         for (Holder holder : runningDatafeedsOnThisNode.values()) {
             if (jobIds.contains(holder.getJobId()) && holder.isIsolated() == false) {
-                holder.vacateNode(reason);
+                try {
+                    holder.vacateNode(reason);
+                } catch (Exception e) {
+                    // The task can already be finished by another path, which must not stop the other datafeeds.
+                    logger.debug(() -> "[" + holder.getJobId() + "] could not vacate datafeed", e);
+                }
             }
         }
     }

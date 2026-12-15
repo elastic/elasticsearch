@@ -265,7 +265,12 @@ public class AutodetectProcessManager implements ClusterStateListener {
             JobTask jobTask = processContext.getJobTask();
             if (processContext.getState() == ProcessContext.ProcessStateName.RUNNING && jobTask.triggerVacate()) {
                 vacated.add(jobTask.getJobId());
-                beforeVacating.accept(jobTask.getJobId());
+                try {
+                    beforeVacating.accept(jobTask.getJobId());
+                } catch (Exception e) {
+                    // The job must still close and persist its state, or it stays marked as vacating on this node.
+                    logger.warn(() -> "[" + jobTask.getJobId() + "] failed to prepare job for vacating", e);
+                }
                 // We need to fork here, as persisting state is a potentially long-running operation
                 threadPool.executor(MachineLearning.UTILITY_THREAD_POOL_NAME)
                     .execute(() -> closeProcessAndTask(processContext, jobTask, "node is shutting down"));

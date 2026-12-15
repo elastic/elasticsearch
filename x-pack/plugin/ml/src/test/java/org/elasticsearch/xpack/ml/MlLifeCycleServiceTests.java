@@ -617,6 +617,28 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         verify(datafeedRunner).vacateDatafeedsOfJobs(Set.of("job-1"), REASON);
     }
 
+    public void testNodeShouldNotHaveMoreVacatingJobsThanItsPartOfTheLimit() {
+        // One receiving node with 2 slots and 2 draining nodes. A vacated job stays OPENED until its state is persisted,
+        // so node-3 cannot see the job that node-2 is closing and must not be counted on to hold node-2 back.
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-2a", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2b", "node-2", JobState.OPENED);
+        addJob(tasks, "job-3a", "node-3", JobState.OPENED);
+        addJob(tasks, "job-3b", "node-3", JobState.OPENED);
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-2a"));
+        MlLifeCycleService service = createService(2);
+        ClusterState state = withMlNode4(stateWithLocalNode(tasks, "node-2"));
+        Instant now = Instant.now();
+
+        service.signalGracefulShutdown(state, List.of("node-2", "node-3"), fixedClock(now));
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+
+        // job-2a is still closing on this node and the cluster state shows one free slot, which belongs to node-3.
+        service.signalGracefulShutdown(state, List.of("node-2", "node-3"), fixedClock(now.plusSeconds(1)));
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(anyInt(), any());
+    }
+
     public void testNodeWaitingBehindFullSlotsShouldNotBeDroppedWhenInFlightJobsTimeOut() {
         // node-4 is the only receiving node, with 2 slots, and both are held by jobs that cannot open.
         PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();

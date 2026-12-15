@@ -833,6 +833,28 @@ public class SourceFunctionResolverTests extends ESTestCase {
     }
 
     /**
+     * With no call failing, an unreadable page next to a charged one does not hide the refusal: the charged page is
+     * released and refused by its function's name, and the read failure is kept beside it.
+     */
+    public void testAnUnreadablePageDoesNotHideTheRefusalOfAChargedOne() {
+        Accounted accounted = new Accounted();
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(new ReturningAClosedBlock(), accounted)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("closed_block"), named("accounted")), List.of());
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, null, null, future);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(e.getMessage(), equalTo("[accounted] returned a page whose blocks are charged to a circuit breaker"));
+        assertThat(e.getSuppressed().length, equalTo(1));
+        assertThat(e.getSuppressed()[0].getMessage(), containsString("can't read released block"));
+        assertThat(accounted.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * When the hand-off to the planning pool is rejected, planning never resumes, so the charged pages already bound
      * are released on the rejection and the rejection is what the query fails with.
      */

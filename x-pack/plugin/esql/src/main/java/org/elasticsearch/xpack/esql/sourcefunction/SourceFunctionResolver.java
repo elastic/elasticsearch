@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.Vector;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -228,11 +229,18 @@ public class SourceFunctionResolver {
         // A page is built while the query is planned, so nothing downstream releases one refused here. One on the
         // factory whose breaker is exactly the no-op one holds no reservation; a subclass may count, so any other is
         // released and refused, and first, so that a refusal below does not leave it held either.
-        int charged = releaseChargedPages(relations);
-        if (charged >= 0) {
-            throw new IllegalStateException(
-                "[" + functions.get(charged).name() + "] returned a page whose blocks are charged to a circuit breaker"
+        Released released = releaseChargedPages(relations);
+        if (released.first() >= 0) {
+            IllegalStateException refused = new IllegalStateException(
+                "[" + functions.get(released.first()).name() + "] returned a page whose blocks are charged to a circuit breaker"
             );
+            if (released.failure() != null) {
+                refused.addSuppressed(released.failure());
+            }
+            throw refused;
+        }
+        if (released.failure() != null) {
+            throw released.failure();
         }
         for (int i = 0; i < leaves.size(); i++) {
             // First, because everything after it dereferences the relation. A function that completes with
@@ -252,10 +260,9 @@ public class SourceFunctionResolver {
      */
     private static ActionListener<Void> releasingOnFailure(LeafPlan[] relations, ActionListener<Void> delegate) {
         return ActionListener.wrap(delegate::onResponse, e -> {
-            try {
-                releaseChargedPages(relations);
-            } catch (Exception releasing) {
-                // The query is failing anyway; a release that fails too must not stop the failure being answered.
+            // The query is failing anyway; a release that fails too must not stop the failure being answered.
+            RuntimeException releasing = releaseChargedPages(relations).failure();
+            if (releasing != null) {
                 e.addSuppressed(releasing);
             }
             delegate.onFailure(e);
@@ -263,16 +270,17 @@ public class SourceFunctionResolver {
     }
 
     /**
-     * Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none.
+     * Releases every page charged to a circuit breaker, answering the slot of the first, or -1 if there is none, and
+     * what went wrong releasing them, if anything.
      * <p>
      * A block is closed once for every place a page holds it, as releasing the page would, so one that
      * {@link Page#projectBlocks} put in a page twice gives back both of its references. A block two pages wrap
      * without either taking a reference is released by its first close, and is skipped after that rather than closed
      * again, as is a block over a vector another block already closed. A block the function already closed cannot be
-     * read, so it is skipped and the rest of its page is still released. Every close is attempted whatever an earlier
-     * one threw, and what went wrong is thrown once all of them have been.
+     * read, so it is skipped and the rest of its page is still released. Every close is attempted whatever exception an
+     * earlier one threw.
      */
-    private static int releaseChargedPages(LeafPlan[] relations) {
+    private static Released releaseChargedPages(LeafPlan[] relations) {
         int first = -1;
         RuntimeException failure = null;
         // Gathered before any is closed, since reading a page whose block was already closed through another throws.
@@ -309,11 +317,11 @@ public class SourceFunctionResolver {
                 }
             }
         }
-        if (failure != null) {
-            throw failure;
-        }
-        return first;
+        return new Released(first, failure);
     }
+
+    /** The slot of the first charged page, or -1, and what went wrong releasing the charged pages, or null. */
+    private record Released(int first, @Nullable RuntimeException failure) {}
 
     private static boolean chargedToABreaker(List<Block> blocks) {
         for (Block block : blocks) {

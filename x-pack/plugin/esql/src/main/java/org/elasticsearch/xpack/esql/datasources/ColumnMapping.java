@@ -286,9 +286,10 @@ public final class ColumnMapping implements Writeable {
      * {@code queryDataSchema} order, so the mapping must follow that list even when a
      * unified-width or file-natural mapping was still attached (zero-split multi-file, Hive
      * partition keys that are not last, KEEP reorder). Missing query columns become {@code -1}
-     * (null-fill). A file/query type disagreement becomes a cast to the query type when the pair
-     * is a {@link CastType} target that {@link DeclaredTypeCoercions#supports} admits; otherwise
-     * this fails at open rather than on a later page.
+     * (null-fill), and so does a column the query has as unsupported where this file has a type:
+     * nothing casts to unsupported. Any other file/query type disagreement becomes a cast to the
+     * query type when the pair is a {@link CastType} target that {@link DeclaredTypeCoercions#supports}
+     * admits; otherwise this fails at open rather than on a later page.
      */
     static ColumnMapping alignToQuery(
         ExternalSchema queryDataSchema,
@@ -319,6 +320,10 @@ public final class ColumnMapping implements Writeable {
             DataType fileType = fileTypes.get(name);
             DataType queryType = queryAttr.dataType();
             if (fileType != null && fileType != queryType) {
+                if (queryType == DataType.UNSUPPORTED) {
+                    index[i] = -1;
+                    continue;
+                }
                 if (DeclaredTypeCoercions.supports(fileType, queryType) == false) {
                     throw new IllegalArgumentException(
                         "Cannot align column ["

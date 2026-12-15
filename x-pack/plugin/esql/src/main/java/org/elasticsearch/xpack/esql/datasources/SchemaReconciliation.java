@@ -566,8 +566,10 @@ public final class SchemaReconciliation {
      * Same as {@link #reconcileUnionByName(Map, Consumer, SchemaInterner)}, refusing once the merged schema has more
      * than {@code maxFields} fields, counting columns and the fields below them. Each file is already held to the schema
      * cap by its reader, but files that diverge merge into a schema that is the sum of their distinct names, so the
-     * per-file cap does not bound it. The check runs as fields are added, so a merge that is too wide stops before the
-     * rest of it is built. It also bounds the merge scratch below, which has one entry per merged column.
+     * per-file cap does not bound it. The number of columns is checked as columns are added, so a merge of too many
+     * columns stops before the rest of it is built; that also bounds the merge scratch below, which has one entry per
+     * merged column. Every field is counted once the merge is done, not before: files that disagree about a column make
+     * it unsupported and drop what was below it, so a count taken part-way would depend on the order of the files.
      *
      * @param maxFields the most fields the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
@@ -592,7 +594,6 @@ public final class SchemaReconciliation {
         // it and a charge would add nothing.
         LinkedHashMap<String, ColumnContributions> contributions = new LinkedHashMap<>();
         FileLabels label = new FileLabels(fileMetadata.keySet());
-        long fields = 0;
 
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
@@ -604,14 +605,9 @@ public final class SchemaReconciliation {
                 String name = attr.name();
                 contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr);
                 DatasetField existing = unified.get(name);
-                DatasetField merged = existing == null ? attr : joined(existing, attr);
-                if (merged != existing) {
-                    unified.put(name, merged);
-                    // Fields below a column count towards the cap, as in one file's schema.
-                    fields += existing == null ? 1 + fieldsBelow(merged) : fieldsBelow(merged) - fieldsBelow(existing);
-                    if (fields > maxFields) {
-                        throw unionTooWide(maxFields);
-                    }
+                unified.put(name, existing == null ? attr : joined(existing, attr));
+                if (unified.size() > maxFields) {
+                    throw unionTooWide(maxFields);
                 }
             }
         }
@@ -633,7 +629,16 @@ public final class SchemaReconciliation {
             }
         }
 
-        List<DatasetField> unifiedSchema = new ArrayList<>(unified.values());
+        List<DatasetField> unifiedSchema = new ArrayList<>(unified.size());
+        // Fields below a column count towards the cap, as in one file's schema.
+        long fields = 0;
+        for (DatasetField column : unified.values()) {
+            fields += 1 + fieldsBelow(column);
+            if (fields > maxFields) {
+                throw unionTooWide(maxFields);
+            }
+            unifiedSchema.add(column);
+        }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
@@ -867,18 +872,29 @@ public final class SchemaReconciliation {
         }
         String name = x.name();
         boolean nullable = x.nullable() || y.nullable();
+        // Where y changes nothing, x itself is the answer: a file holding part of what is merged so far allocates nothing.
+        boolean keepsNullability = nullable == x.nullable();
         if (x.kind() != y.kind() || isUnsupportedValue(x) || isUnsupportedValue(y)) {
-            return DatasetField.value(name, DataType.UNSUPPORTED, nullable);
+            return isUnsupportedValue(x) && keepsNullability ? x : DatasetField.value(name, DataType.UNSUPPORTED, nullable);
         }
         return switch (x.kind()) {
-            case VALUE -> DatasetField.value(
-                name,
-                x.dataType() == y.dataType() ? x.dataType() : widenToCommonOrKeyword(x.dataType(), y.dataType()),
-                nullable
-            );
-            case STRUCT -> DatasetField.struct(name, nullable, unionOf(x.children(), y.children()));
-            case LIST -> DatasetField.list(name, nullable, joined(x.element(), y.element()));
-            case MAP -> DatasetField.map(name, nullable, joined(x.key(), y.key()), joined(x.value(), y.value()));
+            case VALUE -> {
+                DataType type = x.dataType() == y.dataType() ? x.dataType() : widenToCommonOrKeyword(x.dataType(), y.dataType());
+                yield type == x.dataType() && keepsNullability ? x : DatasetField.value(name, type, nullable);
+            }
+            case STRUCT -> {
+                Map<String, DatasetField> fields = unionOf(x.children(), y.children());
+                yield fields == x.children() && keepsNullability ? x : DatasetField.struct(name, nullable, fields);
+            }
+            case LIST -> {
+                DatasetField element = joined(x.element(), y.element());
+                yield element == x.element() && keepsNullability ? x : DatasetField.list(name, nullable, element);
+            }
+            case MAP -> {
+                DatasetField key = joined(x.key(), y.key());
+                DatasetField value = joined(x.value(), y.value());
+                yield key == x.key() && value == x.value() && keepsNullability ? x : DatasetField.map(name, nullable, key, value);
+            }
         };
     }
 
@@ -886,17 +902,31 @@ public final class SchemaReconciliation {
         return field.kind() == DatasetField.Kind.VALUE && field.dataType() == DataType.UNSUPPORTED;
     }
 
-    /** The fields of two structs by name. A field only one has is null for the other. */
+    /**
+     * The fields of two structs by name. A field only one has is null for the other. Returns {@code a} itself when
+     * {@code b} changes none of its fields and adds none, and copies it only at the first field that does.
+     */
     private static Map<String, DatasetField> unionOf(Map<String, DatasetField> a, Map<String, DatasetField> b) {
-        Map<String, DatasetField> union = Maps.newHashMapWithExpectedSize(a.size() + b.size());
+        Map<String, DatasetField> union = null;
         for (DatasetField field : a.values()) {
             DatasetField other = b.get(field.name());
-            union.put(field.name(), other == null ? field.withNullability(true) : joined(field, other));
+            DatasetField merged = other == null ? field.withNullability(true) : joined(field, other);
+            if (merged != field) {
+                if (union == null) {
+                    union = new HashMap<>(a);
+                }
+                union.put(field.name(), merged);
+            }
         }
         for (DatasetField field : b.values()) {
-            union.putIfAbsent(field.name(), field.withNullability(true));
+            if (a.containsKey(field.name()) == false) {
+                if (union == null) {
+                    union = new HashMap<>(a);
+                }
+                union.put(field.name(), field.withNullability(true));
+            }
         }
-        return union;
+        return union == null ? a : union;
     }
 
     private static long fieldsBelow(DatasetField field) {

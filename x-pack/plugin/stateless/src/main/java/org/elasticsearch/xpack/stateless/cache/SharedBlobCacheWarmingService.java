@@ -493,16 +493,16 @@ public class SharedBlobCacheWarmingService {
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
 
-    /// Shards whose search recovery is bound to its warming (see [#searchRecoveryWarmingListener]), with the recovery's wait on it.
-    /// Closing the shard (see [#onShardClosing]) or a request to cancel its recovery (see [#onRecoveryCancellationRequested]) ends the
-    /// wait.
-    /// The warming only honours a direct recovery cancellation for these shards (see [#isRecoveryCancelledWhileAwaitingWarming]):
-    /// once the recovery has resumed (warming completed, timed out or failed) it may no longer notice a cancellation, so a late one must
-    /// not leave the shard that goes on to start with a colder cache.
+    /// Shards whose search recovery is waiting for its warming (see [#searchRecoveryWarmingListener]), with that wait.
+    /// Closing the shard ([#onShardClosing]) or a request to cancel its recovery ([#onRecoveryCancellationRequested]) ends the wait.
     ///
-    /// An entry stays while the recovery is bound to the warming: until its wait ends. If a cancellation ended the wait
-    /// ([SearchRecoveryWaitOutcome#RECOVERY_CANCELLED]), the recovery is bound to fail, so the entry stays until the warming (which skips
-    /// its remaining tasks meanwhile) has finished.
+    /// A cancelled recovery makes the warming stop early, but only for shards in this map, that is, while the recovery is still waiting
+    /// (see [#isRecoveryCancelledWhileAwaitingWarming]). Once the recovery has resumed, it may not notice a cancellation and start the
+    /// shard anyway, so the warming must carry on.
+    ///
+    /// An entry is removed when the wait ends. The exception is a cancellation ([SearchRecoveryWaitOutcome#RECOVERY_CANCELLED]): the
+    /// recovery will fail, so the entry stays until the warming has finished, to ensure it stops early.
+    ///
     /// Held in the service rather than passed down so as not to change the signatures of the many
     /// `warmCacheForShardOpen`/`warmSearchCacheOffline` overrides.
     // package-private for tests
@@ -1182,7 +1182,7 @@ public class SharedBlobCacheWarmingService {
         shardsAwaitingRecoveryWarming.put(indexShard, recoveryWait);
         recoveryWait.addListener(ActionListener.wrap(outcome -> {
             // RECOVERY_CANCELLED is followed by ensureRecoveryNotCancelled() (see TransportStatelessUnpromotableRelocationAction), so
-            // the recovery is bound to fail and its warming may keep stopping early. After any other outcome the recovery has resumed
+            // the recovery will fail and its warming may keep stopping early. After any other outcome the recovery has resumed
             // and may no longer notice a cancellation, so a late one must not stop warming for a shard that goes on to start.
             if (outcome != SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
                 shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait);

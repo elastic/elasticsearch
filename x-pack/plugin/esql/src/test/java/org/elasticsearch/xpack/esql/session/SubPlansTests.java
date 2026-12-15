@@ -164,12 +164,16 @@ public class SubPlansTests extends ESTestCase {
         assertThat(first.id(), equalTo(0));
         assertThat(first.kind(), equalTo("semi_join"));
         assertThat(first.isSubqueryJoin(), is(true));
+        assertThat(first.resultSentToDataNodes(), is(false));
+        assertThat(first.checkCopiedResultSize(), is(false));
         subPlans.complete(0, result(subquery, 1), CONTEXT);
 
         SubPlans.SubPlan inline = subPlans.next();
         assertThat(inline.id(), equalTo(1));
         assertThat(inline.kind(), equalTo("inline_join"));
         assertThat(inline.isSubqueryJoin(), is(false));
+        assertThat(inline.resultSentToDataNodes(), is(true));
+        assertThat(inline.checkCopiedResultSize(), is(false));
         assertThat(inline.plan().anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation), is(false));
         // The stub became the left side as it is now, where the IN subquery is an IN list
         Filter inlineFilter = as(inline.plan(), Filter.class);

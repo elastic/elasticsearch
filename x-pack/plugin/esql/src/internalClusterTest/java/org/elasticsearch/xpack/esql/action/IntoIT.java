@@ -24,19 +24,20 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -73,6 +74,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.matchesPattern;
@@ -294,7 +296,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     // TODO: write a _slice column as the slice of the document, like _id. Until then a slice-enabled destination refuses every row
     public void testSliceEnabledDestinationIsNotSupportedYet() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         assumeTrue("_slice metadata required", EsqlCapabilities.Cap.METADATA_SLICE.isEnabled());
         String sliced = "dest-into-sliced";
         assertAcked(
@@ -631,6 +632,33 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> run(request).close());
         assertThat(e.getMessage(), equalTo("Accessing failing field"));
         assertReadBack(List.of());
+    }
+
+    /**
+     * A shard that fails an INTO fails the request of its data node, which sends its peak memory in a response header. Only the data
+     * node builds the long string, for the filter that runs before the field that fails is loaded.
+     */
+    public void testFailureOnADataNodeReportsItsPeakMemory() throws Exception {
+        assertAcked(indicesAdmin().prepareCreate(FAILING_SOURCE).setSettings(indexSettings(1, 0)).setMapping("""
+            {
+              "runtime": {
+                "fail_me": { "type": "long", "script": { "source": "", "lang": "failing_field" } }
+              },
+              "properties": { "k": { "type": "keyword" } }
+            }
+            """));
+        indexRandom(true, client().prepareIndex(FAILING_SOURCE).setSource("k", "boom"));
+        EsqlQueryRequest request = syncEsqlQueryRequest(
+            "FROM " + FAILING_SOURCE + " | WHERE LENGTH(REPEAT(k, 200000)) == 800000 | EVAL l = fail_me | KEEP k, l | INTO " + DESTINATION
+        );
+        Map<String, String> log = ActivityLoggingUtils.lastQueryLog(() -> {
+            Exception e = expectThrows(
+                Exception.class,
+                () -> internalCluster().coordOnlyNodeClient().execute(EsqlQueryAction.INSTANCE, request).actionGet(30, TimeUnit.SECONDS)
+            );
+            assertThat(e.getMessage(), equalTo("Accessing failing field"));
+        });
+        assertThat(Long.parseLong(log.get(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThanOrEqualTo(800_000L));
     }
 
     public void testShardFailureAfterBulkIsNotRetried() {

@@ -635,3 +635,129 @@ FROM nested_notes
 
 id:keyword | rank:integer
 ;
+
+matchOnChildAfterLookupJoin
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(items.note, "hello")
+| KEEP id, items.note, language_name
+| SORT id
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | hello world     | English
+b          | say Hello there | French
+;
+
+notMatchOnChildAfterLookupJoin
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE NOT MATCH(items.note, "hello")
+| KEEP id, items.note, language_name
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | goodbye         | English
+c          | null            | null
+d          | nothing         | English
+;
+
+matchOnChildBeforeLookupJoin
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| LOOKUP JOIN languages_lookup ON language_code
+| KEEP id, items.note, language_name
+| SORT id
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | hello world     | English
+b          | say Hello there | French
+;
+
+matchOnChildAfterExpandOfALookedUpParent
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| LOOKUP JOIN languages_lookup ON language_code
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| KEEP id, items.note, language_name
+| SORT id
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | hello world     | English
+b          | say Hello there | French
+;
+
+matchOnChildInForkBranches
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fork_v9
+
+FROM nested_notes
+| FORK (NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note)
+       (NESTED_EXPAND items | WHERE NOT MATCH(items.note, "hello") | KEEP id, items.note)
+| SORT _fork, id, items.note
+;
+
+id:keyword | items.note:text | _fork:keyword
+a          | hello world     | fork1
+b          | say Hello there | fork1
+a          | goodbye         | fork2
+c          | null            | fork2
+d          | nothing         | fork2
+;
+
+matchOnChildInSubquery
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_notes | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note)
+| SORT id
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchOnChildInSubqueryNextToTheIndex
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: subquery_in_from_command
+
+FROM nested_notes, (FROM nested_notes | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note)
+| WHERE items.note IS NOT NULL
+| KEEP id, items.note
+| SORT id
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;

@@ -1334,6 +1334,95 @@ setup:
           query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE MATCH(items.qty, "abc", {"lenient": false}) | KEEP id | LIMIT 10'
 
 ---
+"Full-text matching on an expanded child searches the child documents around a LOOKUP JOIN, a FORK and a subquery":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_child_search, join_lookup_v12, fork_v9, subquery_in_from_command]
+      reason: "Expanded children are searched with their mapping only on nodes with this behavior"
+  - do:
+      indices.create:
+        index: ne_around
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+  - do:
+      indices.create:
+        index: ne_around_labels
+        body:
+          settings:
+            index.mode: lookup
+          mappings:
+            properties:
+              id:
+                type: keyword
+              label:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_around", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "hello world" }, { "note": "goodbye" } ] }
+          - { "index": { "_index": "ne_around", "_id": "b" } }
+          - { "id": "b", "items": [ { "note": "say Hello there" } ] }
+          - { "index": { "_index": "ne_around", "_id": "c" } }
+          - { "id": "c" }
+          - { "index": { "_index": "ne_around_labels", "_id": "a" } }
+          - { "id": "a", "label": "first" }
+          - { "index": { "_index": "ne_around_labels", "_id": "b" } }
+          - { "id": "b", "label": "second" }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_around | NESTED_EXPAND items | LOOKUP JOIN ne_around_labels ON id | WHERE MATCH(items.note, "hello") | KEEP id, items.note, label | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello world", "first"] }
+  - match: { values.1: ["b", "say Hello there", "second"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_around | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | LOOKUP JOIN ne_around_labels ON id | KEEP id, items.note, label | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello world", "first"] }
+  - match: { values.1: ["b", "say Hello there", "second"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_around | LOOKUP JOIN ne_around_labels ON id | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note, label | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello world", "first"] }
+  - match: { values.1: ["b", "say Hello there", "second"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_around | FORK (NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note) (NESTED_EXPAND items | WHERE NOT MATCH(items.note, "hello") | KEEP id, items.note) | SORT _fork, id, items.note | LIMIT 10'
+  - length: { values: 4 }
+  - match: { values.0: ["a", "hello world", "fork1"] }
+  - match: { values.1: ["b", "say Hello there", "fork1"] }
+  - match: { values.2: ["a", "goodbye", "fork2"] }
+  - match: { values.3: ["c", null, "fork2"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM (FROM ne_around | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note) | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello world"] }
+  - match: { values.1: ["b", "say Hello there"] }
+
+---
 "KNN over an expanded vector child is rejected":
   - requires:
       test_runner_features: [capabilities, allowed_warnings]

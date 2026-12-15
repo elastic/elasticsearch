@@ -531,6 +531,7 @@ public class ParquetElementReadTests extends ESTestCase {
                 Map.entry("skipFilterLevelUsefulness", base.withSkipFilterLevelUsefulness()),
                 Map.entry("parquetFilter", base.withPushedFilter(FilterCompat.get(FilterApi.gtEq(FilterApi.intColumn("id"), 0)))),
                 Map.entry("pushedExpressions", base.withPushedFilter(new ParquetPushedExpressions(List.of(all)))),
+                Map.entry("pruningConditions", base.withPruningConditions(List.of(all))),
                 Map.entry("filterCleared", base.withPushedFilter(new ParquetPushedExpressions(List.of(all))).withPushedFilter(null)),
                 Map.entry("dynamicThreshold", base.withDynamicThreshold(threshold)),
                 Map.entry("dateFormats", base.withDeclaredDateFormats(Map.of("code", "yyyy"))),

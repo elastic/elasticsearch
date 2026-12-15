@@ -4904,43 +4904,44 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 boolean required = field.isRepetition(Type.Repetition.REQUIRED);
                 collectAttributes(field, field.getName(), 1, required, describeElements && single(field), flattened, budget);
             }
-            flattened.fitWithin(schemaMaxFields);
+            describeElements(flattened, budget);
             return flattened.columns;
         }
     }
 
-    /** The columns a footer flattens into, and how many element fields are described under them. */
-    private static final class FlattenedSchema {
-        private final List<DatasetField> columns = new ArrayList<>();
-        /**
-         * Element fields described under list columns so far. They count towards the field cap with the columns, but never
-         * cause a refusal, which counts columns alone: a list whose element does not fit describes no element instead.
-         */
-        private int elementFields;
-
-        int width() {
-            return columns.size() + elementFields;
-        }
-
-        /**
-         * Brings columns and element fields together within {@code maxFields}. Columns admitted after a list was described
-         * can take the total past the cap; the lists described last then give their element up, until it fits.
-         */
-        void fitWithin(int maxFields) {
-            for (int i = columns.size() - 1; i >= 0 && width() > maxFields; i--) {
-                DatasetField column = columns.get(i);
-                if (column.children().isEmpty() == false) {
-                    logger.debug(
-                        "Parquet list [{}] is left without its element's fields: the columns after it leave the field cap [{}] "
-                            + "no room for them",
-                        column.name(),
-                        maxFields
-                    );
-                    elementFields -= column.children().size();
-                    columns.set(i, DatasetField.value(column.name(), column.dataType(), column.nullable()));
-                }
+    /**
+     * Describes the elements of the list columns, in file order, once every column is known: each list takes its element's
+     * fields while they fit in what the cap leaves after the columns and the element fields described before it. Past that
+     * the list describes no element rather than refusing a file whose columns fit.
+     */
+    private void describeElements(FlattenedSchema flattened, SchemaBudget budget) {
+        int elementFields = 0;
+        for (FlattenedSchema.ListOfStructs list : flattened.listsOfStructs) {
+            int allowance = schemaMaxFields - flattened.columns.size() - elementFields;
+            Map<String, DatasetField> children = describeElement(list.element(), list.depth(), allowance, budget);
+            DatasetField column = flattened.columns.get(list.column());
+            if (children.isEmpty()) {
+                logger.debug(
+                    "Parquet list [{}] is left without its element's fields: either two of them flatten to one name, or they are "
+                        + "more than the [{}] the field cap [{}] leaves for them",
+                    column.name(),
+                    Math.max(allowance, 0),
+                    schemaMaxFields
+                );
+                continue;
             }
+            elementFields += children.size();
+            flattened.columns.set(list.column(), new DatasetField(column.name(), column.dataType(), column.nullable(), children));
         }
+    }
+
+    /** The columns a footer flattens into, and the list columns among them whose element is a struct to describe. */
+    private static final class FlattenedSchema {
+        /** A list column to describe: its index in {@link #columns}, its element, and the depth the list sits at. */
+        record ListOfStructs(int column, GroupType element, int depth) {}
+
+        private final List<DatasetField> columns = new ArrayList<>();
+        private final List<ListOfStructs> listsOfStructs = new ArrayList<>();
     }
 
     /**
@@ -5029,27 +5030,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         GroupType group = field.asGroupType();
         if (isListMapOrVariant(group)) {
             GroupType element = describeElements ? structListElement(group) : null;
-            Map<String, DatasetField> children = Map.of();
             if (element != null) {
-                // The fields the cap leaves for this element once the list column itself is counted; past them the list
-                // describes no element rather than refusing a file whose columns fit.
-                int allowance = schemaMaxFields - out.width() - 1;
-                children = describeElement(element, depth, allowance, budget);
+                out.listsOfStructs.add(new FlattenedSchema.ListOfStructs(out.columns.size(), element, depth));
             }
-            if (children.isEmpty()) {
-                if (element != null) {
-                    logger.debug(
-                        "Parquet list [{}] is left without its element's fields: they exceed what the field cap [{}] leaves, "
-                            + "or two of them flatten to one name",
-                        dottedPath,
-                        schemaMaxFields
-                    );
-                }
-                out.columns.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
-                return;
-            }
-            out.elementFields += children.size();
-            out.columns.add(new DatasetField(dottedPath, convertGroupTypeToEsql(group), leafNullable, children));
+            out.columns.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
             return;
         }
         for (Type child : group.getFields()) {
@@ -5106,7 +5090,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * is nullable. Empty when two fields would share a name, or at the first field past {@code allowance}, so the list
      * column then describes no element and a wide element is not walked to its end.
      */
-    private Map<String, DatasetField> describeElement(GroupType element, int listDepth, int allowance, SchemaBudget budget) {
+    private static Map<String, DatasetField> describeElement(GroupType element, int listDepth, int allowance, SchemaBudget budget) {
         ElementWalk walk = new ElementWalk(allowance);
         for (Type field : element.getFields()) {
             if (collectElementFields(field, field.getName(), listDepth + 1, walk, budget) == false) {

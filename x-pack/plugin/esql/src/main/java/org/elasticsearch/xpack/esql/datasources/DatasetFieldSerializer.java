@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -22,6 +23,12 @@ import java.util.Map;
  * Child order is not carried; children are looked up by name.
  */
 public final class DatasetFieldSerializer {
+
+    /**
+     * How deep children may nest in a stream this class reads. A reader describes one level today; the bound stops a
+     * corrupt stream from recursing until the stack overflows.
+     */
+    static final int MAX_CHILD_DEPTH = 16;
 
     private DatasetFieldSerializer() {}
 
@@ -37,11 +44,15 @@ public final class DatasetFieldSerializer {
 
     /** Reads a field written by {@link #writeField} with the same {@code withChildren}. */
     static DatasetField readField(StreamInput in, boolean withChildren) throws IOException {
+        return readField(in, withChildren, 0);
+    }
+
+    private static DatasetField readField(StreamInput in, boolean withChildren, int depth) throws IOException {
         String name = in.readString();
         // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
         DataType type = DataType.readFrom(in.readString());
         boolean nullable = in.readBoolean();
-        Map<String, DatasetField> children = withChildren ? readChildren(in) : Map.of();
+        Map<String, DatasetField> children = withChildren ? readChildren(in, depth + 1) : Map.of();
         return new DatasetField(name, type, nullable, children);
     }
 
@@ -65,13 +76,23 @@ public final class DatasetFieldSerializer {
 
     /** Reads children written by {@link #writeChildren}, keyed by name. */
     static Map<String, DatasetField> readChildren(StreamInput in) throws IOException {
-        int count = in.readVInt();
-        if (count == 0) {
+        return readChildren(in, 1);
+    }
+
+    /** {@code depth} is the level of the children being read: 1 for a column's own. */
+    private static Map<String, DatasetField> readChildren(StreamInput in, int depth) throws IOException {
+        // The collection read checks the count against the bytes left, so a corrupt count cannot size the map.
+        List<DatasetField> read = in.readCollectionAsList(i -> {
+            if (depth > MAX_CHILD_DEPTH) {
+                throw new IOException("dataset field children nest deeper than [" + MAX_CHILD_DEPTH + "] levels");
+            }
+            return readField(i, true, depth);
+        });
+        if (read.isEmpty()) {
             return Map.of();
         }
-        Map<String, DatasetField> children = Maps.newHashMapWithExpectedSize(count);
-        for (int i = 0; i < count; i++) {
-            DatasetField child = readField(in, true);
+        Map<String, DatasetField> children = Maps.newHashMapWithExpectedSize(read.size());
+        for (DatasetField child : read) {
             children.put(child.name(), child);
         }
         return children;

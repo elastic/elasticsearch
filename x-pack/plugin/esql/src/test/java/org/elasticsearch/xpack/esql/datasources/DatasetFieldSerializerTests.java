@@ -61,6 +61,35 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         assertEquals(-1, in.read());
     }
 
+    /** A count larger than the bytes that follow is refused before anything is sized from it. */
+    public void testChildCountPastTheStreamIsRefused() throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.writeVInt(1 << 20);
+        DatasetFieldSerializer.writeField(out, DatasetField.value("a", DataType.KEYWORD, true), true);
+        StreamInput in = out.bytes().streamInput();
+        expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+    }
+
+    /** Children nest as deep as the bound and no deeper. */
+    public void testChildDepthIsBounded() throws IOException {
+        assertRoundTrip(nested(DatasetFieldSerializer.MAX_CHILD_DEPTH));
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        DatasetFieldSerializer.writeChildren(out, nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1));
+        StreamInput in = out.bytes().streamInput();
+        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+        assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
+    }
+
+    /** A field with {@code levels} levels of children below it, one child at each. */
+    private static DatasetField nested(int levels) {
+        DatasetField field = DatasetField.value("leaf", DataType.KEYWORD, true);
+        for (int i = 0; i < levels; i++) {
+            field = new DatasetField("level" + i, DataType.UNSUPPORTED, true, Map.of(field.name(), field));
+        }
+        return field;
+    }
+
     /** A field with children reads back whole when they are carried, and without them, from the same prefix, when not. */
     public void testFieldWithAndWithoutChildren() throws IOException {
         DatasetField field = randomWithChildren(DatasetField.value("f", DataType.KEYWORD, randomBoolean()));

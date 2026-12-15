@@ -223,6 +223,7 @@ public class ConstantKeywordFieldMapper extends FieldMapper {
 
         @Override
         public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter) {
+            checkTermsEnumerationAllowed(reader);
             if (value == null) {
                 return TermsEnum.EMPTY;
             }

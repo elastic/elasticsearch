@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.DiscoveredFilesLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
@@ -66,6 +67,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FrameIndex;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader.SplitRange;
@@ -127,6 +129,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1026,6 +1029,10 @@ public class FileSplitProvider implements SplitProvider {
      * provider lease and must {@link StorageProviderCache#closeLease} it.
      */
     private QueryListing openQueryListing(SplitDiscoveryContext context, ListingExtents extents) {
+        return openQueryListing(context, extents, false);
+    }
+
+    private QueryListing openQueryListing(SplitDiscoveryContext context, ListingExtents extents, boolean pagedFallback) {
         String pattern = context.metadata() == null ? null : context.metadata().location();
         Map<String, Object> config = context.config();
         StorageProvider provider = null;
@@ -1045,6 +1052,9 @@ public class FileSplitProvider implements SplitProvider {
             secretIdentity = resolved.secretIdentity();
         }
         if (provider == null) {
+            if (pagedFallback && context.resume() == null) {
+                throw new PagedListingUnsupported("no storage provider");
+            }
             // Returning what we were handed would turn a prefix of the dataset into the query's file set, and the
             // query would answer from part of it without saying so. A schema's listing is not a scan's: if the scan
             // cannot discover its own files, it must not pretend the schema's listing will do.
@@ -1337,48 +1347,59 @@ public class FileSplitProvider implements SplitProvider {
             return null;
         }
         FileList cached;
+        ExternalSourceCacheService.PrefixListingEntry prefix = null;
         QueryListing listing = null;
         try {
             listing = openQueryListing(handedContext, ListingExtents.UNBOUNDED);
             if (listingService.isCacheable(listing.provider()) == false) {
                 return null;
             }
-            cached = cache.getListingIfPresent(
-                DatasetListingService.listingCacheKey(
-                    listing.pattern(),
-                    listing.storagePath(),
-                    listing.storageIdentity(),
-                    listing.secretIdentity(),
-                    listing.narrowing(),
-                    listing.config(),
-                    ListingExtents.UNBOUNDED,
-                    listing.folderRange()
-                )
-            );
+            ListingCacheKey key = unboundedListingCacheKey(listing);
+            cached = cache.getListingIfPresent(key);
+            if (cached == null && listing.provider().supportsDurableContinuation()) {
+                prefix = cache.getPrefixListingIfPresent(key);
+            }
         } catch (IllegalStateException e) {
             return null;
         } finally {
             StorageProviderCache.closeLease(listing == null ? null : listing.provider());
         }
-        if (cached == null || cached.isResolved() == false || cached.isTruncated()) {
+        int maxFiles = listingService.maxDiscoveredFiles();
+        final FileList snapshot;
+        final ListingResume tailResume;
+        if (cached != null) {
+            if (cached.isResolved() == false || cached.isTruncated() || cached.fileCount() > maxFiles) {
+                return null;
+            }
+            snapshot = cached;
+            tailResume = null;
+        } else if (prefix != null && prefix.entries().size() <= maxFiles) {
+            snapshot = GlobExpander.truncatedFileListOf(prefix.entries(), pattern);
+            tailResume = new ListingResume(
+                prefix.nextToken(),
+                prefix.listedSoFar(),
+                prefix.keptSoFar(),
+                ListingResume.NO_SLOT,
+                null,
+                prefix.chainId()
+            );
+        } else {
             return null;
         }
-        if (cached.fileCount() > listingService.maxDiscoveredFiles()) {
-            return null;
-        }
+        long snapshotBytes = prefix != null && cached == null ? prefix.estimatedBytes() : snapshot.estimatedBytes();
         throwIfCancelled(handedContext);
         Releasable snapshotLease;
         try {
-            snapshotLease = scanMemory(handedContext).reservePage(cached.estimatedBytes());
+            snapshotLease = scanMemory(handedContext).reservePage(snapshotBytes);
         } catch (CircuitBreakingException e) {
             return null;
         }
-        CachedListingPager pager = new CachedListingPager(cached, pattern, snapshotLease);
+        CachedListingPager pager = new CachedListingPager(snapshot, tailResume, pattern, snapshotLease);
         SplitDiscoveryResult result = null;
         try {
             String sourceType = handedContext.metadata() == null ? null : handedContext.metadata().sourceType();
             if (sourceType != null
-                && FormatNameResolver.hasConflictingListedFormat(cached, sourceType, formatRegistry, handedContext.isCancelled())) {
+                && FormatNameResolver.hasConflictingListedFormat(snapshot, sourceType, formatRegistry, handedContext.isCancelled())) {
                 return null;
             }
             ListedPage firstPage = null;
@@ -1392,7 +1413,7 @@ public class FileSplitProvider implements SplitProvider {
             }
             return result;
         } finally {
-            if (result == null || result.resume() == null) {
+            if (result == null || result.resume() == null || result.resume().fanOut() != pager) {
                 pager.close();
             }
         }
@@ -1401,16 +1422,21 @@ public class FileSplitProvider implements SplitProvider {
     /** Warm slicer; under serialized warm admissions, trips {@code <= 10 + ceil(P/16) + 1} across {@code P} admitted pages. */
     private final class CachedListingPager implements Releasable {
         @Nullable
-        private volatile FileList cached;
+        private FileList snapshot;
+        private final int totalEntries;
+        @Nullable
+        private final ListingResume tailResume;
         private final String pattern;
         private Releasable snapshotLease;
         private final AtomicLong sizeAndStreak;
 
-        CachedListingPager(FileList cached, String pattern, Releasable lease) {
-            this.cached = cached;
+        CachedListingPager(FileList snapshot, @Nullable ListingResume tailResume, String pattern, Releasable lease) {
+            this.snapshot = snapshot;
+            this.totalEntries = snapshot.fileCount();
+            this.tailResume = tailResume;
             this.pattern = pattern;
             this.snapshotLease = lease;
-            this.sizeAndStreak = new AtomicLong(((long) Math.max(1, Math.min(cached.fileCount(), SYNTHETIC_PAGE_SIZE))) << 32);
+            this.sizeAndStreak = new AtomicLong(((long) Math.max(1, Math.min(totalEntries, SYNTHETIC_PAGE_SIZE))) << 32);
         }
 
         void shrink(int n) {
@@ -1427,16 +1453,12 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         ListedPage nextListedPage(SplitDiscoveryContext context, int residentUnclaimed) {
-            FileList list = this.cached;
-            if (list == null) {
-                throw new IllegalStateException("cached listing pager closed");
-            }
             throwIfCancelled(context);
             int offset = context.resume() == null ? 0 : context.resume().slotIndex();
-            if (offset < 0 || (offset > 0 && offset >= list.fileCount())) {
-                throw new IllegalStateException("cached listing offset [" + offset + "] out of bounds for [" + list.fileCount() + "]");
+            if (offset < 0 || (offset > 0 && offset >= totalEntries)) {
+                throw new IllegalStateException("cached listing offset [" + offset + "] out of bounds for [" + totalEntries + "]");
             }
-            int sliceCount = Math.min(list.fileCount() - offset, Math.max(1, (int) (sizeAndStreak.get() >>> 32)));
+            int sliceCount = Math.min(totalEntries - offset, Math.max(1, (int) (sizeAndStreak.get() >>> 32)));
             Releasable reservation = null;
             while (true) {
                 try {
@@ -1458,27 +1480,24 @@ public class FileSplitProvider implements SplitProvider {
                 if (capVal > max) {
                     throw new DiscoveredFilesLimitException((int) Math.min(Integer.MAX_VALUE, capVal), max, residentUnclaimed >= 0);
                 }
-                List<StorageEntry> entries = new ArrayList<>(sliceCount);
-                int totalFiles;
+                List<StorageEntry> entries;
                 boolean hasMore;
                 List<String> warnings;
+                ListingResume nextResume;
                 synchronized (this) {
-                    list = this.cached;
+                    FileList list = this.snapshot;
                     if (list == null) {
                         throw new IllegalStateException("cached listing pager closed");
                     }
-                    for (int i = offset; i < end; i++) {
-                        entries.add(
-                            new StorageEntry(list.path(i), list.size(i), Instant.ofEpochMilli(list.lastModifiedMillis(i)), list.version(i))
-                        );
-                    }
-                    totalFiles = list.fileCount();
-                    hasMore = end < totalFiles;
-                    warnings = offset == 0 ? list.listingWarnings() : List.of();
+                    entries = entriesSlice(list, offset, end);
+                    hasMore = tailResume != null || end < totalEntries;
+                    warnings = tailResume == null && offset == 0 ? list.listingWarnings() : List.of();
+                    nextResume = end < totalEntries
+                        ? new ListingResume(null, totalEntries, end, end, this, tailResume == null ? -1L : tailResume.prefixChainId())
+                        : tailResume;
                 }
                 PartitionConfig pc = PartitionConfig.fromConfig(context.config());
                 FileList pageFiles = GlobExpander.pageFileListOf(entries, pattern, context.partitionInfo(), pc, hasMore);
-                ListingResume nextResume = hasMore ? new ListingResume(null, totalFiles, end, end, this) : null;
                 return new ListedPage(pageFiles, nextResume, warnings, reservation);
             } catch (Throwable t) {
                 Releasables.close(reservation);
@@ -1488,7 +1507,7 @@ public class FileSplitProvider implements SplitProvider {
 
         @Override
         public synchronized void close() {
-            cached = null;
+            snapshot = null;
             Releasables.close(snapshotLease);
             snapshotLease = null;
         }
@@ -1498,28 +1517,28 @@ public class FileSplitProvider implements SplitProvider {
      * One LIST+filter page, no {@link #planSurvivor}. Prefetch uses this so a cancelled or
      * already-satisfied LIMIT can drop the page without planning.
      */
-    record ListedPage(FileList files, @Nullable ListingResume nextResume, List<String> warnings, @Nullable Releasable listingReservation) {
+    record ListedPage(
+        FileList files,
+        @Nullable ListingResume nextResume,
+        List<String> warnings,
+        @Nullable Releasable listingReservation,
+        @Nullable ListingCacheKey prefixKey,
+        long startGen
+    ) {
         ListedPage {
             warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
 
         ListedPage(FileList files, @Nullable String nextToken, long listed, long keptCount, List<String> warnings) {
-            this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, null);
+            this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, null, null, -1L);
         }
 
-        ListedPage(
-            FileList files,
-            @Nullable String nextToken,
-            long listed,
-            long keptCount,
-            List<String> warnings,
-            @Nullable Releasable listingReservation
-        ) {
-            this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, listingReservation);
+        ListedPage(FileList files, @Nullable ListingResume nextResume, List<String> warnings, @Nullable Releasable listingReservation) {
+            this(files, nextResume, warnings, listingReservation, null, -1L);
         }
 
         ExternalSliceQueue.PrefetchedPage toPrefetch(ListingResume listedFrom) {
-            return new ExternalSliceQueue.PrefetchedPage(files, nextResume, warnings, listedFrom, listingReservation);
+            return new ExternalSliceQueue.PrefetchedPage(files, nextResume, warnings, listedFrom, listingReservation, prefixKey);
         }
     }
 
@@ -1533,30 +1552,22 @@ public class FileSplitProvider implements SplitProvider {
         return listListingPage(handedContext, CUMULATIVE_DISCOVERED_CAP);
     }
 
+    ListedPage listListingPage(SplitDiscoveryContext handedContext, int residentUnclaimed) throws Exception {
+        return listListingPage(handedContext, residentUnclaimed, () -> false);
+    }
+
     /**
      * {@code residentUnclaimed} is files still sitting in the slice queue (page N remainder plus
      * an in-flight refill page once appended). Streamed reducers pass that count toward
      * {@code max_discovered_files}. Eager and paged LIMIT pass {@link #CUMULATIVE_DISCOVERED_CAP}
      * and keep the cumulative {@code keptSoFar} from the resume.
      */
-    ListedPage listListingPage(SplitDiscoveryContext handedContext, int residentUnclaimed) throws Exception {
-        String pattern = handedContext.metadata().location();
-        Map<String, Object> config = handedContext.config();
-        StorageProvider provider = null;
-        if (pattern != null && storageRegistry != null) {
-            Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
-                StoragePath.of(pattern).scheme(),
-                settings,
-                config
-            );
-            provider = resolved.value();
-        }
-        if (provider == null) {
-            if (handedContext.resume() != null) {
-                throw new IllegalStateException("cannot page-list [" + pattern + "]: no storage provider");
-            }
-            throw new PagedListingUnsupported("no storage provider");
-        }
+    ListedPage listListingPage(SplitDiscoveryContext handedContext, int residentUnclaimed, BooleanSupplier abortBeforeList)
+        throws Exception {
+        QueryListing listing = openQueryListing(handedContext, ListingExtents.UNBOUNDED, true);
+        String pattern = listing.pattern();
+        Map<String, Object> config = listing.config();
+        StorageProvider provider = listing.provider();
         StoragePath storagePath = StoragePath.of(pattern);
         StoragePath prefix = storagePath.patternPrefix();
         String glob = storagePath.globPart();
@@ -1569,20 +1580,37 @@ public class FileSplitProvider implements SplitProvider {
         PageScopedListingMemory pageListing = null;
         boolean handedOff = false;
         try {
-            StorageProvider.ListingPage page = provider.listObjectsPage(prefix, namePrefix, recursive, token);
+            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            ExternalSourceCacheService cache = listingService.cacheService();
+            ListingCacheKey prefixKey = cache != null
+                && cache.isEnabled()
+                && listingService.isCacheable(provider)
+                && provider.supportsDurableContinuation() ? unboundedListingCacheKey(listing) : null;
+            long startGen = resume == null && prefixKey != null ? cache.captureListingGeneration(prefixKey) : -1L;
+            long chainId = resume != null ? resume.prefixChainId() : -1L;
+            BooleanSupplier listCancelled = () -> handedContext.isCancelled().getAsBoolean() || abortBeforeList.getAsBoolean();
+            StorageProvider.ListingPage page;
+            try {
+                if (abortBeforeList.getAsBoolean()) {
+                    throw new TaskCancelledException("cancelled");
+                }
+                page = provider.listObjectsPage(prefix, namePrefix, recursive, token);
+            } catch (InvalidListingContinuationException e) {
+                if (resume != null) {
+                    maybeInvalidateRejectedToken(cache, prefixKey, token, chainId, listCancelled);
+                }
+                throw e;
+            }
+            if (abortBeforeList.getAsBoolean()) {
+                throw new TaskCancelledException("cancelled");
+            }
             if (page == null) {
                 if (resume != null) {
+                    maybeInvalidateRejectedToken(cache, prefixKey, token, chainId, listCancelled);
                     throw new IllegalStateException("paged refill of [" + pattern + "] got a null listObjectsPage");
                 }
                 throw new PagedListingUnsupported("listObjectsPage returned null");
             }
-            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-            List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
-                handedContext.filterHints(),
-                handedContext.metadataColumnNames(),
-                handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
-                PartitionSpec.fromConfig(config)
-            );
             ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
             boolean streamedResidentCap = residentUnclaimed >= 0;
             int discoveredCapPrior = streamedResidentCap ? residentUnclaimed : Math.toIntExact(keptSoFar);
@@ -1591,11 +1619,11 @@ public class FileSplitProvider implements SplitProvider {
                 page,
                 prefix,
                 glob,
-                hints.isEmpty() ? null : hints,
+                listing.narrowing(),
                 partitionConfig,
                 nameFilter,
                 pageListing != null ? pageListing : scanMemory(handedContext),
-                handedContext.isCancelled(),
+                listCancelled,
                 ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
                 ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
                 listedSoFar,
@@ -1621,13 +1649,16 @@ public class FileSplitProvider implements SplitProvider {
             );
             List<String> warnings = new ArrayList<>(filtered.warnings());
             warnings.addAll(pageFiles.listingWarnings());
+            ListingResume nextResume = filtered.nextToken() == null
+                ? null
+                : new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), ListingResume.NO_SLOT, null, chainId);
             ListedPage listed = new ListedPage(
                 pageFiles,
-                filtered.nextToken(),
-                filtered.listed(),
-                filtered.keptCount(),
+                nextResume,
                 warnings,
-                pageListing == null ? null : pageListing.take()
+                pageListing == null ? null : pageListing.take(),
+                prefixKey,
+                startGen
             );
             handedOff = true;
             return listed;
@@ -1636,6 +1667,31 @@ public class FileSplitProvider implements SplitProvider {
                 Releasables.close(pageListing.take());
             }
             StorageProviderCache.closeLease(provider);
+        }
+    }
+
+    private static ListingCacheKey unboundedListingCacheKey(QueryListing listing) {
+        return DatasetListingService.listingCacheKey(
+            listing.pattern(),
+            listing.storagePath(),
+            listing.storageIdentity(),
+            listing.secretIdentity(),
+            listing.narrowing(),
+            listing.config(),
+            ListingExtents.UNBOUNDED,
+            listing.folderRange()
+        );
+    }
+
+    private static void maybeInvalidateRejectedToken(
+        @Nullable ExternalSourceCacheService cache,
+        @Nullable ListingCacheKey prefixKey,
+        @Nullable String token,
+        long chainId,
+        BooleanSupplier isCancelled
+    ) {
+        if (cache != null && prefixKey != null && token != null && chainId > 0 && isCancelled.getAsBoolean() == false) {
+            cache.invalidateIfPrefixTokenMatches(prefixKey, token, chainId);
         }
     }
 
@@ -1739,6 +1795,7 @@ public class FileSplitProvider implements SplitProvider {
         private volatile boolean closed;
         @Nullable
         private volatile Exception fatalFailure;
+        private final List<Releasable> cancelHooks = new CopyOnWriteArrayList<>();
 
         private PlanningMemory liveMemory = PlanningMemory.NONE;
         private BooleanSupplier liveCancelled = () -> false;
@@ -2067,8 +2124,20 @@ public class FileSplitProvider implements SplitProvider {
             GlobExpander.Slot.Folder folder = (GlobExpander.Slot.Folder) slots[slotIndex];
             PageScopedListingMemory pageListing = new PageScopedListingMemory(memory);
             boolean handedOff = false;
+            List<Releasable> pageHooks = new CopyOnWriteArrayList<>();
+            Releasable pageCancel = () -> pageHooks.forEach(StorageRetryCancellation::closeAbortBestEffort);
+            cancelHooks.add(pageCancel);
             try {
-                StorageProvider.ListingPage page = provider.listObjectsPage(folder.prefix(), folder.namePrefix(), recursive, token);
+                if (cancelled.getAsBoolean()) {
+                    throw new TaskCancelledException("listing cancelled");
+                }
+                StorageProvider.ListingPage page = StorageRetryCancellation.callWithCancelHooks(
+                    pageHooks,
+                    () -> provider.listObjectsPage(folder.prefix(), folder.namePrefix(), recursive, token)
+                );
+                if (cancelled.getAsBoolean()) {
+                    throw new TaskCancelledException("listing cancelled");
+                }
                 if (page == null) {
                     if (token == null && pageOneEmitted == false) {
                         throw new PagedListingUnsupported("listObjectsPage returned null");
@@ -2106,6 +2175,7 @@ public class FileSplitProvider implements SplitProvider {
                 handedOff = true;
                 return listed;
             } finally {
+                cancelHooks.remove(pageCancel);
                 if (handedOff == false) {
                     Releasables.close(pageListing.take());
                 }
@@ -2261,9 +2331,17 @@ public class FileSplitProvider implements SplitProvider {
                 drainBufferedReservationsLocked(toClose);
                 toClose.add(slotTableReservation);
             }
-            Releasables.close(toClose);
-            if (waiterToFail != null) {
-                waiterToFail.listener().onFailure(new TaskCancelledException("listing cancelled"));
+            try {
+                cancelHooks.forEach(StorageRetryCancellation::closeAbortBestEffort);
+                cancelHooks.clear();
+            } finally {
+                try {
+                    Releasables.close(toClose);
+                } finally {
+                    if (waiterToFail != null) {
+                        waiterToFail.listener().onFailure(new TaskCancelledException("listing cancelled"));
+                    }
+                }
             }
         }
     }
@@ -2338,7 +2416,15 @@ public class FileSplitProvider implements SplitProvider {
             }
             SplitDiscoveryResult result = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false).result();
             if (listed.nextResume() != null) {
-                result = result.withResume(listed.nextResume());
+                String listedFromToken = ctx.resume() == null ? null : ctx.resume().token();
+                ListingResume publishedResume = publishPrefixProgress(
+                    listed.prefixKey(),
+                    listedFromToken,
+                    listed.startGen(),
+                    pf,
+                    listed.nextResume()
+                );
+                result = result.withResume(publishedResume);
             }
             return result.withPlanningReservation(pageReservation);
         } catch (Exception e) {
@@ -2350,8 +2436,52 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ExternalSliceQueue.PrefetchedPage page) {
-        ListedPage listed = new ListedPage(page.files(), page.resume(), page.warnings(), page.listingReservation());
+        ListedPage listed = new ListedPage(page.files(), page.resume(), page.warnings(), page.listingReservation(), page.prefixKey(), -1L);
         return planListedPage(handedContext, listed);
+    }
+
+    void publishPrefetchedPage(ExternalSliceQueue.PrefetchedPage page) {
+        if (page.listedFrom() != null) {
+            publishPrefixProgress(page.prefixKey(), page.listedFrom().token(), -1L, page.files(), page.resume());
+        }
+    }
+
+    private ListingResume publishPrefixProgress(
+        @Nullable ListingCacheKey key,
+        @Nullable String listedFromToken,
+        long startGen,
+        FileList files,
+        @Nullable ListingResume next
+    ) {
+        ExternalSourceCacheService cache = listingService.cacheService();
+        if (cache == null || key == null || next == null) {
+            return next;
+        }
+        if (listedFromToken == null) {
+            if (startGen < 0) {
+                return next;
+            }
+            List<StorageEntry> entries = entriesSlice(files, 0, files.fileCount());
+            long mintedChainId = cache.publishPrefixListingIfLonger(key, entries, next.token(), next.listedSoFar(), startGen);
+            return mintedChainId > 0 ? next.withPrefixChainId(mintedChainId) : next;
+        }
+        long expectedChainId = next.prefixChainId();
+        if (expectedChainId <= 0) {
+            return next;
+        }
+        List<StorageEntry> entries = entriesSlice(files, 0, files.fileCount());
+        cache.publishPrefetchedPage(key, listedFromToken, entries, next.token(), next.listedSoFar(), expectedChainId);
+        return next;
+    }
+
+    private static List<StorageEntry> entriesSlice(FileList files, int from, int to) {
+        List<StorageEntry> entries = new ArrayList<>(to - from);
+        for (int i = from; i < to; i++) {
+            entries.add(
+                new StorageEntry(files.path(i), files.size(i), Instant.ofEpochMilli(files.lastModifiedMillis(i)), files.version(i))
+            );
+        }
+        return entries;
     }
 
     /**

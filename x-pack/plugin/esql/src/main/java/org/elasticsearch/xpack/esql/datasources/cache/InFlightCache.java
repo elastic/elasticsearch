@@ -46,6 +46,7 @@ final class InFlightCache<K, V> {
     private final ToIntFunction<K> partitioner;
     private final UnaryOperator<ActionListener<V>> followerDecorator;
     private final Consumer<K> onPublish;
+    private final Consumer<Predicate<K>> onInvalidate;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
 
@@ -57,12 +58,14 @@ final class InFlightCache<K, V> {
         WeightedStore<K, V> store,
         ToIntFunction<K> partitioner,
         UnaryOperator<ActionListener<V>> followerDecorator,
-        Consumer<K> onPublish
+        Consumer<K> onPublish,
+        Consumer<Predicate<K>> onInvalidate
     ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
+        this.onInvalidate = Objects.requireNonNull(onInvalidate);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
 
@@ -73,27 +76,35 @@ final class InFlightCache<K, V> {
         }
     }
 
-    boolean runIfIdle(K key, long expectedGeneration, Runnable action) {
+    boolean runIfIdle(K key, long expectedGeneration, BooleanSupplier action) {
         Partition<K, V> part = partitionOf(key);
         synchronized (part) {
             if (part.generation != expectedGeneration || part.asyncFlights.containsKey(key) || part.syncFlights.containsKey(key)) {
                 return false;
             }
-            action.run();
-            return true;
+            return action.getAsBoolean();
+        }
+    }
+
+    boolean runIfNoFlight(K key, BooleanSupplier action) {
+        Partition<K, V> part = partitionOf(key);
+        synchronized (part) {
+            if (part.asyncFlights.containsKey(key) || part.syncFlights.containsKey(key)) {
+                return false;
+            }
+            return action.getAsBoolean();
         }
     }
 
     boolean offerIfIdle(K key, V value, long expectedGeneration) {
-        boolean[] published = new boolean[1];
-        runIfIdle(key, expectedGeneration, () -> {
+        return runIfIdle(key, expectedGeneration, () -> {
             if (store.cache().getIfCompleted(key) == null) {
                 store.put(key, value);
                 onPublish.accept(key);
-                published[0] = true;
+                return true;
             }
+            return false;
         });
-        return published[0];
     }
 
     private record Probe<V, F>(V hit, F flight, F existing) {}
@@ -211,11 +222,29 @@ final class InFlightCache<K, V> {
         int p = partition & (NUM_PARTITIONS - 1);
         Partition<K, V> part = partitions[p];
         synchronized (part) {
-            part.generation++;
-            part.asyncFlights.keySet().removeIf(keyPredicate);
-            part.syncFlights.keySet().removeIf(keyPredicate);
-            store.cache().removeIf(k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k));
+            invalidatePartitionLocked(p, part, keyPredicate);
         }
+    }
+
+    boolean invalidatePartitionIf(K key, BooleanSupplier condition, Predicate<K> keyPredicate) {
+        int p = partitioner.applyAsInt(key) & (NUM_PARTITIONS - 1);
+        Partition<K, V> part = partitions[p];
+        synchronized (part) {
+            if (condition.getAsBoolean() == false) {
+                return false;
+            }
+            invalidatePartitionLocked(p, part, keyPredicate);
+            return true;
+        }
+    }
+
+    private void invalidatePartitionLocked(int p, Partition<K, V> part, Predicate<K> keyPredicate) {
+        part.generation++;
+        part.asyncFlights.keySet().removeIf(keyPredicate);
+        part.syncFlights.keySet().removeIf(keyPredicate);
+        Predicate<K> partMatch = k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k);
+        store.cache().removeIf(partMatch);
+        onInvalidate.accept(partMatch);
     }
 
     /**

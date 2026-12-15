@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -96,6 +97,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(ParquetDataSourcePlugin.class, CsvDataSourcePlugin.class);
+    }
+
+    @Before
+    public void resetCountingStorageProvider() {
+        CountingStorageProvider.reset();
     }
 
     /**
@@ -199,6 +205,31 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             CountingStorageProvider.pathsRead().size(),
             equalTo(FILES)
         );
+    }
+
+    /**
+     * Cold CSV {@code LIMIT} starting from an uncached listing pays Phase-1 + Page-1 LIST on the first query;
+     * an identical cold repeat reuses the prefix cache and pays zero LISTs.
+     */
+    public void testCsvColdRepeatLimitPaysZeroListsOnSecondQuery() throws Exception {
+        String dataset = registerCsvDataset("csv_cold_repeat_limit", FILES, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 3")) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat("cold query pays Phase-1 + Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat("cold query issues Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 3")) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat("cold-repeat LIMIT must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("cold-repeat LIMIT must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**

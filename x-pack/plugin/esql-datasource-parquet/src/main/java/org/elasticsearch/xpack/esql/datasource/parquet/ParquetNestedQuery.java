@@ -11,7 +11,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -39,14 +38,6 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         private static final Translation NO = new Translation(Pushability.NO, null);
     }
 
-    private static final Set<DataType> LEAF_TYPES = Set.of(
-        DataType.INTEGER,
-        DataType.LONG,
-        DataType.DOUBLE,
-        DataType.KEYWORD,
-        DataType.BOOLEAN
-    );
-
     /**
      * Takes the top-level conjuncts of the predicate that read only element fields of a supported type. Left out ones make the
      * translation a {@link Pushability#RECHECK}, and a negation is translated only when none is left out: negating a superset
@@ -59,7 +50,7 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         }
         Set<NameId> readable = new HashSet<>();
         for (Attribute input : inputs) {
-            if (LEAF_TYPES.contains(input.dataType())) {
+            if (ParquetFilterPushdownSupport.TYPE_SUPPORTED.test(input.dataType())) {
                 readable.add(input.id());
             }
         }

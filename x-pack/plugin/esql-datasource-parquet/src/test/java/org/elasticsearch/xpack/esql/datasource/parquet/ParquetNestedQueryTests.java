@@ -21,14 +21,15 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
-import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
@@ -38,7 +39,7 @@ import static org.hamcrest.Matchers.nullValue;
 public class ParquetNestedQueryTests extends ESTestCase {
     private final Attribute type = new ReferenceAttribute(Source.EMPTY, "answers.type", DataType.KEYWORD);
     private final Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
-    private final Attribute seen = new ReferenceAttribute(Source.EMPTY, "answers.seen", DataType.DATETIME);
+    private final Attribute location = new ReferenceAttribute(Source.EMPTY, "answers.location", DataType.GEO_POINT);
     private final Attribute question = new ReferenceAttribute(Source.EMPTY, "question", DataType.KEYWORD);
 
     public void testEveryConjunctOverSupportedFieldsIsTranslatedExactly() {
@@ -53,7 +54,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
     }
 
     public void testConjunctOverAnUnsupportedFieldIsLeftToARecheck() {
-        NestedPredicate predicate = predicate(and(isCname(), isRecent()), type, seen);
+        NestedPredicate predicate = predicate(and(isCname(), isLocated()), type, location);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(isCname())));
@@ -69,7 +70,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
     }
 
     public void testNothingTheReaderCanRunIsNotTranslated() {
-        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(isRecent(), seen), false);
+        ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate(isLocated(), location), false);
         assertThat(translation.pushability(), equalTo(Pushability.NO));
         assertThat(translation.filter(), nullValue());
     }
@@ -78,7 +79,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
         ParquetNestedQuery.Translation exact = ParquetNestedQuery.translate(predicate(isCname(), type), true);
         assertThat(exact.pushability(), equalTo(Pushability.YES));
         assertThat(exact.filter().negated(), equalTo(true));
-        ParquetNestedQuery.Translation partial = ParquetNestedQuery.translate(predicate(and(isCname(), isRecent()), type, seen), true);
+        ParquetNestedQuery.Translation partial = ParquetNestedQuery.translate(predicate(and(isCname(), isLocated()), type, location), true);
         assertThat(partial.pushability(), equalTo(Pushability.NO));
         assertThat(partial.filter(), nullValue());
     }
@@ -97,10 +98,10 @@ public class ParquetNestedQueryTests extends ESTestCase {
     }
 
     public void testConjunctThatMixesSupportedAndUnsupportedFieldsIsLeftOutWhole() {
-        Expression either = new Or(Source.EMPTY, isCname(), isRecent());
-        ParquetNestedQuery.Translation none = ParquetNestedQuery.translate(predicate(either, type, seen), false);
+        Expression either = new Or(Source.EMPTY, isCname(), isLocated());
+        ParquetNestedQuery.Translation none = ParquetNestedQuery.translate(predicate(either, type, location), false);
         assertThat(none.pushability(), equalTo(Pushability.NO));
-        ParquetNestedQuery.Translation some = ParquetNestedQuery.translate(predicate(and(either, isShort()), type, seen, ttl), false);
+        ParquetNestedQuery.Translation some = ParquetNestedQuery.translate(predicate(and(either, isShort()), type, location, ttl), false);
         assertThat(some.pushability(), equalTo(Pushability.RECHECK));
         assertThat(some.filter().conjuncts(), equalTo(List.of(isShort())));
         assertThat(some.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("ttl")));
@@ -115,7 +116,9 @@ public class ParquetNestedQueryTests extends ESTestCase {
     }
 
     public void testEveryTypeTheReaderSupportsIsTranslated() {
-        for (DataType dataType : List.of(DataType.INTEGER, DataType.LONG, DataType.DOUBLE, DataType.KEYWORD, DataType.BOOLEAN)) {
+        List<DataType> supported = Arrays.stream(DataType.values()).filter(ParquetFilterPushdownSupport.TYPE_SUPPORTED).toList();
+        assertThat(supported, not(empty()));
+        for (DataType dataType : supported) {
             Attribute field = new ReferenceAttribute(Source.EMPTY, "answers.value", dataType);
             ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(
                 predicate(new IsNull(Source.EMPTY, field), field),
@@ -138,8 +141,8 @@ public class ParquetNestedQueryTests extends ESTestCase {
         return new LessThan(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG), null);
     }
 
-    private Expression isRecent() {
-        return new GreaterThan(Source.EMPTY, seen, new Literal(Source.EMPTY, 0L, DataType.DATETIME), null);
+    private Expression isLocated() {
+        return new IsNull(Source.EMPTY, location);
     }
 
     private static Expression and(Expression left, Expression right) {

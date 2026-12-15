@@ -194,6 +194,12 @@ tasks.register("updateCIBwcVersions") {
     writeVersions(projectDir.file(".ci/bwcVersions").asFile, filterIntermediatePatches(indexCompatible))
     writeVersions(projectDir.file(".ci/snapshotBwcVersions").asFile, filterIntermediatePatches(unreleasedIndexCompatible))
     expandList(
+      ".buildkite/pipelines/lucene-snapshot/run-tests.yml",
+      ".buildkite/pipelines/lucene-snapshot/run-tests.template.yml",
+      "BWC_LIST",
+      filterIntermediatePatches(unreleasedIndexCompatible)
+    )
+    expandList(
       ".buildkite/pipelines/intake.yml",
       ".buildkite/pipelines/intake.template.yml",
       "BWC_LIST",
@@ -343,6 +349,25 @@ if (project.gradle.startParameter.taskNames.any(isCiSplitTask)) {
   bwc_tests_enabled = false
 }
 
+// Which CI part runs each project's share of a split suite: checkPartN, v<version>#bwcTestPartN and bcUpgradeTestPartN.
+// .ci/test-parts/<suite>.json places projects by measured duration (see .ci/test-parts/README.md); a project it doesn't
+// list goes to a part picked by a stable hash of its path, so an assignment only needs regenerating to keep the parts
+// balanced, never to keep them complete. The part tasks exist only on CI (or with -DisCI), so local builds neither read
+// the assignments nor register the part tasks.
+def ciPartAssignments = buildParams.ci ? ['check', 'bwc', 'bc-upgrade'].collectEntries { suite ->
+  [(suite): new ObjectMapper().readTree(file(".ci/test-parts/${suite}.json"))]
+} : [:]
+def ciPart = { String suite, String path ->
+  JsonNode assignment = ciPartAssignments[suite]
+  JsonNode assigned = assignment.get('projects').get(path)
+  int parts = assignment.get('parts').asInt()
+  int part = assigned != null ? assigned.asInt() : Math.floorMod(path.hashCode(), parts) + 1
+  // a part outside 1..parts would register a task no pipeline runs, silently skipping the project's tests
+  if (part < 1 || part > parts) {
+    throw new GradleException(".ci/test-parts/${suite}.json assigns ${path} to part ${part}, outside 1..${parts}")
+  }
+  return "Part" + part
+}
 
 allprojects {
   // We disable this plugin for now till we shaked out the issues we see
@@ -387,23 +412,24 @@ allprojects {
     }
   }
 
-  def splitForCI = { proj, partString ->
-    proj.tasks.register("check$partString") {
+  def splitForCI = { proj ->
+    proj.tasks.register("check${ciPart('check', proj.path)}") {
       dependsOn 'check'
       withReleaseBuild {
         dependsOn 'assemble'
       }
     }
 
-    proj.tasks.addRule("Pattern: v<BWC_VERSION>#bwcTest$partString") { name ->
-      if (name.endsWith("#bwcTest$partString")) {
+    def bwcPart = ciPart('bwc', proj.path)
+    proj.tasks.addRule("Pattern: v<BWC_VERSION>#bwcTest$bwcPart") { name ->
+      if (name.endsWith("#bwcTest$bwcPart")) {
         proj.project.getTasks().register(name) {
-          task -> task.dependsOn(proj.tasks.named { tskName -> tskName == (name - partString) })
+          task -> task.dependsOn(proj.tasks.named { tskName -> tskName == (name - bwcPart) })
         }
       }
     }
 
-    proj.tasks.register("bcUpgradeTest$partString") {
+    proj.tasks.register("bcUpgradeTest${ciPart('bc-upgrade', proj.path)}") {
       dependsOn tasks.matching { it.name == 'bcUpgradeTest' }
       withReleaseBuild {
         dependsOn 'assemble'
@@ -412,31 +438,8 @@ allprojects {
   }
 
   plugins.withId('lifecycle-base') {
-    if (project.path.startsWith(":x-pack:")) {
-      if (project.path.contains("security") || project.path.contains(":ml")) {
-        splitForCI(project, "Part4")
-      } else if (project.path.contains(":esql-datasource") || project.path.contains(":esql-core")) {
-        splitForCI(project, "Part5")
-      } else if (project.path.contains(":esql:qa") && project.path.contains("multi-node")) {
-        splitForCI(project, "Part5")
-      } else if (project.path.contains(":esql:qa")) {
-        splitForCI(project, "Part3")
-      } else if (project.path.contains(":eql") || project.path.contains(":sql") || project.path.contains(":transform") ||
-          project.path.contains("multi-node") || project.path.contains(":inference")) {
-        splitForCI(project, "Part5")
-      } else if (project.path.contains("ql")) {
-        splitForCI(project, "Part3")
-      } else if (project.path == ":x-pack:plugin") {
-        splitForCI(project, "Part1")
-      } else {
-        splitForCI(project, "Part2")
-      }
-    } else if (project.path.startsWith(":qa:") || project.path.startsWith(":test:")) {
-      splitForCI(project, "Part6")
-    } else if (project.path.startsWith(":libs:")) {
-      splitForCI(project, "Part6")
-    } else {
-      splitForCI(project, "Part1")
+    if (buildParams.ci) {
+      splitForCI(project)
     }
     tasks.register('functionalTests') {
       dependsOn 'check'
@@ -566,9 +569,6 @@ tasks.named("validateChangelogs").configure {
 tasks.named("precommit") {
   dependsOn gradle.includedBuild('build-tools').task(':precommit')
   dependsOn gradle.includedBuild('build-tools-internal').task(':precommit')
-}
-
-tasks.named("checkPart1").configure {
 }
 
 tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).configure {

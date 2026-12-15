@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.admin.cluster.stats.CCSUsage;
 import org.elasticsearch.action.admin.cluster.stats.CCSUsageTelemetry;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
@@ -31,7 +30,6 @@ import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
-import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
@@ -74,6 +72,8 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.EsqlResponseListener;
+import org.elasticsearch.xpack.esql.action.QueryCost;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
@@ -103,11 +103,14 @@ import java.io.IOException;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.core.ClientHelper.ASYNC_SEARCH_ORIGIN;
 
@@ -173,8 +176,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         SearchTransportService searchTransportService,
         ReplicaSelectionStats replicaSelectionStats
     ) {
-        // TODO replace SAME when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
-        super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, threadPool.executor(ThreadPool.Names.SEARCH));
         this.threadPool = threadPool;
         this.queryTimeout = new EsqlQueryTimeout(clusterService, threadPool, taskManager);
         this.planExecutor = planExecutor;
@@ -363,7 +365,9 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
 
     @Override
     protected void doExecute(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
-        // The timeout starts here, before the request waits for a thread of the search pool, so that the time it waits is part of it.
+        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
+        // The transport layer has already put the request on a search thread, so the timeout starts when the query does: the time the
+        // request waited for that thread is not part of it.
         final EsqlQueryTimeout.Timeout timeout;
         try {
             timeout = queryTimeout.start((CancellableTask) task, request);
@@ -371,22 +375,14 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             listener.onFailure(e);
             return;
         }
-        // The listener of a request that times out while it waits for that thread is failed when it does, not when the thread is free.
-        ActionListener<EsqlQueryResponse> timedListener = timeout.wrap(listener);
-        // workaround for https://github.com/elastic/elasticsearch/issues/97916 - TODO remove this when we can
-        requestExecutor.execute(
-            ActionRunnable.wrap(timedListener.<EsqlQueryResponse>delegateFailureAndWrap(ActionListener::respondAndRelease), l -> {
-                timeout.markStarted();
-                doExecuteForked(task, request, l);
-            })
-        );
-    }
-
-    private void doExecuteForked(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
-        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
+        timeout.markStarted();
+        listener = timeout.wrap(listener).delegateFailureAndWrap(ActionListener::respondAndRelease);
         // A request that was cancelled while it waited for this thread, by its timeout or otherwise, does not start.
-        if (task instanceof CancellableTask cancellableTask) {
-            cancellableTask.ensureNotCancelled();
+        if (task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled()) {
+            listener.onFailure(
+                new TaskCancelledException(Objects.requireNonNullElse(cancellableTask.getReasonCancelled(), "task cancelled"))
+            );
+            return;
         }
         if (requestIsAsync(request)) {
             assert task instanceof CancellableTask : "EsqlQueryRequest.createTask always returns CancellableTask";
@@ -472,9 +468,13 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         }
         TransportVersion localMinimumVersion = clusterService.state().getMinTransportVersion();
         EsqlFlags flags = computeService.createFlags();
+        // The whole query is held to the cap it started with
+        executionInfo.cpuCapNanos(computeService.maxQueryCpuNanos());
         String sessionId = getOrCreateSessionID(task);
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
+        // the completion info of the final compute, once it completed
+        AtomicReference<DriverCompletionInfo> finalWork = new AtomicReference<>();
         PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, maxResultSize, resultListener) -> computeService
             .execute(
                 sessionId,
@@ -509,7 +509,9 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             externalSourceConcurrency(),
             (CancellableTask) task,
             coordination.breaker(),
-            ActionListener.wrap(result -> {
+            ActionListener.wrap(completed -> {
+                Versioned<Result> result = withPeakMemory(completed, coordination);
+                finalWork.set(result.inner().completionInfo());
                 try {
                     failIfCancelled(task, result.inner());
                 } catch (TaskCancelledException cancelled) {
@@ -552,10 +554,14 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
 
                 listener.onResponse(response);
             }, failure -> {
-                Exception ex = EsqlQueryTimeout.translate(task, failure);
+                // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
+                Exception ex = QueryCpuCap.resolve(EsqlQueryTimeout.translate(task, failure), executionInfo);
                 if (request.analyzeOnly() == false) {
                     recordCCSTelemetry(task, executionInfo, request, ex);
-                    collectMetricsOnce(metricsCollected, executionInfo, executionInfo.failedWork(), PlanExecutor.outcomeOf(ex));
+                    DriverCompletionInfo workDone = workDoneBeforeFailure(executionInfo, finalWork.get(), coordination);
+                    collectMetricsOnce(metricsCollected, executionInfo, workDone, PlanExecutor.outcomeOf(ex));
+                    // the peak of the coordinator, which the failed work of the computes does not cover
+                    executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(workDone.peakMemoryBytes()));
                 }
                 listener.onFailure(ex);
             })
@@ -591,10 +597,12 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         }
         var qp = executionInfo.queryProfile();
         // Read once and shared by the APM/phone-home and billing paths so the two cannot report different CPU values.
-        long executionCpu = ci.cpuNanos();
-        long readCpu = ci.readCpuNanos();
-        long planningCpu = qp.planningCpuNanos();
-        long splitDiscoveryCpu = qp.splitDiscoveryCpuNanos();
+        // QueryCost is also what the response profile shows as the cost, so that the two cannot differ.
+        QueryCost cost = QueryCost.of(qp, ci);
+        long executionCpu = cost.executionCpuNanos();
+        long readCpu = cost.readCpuNanos();
+        long planningCpu = cost.planningCpuNanos();
+        long splitDiscoveryCpu = cost.splitDiscoveryCpuNanos();
         // APM and phone-home CPU recording — independent of the billing listener so that a failure
         // here never silently suppresses the billing call below. The CPU of the queries that did not succeed is recorded apart from
         // the one of those that succeeded, which is what is billed, so that the latter keeps matching the billing signal.
@@ -608,29 +616,21 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // Billing listener — kept in its own try so a CPU-recording failure above never silently skips this call.
         if (metricsCollector.equals(QueryMetricsListener.NOOP) == false) {
             try {
-                metricsCollector.onQueryCompleted(
-                    outcome,
-                    Map.of(
-                        QueryMetricsListener.PLANNING_NANOS,
-                        planningNanos(qp),
-                        QueryMetricsListener.PLANNING_CPU_NANOS,
-                        planningCpu,
-                        QueryMetricsListener.CPU_NANOS,
-                        executionCpu,
-                        QueryMetricsListener.DRIVER_NANOS,
-                        ci.driverNanos(),
-                        QueryMetricsListener.READ_NANOS,
-                        ci.readNanos(),
-                        QueryMetricsListener.READ_CPU_NANOS,
-                        readCpu,
-                        QueryMetricsListener.SPLIT_DISCOVERY_NANOS,
-                        qp.splitDiscoveryNanos(),
-                        QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS,
-                        splitDiscoveryCpu,
-                        QueryMetricsListener.BYTES_READ,
-                        ci.bytesRead()
-                    )
-                );
+                Map<String, Long> metrics = new HashMap<>();
+                metrics.put(QueryMetricsListener.PLANNING_NANOS, planningNanos(qp));
+                metrics.put(QueryMetricsListener.PLANNING_CPU_NANOS, planningCpu);
+                metrics.put(QueryMetricsListener.CPU_NANOS, executionCpu);
+                metrics.put(QueryMetricsListener.DRIVER_NANOS, ci.driverNanos());
+                metrics.put(QueryMetricsListener.READ_NANOS, ci.readNanos());
+                metrics.put(QueryMetricsListener.READ_CPU_NANOS, readCpu);
+                metrics.put(QueryMetricsListener.SPLIT_DISCOVERY_NANOS, qp.splitDiscoveryNanos());
+                metrics.put(QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS, splitDiscoveryCpu);
+                metrics.put(QueryMetricsListener.BYTES_READ, ci.bytesRead());
+                if (outcome == QueryMetricsListener.Outcome.CANCELLED && executionInfo.cpuCapFailure() != null) {
+                    // The reason a query that is cancelled is not billed, for the collectors that tell it apart
+                    metrics.put(QueryMetricsListener.QUOTA_TERMINATED, 1L);
+                }
+                metricsCollector.onQueryCompleted(outcome, Map.copyOf(metrics));
             } catch (Exception ex) {
                 logger.warn("failed to collect query metrics", ex);
             }
@@ -739,6 +739,28 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         );
     }
 
+    /**
+     * What is known to have been done by a query that failed. If its final compute completed and the failure came after it, such
+     * as a cancellation or a failure while the response was built, that is everything the query did: its completion info includes
+     * the intermediate computes. Otherwise it is what the computes that failed and the sub-plans that completed before them did, see
+     * {@link EsqlExecutionInfo#addFailedWork}. Its peak memory covers the planning, also when no compute ran.
+     */
+    static DriverCompletionInfo workDoneBeforeFailure(
+        EsqlExecutionInfo executionInfo,
+        @Nullable DriverCompletionInfo finalWork,
+        QueryScheduler.QueryPart coordination
+    ) {
+        DriverCompletionInfo work = finalWork != null ? finalWork : executionInfo.failedWork();
+        return work.withPeakMemory(coordination.peakMemoryBytes());
+    }
+
+    /**
+     * Adds the peak memory of the query on its coordinator, which covers the planning, to {@code result}.
+     */
+    static Versioned<Result> withPeakMemory(Versioned<Result> result, QueryScheduler.QueryPart coordination) {
+        return new Versioned<>(result.inner().withPeakMemory(coordination.peakMemoryBytes()), result.minimumVersion());
+    }
+
     /** Releases the pages here because the caller's {@link ActionListener#wrap} swallows the throw before any release path sees it. */
     static void failIfCancelled(Task task, Result result) {
         if (task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled()) {
@@ -799,6 +821,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 result.completionInfo().cpuNanos(),
                 result.completionInfo().driverNanos(),
                 result.completionInfo().searchLoad(),
+                result.completionInfo().peakMemoryBytes(),
                 profile,
                 request.columnar(),
                 asyncExecutionId,
@@ -823,6 +846,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             result.completionInfo().cpuNanos(),
             result.completionInfo().driverNanos(),
             result.completionInfo().searchLoad(),
+            result.completionInfo().peakMemoryBytes(),
             profile,
             request.columnar(),
             null,

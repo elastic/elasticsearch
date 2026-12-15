@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
@@ -394,6 +395,7 @@ public class PlanExecutor {
 
         if (request.analyzeOnly() == false) {
             metrics.total(restOrigin);
+            metrics.incDirectClientTotal(restOrigin, request.directClient());
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -495,6 +497,7 @@ public class PlanExecutor {
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
         // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
         metrics.failed(restOrigin);
+        metrics.incDirectClientFailed(restOrigin, request.directClient());
         metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
         recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));
@@ -538,7 +541,9 @@ public class PlanExecutor {
      * {@link EsqlQueryTimeoutException} anywhere in the cause chain means it timed out; otherwise a {@link TaskCancelledException}
      * anywhere in the cause chain means it was cancelled, whatever cancelled it (the user, the task management API, the expiry of an
      * async query), and any other exception that it failed. A query that its timeout cancelled ended with a cancellation, so the failure
-     * has to be {@link EsqlQueryTimeout#translate translated} to be seen as a timeout.
+     * has to be {@link EsqlQueryTimeout#translate translated} to be seen as a timeout. A query that was cut because it exceeded
+     * the cap on its CPU time ({@link QueryCpuCap}) is cancelled as well, although its failure is not a cancellation: it did not
+     * deliver its results and is not billed.
      */
     public static QueryMetricsListener.Outcome outcomeOf(@Nullable Throwable failure) {
         if (failure == null) {
@@ -547,7 +552,7 @@ public class PlanExecutor {
         if (ExceptionsHelper.unwrap(failure, EsqlQueryTimeoutException.class) != null) {
             return QueryMetricsListener.Outcome.TIMED_OUT;
         }
-        return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null
+        return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null || QueryCpuCap.isExceeded(failure)
             ? QueryMetricsListener.Outcome.CANCELLED
             : QueryMetricsListener.Outcome.FAILED;
     }

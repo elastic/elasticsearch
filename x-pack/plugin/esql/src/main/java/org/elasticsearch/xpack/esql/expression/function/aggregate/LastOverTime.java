@@ -81,7 +81,6 @@ public class LastOverTime extends TimeSeriesAggregateFunction
             "long",
             "integer",
             "double",
-            "_tsid",
             "exponential_histogram",
             "tdigest",
             "boolean",
@@ -108,7 +107,6 @@ public class LastOverTime extends TimeSeriesAggregateFunction
                 "long",
                 "integer",
                 "double",
-                "_tsid",
                 "exponential_histogram",
                 "tdigest",
                 "boolean",
@@ -170,7 +168,6 @@ public class LastOverTime extends TimeSeriesAggregateFunction
         return isType(
             field(),
             dt -> (dt.noCounter().isNumeric() && dt != DataType.UNSIGNED_LONG)
-                || dt == DataType.TSID_DATA_TYPE
                 || dt == DataType.EXPONENTIAL_HISTOGRAM
                 || dt == DataType.TDIGEST
                 || dt == DataType.BOOLEAN
@@ -182,7 +179,6 @@ public class LastOverTime extends TimeSeriesAggregateFunction
                 || dt == DataType.IP,
             sourceText(),
             DEFAULT,
-            "_tsid",
             "boolean",
             "date",
             "date_nanos",
@@ -208,7 +204,7 @@ public class LastOverTime extends TimeSeriesAggregateFunction
             case DOUBLE, COUNTER_DOUBLE -> new LastDoubleByTimestampAggregatorFunctionSupplier();
             case FLOAT -> new LastFloatByTimestampAggregatorFunctionSupplier();
             case BOOLEAN -> new LastBooleanByTimestampAggregatorFunctionSupplier();
-            case FLATTENED, TSID_DATA_TYPE, IP, KEYWORD, TEXT -> new LastBytesRefByTimestampAggregatorFunctionSupplier();
+            case FLATTENED, IP, KEYWORD, TEXT -> new LastBytesRefByTimestampAggregatorFunctionSupplier();
             case EXPONENTIAL_HISTOGRAM -> new AllLastExponentialHistogramByLongAggregatorFunctionSupplier();
             case TDIGEST -> new AllLastTDigestByLongAggregatorFunctionSupplier();
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);

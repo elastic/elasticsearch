@@ -56,11 +56,11 @@ public class PlannerSettings {
     public static final Setting<ByteSizeValue> VALUES_LOADING_JUMBO_SIZE = new Setting<>("esql.values_loading_jumbo_size", settings -> {
         long proportional = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 1024;
         return ByteSizeValue.ofBytes(Math.max(proportional, ByteSizeValue.ofMb(1).getBytes())).getStringRep();
-    },
-        s -> MemorySizeValue.parseBytesSizeValueOrHeapRatio(s, "esql.values_loading_jumbo_size"),
-        Setting.Property.NodeScope,
-        Setting.Property.Dynamic
-    );
+    }, s -> MemorySizeValue.parseBytesSizeValueOrHeapRatio(s, "esql.values_loading_jumbo_size"), size -> {
+        if (size.getBytes() <= 0) {
+            throw new IllegalArgumentException("[esql.values_loading_jumbo_size] must be greater than zero");
+        }
+    }, Setting.Property.NodeScope, Setting.Property.Dynamic);
 
     public static final Setting<Integer> LUCENE_TOPN_LIMIT = Setting.intSetting(
         "esql.lucene_topn_limit",

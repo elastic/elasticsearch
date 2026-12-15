@@ -14,6 +14,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Limiter;
@@ -22,11 +23,15 @@ import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
+import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.ResultCursor;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.Split;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.mockito.ArgumentMatchers;
 
 import java.io.IOException;
@@ -39,9 +44,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -150,6 +158,159 @@ public class AsyncConnectorSourceOperatorFactoryTests extends ESTestCase {
         long closeBurnNanos = TimeUnit.MILLISECONDS.toNanos(20);
         long cpuNanos = drainIntoDriver(new CpuBurningConnector(0, closeBurnNanos), between(1, 4));
         assertThat(cpuNanos, greaterThanOrEqualTo(closeBurnNanos));
+    }
+
+    /**
+     * Connectors build pages on the producer thread, so the request they see must carry the driver's per-query
+     * parent factory, never the driver-local child whose {@link LocalCircuitBreaker} is not thread-safe.
+     */
+    public void testRequestCarriesDriverParentFactory() throws Exception {
+        LocalCircuitBreaker local = new LocalCircuitBreaker(TEST_BLOCK_FACTORY.breaker(), 0, 0);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "acsof-factory"));
+        try {
+            BlockFactory child = TEST_BLOCK_FACTORY.newChildFactory(local);
+            AtomicReference<BlockFactory> seenFactory = new AtomicReference<>();
+            Connector connector = new Connector() {
+                @Override
+                public ResultCursor execute(QueryRequest request, Split split) {
+                    seenFactory.set(request.blockFactory());
+                    return singlePageCursor(request.blockFactory());
+                }
+
+                @Override
+                public ResultCursor execute(QueryRequest request, ExternalSplit split) {
+                    return execute(request, Split.SINGLE);
+                }
+
+                @Override
+                public void close() {}
+            };
+            // The registry supplies a null factory, so get() must bind the driver parent rather than forward the base request.
+            QueryRequest request = new QueryRequest("target", List.of("col"), List.of(), Map.of(), 100, null);
+            AsyncConnectorSourceOperatorFactory factory = new AsyncConnectorSourceOperatorFactory(connector, request, 10, pool);
+            DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, child, null);
+            SourceOperator operator = factory.get(ctx);
+            assertThat(drainRows(operator), equalTo(1));
+            operator.close();
+            ctx.finish();
+            PlainActionFuture<Void> producerDone = new PlainActionFuture<>();
+            ctx.waitForAsyncActions(producerDone);
+            producerDone.actionGet(30, TimeUnit.SECONDS);
+
+            assertSame("connector must allocate against the driver's parent factory", child.parent(), seenFactory.get());
+            assertNotSame(child, seenFactory.get());
+            assertThat(seenFactory.get().breaker(), not(instanceOf(LocalCircuitBreaker.class)));
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            local.close();
+        }
+    }
+
+    /**
+     * {@link OperatorFactoryRegistry} wires the node-level root {@link BlockFactory} into
+     * {@link AsyncConnectorSourceOperatorFactory}, overriding any driver-local {@link LocalCircuitBreaker}
+     * child carried by {@link DriverContext}.
+     */
+    public void testOperatorFactoryRegistryWiresRootBlockFactory() throws Exception {
+        BlockFactory wiredRoot = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+        LocalCircuitBreaker local = new LocalCircuitBreaker(TEST_BLOCK_FACTORY.breaker(), 0, 0);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "acsof-registry"));
+        try {
+            BlockFactory child = TEST_BLOCK_FACTORY.newChildFactory(local);
+            AtomicReference<BlockFactory> seenFactory = new AtomicReference<>();
+            Connector connector = new Connector() {
+                @Override
+                public ResultCursor execute(QueryRequest request, Split split) {
+                    seenFactory.set(request.blockFactory());
+                    return singlePageCursor(request.blockFactory());
+                }
+
+                @Override
+                public ResultCursor execute(QueryRequest request, ExternalSplit split) {
+                    return execute(request, Split.SINGLE);
+                }
+
+                @Override
+                public void close() {}
+            };
+            ConnectorFactory connectorFactory = new ConnectorFactory() {
+                @Override
+                public String type() {
+                    return "conn";
+                }
+
+                @Override
+                public boolean canHandle(String location) {
+                    return true;
+                }
+
+                @Override
+                public SourceMetadata resolveMetadata(String location, Map<String, Object> config) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public Connector open(Map<String, Object> config) {
+                    return connector;
+                }
+
+                @Override
+                public void validateConfig(String location, Map<String, Object> config) {}
+            };
+            OperatorFactoryRegistry registry = new OperatorFactoryRegistry(
+                Map.of("conn", connectorFactory),
+                Map.of(),
+                pool,
+                pool,
+                wiredRoot
+            );
+            SourceOperatorContext soc = SourceOperatorContext.builder()
+                .sourceType("conn")
+                .path(StoragePath.of("conn://target"))
+                .executor(pool)
+                .build();
+            SourceOperator.SourceOperatorFactory factory = registry.factory(soc);
+            DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, child, null);
+            SourceOperator operator = factory.get(ctx);
+            assertThat(drainRows(operator), equalTo(1));
+            operator.close();
+            ctx.finish();
+            PlainActionFuture<Void> producerDone = new PlainActionFuture<>();
+            ctx.waitForAsyncActions(producerDone);
+            producerDone.actionGet(30, TimeUnit.SECONDS);
+
+            assertSame("registry must wire the node root factory into the connector request", wiredRoot, seenFactory.get());
+            assertNotSame(child, seenFactory.get());
+            assertThat(seenFactory.get().breaker(), not(instanceOf(LocalCircuitBreaker.class)));
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            local.close();
+        }
+    }
+
+    private static ResultCursor singlePageCursor(BlockFactory blockFactory) {
+        return new ResultCursor() {
+            private boolean emitted;
+
+            @Override
+            public boolean hasNext() {
+                return emitted == false;
+            }
+
+            @Override
+            public Page next() {
+                if (hasNext() == false) {
+                    throw new NoSuchElementException();
+                }
+                emitted = true;
+                return new Page(blockFactory.newConstantIntBlockWith(1, 1));
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 
     /** Drains {@code splitCount} splits from {@code connector} into a driver and returns the driver's CPU time. */

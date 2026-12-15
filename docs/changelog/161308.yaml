@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 161308
-summary: "Improve folder pruning for time-partitioned ES|QL datasets"
-type: enhancement

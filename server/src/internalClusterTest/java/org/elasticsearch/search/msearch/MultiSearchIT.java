@@ -129,9 +129,9 @@ public class MultiSearchIT extends ESIntegTestCase {
         ensureGreen(index);
 
         assertBusy(
-            () -> assertThat("request breaker should be at baseline before msearch", requestBreakerEstimated(coordinatorNode), equalTo(0L))
+            () -> assertThat("request breaker should be at baseline before msearch", getRequestBreakerUsed(coordinatorNode), equalTo(0L))
         );
-        long baseline = requestBreakerEstimated(coordinatorNode);
+        long baseline = getRequestBreakerUsed(coordinatorNode);
 
         // Polls every 1 ms; with maxConcurrentSearchRequests(1) and many sub-searches the reservation
         // stays elevated long enough to observe. A sub-millisecond msearch could theoretically complete
@@ -143,7 +143,7 @@ public class MultiSearchIT extends ESIntegTestCase {
             return t;
         });
         monitor.scheduleWithFixedDelay(() -> {
-            long used = requestBreakerEstimated(coordinatorNode);
+            long used = getRequestBreakerUsed(coordinatorNode);
             peakUsage.updateAndGet(current -> Math.max(current, used));
         }, 0, 1, TimeUnit.MILLISECONDS);
 
@@ -173,7 +173,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         assertBusy(
             () -> assertThat(
                 "request breaker should return to baseline after msearch completes",
-                requestBreakerEstimated(coordinatorNode),
+                getRequestBreakerUsed(coordinatorNode),
                 equalTo(baseline)
             )
         );
@@ -186,9 +186,9 @@ public class MultiSearchIT extends ESIntegTestCase {
         int numSearches = 10;
 
         assertBusy(
-            () -> assertThat("request breaker should be at baseline before msearch", requestBreakerEstimated(coordinatorNode), equalTo(0L))
+            () -> assertThat("request breaker should be at baseline before msearch", getRequestBreakerUsed(coordinatorNode), equalTo(0L))
         );
-        long baseline = requestBreakerEstimated(coordinatorNode);
+        long baseline = getRequestBreakerUsed(coordinatorNode);
 
         MultiSearchRequest request = new MultiSearchRequest();
         var coordinatorClient = internalCluster().client(coordinatorNode);
@@ -205,7 +205,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         assertBusy(
             () -> assertThat(
                 "request breaker should return to baseline after an all-failure msearch completes",
-                requestBreakerEstimated(coordinatorNode),
+                getRequestBreakerUsed(coordinatorNode),
                 equalTo(baseline)
             )
         );
@@ -226,9 +226,9 @@ public class MultiSearchIT extends ESIntegTestCase {
         ensureGreen(index);
 
         assertBusy(
-            () -> assertThat("request breaker should be at baseline before msearch", requestBreakerEstimated(coordinatorNode), equalTo(0L))
+            () -> assertThat("request breaker should be at baseline before msearch", getRequestBreakerUsed(coordinatorNode), equalTo(0L))
         );
-        long baseline = requestBreakerEstimated(coordinatorNode);
+        long baseline = getRequestBreakerUsed(coordinatorNode);
 
         var coordinatorClient = internalCluster().client(coordinatorNode);
         updateClusterSettings(Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "1b"));
@@ -252,7 +252,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         assertBusy(
             () -> assertThat(
                 "request breaker should return to baseline after an aborted msearch completes",
-                requestBreakerEstimated(coordinatorNode),
+                getRequestBreakerUsed(coordinatorNode),
                 equalTo(baseline)
             )
         );
@@ -264,8 +264,8 @@ public class MultiSearchIT extends ESIntegTestCase {
 
         String index = "msearch-charged-once-it";
         int numDocs = 20;
-        // A single shard is searched in one round trip, whose hits the coordinating node does not charge.
-        createIndex(index, Settings.builder().put("number_of_shards", between(2, 3)).put("number_of_replicas", 0).build());
+        // One shard runs the query and fetch together, whose hits the coordinating node charges as for several shards.
+        createIndex(index, Settings.builder().put("number_of_shards", between(1, 3)).put("number_of_replicas", 0).build());
         List<IndexRequestBuilder> indexRequests = new ArrayList<>(numDocs);
         for (int i = 0; i < numDocs; i++) {
             indexRequests.add(prepareIndex(index).setId(Integer.toString(i)).setSource("payload", "x".repeat(50_000)));
@@ -300,7 +300,7 @@ public class MultiSearchIT extends ESIntegTestCase {
                 Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
             );
         }
-        assertBusy(() -> assertThat(requestBreakerEstimated(coordinatorNode), equalTo(0L)));
+        assertBusy(() -> assertThat(getRequestBreakerUsed(coordinatorNode), equalTo(0L)));
     }
 
     public void testBufferedCollapseInnerHitsAreCharged() throws Exception {
@@ -311,7 +311,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         int numGroups = 4;
         int docsPerGroup = 5;
         assertAcked(
-            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(2, 3)).put("number_of_replicas", 0))
+            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(1, 3)).put("number_of_replicas", 0))
                 .setMapping("group", "type=keyword")
         );
         List<IndexRequestBuilder> indexRequests = new ArrayList<>(numGroups * docsPerGroup);
@@ -341,7 +341,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         int numDocs = 20;
         assertAcked(prepareCreate(targetIndex).setMapping("key", "type=keyword"));
         assertAcked(
-            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(2, 3)).put("number_of_replicas", 0))
+            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(1, 3)).put("number_of_replicas", 0))
                 .setMapping(Strings.format("""
                     {
                       "properties": { "key": { "type": "keyword" } },
@@ -426,7 +426,7 @@ public class MultiSearchIT extends ESIntegTestCase {
                 assertThat("node [" + trips.getKey() + "] should not trip", newTrips, equalTo(0L));
             }
         }
-        assertBusy(() -> assertThat(requestBreakerEstimated(coordinatorNode), equalTo(0L)));
+        assertBusy(() -> assertThat(getRequestBreakerUsed(coordinatorNode), equalTo(0L)));
     }
 
     private static long hitsBytes(SearchRequestBuilder search) {
@@ -735,18 +735,6 @@ public class MultiSearchIT extends ESIntegTestCase {
             }
         }
         return false;
-    }
-
-    private long requestBreakerEstimated(String nodeName) {
-        NodesStatsResponse stats = clusterAdmin().prepareNodesStats(nodeName).setBreaker(true).get();
-        long estimated = 0;
-        for (NodeStats nodeStats : stats.getNodes()) {
-            CircuitBreakerStats breakerStats = nodeStats.getBreaker().getStats(CircuitBreaker.REQUEST);
-            if (breakerStats != null) {
-                estimated += breakerStats.getEstimated();
-            }
-        }
-        return estimated;
     }
 
     private Map<String, Long> requestBreakerTrips() {

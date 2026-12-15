@@ -193,7 +193,7 @@ public final class SplitDiscoveryPhase {
      * @param splitsScanned total number of discovered splits across all external sources; a source that falls
      *                      through to a whole-list read contributes one unit per file, matching how the runtime
      *                      reads it
-     * @param bytesScanned  sum of {@link ExternalSplit#estimatedSizeInBytes()} over the discovered splits, or the
+     * @param bytesPlanned  sum of {@link ExternalSplit#estimatedSizeInBytes()} over the discovered splits, or the
      *                      listed file sizes for a whole-list fall-through; either way only positive sizes are
      *                      summed
      */
@@ -201,7 +201,7 @@ public final class SplitDiscoveryPhase {
         PhysicalPlan plan,
         int filesScanned,
         int splitsScanned,
-        long bytesScanned,
+        long bytesPlanned,
         long cpuNanos,
         // What discovery has to tell the query's author, gathered from every relation it resolved. The caller
         // raises these on the request's own thread context; nothing here can.
@@ -209,16 +209,16 @@ public final class SplitDiscoveryPhase {
         int splitDiscoveryProbes
     ) {
         /** Backwards-compatible constructor without cpuNanos (defaults to 0). */
-        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesScanned) {
-            this(plan, filesScanned, splitsScanned, bytesScanned, 0L);
+        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, 0L);
         }
 
-        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesScanned, long cpuNanos) {
-            this(plan, filesScanned, splitsScanned, bytesScanned, cpuNanos, List.of(), 0);
+        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned, long cpuNanos) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, cpuNanos, List.of(), 0);
         }
 
-        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesScanned, long cpuNanos, List<String> warnings) {
-            this(plan, filesScanned, splitsScanned, bytesScanned, cpuNanos, warnings, 0);
+        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned, long cpuNanos, List<String> warnings) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, cpuNanos, warnings, 0);
         }
     }
 
@@ -227,7 +227,7 @@ public final class SplitDiscoveryPhase {
         private final List<String> warnings = new ArrayList<>();
         private int filesScanned;
         private int splitsScanned;
-        private long bytesScanned;
+        private long bytesPlanned;
         private long cpuNanos;
         private int splitDiscoveryProbes;
     }
@@ -445,7 +445,7 @@ public final class SplitDiscoveryPhase {
             resolved,
             stats.filesScanned,
             stats.splitsScanned,
-            stats.bytesScanned,
+            stats.bytesPlanned,
             stats.cpuNanos,
             List.copyOf(stats.warnings),
             stats.splitDiscoveryProbes
@@ -620,7 +620,7 @@ public final class SplitDiscoveryPhase {
                         resolved,
                         stats.filesScanned,
                         stats.splitsScanned,
-                        stats.bytesScanned,
+                        stats.bytesPlanned,
                         stats.cpuNanos,
                         List.copyOf(stats.warnings),
                         stats.splitDiscoveryProbes
@@ -982,12 +982,7 @@ public final class SplitDiscoveryPhase {
                 int fileCount = fileList.fileCount();
                 stats.filesScanned += fileCount;
                 stats.splitsScanned += fileCount;
-                for (int i = 0; i < fileCount; i++) {
-                    long sizeInBytes = fileList.size(i);
-                    if (sizeInBytes > 0) {
-                        stats.bytesScanned += sizeInBytes;
-                    }
-                }
+                stats.bytesPlanned += fileList.totalSizeInBytes();
             }
             return exec;
         }
@@ -998,7 +993,7 @@ public final class SplitDiscoveryPhase {
         for (ExternalSplit split : splits) {
             long sizeInBytes = split.estimatedSizeInBytes();
             if (sizeInBytes > 0) {
-                stats.bytesScanned += sizeInBytes;
+                stats.bytesPlanned += sizeInBytes;
             }
         }
         return exec.withSplits(splits);

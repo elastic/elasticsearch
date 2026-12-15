@@ -124,11 +124,6 @@ public class PlanExecutorExternalSourceMetricsTests extends ESTestCase {
         assertThat(PlanExecutor.clientOf(threadContext), equalTo(ExternalSourceMetrics.CLIENT_OTHER));
     }
 
-    /** A missing thread context, as supplied by callers and mocks that do not wire one, has no origin and so is {@code none}. */
-    public void testClientOfNullContextIsNone() {
-        assertThat(PlanExecutor.clientOf(null), equalTo(ExternalSourceMetrics.CLIENT_NONE));
-    }
-
     public void testPartialSuccessBumpsPartialCounter() {
         // A successful external-source query that returned partial results: outcome stays success, and the
         // partial flag drives queries.partial.total. This closes the coordinator-wiring gap for the partial

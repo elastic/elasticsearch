@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168131
+summary: Avoid shard-level pruning for `SortMode.SUM`
+type: bug

@@ -414,7 +414,26 @@ public final class DatasetRewriter {
             throw new VerificationException("Unknown index [" + resolution.explicitUnauthorized().iterator().next() + "]");
         }
 
-        List<String> datasetNames = new ArrayList<>(resolution.resolvedExternalDatasets());
+        // A closed dataset, or one whose data source is closed, is refused when the FROM names it, and silently skipped when only
+        // a wildcard reaches it, as a closed index is. The refusal is not a cluster block, so it is not the error a closed index gives.
+        Set<String> namedInRelation = exactNames(patternsOf(relation));
+        List<String> datasetNames = new ArrayList<>();
+        for (String name : resolution.resolvedExternalDatasets()) {
+            if (datasets.get(name) == null) {
+                // Resolved from the cluster state at resolution time, but created after this query took its snapshot. A wildcard
+                // skips it, as if it had been created a moment later. A name the query gave cannot be dropped silently: the
+                // other targets would answer alone, so it fails as an unknown index, like a lone FROM <name> does.
+                if (namedInRelation.contains(name)) {
+                    throw new VerificationException("Unknown index [" + name + "]");
+                }
+                continue;
+            }
+            if (isClosed(name, datasets, dataSources) == false) {
+                datasetNames.add(name);
+            } else if (namedInRelation.contains(name)) {
+                throw new DatasetClosedException(name);
+            }
+        }
 
         if (datasetNames.isEmpty()) {
             // Nothing resolved here: the relation flows through to index resolution unchanged. Note this
@@ -617,6 +636,23 @@ public final class DatasetRewriter {
             }
         }
         return hasPositiveWildcard ? preserved : List.of();
+    }
+
+    /**
+     * Whether an admin closed {@code name}, or its data source. A dataset whose data source is not registered is not closed:
+     * {@link #buildDatasetBranch} reports that state. This is the one definition of "closed" for queries, for the view warning
+     * and for the {@code effective_state} of the dataset GET, so they cannot disagree.
+     */
+    public static boolean isClosed(String name, DatasetMetadata datasets, DataSourceMetadata dataSources) {
+        Dataset dataset = datasets.get(name);
+        if (dataset == null) {
+            return false;
+        }
+        if (dataset.enabled() == false) {
+            return true;
+        }
+        DataSource parent = dataSources.get(dataset.dataSource().getName());
+        return parent != null && parent.enabled() == false;
     }
 
     private static LogicalPlan buildDatasetBranch(

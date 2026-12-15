@@ -101,6 +101,29 @@ public class DownsampleDisruptionPlugin extends Plugin implements ActionPlugin {
         // guarded by this
         private final List<Parked> parked = new ArrayList<>();
         private volatile Rule failRule;
+        private volatile BiPredicate<String, ActionRequest> observeMatcher;
+        // guarded by this
+        private final List<String> observedOnNodes = new ArrayList<>();
+
+        void setObserveMatcher(@Nullable BiPredicate<String, ActionRequest> matcher) {
+            observeMatcher = matcher;
+            synchronized (this) {
+                observedOnNodes.clear();
+            }
+        }
+
+        void observe(String action, ActionRequest request, String nodeName) {
+            final BiPredicate<String, ActionRequest> matcher = observeMatcher;
+            if (matcher != null && matcher.test(action, request)) {
+                synchronized (this) {
+                    observedOnNodes.add(nodeName);
+                }
+            }
+        }
+
+        synchronized List<String> observedOnNodes() {
+            return List.copyOf(observedOnNodes);
+        }
 
         synchronized void setParkRule(@Nullable Rule rule) {
             parkRule = rule;
@@ -284,7 +307,23 @@ public class DownsampleDisruptionPlugin extends Plugin implements ActionPlugin {
         return DISRUPTIONS_STATE.remainingFailures();
     }
 
+    /**
+     * Records, without affecting them, the executions that match {@code matcher}, so a test can assert afterwards on which nodes
+     * they ran. Replaces and clears what was recorded before.
+     */
+    public static void observe(BiPredicate<String, ActionRequest> matcher) {
+        DISRUPTIONS_STATE.setObserveMatcher(matcher);
+    }
+
+    /**
+     * @return the name of the node an execution ran on, one entry per execution that matched the {@link #observe} matcher
+     */
+    public static List<String> observedOnNodes() {
+        return DISRUPTIONS_STATE.observedOnNodes();
+    }
+
     public static void reset() {
+        DISRUPTIONS_STATE.setObserveMatcher(null);
         release();
         DISRUPTIONS_STATE.setFailRule(null);
     }
@@ -393,6 +432,7 @@ public class DownsampleDisruptionPlugin extends Plugin implements ActionPlugin {
                 ActionListener<Response> listener,
                 ActionFilterChain<Request, Response> chain
             ) {
+                DISRUPTIONS_STATE.observe(action, request, localNode.name);
                 if (DISRUPTIONS_STATE.tryFail(action, request)) {
                     logger.info("-> failing [{}] on node [{}]", action, localNode.name);
                     listener.onFailure(

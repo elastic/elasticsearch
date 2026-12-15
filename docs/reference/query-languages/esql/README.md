@@ -428,7 +428,7 @@ To regenerate everything for all functions and operators in a module:
 
 ### Settings
 
-Query settings (see [SET](directives/set.md)) are documented in [`_snippets/generated/x-pack-esql/commands/settings/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/commands/settings). To regenerate, run `QuerySettingsTests` in the `x-pack/plugin/esql` module. Markdown docs and the table of contents only include non-snapshot settings; Kibana definitions are generated for all settings, with snapshot-only ones carrying `"snapshotOnly": true`.
+Query settings (see [SET](directives/set.md)) are documented in [`_snippets/generated/x-pack-esql/commands/settings/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/commands/settings). To regenerate, run `QuerySettingsTests` in the `x-pack/plugin/esql` module. The "Can also be set in" list of each setting (request body, cluster setting, view definition) is generated from the setting declarations. The versions that introduced those places are not part of the declarations, so they are constants in `DocsV3Support.SettingsDocsSupport`, next to the one setting that joined the request body late. The general description of the places in [`_snippets/commands/layout/set.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/commands/layout/set.md) deliberately states no versions, so that they are kept in one place. Markdown docs and the table of contents only include non-snapshot settings; Kibana definitions are generated for all settings, with snapshot-only ones carrying `"snapshotOnly": true`.
 
 ### Time series implicit conversions
 
@@ -457,6 +457,16 @@ The reserved-keyword list is generated from identifier-shaped literals in `EsqlB
 ```
 
 The snippet is written to [`_snippets/generated/x-pack-esql/syntax/reserved-keywords.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/reserved-keywords.md) and included from [Identifiers](esql-syntax.md#esql-identifiers).
+
+### DEDUP unsupported types
+
+The types `DEDUP` rejects are generated from `DataType.isGroupable()` by `DedupUnsupportedTypesDocsTests`. Types that cannot appear as a `DEDUP` column (widened numerics, `unsupported`, `object`, `_doc`, partial aggregates, time-series metadata) are left out. To regenerate:
+
+```
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.DedupUnsupportedTypesDocsTests
+```
+
+The snippet is written to [`_snippets/generated/x-pack-esql/syntax/dedup-unsupported-types.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/dedup-unsupported-types.md) and included from the [`DEDUP`](commands/dedup.md) limitations.
 
 ## Understand how generated content works
 

@@ -18,11 +18,14 @@ import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -30,6 +33,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper.BatchMapperResolution;
 import org.elasticsearch.index.shard.IndexShard;
@@ -47,6 +51,7 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1064,6 +1069,455 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
         } finally {
             closeShards(shard);
         }
+    }
+
+    public void testFieldOnlyInDocsOfOtherShardStaysColumnar() throws IOException {
+        final boolean required = randomBoolean();
+        final String mapping = Strings.format("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean"%s },
+                "g": { "type": "keyword" }
+              }
+            }""", required ? ", \"nullability\": false, \"on_failure\": \"ignore\"" : "");
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", true, "g", "other"))) {
+                final EngineBatch[] result = new EngineBatch[1];
+                MockLog.assertThatLogger(
+                    () -> result[0] = mapBatchWithKindGate(shard, items, batch),
+                    ShardBatchMapper.class,
+                    new MockLog.UnseenEventExpectation(
+                        "no fallback",
+                        ShardBatchMapper.class.getCanonicalName(),
+                        Level.WARN,
+                        "columnar batch mapping failed on *"
+                    )
+                );
+                assertNotNull("a field that only documents of another shard have must not cause columnar fallback", result[0]);
+
+                final MappedColumns mc = result[0].columns();
+                mc.fillPrimaryTerm(1L);
+                for (int doc = 0; doc < items.length; doc++) {
+                    mc.setSeqNo(doc, doc);
+                    mc.setVersion(doc, 1L);
+                }
+                final MappedColumns.RowCursor cursor = mc.rowCursor();
+                for (int doc = 0; doc < items.length; doc++) {
+                    cursor.advance();
+                    final List<IndexableField> fields = cursor.fields();
+                    assertTrue("doc [" + doc + "]", fields.stream().noneMatch(fld -> "f".equals(fld.name())));
+                    assertTrue("doc [" + doc + "]", fields.stream().anyMatch(fld -> "g".equals(fld.name())));
+                    // nullability=false still applies to a field that no document of the batch has
+                    assertEquals("doc [" + doc + "]", required, fields.stream().anyMatch(fld -> "_ignored".equals(fld.name())));
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredFieldOnlyInDocsOfOtherShardCausesColumnarFallback() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean", "nullability": false, "on_failure": "fail" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", true, "g", "other"))) {
+                MockLog.assertThatLogger(
+                    () -> assertNull(mapBatchWithKindGate(shard, items, batch)),
+                    ShardBatchMapper.class,
+                    new MockLog.PatternAndExceptionSeenEventExpectation(
+                        "nullability fallback",
+                        ShardBatchMapper.class.getCanonicalName(),
+                        Level.WARN,
+                        "columnar batch mapping failed on .*",
+                        UnsupportedOperationException.class,
+                        "mapColumnBatch: nullability=false field [f] is absent from the ESCF schema"
+                    )
+                );
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredMultiFieldOfFieldOnlyInDocsOfOtherShard() throws IOException {
+        final boolean ignore = randomBoolean();
+        final String mapping = Strings.format("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": {
+                  "type": "keyword",
+                  "fields": { "raw": { "type": "keyword", "nullability": false, "on_failure": "%s" } }
+                },
+                "g": { "type": "keyword" }
+              }
+            }""", ignore ? "ignore" : "fail");
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", "v", "g", "other"))) {
+                if (ignore) {
+                    final EngineBatch result = mapBatchWithKindGate(shard, items, batch);
+                    assertNotNull("on_failure=IGNORE must not cause columnar fallback", result);
+                    // the parent is nullable, so only the multi-field is recorded
+                    assertEquals(Collections.nCopies(items.length, Set.of("f.raw")), ignoredFieldsPerDoc(result));
+                } else {
+                    MockLog.assertThatLogger(
+                        () -> assertNull(mapBatchWithKindGate(shard, items, batch)),
+                        ShardBatchMapper.class,
+                        new MockLog.PatternAndExceptionSeenEventExpectation(
+                            "nullability fallback",
+                            ShardBatchMapper.class.getCanonicalName(),
+                            Level.WARN,
+                            "columnar batch mapping failed on .*",
+                            UnsupportedOperationException.class,
+                            "mapColumnBatch: nullability=false field [f.raw] is absent from the ESCF schema"
+                        )
+                    );
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredFieldOnlyInDocsOfOtherShardIsIgnoredInEachChunk() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean", "nullability": false, "on_failure": "ignore" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(2, 6)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", true, "g", "other"))) {
+                final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+                    batch,
+                    shard.mapperService().mappingLookup(),
+                    shard.indexSettings()
+                );
+                assertNotNull("the batch must resolve", resolution);
+                assertFalse(resolution.leafHasValues()[batch.schema().findLeaf("f", 0)]);
+                assertTrue(resolution.leafHasValues()[batch.schema().findLeaf("g", 0)]);
+
+                // one resolution for the two chunks, as a shard does
+                final int split = randomIntBetween(1, items.length - 1);
+                assertEquals(
+                    Collections.nCopies(split, Set.of("f")),
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, 0, split))
+                );
+                assertEquals(
+                    Collections.nCopies(items.length - split, Set.of("f")),
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, split, items.length))
+                );
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredFieldAddedToMappingBetweenChunks() throws IOException {
+        final boolean ignore = randomBoolean();
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final int firstChunk = randomIntBetween(1, 5);
+            final int docCount = firstChunk + randomIntBetween(1, 5);
+            final List<BytesReference> docs = new ArrayList<>();
+            for (int doc = 0; doc < docCount; doc++) {
+                docs.add(doc("g", "v" + doc));
+            }
+            final BulkItemRequest[] items = itemsFor(docs);
+            try (EscfBatch batch = EscfEncoder.encode(docs, XContentType.JSON)) {
+                final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+                    batch,
+                    shard.mapperService().mappingLookup(),
+                    shard.indexSettings()
+                );
+                assertNotNull("the batch must resolve", resolution);
+                assertEquals(
+                    Collections.nCopies(firstChunk, Set.of()),
+                    ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, 0, firstChunk))
+                );
+
+                shard.mapperService().merge(MapperService.SINGLE_MAPPING_NAME, new CompressedXContent(Strings.format("""
+                    {
+                      "_doc": {
+                        "properties": {
+                          "h": { "type": "keyword", "nullability": false, "on_failure": "%s" }
+                        }
+                      }
+                    }""", ignore ? "ignore" : "fail")), MapperService.MergeReason.MAPPING_UPDATE);
+
+                // the second chunk gets the resolution from before the update, and its check must use the mapping after the update
+                if (ignore) {
+                    assertEquals(
+                        Collections.nCopies(docCount - firstChunk, Set.of("h")),
+                        ignoredFieldsPerDoc(mapChunk(shard, items, batch, resolution, firstChunk, docCount))
+                    );
+                } else {
+                    MockLog.assertThatLogger(
+                        () -> assertNull(mapChunk(shard, items, batch, resolution, firstChunk, docCount)),
+                        ShardBatchMapper.class,
+                        new MockLog.PatternAndExceptionSeenEventExpectation(
+                            "nullability fallback",
+                            ShardBatchMapper.class.getCanonicalName(),
+                            Level.WARN,
+                            "columnar batch mapping failed on .*",
+                            UnsupportedOperationException.class,
+                            "mapColumnBatch: nullability=false field [h] is absent from the ESCF schema"
+                        )
+                    );
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testGroupKeysOnlyInDocsOfOtherShardStayColumnar() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "loc": { "type": "geo_point" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+        // the batch path takes only the lat and lon keys of a geo_point
+        assertOtherShardDocCausesNoFallback(mapping, doc("loc", Map.of("type", "Point", "coordinates", List.of(1.5, 2.5)), "g", "other"));
+    }
+
+    public void testUnmappedFieldOnlyInDocsOfOtherShardStaysColumnar() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "true",
+              "properties": {
+                "g": { "type": "keyword" }
+              }
+            }""";
+        assertOtherShardDocCausesNoFallback(mapping, doc("unmapped", randomLong(), "g", "other"));
+    }
+
+    // Asserts that the batch path refuses the leaves of otherShardDoc, and that a shard without such a document still takes that path.
+    private void assertOtherShardDocCausesNoFallback(String mapping, BytesReference otherShardDoc) throws IOException {
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, otherShardDoc)) {
+                assertNull(
+                    "the batch path must refuse the schema with the leaves of the other shard",
+                    ShardBatchMapper.resolveMappers(batch.schema(), shard.mapperService().mappingLookup(), shard.indexSettings())
+                );
+                final EngineBatch result = mapBatchWithKindGate(shard, items, batch);
+                assertNotNull("leaves that only documents of another shard have must not cause columnar fallback", result);
+
+                final MappedColumns mc = result.columns();
+                mc.fillPrimaryTerm(1L);
+                for (int doc = 0; doc < items.length; doc++) {
+                    mc.setSeqNo(doc, doc);
+                    mc.setVersion(doc, 1L);
+                }
+                final MappedColumns.RowCursor cursor = mc.rowCursor();
+                for (int doc = 0; doc < items.length; doc++) {
+                    cursor.advance();
+                    final List<IndexableField> fields = cursor.fields();
+                    assertTrue("doc [" + doc + "]", fields.stream().anyMatch(fld -> "g".equals(fld.name())));
+                    assertTrue("doc [" + doc + "]", fields.stream().allMatch(fld -> "g".equals(fld.name()) || fld.name().startsWith("_")));
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testChunkWithoutValuesOfFieldStaysColumnar() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            // The documents of the first chunk do not have f. Those of the second chunk mix a boolean and a null, which makes a
+            // UNION column, and a boolean field does not take that kind.
+            final int firstChunk = randomIntBetween(1, 5);
+            final List<BytesReference> docs = new ArrayList<>();
+            for (int doc = 0; doc < firstChunk; doc++) {
+                docs.add(doc("g", "v" + doc));
+            }
+            docs.add(doc("f", true, "g", "x"));
+            docs.add(doc("f", null, "g", "y"));
+            final BulkItemRequest[] items = itemsFor(docs);
+            try (EscfBatch batch = EscfEncoder.encode(docs, XContentType.JSON)) {
+                assertEquals(EscfColumnKind.UNION, batch.column(batch.schema().findLeaf("f", 0)).kind());
+                assertNull("a boolean field must not take a UNION column", mapChunk(shard, items, batch, firstChunk, items.length));
+
+                final EngineBatch result = mapChunk(shard, items, batch, 0, firstChunk);
+                assertNotNull("a chunk without a value of the field must stay columnar", result);
+                final MappedColumns mc = result.columns();
+                assertEquals(firstChunk, mc.docCount());
+                mc.fillPrimaryTerm(1L);
+                for (int doc = 0; doc < firstChunk; doc++) {
+                    mc.setSeqNo(doc, doc);
+                    mc.setVersion(doc, 1L);
+                }
+                final MappedColumns.RowCursor cursor = mc.rowCursor();
+                for (int doc = 0; doc < firstChunk; doc++) {
+                    cursor.advance();
+                    final List<IndexableField> fields = cursor.fields();
+                    assertTrue("doc [" + doc + "]", fields.stream().noneMatch(fld -> "f".equals(fld.name())));
+                    assertTrue("doc [" + doc + "]", fields.stream().anyMatch(fld -> "g".equals(fld.name())));
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredMultiFieldInChunkWithoutValuesOfItsParent() throws IOException {
+        final boolean ignore = randomBoolean();
+        final String mapping = Strings.format("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": {
+                  "type": "keyword",
+                  "fields": { "raw": { "type": "keyword", "nullability": false, "on_failure": "%s" } }
+                },
+                "g": { "type": "keyword" }
+              }
+            }""", ignore ? "ignore" : "fail");
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            // only a document of the second chunk has f, so f has a mapper, which gets a column without values for the first chunk
+            final int firstChunk = randomIntBetween(1, 5);
+            final List<BytesReference> docs = new ArrayList<>();
+            for (int doc = 0; doc < firstChunk; doc++) {
+                docs.add(doc("g", "v" + doc));
+            }
+            docs.add(doc("f", "v", "g", "x"));
+            final BulkItemRequest[] items = itemsFor(docs);
+            try (EscfBatch batch = EscfEncoder.encode(docs, XContentType.JSON)) {
+                if (ignore) {
+                    final EngineBatch result = mapChunk(shard, items, batch, 0, firstChunk);
+                    assertNotNull("on_failure=IGNORE must not cause columnar fallback", result);
+                    assertEquals(Collections.nCopies(firstChunk, Set.of("f.raw")), ignoredFieldsPerDoc(result));
+                } else {
+                    MockLog.assertThatLogger(
+                        () -> assertNull(mapChunk(shard, items, batch, 0, firstChunk)),
+                        ShardBatchMapper.class,
+                        new MockLog.PatternAndExceptionSeenEventExpectation(
+                            "nullability fallback",
+                            ShardBatchMapper.class.getCanonicalName(),
+                            Level.WARN,
+                            "columnar batch mapping failed on .*",
+                            UnsupportedOperationException.class,
+                            "mapColumnBatch: nullability=false field [f.raw] has a null or absent value"
+                        )
+                    );
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    private static BulkItemRequest[] itemsFor(List<BytesReference> docs) {
+        final BulkItemRequest[] items = new BulkItemRequest[docs.size()];
+        for (int doc = 0; doc < items.length; doc++) {
+            items[doc] = new BulkItemRequest(doc, indexRequest("doc" + doc));
+        }
+        return items;
+    }
+
+    // Fills items with documents that have only the field g, and encodes them as this shard's partition of a bulk whose other
+    // partition gets otherShardDoc. The partitions share one schema, as on the coordinating node.
+    private static SourceBatch encodeWithOtherShardDoc(BulkItemRequest[] items, BytesReference otherShardDoc) throws IOException {
+        try (EscfEncoder encoder = new EscfEncoder()) {
+            final boolean otherShardFirst = randomBoolean();
+            if (otherShardFirst) {
+                encoder.addDocument(otherShardDoc, XContentType.JSON, 1);
+            }
+            for (int doc = 0; doc < items.length; doc++) {
+                items[doc] = new BulkItemRequest(doc, indexRequest("doc" + doc));
+                encoder.addDocument(doc("g", "v" + doc), XContentType.JSON, 0);
+            }
+            if (otherShardFirst == false) {
+                encoder.addDocument(otherShardDoc, XContentType.JSON, 1);
+            }
+            return encoder.buildPartition(0);
+        }
+    }
+
+    // As mapBatch, but resolves the mappers from the batch, as a shard does, so that the columns without values are skipped and the
+    // column kinds are checked.
+    private EngineBatch mapBatchWithKindGate(IndexShard shard, BulkItemRequest[] items, SourceBatch batch) {
+        return mapChunk(shard, items, batch, 0, items.length);
+    }
+
+    // As mapBatchWithKindGate, for the documents [from, to) of the batch only.
+    private EngineBatch mapChunk(IndexShard shard, BulkItemRequest[] items, SourceBatch batch, int from, int to) {
+        final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+            batch,
+            shard.mapperService().mappingLookup(),
+            shard.indexSettings()
+        );
+        assertNotNull("the batch must resolve", resolution);
+        return mapChunk(shard, items, batch, resolution, from, to);
+    }
+
+    private EngineBatch mapChunk(
+        IndexShard shard,
+        BulkItemRequest[] items,
+        SourceBatch batch,
+        BatchMapperResolution resolution,
+        int from,
+        int to
+    ) {
+        return releaseAfterTest(
+            ShardBatchMapper.mapColumnBatch(
+                items,
+                batch,
+                shard,
+                from,
+                to,
+                resolution,
+                Engine.Operation.Origin.PRIMARY,
+                recycler,
+                DocumentParsingProvider.EMPTY_INSTANCE
+            )
+        );
     }
 
     /** A document whose {@code f} is an array of {@code count} random values of {@code type}. */

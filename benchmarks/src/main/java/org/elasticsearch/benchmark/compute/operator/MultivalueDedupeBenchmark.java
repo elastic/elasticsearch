@@ -10,7 +10,7 @@
 package org.elasticsearch.benchmark.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.Randomness;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
@@ -36,7 +36,9 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 @Warmup(iterations = 3)
@@ -46,9 +48,17 @@ import java.util.concurrent.TimeUnit;
 @State(Scope.Thread)
 @Fork(1)
 public class MultivalueDedupeBenchmark {
+    static {
+        BenchmarkLogging.configure();
+    }
+
     private static final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
         .breaker(NoopCircuitBreaker.INSTANCE)
         .build();
+
+    // Not Randomness.get(): with the test framework on the benchmark classpath it looks for a RandomizedContext, which JMH does not
+    // have. A fixed seed also keeps the generated data the same from run to run.
+    private static final Random random = new Random(42);
 
     @Param({ "BOOLEAN", "BYTES_REF", "DOUBLE", "INT", "LONG" })
     private ElementType elementType;
@@ -74,7 +84,7 @@ public class MultivalueDedupeBenchmark {
                     for (int r = 0; r < repeats; r++) {
                         values.add(r < size ? r % 2 == 0 : false);
                     }
-                    Randomness.shuffle(values);
+                    Collections.shuffle(values, random);
                     builder.beginPositionEntry();
                     for (Boolean v : values) {
                         builder.appendBoolean(v);
@@ -93,7 +103,7 @@ public class MultivalueDedupeBenchmark {
                     for (int r = 0; r < repeats; r++) {
                         values.add(new BytesRef("SAFADFASDFSADFDAFS" + ((r < size ? r : 0))));
                     }
-                    Randomness.shuffle(values);
+                    Collections.shuffle(values, random);
                     builder.beginPositionEntry();
                     for (BytesRef v : values) {
                         builder.appendBytesRef(v);
@@ -112,7 +122,7 @@ public class MultivalueDedupeBenchmark {
                     for (int r = 0; r < repeats; r++) {
                         values.add(r < size ? (double) r : 0.0);
                     }
-                    Randomness.shuffle(values);
+                    Collections.shuffle(values, random);
                     builder.beginPositionEntry();
                     for (Double v : values) {
                         builder.appendDouble(v);
@@ -131,7 +141,7 @@ public class MultivalueDedupeBenchmark {
                     for (int r = 0; r < repeats; r++) {
                         values.add(r < size ? r : 0);
                     }
-                    Randomness.shuffle(values);
+                    Collections.shuffle(values, random);
                     builder.beginPositionEntry();
                     for (Integer v : values) {
                         builder.appendInt(v);
@@ -150,7 +160,7 @@ public class MultivalueDedupeBenchmark {
                     for (int r = 0; r < repeats; r++) {
                         values.add(r < size ? r : 0L);
                     }
-                    Randomness.shuffle(values);
+                    Collections.shuffle(values, random);
                     builder.beginPositionEntry();
                     for (Long v : values) {
                         builder.appendLong(v);

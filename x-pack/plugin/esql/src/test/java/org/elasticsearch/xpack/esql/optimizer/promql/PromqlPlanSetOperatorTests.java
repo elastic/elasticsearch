@@ -7,19 +7,25 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -32,6 +38,38 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
 
     public PromqlPlanSetOperatorTests(VersionMode versionMode) {
         super(versionMode);
+    }
+
+    /**
+     * Where results drop the metric name, an {@code or} matches its operands without it and keeps one row per label set,
+     * so an operand outputting {@code __name__}, which may hold several series of one label set, is rejected. With a node
+     * that predates the label container functions the {@code or} matches on the name, as before.
+     */
+    public void testUnionRejectsAnOperandOutputtingTheMetricName() {
+        TransportVersion current = TransportVersion.current();
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        boolean enabled = PromqlCommand.enableTsMetaFunctions(current);
+        assertThat(
+            planPrometheusLayout("node_memory_MemTotal_bytes or abs(node_memory_MemTotal_bytes)", current).collect(TopNBy.class),
+            hasSize(1)
+        );
+        for (String promql : List.of(
+            "count_values(\"__name__\", node_memory_MemTotal_bytes) or vector(1)",
+            "sum by (__name__, job) (node_memory_MemTotal_bytes) or vector(1)",
+            "vector(1) or sum by (__name__) (node_memory_MemTotal_bytes)"
+        )) {
+            if (enabled) {
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql, current));
+                assertThat(
+                    promql,
+                    e.getMessage(),
+                    containsString("set operator [or] over an operand with a [__name__] label is not supported at this time")
+                );
+            } else {
+                assertThat(promql, planPrometheusLayout(promql, current).collect(TopNBy.class), hasSize(1));
+            }
+            assertThat(promql, planPrometheusLayout(promql, old).collect(TopNBy.class), hasSize(1));
+        }
     }
 
     public void testSimpleUnionShape() {

@@ -66,7 +66,7 @@ public class TestPlannerOptimizer {
      * The optimized logical plan of the query, before the mapper turns it into a physical plan.
      */
     public LogicalPlan logicalPlan(String query) {
-        return logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
+        return logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
     }
 
     public PhysicalPlan plan(String query) {
@@ -102,7 +102,7 @@ public class TestPlannerOptimizer {
      * Plans the right side of the first {@code INLINE STATS}, which runs as its own plan before the main one.
      */
     public PhysicalPlan planFirstInlineSubPlan(String query, SearchStats stats, Analyzer analyzer) {
-        LogicalPlan logical = logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
+        LogicalPlan logical = logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
         LogicalPlan subPlan = InlineJoin.firstSubPlan(logical, new HashSet<>()).stubReplacedSubPlan();
         return optimizedPlan(mapper.map(new Versioned<>(subPlan, analyzer.context().minimumVersion())), stats);
     }
@@ -141,7 +141,7 @@ public class TestPlannerOptimizer {
         var optimizer = analyzer.context().minimumVersion().equals(this.analyzer.context().minimumVersion())
             ? logicalOptimizer
             : new LogicalPlanOptimizer(logicalOptimizerContext(config, FoldContext.small(), analyzer.context().minimumVersion()));
-        LogicalPlan logical = optimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
+        LogicalPlan logical = optimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
         // System.out.println("Logical\n" + logical);
         return mapper.map(new Versioned<>(logical, analyzer.context().minimumVersion()));
     }

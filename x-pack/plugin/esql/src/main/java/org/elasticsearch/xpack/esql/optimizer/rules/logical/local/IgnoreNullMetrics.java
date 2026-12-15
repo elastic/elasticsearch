@@ -52,6 +52,27 @@ import java.util.Set;
 public final class IgnoreNullMetrics extends OptimizerRules.OptimizerRule<TimeSeriesAggregate> {
     @Override
     public LogicalPlan rule(TimeSeriesAggregate agg) {
+        Set<Attribute> metrics = metrics(agg);
+        if (metrics.isEmpty()) {
+            return agg;
+        }
+        Expression conditional = null;
+        for (Attribute metric : metrics) {
+            // Create an is not null check for each metric
+            if (conditional == null) {
+                conditional = new IsNotNull(agg.source(), metric);
+            } else {
+                // Join the is not null checks with OR nodes
+                conditional = new Or(agg.source(), conditional, new IsNotNull(agg.source(), metric));
+            }
+        }
+        return agg.replaceChild(new Filter(agg.source(), agg.child(), conditional));
+    }
+
+    /**
+     * Returns the metric fields that can be used to filter rows.
+     */
+    public static Set<Attribute> metrics(TimeSeriesAggregate agg) {
         AttributeMap<Expression> aliases = aliases(agg.child());
         // Preserve expression order so equivalent plans produce the same null-filter predicate.
         Set<Attribute> metrics = new LinkedHashSet<>();
@@ -82,20 +103,7 @@ public final class IgnoreNullMetrics extends OptimizerRules.OptimizerRule<TimeSe
         // A filter on the metrics alone would drop the rows that only have values for a non-metric input. In that case, we skip the
         // filter entirely rather than also filtering on the non-metric inputs. Nulls of non-metric fields have never been filtered out,
         // and aggregations rely on seeing them, like absent_over_time or buckets reporting null.
-        if (nonMetricInput.get() || metrics.isEmpty()) {
-            return agg;
-        }
-        Expression conditional = null;
-        for (Attribute metric : metrics) {
-            // Create an is not null check for each metric
-            if (conditional == null) {
-                conditional = new IsNotNull(agg.source(), metric);
-            } else {
-                // Join the is not null checks with OR nodes
-                conditional = new Or(agg.source(), conditional, new IsNotNull(agg.source(), metric));
-            }
-        }
-        return agg.replaceChild(new Filter(agg.source(), agg.child(), conditional));
+        return nonMetricInput.get() ? Set.of() : metrics;
     }
 
     /**

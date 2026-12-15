@@ -46,6 +46,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 public class PageToEscfBatchTests extends ComputeTestCase {
+    private static final BigInteger UNSIGNED_LONG_MAX = BigInteger.TWO.pow(64).subtract(BigInteger.ONE);
+
     private final MockBigArrays bigArrays;
 
     public PageToEscfBatchTests() {
@@ -189,29 +191,36 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    public void testUnsignedLongAboveLongMaxIsRejected() {
-        BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
-        long encoded = NumericUtils.asLongUnsigned(big);
-        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
-            b.appendLong(encoded);
-            EsqlIllegalArgumentException e = expectThrows(
-                EsqlIllegalArgumentException.class,
-                () -> rows(List.of(DataType.UNSIGNED_LONG), b.build())
+    // A JSON number above Long.MAX_VALUE cannot be stored as a long, so it is written as the decimal string an unsigned_long parses
+    public void testUnsignedLongAboveLongMaxIsWrittenAsADecimalString() throws IOException {
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
+            b.appendLong(NumericUtils.asLongUnsigned(oversizedInteger()));
+            b.appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX));
+            assertThat(
+                rows(List.of(DataType.UNSIGNED_LONG), b.build()),
+                equalTo(List.of(Map.of("c0", oversizedInteger().toString()), Map.of("c0", UNSIGNED_LONG_MAX.toString())))
             );
-            assertThat(e.getMessage(), containsString("unsigned_long"));
         }
     }
 
-    public void testUnsignedLongArrayAboveLongMaxIsRejected() {
-        BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
-        long encoded = NumericUtils.asLongUnsigned(big);
+    public void testUnsignedLongArrayAboveLongMaxMixesNumbersAndDecimalStrings() throws IOException {
+        int small = 7;
         try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
-            b.beginPositionEntry().appendLong(encoded).appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(7))).endPositionEntry();
-            EsqlIllegalArgumentException e = expectThrows(
-                EsqlIllegalArgumentException.class,
-                () -> rows(List.of(DataType.UNSIGNED_LONG), b.build())
+            b.beginPositionEntry()
+                .appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(small)))
+                .appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX))
+                .endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.UNSIGNED_LONG), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(small, UNSIGNED_LONG_MAX.toString()))))
             );
-            assertThat(e.getMessage(), containsString("unsigned_long"));
+        }
+    }
+
+    public void testUnsignedLongBelowLongMaxIsWrittenAsALong() throws IOException {
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
+            b.appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(42L)));
+            assertThat(rows(List.of(DataType.UNSIGNED_LONG), b.build()), equalTo(List.of(Map.of("c0", 42))));
         }
     }
 

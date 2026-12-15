@@ -5,8 +5,6 @@
  * 2.0.
  */
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
@@ -365,7 +363,7 @@ tasks.named('processCsvSpecTestResources').configure {
 // ElasticsearchCluster at the abstract-class level — INGEST fires exactly once for the
 // entire suite. Isolation from ClickBenchParquetSpecIT (which fires INGEST with an empty
 // indicesToLoad) is achieved by having the spec ITs live in the csvSpecTest source set.
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+def csvSpecTests = restTests.register('csvSpecTests') {
   dependsOn generateParquetFixtures
   dependsOn generateEsqlSpecTests
   usesDefaultDistribution("to be triaged")

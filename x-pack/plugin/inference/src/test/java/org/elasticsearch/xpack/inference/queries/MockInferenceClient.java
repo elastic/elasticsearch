@@ -42,9 +42,18 @@ public class MockInferenceClient extends NoOpClient {
         Map<String, EndpointClusterState> inferenceEndpoints,
         Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs
     ) {
+        this(threadPool, inferenceEndpoints, remoteClusterConfigs, new MockInferenceGenerator(inferenceEndpoints));
+    }
+
+    public MockInferenceClient(
+        ThreadPool threadPool,
+        Map<String, EndpointClusterState> inferenceEndpoints,
+        Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs,
+        MockInferenceGenerator inferenceGenerator
+    ) {
         super(threadPool);
         this.inferenceEndpoints = inferenceEndpoints;
-        this.inferenceGenerator = new MockInferenceGenerator(inferenceEndpoints);
+        this.inferenceGenerator = inferenceGenerator;
         this.remoteClusterClients = generateRemoteClusterClients(remoteClusterConfigs);
     }
 

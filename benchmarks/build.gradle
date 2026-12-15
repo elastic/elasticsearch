@@ -86,6 +86,7 @@ dependencies {
   }
   api(project(':x-pack:plugin:analytics'))
   api(project(':x-pack:plugin:logsdb'))
+  implementation project(':x-pack:plugin:wildcard')
   // For DatafeedNodeSelectorBenchmark, which measures the ML datafeed assignment hot path.
   api(project(':x-pack:plugin:ml'))
   implementation project(path: ':libs:native')
@@ -148,6 +149,10 @@ tasks.register("copyPainless", Copy) {
 tasks.named("run").configure {
   executable = "${buildParams.runtimeJavaHome.get()}/bin/java" + (OS.current() == OS.WINDOWS ? '.exe' : '')
   dependsOn "copyExpression", "copyPainless", configurations.nativeLib
+  // The test framework reaches this classpath through the stateless test artifacts. With the randomized testing runner present,
+  // Randomness.get() (called by IndexShardRoutingTable, for example) looks for a RandomizedContext, which a JMH worker thread
+  // never has, and fails. Without it Randomness takes its non-test path, as in a node.
+  classpath = classpath.filter { it.name.startsWith('randomizedtesting-runner') == false }
   systemProperty 'plugins.dir', "${buildDir}/plugins"
   systemProperty 'tests.index', "${buildDir}/index"
   // Six benchmarks replace the JVM options of their fork with @Fork(jvmArgs = ...), so they do not inherit the

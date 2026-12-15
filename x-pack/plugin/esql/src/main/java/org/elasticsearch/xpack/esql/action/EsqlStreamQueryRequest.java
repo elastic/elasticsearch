@@ -11,8 +11,12 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -65,5 +69,23 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
     @Override
     public final void writeTo(StreamOutput out) throws IOException {
         TransportAction.localOnly();
+    }
+
+    /**
+     * Creates the task of the stream query, which holds the id of the stream it runs. The id is made here, from the id of the task,
+     * as the execution id of an async query is made when its task is created.
+     */
+    @Override
+    public Task createTask(TaskId taskId, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+        return new EsqlStreamQueryRequestTask(
+            queryDescription(),
+            taskId.getId(),
+            type,
+            action,
+            parentTaskId,
+            headers,
+            newTaskStatus(taskId),
+            StreamId.newStreamId(taskId)
+        );
     }
 }

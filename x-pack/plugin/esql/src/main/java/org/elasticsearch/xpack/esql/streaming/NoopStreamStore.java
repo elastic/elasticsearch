@@ -12,6 +12,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
@@ -26,6 +27,7 @@ public class NoopStreamStore implements StreamStorage {
         Map<String, String> headers,
         List<ColumnInfo> columns,
         long expirationMillis,
+        ZoneId zoneId,
         ActionListener<Void> listener
     ) {
         listener.onResponse(null);

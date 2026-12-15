@@ -23,6 +23,7 @@ import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
@@ -381,10 +382,11 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                 );
             });
 
-            statelessCommitService.addConsumerForNewUploadedBcc(
-                indexShard.shardId(),
-                info -> translogReplicator.markShardCommitUploaded(indexShard.shardId(), info.translogReleaseEndFile())
-            );
+            statelessCommitService.addConsumerForNewUploadedBcc(indexShard.shardId(), info -> {
+                assert translogReplicator.isRegistered(indexShard.shardId()) || indexShard.state() == IndexShardState.CLOSED
+                    : indexShard.shardId() + " not registered with translog replicator in state " + indexShard.state();
+                translogReplicator.markShardCommitUploaded(indexShard.shardId(), info.translogReleaseEndFile());
+            });
             return null;
         });
     }

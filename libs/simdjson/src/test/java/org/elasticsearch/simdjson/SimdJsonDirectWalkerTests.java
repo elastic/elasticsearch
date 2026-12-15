@@ -23,6 +23,8 @@ import static org.hamcrest.Matchers.containsString;
 // Unit tests for SimdJsonDirectWalker event emission (simdjson-only, no Jackson comparison).
 public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
 
+    private static final int MAX_DEPTH = SimdJsonDirectWalker.DEFAULT_MAX_DEPTH;
+
     // ---- Scalars and root object ----
 
     // Root {} emits no handler events (emptyObject is only for nested {}).
@@ -117,20 +119,50 @@ public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
         assertTrue(events.contains("long(v=1,fitsInt=true)"));
     }
 
-    // MAX_DEPTH is 64; 65 nested objects must fail.
-    public void testMaxDepthExceeded() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{");
-        for (int i = 0; i < 65; i++) {
-            sb.append("\"l").append(i).append("\":{");
-        }
-        sb.append("\"v\":1");
-        for (int i = 0; i < 65; i++) {
-            sb.append("}");
-        }
-        sb.append("}");
+    public void testDepthLimitCountsNestedObjects() {
+        assertDepthLimit("{".repeat(MAX_DEPTH));
+    }
 
-        expectThrows(JsonParsingException.class, () -> walkJson(sb.toString()));
+    public void testDepthLimitCountsNestedArrays() {
+        assertDepthLimit("[".repeat(MAX_DEPTH));
+    }
+
+    public void testDepthLimitCountsAlternatingArraysAndObjects() {
+        assertDepthLimit("[{".repeat(MAX_DEPTH));
+    }
+
+    public void testDepthLimitCountsObjectsNestedInAnArray() {
+        assertDepthLimit("[" + "{".repeat(MAX_DEPTH));
+    }
+
+    public void testEmptyArrayDoesNotCountTowardsDepth() {
+        walkJson(nestedDocument("[".repeat(MAX_DEPTH - 1), "[]"));
+    }
+
+    public void testEmptyObjectDoesNotCountTowardsDepth() {
+        walkJson(nestedDocument("[".repeat(MAX_DEPTH - 1), "{}"));
+    }
+
+    /**
+     * Asserts that the first {@code MAX_DEPTH - 1} containers of {@code path} walk and the first {@code MAX_DEPTH} fail: the root
+     * object counts too.
+     */
+    private void assertDepthLimit(String path) {
+        walkJson(nestedDocument(path.substring(0, MAX_DEPTH - 1), "1"));
+        expectThrows(JsonParsingException.class, () -> walkJson(nestedDocument(path.substring(0, MAX_DEPTH), "1")));
+    }
+
+    /** A root object holding the containers of {@code path} ({@code '['} an array, otherwise an object) around {@code innermost}. */
+    private static String nestedDocument(String path, String innermost) {
+        StringBuilder sb = new StringBuilder("{\"k\":");
+        for (char c : path.toCharArray()) {
+            sb.append(c == '[' ? "[" : "{\"k\":");
+        }
+        sb.append(innermost);
+        for (int i = path.length() - 1; i >= 0; i--) {
+            sb.append(path.charAt(i) == '[' ? ']' : '}');
+        }
+        return sb.append('}').toString();
     }
 
     // ---- Arrays ----
@@ -225,6 +257,76 @@ public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
 
         List<String> decoded = retained.stream().map(s -> new String(s.buf(), s.off(), s.len(), UTF_8)).toList();
         assertEquals(List.of("x\ny", "p\nq", "r\ns"), decoded);
+    }
+
+    /**
+     * String values and array elements are handed over unread, and copying them after the walk, while the document bytes
+     * are unchanged, unescapes them.
+     */
+    public void testRawStringsAreReadWhenCopied() {
+        List<Utf8Value> values = new ArrayList<>();
+        walkKeepingRawStrings(
+            "{\"a\":\"x\\ny\" , \"arr\":[\"p\\u0041q\" ,\"r\",\n\"\"],\"o\":{\"b\":\"t\\\"u\"},\"objs\":[{\"c\":\"v\\/w\" }]}",
+            values
+        );
+        assertEquals(List.of("x\ny", "pAq", "r", "", "t\"u", "v/w"), copyAll(values));
+    }
+
+    /** Nothing reads a string value during the walk, so a malformed escape is only found when the value is copied. */
+    public void testMalformedEscapeIsFoundWhenCopied() {
+        String json = randomFrom("{\"a\":\"x\\qy\"}", "{\"arr\":[\"ok\",\"x\\u12G4y\"]}", "{\"objs\":[{\"a\":\"x\\qy\"}]}");
+        List<Utf8Value> values = new ArrayList<>();
+        walkKeepingRawStrings(json, values);
+        expectThrows(JsonParsingException.class, () -> copyAll(values));
+        // The default handler methods copy the value as soon as they get it, so the walk fails.
+        expectThrows(JsonParsingException.class, () -> walkJson(json));
+    }
+
+    /**
+     * Stage 1 runs over a whole batch, so a document that ends inside a string can have the closing quote in the next document.
+     * Its window then has no structural index after the string to bound it, and the handler never gets the value.
+     */
+    public void testDocumentEndingInsideAStringInABatch() {
+        String first = randomFrom("{\"a\":\"x", "{\"arr\":[\"x");
+        String second = first.contains("[") ? "\"]}" : "\"}";
+        List<Utf8Value> values = new ArrayList<>();
+        expectThrows(JsonParsingException.class, () -> walkKeepingRawStrings(first + second, first.length(), values));
+        assertEquals(List.of(), values);
+    }
+
+    private void walkKeepingRawStrings(String json, List<Utf8Value> values) {
+        walkKeepingRawStrings(json, json.length(), values);
+    }
+
+    /** Runs stage 1 over all of {@code json}, and walks its first {@code documentLength} bytes as a document. */
+    private void walkKeepingRawStrings(String json, int documentLength, List<Utf8Value> values) {
+        RecordingHandler handler = new RecordingHandler() {
+            @Override
+            public void rawStringField(String fieldName, Utf8Value value) {
+                values.add(value);
+            }
+
+            @Override
+            public void rawArrayElemString(Utf8Value value) {
+                values.add(value);
+            }
+        };
+        byte[] buffer = json.getBytes(UTF_8);
+        try (SimdJsonParser parser = newParser(buffer.length)) {
+            SimdJsonDirectWalker walker = new SimdJsonDirectWalker(new FrozenFieldNameTable().makeChild());
+            parser.stage1(buffer, 0, buffer.length);
+            parser.prepareDocumentWindow(0, documentLength);
+            walker.walkDocument(buffer, parser, handler);
+        }
+    }
+
+    private static List<String> copyAll(List<Utf8Value> values) {
+        List<String> copied = new ArrayList<>();
+        for (Utf8Value value : values) {
+            byte[] dst = new byte[value.maxLength() + SimdJsonSupport.DESTINATION_PADDING];
+            copied.add(new String(dst, 0, value.copyTo(dst, 0), UTF_8));
+        }
+        return copied;
     }
 
     // Root must be an object; top-level arrays are rejected.

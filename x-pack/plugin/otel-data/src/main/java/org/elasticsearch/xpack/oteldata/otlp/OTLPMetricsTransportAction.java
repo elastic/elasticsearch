@@ -39,6 +39,7 @@ import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -76,10 +77,11 @@ import java.util.concurrent.TimeUnit;
  * It also handles the response according to the OpenTelemetry Protocol specifications,
  * including success, partial success responses, and errors due to bad data or server errors.
  *
- * <p>When {@link BatchIndexingEnabled} is active cluster-wide, exemplar ingestion does not apply, and all
- * attributes in the request are expressible as ESCF columns (string/bool/int/double values and arrays thereof),
- * metrics of every type are written directly into an {@link EscfBatch} without a CBOR intermediate representation,
- * and the coordinator derives {@code _tsid} column-major via
+ * <p>When {@link BatchIndexingEnabled} and {@link XPackSettings#METRICS_BATCH_INDEXING_ENABLED} are active cluster-wide,
+ * the target backing indices support batch indexing (regardless of {@code index.batch_indexing}), no default or final ingest
+ * pipeline applies to the target, exemplar ingestion does not apply, and all attributes in the request are expressible as
+ * ESCF columns (string/bool/int/double values and arrays thereof), metrics of every type are written directly into an
+ * {@link EscfBatch} without a CBOR intermediate representation, and the coordinator derives {@code _tsid} column-major via
  * {@link org.elasticsearch.cluster.routing.ColumnarTsidCalculator}. For all other cases
  * (non-scalar attributes, or the setting disabled) the existing XContent path is used unchanged.
  *
@@ -98,6 +100,7 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
     private final BatchIndexingEnabled batchIndexingEnabled;
     private final Recycler<BytesRef> bytesRefRecycler;
     private volatile boolean exemplarIngestionEnabled;
+    private volatile boolean metricsBatchIndexingEnabled;
 
     @Inject
     public OTLPMetricsTransportAction(
@@ -116,6 +119,7 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
             defaultMappingHints = MappingHints.fromSettings(histogramFieldTypeSetting);
         });
         clusterSettings.initializeAndWatch(XPackSettings.METRIC_EXEMPLARS_ENABLED, enabled -> exemplarIngestionEnabled = enabled);
+        clusterSettings.initializeAndWatch(XPackSettings.METRICS_BATCH_INDEXING_ENABLED, enabled -> metricsBatchIndexingEnabled = enabled);
         this.clusterService = clusterService;
         this.batchIndexingEnabled = new BatchIndexingEnabled(clusterSettings);
         this.bytesRefRecycler = bigArrays.bytesRefRecycler();
@@ -373,7 +377,7 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         String dataStreamName,
         List<DataPointGroupingContext.DataPointGroup> allGroups
     ) {
-        if (batchIndexingEnabled.isEnabled() == false) {
+        if (batchIndexingEnabled.isEnabled() == false || metricsBatchIndexingEnabled == false) {
             return false;
         }
         DataStream dataStream = projectMetadata.dataStreams().get(dataStreamName);
@@ -387,19 +391,34 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         if (dataStream == null) {
             return false;
         }
+        // Bulk rejects pre-built batches when an ingest pipeline applies, so leave the request to doc-mode to run the pipelines.
+        if (hasIngestPipelines(projectMetadata, dataStreamName)) {
+            return false;
+        }
         // Determine which backing indices the batch actually targets based on document timestamps,
-        // then verify each one supports ESCF (has dimensions and a recent enough creation version).
+        // then verify each one supports ESCF (has dimensions and supports batch indexing). index.batch_indexing is deliberately
+        // not checked: it only controls the conversion of JSON items in _bulk, not pre-built batches like the one built here.
         long[] timestamps = new long[allGroups.size()];
         for (int i = 0; i < allGroups.size(); i++) {
             timestamps[i] = allGroups.get(i).getTimestampUnixNano();
         }
         for (Index index : dataStream.selectTimeSeriesWriteIndices(timestamps, projectMetadata)) {
             IndexMetadata im = projectMetadata.getIndexSafe(index);
-            if (im.getTimeSeriesDimensions().isEmpty() || IndexSettings.isBatchIndexingEnabled(im.getSettings()) == false) {
+            if (im.getTimeSeriesDimensions().isEmpty() || IndexSettings.isBatchIndexingSupported(im.getSettings()) == false) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Whether bulk would run a default or final pipeline for requests to {@code target}, resolved the same way bulk resolves them.
+     */
+    private static boolean hasIngestPipelines(ProjectMetadata projectMetadata, String target) {
+        IndexRequest probe = new IndexRequest(target);
+        IngestService.Pipelines pipelines = IngestService.resolvePipelines(probe, probe, projectMetadata, System.currentTimeMillis());
+        return IngestService.NOOP_PIPELINE_NAME.equals(pipelines.defaultPipeline()) == false
+            || IngestService.NOOP_PIPELINE_NAME.equals(pipelines.finalPipeline()) == false;
     }
 
     private void addExemplarIndexRequests(

@@ -381,6 +381,23 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
     }
 
     /**
+     * The row path counts the objects it enters, not the dots in a key, so a dotted field name adds no depth. The
+     * columnar path must accept the same keys, even though their joined form has more dots than {@code depth_limit}.
+     */
+    public void testDepthLimitIgnoresDotsInFieldNames() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").field("depth_limit", 1).endObject()),
+            columnarSettings(),
+            batch("dotted leaf name", 1L, doc("d1", 1L, "{\"flat\":{\"a.b.c\":\"v\"}}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").field("depth_limit", 2).endObject()),
+            columnarSettings(),
+            batch("dotted object name", 1L, doc("d1", 1L, "{\"flat\":{\"a.b\":{\"c\":\"v\"}}}"))
+        );
+    }
+
+    /**
      * A literal dotted key inside the flattened value ({@code {"flat":{"a.b":"v"}}}) produces the same
      * field set as the equivalent nested object ({@code {"flat":{"a":{"b":"v"}}}}), on both paths.
      */

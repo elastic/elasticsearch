@@ -69,6 +69,11 @@ upper bounds can also narrow the folders Elasticsearch lists. For each configure
 this optimization when the list contains every possible value for that unit or more than 64 values.
 Elasticsearch can still skip individual files after listing the folders.
 
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Two closed time windows joined by
+`OR` list the folders that overlap either window. They do not list the gap between the windows. A
+wraparound on a partition column, such as `hour >= 22 OR hour <= 1`, has no upper and lower bound
+together, so it does not narrow the listing.
+
 When you map multiple time units to the same column (`year(ts), month(ts), day(ts)`), Elasticsearch
 evaluates them as one combined range at the smallest configured unit. For example,
 `WHERE ts >= "2024-03-01"` keeps January 2025 even though month `01` is less than `03`. An exclusive
@@ -90,7 +95,10 @@ to extend it before the filter. For example, `lag(start, 15m)` keeps the next ho
 that Elasticsearch lists late-arriving rows. `lead` keeps the previous folder. Both functions only
 widen the window. They never skip a folder the filter would keep.
 
-### Configure Hive-compatible VPC Flow Logs
+For VPC Flow Logs, CloudTrail, and Application Load Balancer examples, including how lag
+changes how much data a query reads, refer to [](esql-data-federation-aws-logs.md).
+
+### Configure Hive-compatible VPC Flow Logs [configure-hive-compatible-vpc-flow-logs]
 
 The following example registers a Hive-compatible, hourly VPC Flow Logs dataset. The `start` and
 `end` fields contain Unix epoch seconds. Each partition in the resource path uses the `key=*` format.
@@ -141,7 +149,7 @@ PUT /_query/dataset/vpc_flow_text
     "header_row": false,
     "partition_detection": "template",
     "partition_path": "{account}/vpcflowlogs/{region}/{year}/{month}/{day}",
-    "partition_spec": "year(start, epoch_second), month(start, epoch_second), day(start, epoch_second)"
+    "partition_spec": "year(start, epoch_second), month(start, epoch_second), day(start, epoch_second), lag(start, 20m)"
   },
   "mappings": {
     "properties": {
@@ -151,7 +159,7 @@ PUT /_query/dataset/vpc_flow_text
 }
 ```
 
-### Use mapped date fields
+### Use mapped date fields [use-mapped-date-fields]
 
 When a mapping exposes the file column as `@timestamp`, bind `@timestamp` and omit the unit because
 the column is already a date. If the mapping renames a source column with `path`, the partition spec
@@ -172,7 +180,7 @@ PUT /_query/dataset/vpc_flow_mapped
     "header_row": false,
     "partition_detection": "template",
     "partition_path": "{account}/vpcflowlogs/{region}/{year}/{month}/{day}",
-    "partition_spec": "year(@timestamp), month(@timestamp), day(@timestamp)"
+    "partition_spec": "year(@timestamp), month(@timestamp), day(@timestamp), lag(@timestamp, 20m)"
   },
   "mappings": {
     "properties": {
@@ -194,7 +202,9 @@ named `year`. The query warns and opens every folder.
 
 ## Check which queries skip folders
 
-The following table shows how different query patterns interact with `partition_spec`.
+The following table shows how different query patterns interact with `partition_spec`. For which
+globs and filters shrink the listing itself, refer to
+[Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
 
 | | Query | Spec | What is skipped |
 |---|---|---|---|
@@ -213,3 +223,5 @@ The following table shows how different query patterns interact with `partition_
 | 13 | `request.filter` range on `@timestamp` | `year(@timestamp), month(@timestamp), day(@timestamp)` | Day folders whose UTC interval misses the window. Year folders in the listing too. |
 | 14 | `WHERE @timestamp >= T AND @timestamp < U` | `year(@timestamp), month(@timestamp), day(@timestamp), hour(@timestamp)` | Year, month, day, and hour folders outside the adjusted time range. Elasticsearch omits an `IN` filter when it contains all possible values or more than 64 values. |
 | 15 | `WHERE @timestamp > "2024-06-15T00:00:00Z"` | `year(@timestamp), month(@timestamp), day(@timestamp)` | Same as with `::datetime`. The keyword ISO literal is cast to datetime. |
+| 16 | `WHERE (@timestamp >= T1 AND @timestamp < U1) OR (@timestamp >= T2 AND @timestamp < U2)` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | `year(@timestamp), month(@timestamp), day(@timestamp), hour(@timestamp)` | Hour folders that overlap either window, not the gap. Two hour-aligned 2-hour windows list 4 folders; windows that cross extra hour boundaries list more. |
+| 17 | `WHERE hour >= 22 OR hour <= 1` | `hour` is a partition key | Nothing at listing. An unbounded wraparound does not narrow folders. Rows are still filtered after listing. |

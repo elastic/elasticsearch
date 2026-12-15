@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.eql.execution.payload;
 
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
@@ -19,8 +20,8 @@ public class EventPayload extends AbstractPayload {
 
     private final List<Event> values;
 
-    public EventPayload(SearchResponse response) {
-        super(response.isTimedOut(), response.getTook(), response.getShardFailures());
+    public EventPayload(SearchResponse response, List<ShardSearchFailure> failures) {
+        super(response.isTimedOut(), response.getTook(), failures);
 
         SearchHits hits = response.getHits();
         values = new ArrayList<>(hits.getHits().length);

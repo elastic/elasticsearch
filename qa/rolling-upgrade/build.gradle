@@ -7,8 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
 apply plugin: 'elasticsearch.bwc-test'
@@ -26,7 +24,7 @@ restResources {
 }
 
 buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
-  def yamlBwcTest = tasks.register("v${bwcVersion}#yamlBwcTest", StandaloneRestIntegTestTask) {
+  def yamlBwcTest = restTests.register("v${bwcVersion}#yamlBwcTest") {
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
 
@@ -34,7 +32,7 @@ buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
     systemProperty("tests.old_cluster_version", bwcVersion)
   }
 
-  tasks.register(bwcTaskName(bwcVersion), StandaloneRestIntegTestTask) {
+  restTests.register(bwcTaskName(bwcVersion)) {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
 

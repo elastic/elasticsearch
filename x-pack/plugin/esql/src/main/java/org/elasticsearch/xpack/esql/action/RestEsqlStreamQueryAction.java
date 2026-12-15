@@ -8,7 +8,14 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.client.internal.node.NodeClient;
+import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.BaseRestHandler;
@@ -18,11 +25,15 @@ import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.rest.RestRequest.Method.POST;
 import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_FORMAT;
@@ -33,10 +44,24 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_HEADER
  * as it is produced, one row per line. See {@link EsqlStreamResponseListener} for the response shape.
  *
  * <p>The body is the same as for {@code POST /_query}, except that {@code columnar} is not supported, plus three fields
- * that only this API has: {@code max_rows} and {@code max_bytes}, which end the response early, and {@code store}, where
- * only {@code none} is supported. {@code max_rows} must be a whole JSON number. {@code max_bytes} is either a whole JSON
- * number, which is a count of bytes, or a size string with a unit such as {@code "1mb"}. The query runs only for as long
- * as the response is open: a disconnect cancels it, and so does a response that ends at a limit.</p>
+ * that only this API has: {@code max_rows} and {@code max_bytes}, which end the response early, and {@code store}, which
+ * sets what is also kept in the stored results index:</p>
+ * <ul>
+ *   <li>{@code none}, the default: nothing is stored.</li>
+ *   <li>{@code overflow}: only the pages that are not sent to the client immediately, such as the rows beyond a limit.</li>
+ *   <li>{@code all}: every page.</li>
+ * </ul>
+ *
+ * <p>When anything is stored, the first line of the response carries a {@code stream_id}. The stored modes need the
+ * {@code esql_stream_results_stored} feature flag, which is on in snapshot builds; without it only {@code none} is accepted.
+ * With the flag on, {@code overflow} and {@code all} are still rejected unless batch indexing is supported, which needs both:
+ * the {@code indices.batch_indexing} cluster setting is enabled (it can only be enabled when the {@code batch_indexing} feature
+ * flag is on), and every node in the cluster can receive pre-built batches. Enabling the setting helps only in the first case.
+ * In the second, such as during a rolling upgrade, the request is accepted once all nodes support it.
+ * {@code max_rows} must be a whole JSON number. {@code max_bytes} is either a whole JSON number, which is a count of bytes,
+ * or a size string with a unit such as {@code "1mb"}. With {@code store} set to {@code none} the query runs only for as long
+ * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes a
+ * response that ends at a limit does not cancel the query, which goes on to store the remaining pages.</p>
  */
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlStreamQueryAction extends BaseRestHandler {
@@ -52,10 +77,94 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
      */
     public static final boolean ENABLED = Build.current().isSnapshot();
 
+    /**
+     * How long the stored results of a stream are kept when the request has no {@code keep_alive}.
+     * It must not exceed {@link #STREAM_MAX_KEEP_ALIVE_SETTING}.
+     */
+    public static final Setting<TimeValue> STREAM_DEFAULT_KEEP_ALIVE_SETTING = Setting.timeSetting(
+        "esql.stream.default_keep_alive",
+        TimeValue.timeValueHours(1),
+        TimeValue.timeValueMinutes(1),
+        TimeValue.MAX_VALUE,
+        new StreamKeepAliveValidator(),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * The longest {@code keep_alive} a stream request may ask for. A request above it is rejected.
+     * A negative value, the default, means no limit.
+     */
+    public static final Setting<TimeValue> STREAM_MAX_KEEP_ALIVE_SETTING = Setting.timeSetting(
+        "esql.stream.max_keep_alive",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
+        TimeValue.MAX_VALUE,
+        new StreamKeepAliveValidator(),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    private static class StreamKeepAliveValidator implements Setting.Validator<TimeValue> {
+        @Override
+        public void validate(TimeValue value) {}
+
+        @Override
+        public void validate(TimeValue value, Map<Setting<?>, Object> settings) {
+            TimeValue defaultKeepAlive = (TimeValue) settings.get(STREAM_DEFAULT_KEEP_ALIVE_SETTING);
+            TimeValue maxKeepAlive = (TimeValue) settings.get(STREAM_MAX_KEEP_ALIVE_SETTING);
+            if (maxKeepAlive.millis() >= 0 && defaultKeepAlive.millis() > maxKeepAlive.millis()) {
+                throw new IllegalArgumentException(
+                    STREAM_DEFAULT_KEEP_ALIVE_SETTING.getKey()
+                        + " ["
+                        + defaultKeepAlive
+                        + "] must not exceed "
+                        + STREAM_MAX_KEEP_ALIVE_SETTING.getKey()
+                        + " ["
+                        + maxKeepAlive
+                        + "]"
+                );
+            }
+        }
+
+        @Override
+        public Iterator<Setting<?>> settings() {
+            return List.<Setting<?>>of(STREAM_DEFAULT_KEEP_ALIVE_SETTING, STREAM_MAX_KEEP_ALIVE_SETTING).iterator();
+        }
+    }
+
     private final EsqlCapabilities capabilities;
 
-    public RestEsqlStreamQueryAction(EsqlCapabilities capabilities) {
+    private final BooleanSupplier batchIndexingSupported;
+
+    private final EscfBulkService escfBulkService;
+
+    private final CircuitBreaker breaker;
+
+    private final ProjectResolver projectResolver;
+
+    private volatile TimeValue defaultKeepAlive;
+    private volatile TimeValue maxKeepAlive;
+
+    private final StreamMetrics streamMetrics;
+
+    public RestEsqlStreamQueryAction(
+        EsqlCapabilities capabilities,
+        BooleanSupplier batchIndexingSupported,
+        EscfBulkService escfBulkService,
+        CircuitBreaker breaker,
+        ProjectResolver projectResolver,
+        ClusterService clusterService,
+        StreamMetrics streamMetrics
+    ) {
         this.capabilities = capabilities;
+        this.batchIndexingSupported = batchIndexingSupported;
+        this.escfBulkService = escfBulkService;
+        this.breaker = breaker;
+        this.projectResolver = projectResolver;
+        this.streamMetrics = streamMetrics;
+        clusterService.getClusterSettings().initializeAndWatch(STREAM_DEFAULT_KEEP_ALIVE_SETTING, v -> defaultKeepAlive = v);
+        clusterService.getClusterSettings().initializeAndWatch(STREAM_MAX_KEEP_ALIVE_SETTING, v -> maxKeepAlive = v);
     }
 
     @Override
@@ -79,18 +188,47 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         try (XContentParser parser = request.contentOrSourceParamParser()) {
             parsed = RequestXContent.parseStream(parser);
         }
-        return streamingChannelConsumer(parsed.request(), parsed.options(), request, client);
+        StreamOptions.Store store = parsed.options().store();
+        if (store != StreamOptions.Store.NONE && batchIndexingSupported.getAsBoolean() == false) {
+            throw new IllegalArgumentException("[store] set to [" + store + "] requires batch indexing");
+        }
+        if (store == StreamOptions.Store.NONE && parsed.request().keepAlive() != null) {
+            throw new IllegalArgumentException("[keep_alive] requires [store] to be [overflow] or [all]");
+        }
+        TimeValue keepAlive = resolveKeepAlive(parsed.request().keepAlive());
+        return streamingChannelConsumer(
+            parsed.request(),
+            parsed.options(),
+            keepAlive,
+            request,
+            client,
+            escfBulkService,
+            breaker,
+            projectResolver,
+            streamMetrics
+        );
     }
 
-    static RestChannelConsumer streamingChannelConsumer(EsqlQueryRequest esqlRequest, RestRequest request, NodeClient client) {
-        return streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, client);
+    private TimeValue resolveKeepAlive(@Nullable TimeValue requested) {
+        TimeValue resolved = requested != null ? requested : defaultKeepAlive;
+        if (maxKeepAlive.millis() >= 0 && resolved.millis() > maxKeepAlive.millis()) {
+            throw new IllegalArgumentException(
+                "Keep alive for request (" + resolved + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
+            );
+        }
+        return resolved;
     }
 
     static RestChannelConsumer streamingChannelConsumer(
         EsqlQueryRequest esqlRequest,
         StreamOptions options,
+        TimeValue keepAlive,
         RestRequest request,
-        NodeClient client
+        NodeClient client,
+        EscfBulkService escfBulkService,
+        CircuitBreaker breaker,
+        ProjectResolver projectResolver,
+        StreamMetrics streamMetrics
     ) {
         if (esqlRequest.columnar()) {
             throw new IllegalArgumentException("[columnar] cannot be used with [POST /_query/stream]");
@@ -110,7 +248,13 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
             EsqlStreamResponseListener restListener = new EsqlStreamResponseListener(
                 channel,
                 client.threadPool().getThreadContext(),
-                options
+                client,
+                projectResolver.getProjectId(),
+                escfBulkService,
+                breaker,
+                options,
+                keepAlive,
+                streamMetrics
             );
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
                 esqlRequest,

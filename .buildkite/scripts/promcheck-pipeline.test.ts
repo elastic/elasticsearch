@@ -8,6 +8,7 @@ const ROOT = resolve(import.meta.dirname, "../..");
 const PIPELINE_FILE = ".buildkite/pipelines/pull-request-validate-prometheus-compliance.yml";
 const pipeline = parse(readFileSync(resolve(ROOT, PIPELINE_FILE), "utf8"));
 const catalog = parseAllDocuments(readFileSync(resolve(ROOT, "catalog-info.yaml"), "utf8")).map((doc) => doc.toJS());
+const pullRequests = JSON.parse(readFileSync(resolve(ROOT, ".buildkite/pull-requests.json"), "utf8"));
 
 // These are Buildkite expressions evaluated at upload, before any job runs.
 const ONESHOT_CONDITION = 'build.source != "schedule"';
@@ -37,6 +38,38 @@ describe("shared promcheck YAML pipeline", () => {
     expect(config.teams).toEqual({ "elasticsearch-team": {}, everyone: { access_level: "BUILD_AND_READ" } });
     expect(catalog.some((entry) => entry.metadata?.name === "buildkite-pipeline-elastic-prometheus-nightly")).toBe(false);
   });
+
+  // The build bot matches the first line of a comment, ignoring case, and passes each named group to the build as
+  // GITHUB_PR_COMMENT_VAR_<NAME>, leaving out a group that did not take part in the match. The corpus follows "with",
+  // as the benchmark does in "benchmark this with <name>"; the script checks the name.
+  test.each([
+    { comment: "buildkite run promcheck", workload: undefined },
+    { comment: "buildkite run promcheck please", workload: undefined },
+    { comment: "@elasticmachine run promcheck", workload: undefined },
+    { comment: "buildkite run promcheck with prometheus-go", workload: "prometheus-go" },
+    { comment: "buildkite run promcheck with grafanalabs-top100 please", workload: "grafanalabs-top100" },
+    { comment: "@elasticsearchmachine run promcheck with prometheus-go", workload: "prometheus-go" },
+  ])("the comment [$comment] starts a build with the corpus $workload", ({ comment, workload }) => {
+    const jobs = pullRequests.jobs.filter((job) => job.pipeline_slug === "elasticsearch-pull-request-validate-prometheus-compliance");
+    expect(jobs).toHaveLength(1);
+    const match = comment.match(new RegExp(jobs[0].trigger_comment_regex, "i"));
+    expect(match).not.toBeNull();
+    expect(match.groups.workload).toBe(workload);
+  });
+
+  test.each([
+    "buildkite run promcheck prometheus-go",
+    "buildkite run promcheck with",
+    "buildkite run promcheck with a b",
+    "buildkite run promchecks",
+    "please buildkite run promcheck",
+  ])(
+    "the comment [%s] starts no build",
+    (comment) => {
+      const job = pullRequests.jobs.find((job) => job.pipeline_slug === "elasticsearch-pull-request-validate-prometheus-compliance");
+      expect(comment.match(new RegExp(job.trigger_comment_regex, "i"))).toBeNull();
+    }
+  );
 
   test("build source alone selects nightly or the PR-only steps", () => {
     expect(pipeline.steps.filter((step) => step.if === ONESHOT_CONDITION).map((step) => step.key)).toEqual([

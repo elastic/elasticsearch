@@ -27,6 +27,7 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.xpack.eql.execution.assembler.BoxedQueryRequest;
 import org.elasticsearch.xpack.eql.execution.assembler.Executable;
 import org.elasticsearch.xpack.eql.execution.assembler.SequenceCriterion;
+import org.elasticsearch.xpack.eql.execution.search.FetchedHits;
 import org.elasticsearch.xpack.eql.execution.search.HitReference;
 import org.elasticsearch.xpack.eql.execution.search.Ordinal;
 import org.elasticsearch.xpack.eql.execution.search.QueryClient;
@@ -242,7 +243,7 @@ public class TumblingWindow implements Executable {
     private void doCheckMissingEvents(List<Sequence> batchToCheck, MultiSearchResponse p, ActionListener<Payload> listener, Runnable next) {
         MultiSearchResponse.Item[] responses = p.getResponses();
         for (MultiSearchResponse.Item response : responses) {
-            addShardFailures(shardFailures, response.getResponse());
+            addShardFailures(shardFailures, client.searchFailures(response.getResponse()));
         }
         int nextResponse = 0;
         for (Sequence sequence : batchToCheck) {
@@ -388,7 +389,7 @@ public class TumblingWindow implements Executable {
      * Execute the base query.
      */
     private void baseCriterion(int baseStage, SearchResponse r, ActionListener<Payload> listener) {
-        addShardFailures(shardFailures, r);
+        addShardFailures(shardFailures, client.searchFailures(r));
         SequenceCriterion base = criteria.get(baseStage);
         SearchHits hits = r.getHits();
 
@@ -765,18 +766,28 @@ public class TumblingWindow implements Executable {
         }
 
         // get results through search (to keep using PIT)
-        client.fetchHits(hits(completed), ActionListeners.map(listener, listOfHits -> {
-            if (criteria.get(matcher.firstPositiveStage).descending()) {
-                Collections.reverse(completed);
-            }
-            return new SequencePayload(
-                completed,
-                addMissingEventPlaceholders(listOfHits),
-                false,
-                timeTook(),
-                List.copyOf(shardFailures.values())
-            );
-        }));
+        client.fetchHits(hits(completed), ActionListeners.map(listener, listOfHits -> sequencesFromFetch(completed, listOfHits)));
+    }
+
+    Payload sequencesFromFetch(List<Sequence> completed, List<List<SearchHit>> listOfHits) {
+        if (criteria.get(matcher.firstPositiveStage).descending()) {
+            Collections.reverse(completed);
+        }
+        List<Sequence> kept = new ArrayList<>();
+        List<List<SearchHit>> keptHits = new ArrayList<>();
+        List<ShardSearchFailure> drops = FetchedHits.dropIncomplete(
+            completed,
+            sequence -> FetchedHits.fetchedReferences(sequence.hits()),
+            listOfHits,
+            kept,
+            keptHits
+        );
+        List<ShardSearchFailure> failures = FetchedHits.reportDrops(shardFailures.values(), drops);
+        if (drops.isEmpty() == false && allowPartialSequenceResults == false) {
+            FetchedHits.releaseRows(keptHits);
+            return new EmptyPayload(Type.SEQUENCE, timeTook(), failures);
+        }
+        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures);
     }
 
     private List<List<SearchHit>> addMissingEventPlaceholders(List<List<SearchHit>> hitLists) {
@@ -846,14 +857,7 @@ public class TumblingWindow implements Executable {
 
                 @Override
                 public List<HitReference> next() {
-                    List<HitReference> result = new ArrayList<>();
-                    List<HitReference> originalHits = delegate.next().hits();
-                    for (HitReference hit : originalHits) {
-                        if (hit != null) {
-                            result.add(hit);
-                        }
-                    }
-                    return result;
+                    return FetchedHits.fetchedReferences(delegate.next().hits());
                 }
             };
         };

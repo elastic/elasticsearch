@@ -20,13 +20,11 @@ import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.shard.SearchOperationListener;
-import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.rest.RestStatus;
@@ -476,6 +474,35 @@ public class FetchPhaseCircuitBreakerIT extends ESIntegTestCase {
                 lessThanOrEqualTo(breakerBeforeSearch)
             );
         });
+    }
+
+    public void testCoordinatorTripsOnTheHitsOfASingleShard() throws Exception {
+        // The data node has room for the hits, but the coordinating node doesn't. One shard runs the query and fetch together.
+        startDataNode("10mb");
+        String coordinatorNode = internalCluster().startCoordinatingOnlyNode(
+            Settings.builder().put("indices.breaker.request.type", "memory").put("indices.breaker.request.limit", "300kb").build()
+        );
+        String index = "single_shard_idx";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build()
+            ).setMapping("tag", "type=keyword")
+        );
+        // Many short values take several times more heap than wire bytes, so the response fits under the limit as it arrives
+        // and the hits trip it once they are charged.
+        populateIndexWithKeywordArray(index, 5, 2_000);
+        ensureSearchable(index);
+
+        SearchSourceBuilder source = new SearchSourceBuilder().query(matchAllQuery())
+            .size(5)
+            .fetchSource(false)
+            .fetchField(new FieldAndFormat("tag", null));
+        Exception exception = expectThrows(Exception.class, () -> client(coordinatorNode).prepareSearch(index).setSource(source).get());
+        CircuitBreakingException trip = (CircuitBreakingException) ExceptionsHelper.unwrap(exception, CircuitBreakingException.class);
+        assertThat(trip, notNullValue());
+        assertThat(trip.getMessage(), containsString("fetch[coordinator]"));
+        assertThat(ExceptionsHelper.status(exception), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertBusy(() -> assertThat(getRequestBreakerUsed(coordinatorNode), equalTo(0L)));
     }
 
     public void testScriptFieldsBytesReleasedAfterSearch() throws Exception {
@@ -1042,12 +1069,6 @@ public class FetchPhaseCircuitBreakerIT extends ESIntegTestCase {
         return internalCluster().startNode(
             Settings.builder().put("indices.breaker.request.type", "memory").put("indices.breaker.request.limit", cbRequestLimit).build()
         );
-    }
-
-    private long getRequestBreakerUsed(String node) {
-        CircuitBreakerService breakerService = internalCluster().getInstance(CircuitBreakerService.class, node);
-        CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
-        return breaker.getUsed();
     }
 
     private void createIndexForTest(String indexName, Settings indexSettings) {

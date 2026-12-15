@@ -47,6 +47,7 @@ public class SampleIteratorTests extends ESTestCase {
         assertTrue(matchSamples(asList(asSearchHitsList(1), asSearchHitsList(1), asSearchHitsList(3)), 3, 1).isEmpty());
         assertTrue(matchSamples(asList(asSearchHitsList(1), asSearchHitsList(3), asSearchHitsList(3)), 3, 1).isEmpty());
         assertTrue(matchSamples(asList(asSearchHitsList(1, 1, 1), asSearchHitsList(1, 1, 1), asSearchHitsList(1, 1, 3)), 3, 1).isEmpty());
+        assertTrue(matchSamples(asList(asSearchHitsList(1), asSearchHitsList(2)), 3, 1).isEmpty());
 
         // multiple matches per key
         List<List<SearchHit>> combinations = List.of(

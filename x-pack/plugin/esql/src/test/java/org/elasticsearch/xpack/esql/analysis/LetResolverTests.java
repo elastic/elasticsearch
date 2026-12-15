@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.RelationClass;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InSubquery;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
@@ -54,6 +56,16 @@ public class LetResolverTests extends ESTestCase {
     private static LogicalPlan parseAndResolveLet(String query) {
         var statement = EsqlTestUtils.TEST_PARSER.createStatement(query);
         return LetResolver.resolve(statement.plan(), statement.letBindings(), ViewResolver.DEFAULT_MAX_PLAN_NODES_COUNT);
+    }
+
+    private static LetResolver.Resolution resolveLet(String query) {
+        var statement = EsqlTestUtils.TEST_PARSER.createStatement(query);
+        return LetResolver.resolve(
+            statement.plan(),
+            statement.letBindings(),
+            ViewResolver.DEFAULT_MAX_PLAN_NODES_COUNT,
+            PlanSize.CLUSTER_SETTING_SOURCE
+        );
     }
 
     /** Creates a bare UnresolvedRelation for the given pattern string. */
@@ -135,28 +147,44 @@ public class LetResolverTests extends ESTestCase {
     // Unreferenced named subqueries
     // -----------------------------------------------------------------------
 
-    public void testUnreferencedNamedSubqueryRejected() {
-        expectThrows(
-            ParsingException.class,
-            containsString("line 1:5: LET subquery [unused] is declared but never referenced"),
-            () -> parseAndResolveLet("LET unused = (FROM no_such_index | EVAL x = no_such_fn(y)); ROW a = 1")
+    /** An unreferenced named subquery is left out of the plan and reported, for the caller to analyze and to warn about. */
+    public void testUnreferencedNamedSubqueryReported() {
+        LetResolver.Resolution resolution = resolveLet("LET unused = (FROM no_such_index | EVAL x = no_such_fn(y)); ROW a = 1");
+        assertThat(resolution.plan().collect(UnresolvedRelation.class), hasSize(0));
+        assertThat(resolution.unreferenced(), hasSize(1));
+        LetBinding unused = resolution.unreferenced().get(0);
+        assertThat(unused.name(), equalTo("unused"));
+        assertThat(
+            unused.plan().collect(UnresolvedRelation.class).stream().map(ur -> ur.indexPattern().indexPattern()).toList(),
+            contains("no_such_index")
         );
+        assertThat(LetResolver.unreferencedWarning(unused), equalTo("Line 1:5: LET subquery [unused] is declared but never referenced"));
     }
 
-    public void testSeveralUnreferencedNamedSubqueriesRejected() {
-        expectThrows(
-            ParsingException.class,
-            containsString("LET subqueries [a, c] are declared but never referenced"),
-            () -> parseAndResolveLet("LET a = (FROM idx); LET b = (FROM idx); LET c = (FROM idx); FROM b")
-        );
+    public void testSeveralUnreferencedNamedSubqueriesReported() {
+        LetResolver.Resolution resolution = resolveLet("LET a = (FROM idx); LET b = (FROM idx); LET c = (FROM idx); FROM b");
+        assertThat(resolution.unreferenced().stream().map(LetBinding::name).toList(), contains("a", "c"));
     }
 
-    /** A reference from a named subquery that is itself never referenced still counts: only the outer one is reported. */
-    public void testNamedSubqueryReferencedOnlyByUnreferencedOneRejected() {
-        expectThrows(
-            ParsingException.class,
-            containsString("LET subquery [b] is declared but never referenced"),
-            () -> parseAndResolveLet("LET a = (FROM idx); LET b = (FROM a); FROM idx")
+    /**
+     * A reference from a named subquery that is itself never referenced still counts: only the outer one is reported, and its
+     * body has the inner one substituted, so analyzing it covers both.
+     */
+    public void testNamedSubqueryReferencedOnlyByUnreferencedOneIsPartOfIt() {
+        LetResolver.Resolution resolution = resolveLet("LET a = (FROM idx | LIMIT 5); LET b = (FROM a | LIMIT 3); FROM other");
+        assertThat(resolution.unreferenced().stream().map(LetBinding::name).toList(), contains("b"));
+        LogicalPlan bBody = resolution.unreferenced().get(0).plan();
+        assertThat(bBody, instanceOf(Limit.class));
+        assertLimitOver(binding(((Limit) bBody).child(), "a"), "idx");
+    }
+
+    public void testUnreferencedWarningNamesTheView() {
+        var statement = EsqlTestUtils.TEST_PARSER.createStatement("LET unused = (FROM idx); FROM other");
+        LetBinding declared = statement.letBindings().get(0);
+        LetBinding inView = new LetBinding(declared.source().withViewName("my_view"), declared.name(), declared.plan());
+        assertThat(
+            LetResolver.unreferencedWarning(inView),
+            equalTo("Line 1:5 (in view [my_view]): LET subquery [unused] is declared but never referenced")
         );
     }
 
@@ -310,6 +338,81 @@ public class LetResolverTests extends ESTestCase {
         assertThat(union.children(), hasSize(2));
         assertLimitOver(binding(union.children().get(0), "top3"), "logs");
         assertUnresolvedRelation(union.children().get(1), "real_index_2");
+    }
+
+    // -----------------------------------------------------------------------
+    // Index patterns inside a binding body pass through untouched
+    // -----------------------------------------------------------------------
+
+    public void testBindingBodyOverIndexListIsLeftUntouched() {
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM employees, languages | LIMIT 5); FROM x");
+        assertLimitOver(binding(result, "x"), "employees,languages");
+    }
+
+    public void testBindingBodyWithWildcardIsLeftUntouched() {
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM languages* | LIMIT 5); FROM x");
+        assertLimitOver(binding(result, "x"), "languages*");
+    }
+
+    public void testBindingBodyWithDateMathIsLeftUntouched() {
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM <idx-{now/d}> | LIMIT 5); FROM x");
+        assertLimitOver(binding(result, "x"), "<idx-{now/d}>");
+    }
+
+    public void testBindingBodyWithExclusionIsLeftUntouched() {
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM idx*, -idx_lookup | LIMIT 5); FROM x");
+        assertLimitOver(binding(result, "x"), "idx*,-idx_lookup");
+    }
+
+    public void testBindingBodyWithRemotePatternIsLeftUntouched() {
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM remote:idx*, idx | LIMIT 5); FROM x");
+        assertLimitOver(binding(result, "x"), "remote:idx*,idx");
+    }
+
+    /**
+     * A binding body that reads an earlier binding alongside a list of indices, wildcards, exclusions, date math and remote
+     * patterns: the earlier binding is substituted, and every other token is kept, in order, in one residual relation.
+     */
+    public void testBindingBodyMixingEarlierBindingWithPatterns() {
+        LogicalPlan result = parseAndResolveLet(
+            "LET a = (FROM base | LIMIT 1); LET b = (FROM other, a, other*, -other_x, <logs-{now/d}>, remote:idx* | LIMIT 5); FROM b"
+        );
+        LogicalPlan bBody = binding(result, "b");
+        assertThat(bBody, instanceOf(Limit.class));
+        LogicalPlan union = ((Limit) bBody).child();
+        assertThat(union, instanceOf(UnionAll.class));
+        List<LogicalPlan> children = union.children();
+        assertThat(children, hasSize(2));
+        assertLimitOver(binding(children.get(0), "a"), "base");
+        assertUnresolvedRelation(children.get(1), "other,other*,-other_x,<logs-{now/d}>,remote:idx*");
+    }
+
+    /**
+     * A remote pattern whose index part equals a binding name refers to the remote index, not the binding.
+     */
+    public void testRemotePatternNamedLikeBindingIsNotSubstituted() {
+        LogicalPlan result = parseAndResolveLet("LET a = (FROM base | LIMIT 1); FROM a, remote:a");
+        assertThat(result, instanceOf(UnionAll.class));
+        List<LogicalPlan> children = result.children();
+        assertThat(children, hasSize(2));
+        assertLimitOver(binding(children.get(0), "a"), "base");
+        assertUnresolvedRelation(children.get(1), "remote:a");
+    }
+
+    /**
+     * Metadata fields on the body's {@code FROM} stay on the body's relation, however many patterns it lists.
+     */
+    public void testBindingBodyWithPatternsKeepsItsMetadataFields() {
+        LogicalPlan result = parseAndResolveLet(
+            "LET x = (FROM employees, languages*, -languages_lookup METADATA _index | LIMIT 5); FROM x"
+        );
+        LogicalPlan body = binding(result, "x");
+        assertThat(body, instanceOf(Limit.class));
+        assertThat(((Limit) body).child(), instanceOf(UnresolvedMetadata.class));
+        UnresolvedMetadata metadata = (UnresolvedMetadata) ((Limit) body).child();
+        assertThat(metadata.metadataFields(), hasSize(1));
+        assertThat(metadata.metadataFields().get(0).name(), is("_index"));
+        assertUnresolvedRelation(metadata.child(), "employees,languages*,-languages_lookup");
     }
 
     // -----------------------------------------------------------------------

@@ -206,9 +206,8 @@ public class SchemaInternerTests extends ESTestCase {
     }
 
     private static DatasetField withChildren(String name) {
-        return new DatasetField(
+        return DatasetField.listOfStructs(
             name,
-            DataType.UNSUPPORTED,
             true,
             Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "qty", DatasetField.value("qty", DataType.LONG, true))
         );

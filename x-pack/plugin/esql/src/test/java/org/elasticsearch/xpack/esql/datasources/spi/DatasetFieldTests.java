@@ -48,29 +48,26 @@ public class DatasetFieldTests extends ESTestCase {
         qtyFirst.put("qty", DatasetField.value("qty", DataType.LONG, true));
         qtyFirst.put("sku", DatasetField.value("sku", DataType.KEYWORD, true));
 
-        DatasetField a = new DatasetField("items", DataType.OBJECT, true, skuFirst);
-        DatasetField b = new DatasetField("items", DataType.OBJECT, true, qtyFirst);
+        DatasetField a = DatasetField.struct("items", true, skuFirst);
+        DatasetField b = DatasetField.struct("items", true, qtyFirst);
         assertEquals(a, b);
         assertEquals(a.hashCode(), b.hashCode());
 
         Map<String, DatasetField> retyped = new LinkedHashMap<>(skuFirst);
         retyped.put("qty", DatasetField.value("qty", DataType.INTEGER, true));
-        assertNotEquals(a, new DatasetField("items", DataType.OBJECT, true, retyped));
+        assertNotEquals(a, DatasetField.struct("items", true, retyped));
     }
 
     /** A child must be keyed by its own name; a null key or another name is rejected. */
     public void testRejectsChildKeyedByAnotherName() {
         Map<String, DatasetField> renamed = Map.of("sku", DatasetField.value("qty", DataType.LONG, true));
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> new DatasetField("items", DataType.OBJECT, true, renamed)
-        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> DatasetField.struct("items", true, renamed));
         assertThat(e.getMessage(), equalTo("field [items] has child [qty] keyed as [sku]"));
         Map<String, DatasetField> nullKey = new LinkedHashMap<>();
         nullKey.put(null, DatasetField.value("qty", DataType.LONG, true));
         IllegalArgumentException nullKeyError = expectThrows(
             IllegalArgumentException.class,
-            () -> new DatasetField("items", DataType.OBJECT, true, nullKey)
+            () -> DatasetField.struct("items", true, nullKey)
         );
         assertThat(nullKeyError.getMessage(), equalTo("field [items] has child [qty] keyed as [null]"));
     }
@@ -89,11 +86,11 @@ public class DatasetFieldTests extends ESTestCase {
             assertThat(given.getKey(), not(sameInstance(given.getValue().name())));
         }
 
-        DatasetField items = new DatasetField("items", DataType.OBJECT, true, separateKeys);
+        DatasetField items = DatasetField.struct("items", true, separateKeys);
         for (Map.Entry<String, DatasetField> child : items.children().entrySet()) {
             assertThat(child.getKey(), sameInstance(child.getValue().name()));
         }
-        DatasetField canonical = new DatasetField("items", DataType.OBJECT, true, Map.of(sku.name(), sku, qty.name(), qty));
+        DatasetField canonical = DatasetField.struct("items", true, Map.of(sku.name(), sku, qty.name(), qty));
         assertThat(items, equalTo(canonical));
         // A map already keyed by the names is kept as it is.
         assertThat(items.withName("line_items").children(), sameInstance(items.children()));
@@ -102,10 +99,10 @@ public class DatasetFieldTests extends ESTestCase {
     /** {@code withName} renames the field and keeps its type, nullability and children. */
     public void testWithName() {
         Map<String, DatasetField> children = Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true));
-        DatasetField items = new DatasetField("items", DataType.OBJECT, false, children);
+        DatasetField items = DatasetField.struct("items", false, children);
 
         DatasetField renamed = items.withName("line_items");
-        assertThat(renamed, equalTo(new DatasetField("line_items", DataType.OBJECT, false, children)));
+        assertThat(renamed, equalTo(DatasetField.struct("line_items", false, children)));
         assertThat(items.name(), equalTo("items"));
         assertThat(DatasetField.value("a", DataType.LONG, true).withName("b"), equalTo(DatasetField.value("b", DataType.LONG, true)));
     }
@@ -113,9 +110,9 @@ public class DatasetFieldTests extends ESTestCase {
     /** {@code withNullability} sets nullability either way and keeps the name, type and children. */
     public void testWithNullability() {
         Map<String, DatasetField> children = Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true));
-        DatasetField items = new DatasetField("items", DataType.OBJECT, false, children);
+        DatasetField items = DatasetField.struct("items", false, children);
 
-        assertThat(items.withNullability(true), equalTo(new DatasetField("items", DataType.OBJECT, true, children)));
+        assertThat(items.withNullability(true), equalTo(DatasetField.struct("items", true, children)));
         assertThat(items.withNullability(true).withNullability(false), equalTo(items));
         assertFalse(items.nullable());
     }
@@ -138,7 +135,7 @@ public class DatasetFieldTests extends ESTestCase {
         for (String name : List.of("sku", "qty", "price", "dims")) {
             given.put(name, DatasetField.value(name, DataType.KEYWORD, true));
         }
-        DatasetField items = new DatasetField("items", DataType.OBJECT, true, given);
+        DatasetField items = DatasetField.struct("items", true, given);
         given.remove("sku");
 
         assertThat(items.children().keySet(), containsInAnyOrder("sku", "qty", "price", "dims"));
@@ -151,8 +148,8 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(HeapEstimates.columnBytes(leaf), equalTo(HeapEstimates.columnBytes(2)));
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
-        DatasetField addr = new DatasetField("addr", DataType.OBJECT, true, Map.of("city", city));
-        DatasetField items = new DatasetField("items", DataType.UNSUPPORTED, true, Map.of("addr", addr, "id", leaf));
+        DatasetField addr = DatasetField.struct("addr", true, Map.of("city", city));
+        DatasetField items = DatasetField.listOfStructs("items", true, Map.of("addr", addr, "id", leaf));
         assertThat(
             HeapEstimates.columnBytes(items),
             equalTo(
@@ -171,8 +168,8 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(HeapEstimates.fieldBytes(leaf), equalTo(shell + HeapEstimates.stringBytes("id")));
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
-        DatasetField addr = new DatasetField("addr", DataType.OBJECT, true, Map.of("city", city));
-        DatasetField items = new DatasetField("items", DataType.UNSUPPORTED, true, Map.of("addr", addr, "id", leaf));
+        DatasetField addr = DatasetField.struct("addr", true, Map.of("city", city));
+        DatasetField items = DatasetField.listOfStructs("items", true, Map.of("addr", addr, "id", leaf));
         long addrBytes = shell + HeapEstimates.stringBytes("addr") + HeapEstimates.mapShapeBytes(addr.children()) + HeapEstimates
             .fieldBytes(city);
         assertThat(

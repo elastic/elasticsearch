@@ -1809,24 +1809,9 @@ public class SchemaReconciliationTests extends ESTestCase {
         StoragePath first = StoragePath.of("s3://b/a.parquet");
         StoragePath second = StoragePath.of("s3://b/b.parquet");
         StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
-        DatasetField agreed = new DatasetField(
-            "tags",
-            DataType.UNSUPPORTED,
-            true,
-            Map.of("t", DatasetField.value("t", DataType.KEYWORD, true))
-        );
-        DatasetField itemsA = new DatasetField(
-            "items",
-            DataType.UNSUPPORTED,
-            true,
-            Map.of("a", DatasetField.value("a", DataType.LONG, true))
-        );
-        DatasetField itemsB = new DatasetField(
-            "items",
-            DataType.UNSUPPORTED,
-            true,
-            Map.of("a", DatasetField.value("a", DataType.KEYWORD, true))
-        );
+        DatasetField agreed = DatasetField.listOfStructs("tags", true, Map.of("t", DatasetField.value("t", DataType.KEYWORD, true)));
+        DatasetField itemsA = DatasetField.listOfStructs("items", true, Map.of("a", DatasetField.value("a", DataType.LONG, true)));
+        DatasetField itemsB = DatasetField.listOfStructs("items", true, Map.of("a", DatasetField.value("a", DataType.KEYWORD, true)));
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
             first,
             new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(agreed, itemsA)), null, null),
@@ -1840,7 +1825,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
 
         assertEquals(
-            new ExternalSchema(List.of(agreed, DatasetField.value("items", DataType.UNSUPPORTED, true))),
+            new ExternalSchema(List.of(agreed, DatasetField.listOfStructs("items", true, Map.of()))),
             pinned.get(unlisted).fileSchema()
         );
     }
@@ -1921,7 +1906,7 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     private static ExternalSchema listColumnSchema(Map<String, DatasetField> children) {
         return new ExternalSchema(
-            List.of(DatasetField.value("id", DataType.LONG, false), new DatasetField("items", DataType.UNSUPPORTED, true, children))
+            List.of(DatasetField.value("id", DataType.LONG, false), DatasetField.listOfStructs("items", true, children))
         );
     }
 

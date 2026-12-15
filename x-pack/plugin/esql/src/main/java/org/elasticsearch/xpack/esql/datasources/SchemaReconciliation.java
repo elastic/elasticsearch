@@ -227,7 +227,10 @@ public final class SchemaReconciliation {
         for (int i = 0; i < pinned.size(); i++) {
             DatasetField column = pinned.get(i);
             boolean agreed = column.children().equals(other.get(i).children());
-            columns.add(agreed ? column : DatasetField.value(column.name(), column.dataType(), column.nullable()));
+            // A list the files describe differently is still a list: it keeps that, and loses the element's fields.
+            columns.add(
+                agreed ? column : new DatasetField(column.name(), column.dataType(), column.nullable(), column.repeated(), Map.of())
+            );
         }
         return new ExternalSchema(columns);
     }

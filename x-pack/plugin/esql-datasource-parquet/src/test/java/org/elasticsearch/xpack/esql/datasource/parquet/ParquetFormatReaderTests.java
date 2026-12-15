@@ -6932,7 +6932,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /**
      * Fields below a list count depth on from their column, the element one level below it and its fields one below
-     * that, against the same {@link ParquetFormatReader#MAX_STRUCT_FLATTENING_DEPTH} as top-level fields: a list two
+     * that, against the same {@link DatasetField#MAX_DEPTH} as top-level fields: a list two
      * levels above the cap types a value at the cap and types nothing below it.
      */
     public void testElementFieldsStopAtTheStructDepthCap() throws Exception {
@@ -6944,7 +6944,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             .as(LogicalTypeAnnotation.listType())
             .addField(Types.repeatedGroup().addField(element).named("list"))
             .named("items");
-        int listDepth = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 2;
+        int listDepth = DatasetField.MAX_DEPTH - 2;
         for (int i = 0; i < listDepth - 1; i++) {
             field = Types.optionalGroup().addField(field).named("s" + i);
         }
@@ -13064,9 +13064,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     public void testNestedStructDepthCap() throws Exception {
-        // Synthesize a struct that exceeds MAX_STRUCT_FLATTENING_DEPTH; assert the over-cap group
+        // Synthesize a struct that exceeds DatasetField.MAX_DEPTH; assert the over-cap group
         // surfaces as a single UNSUPPORTED attribute (no infinite loop).
-        int over = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 4;
+        int over = DatasetField.MAX_DEPTH + 4;
         Type field = Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("leaf");
         for (int i = 0; i < over; i++) {
             field = Types.optionalGroup().addField(field).named("g" + i);
@@ -13086,7 +13086,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(DataType.UNSUPPORTED, attr.dataType());
         assertEquals(
             "expected name with cap+1 segments (the first over-cap level)",
-            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 1,
+            DatasetField.MAX_DEPTH + 1,
             attr.name().split("\\.").length
         );
     }

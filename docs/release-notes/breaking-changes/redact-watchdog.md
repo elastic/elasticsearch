@@ -1,7 +1,7 @@
 ---
 navigation_title: "Redact processor timeout"
 applies_to:
-  stack: ga 9.5.9
+  stack: ga 9.5
   serverless: ga
 ---
 

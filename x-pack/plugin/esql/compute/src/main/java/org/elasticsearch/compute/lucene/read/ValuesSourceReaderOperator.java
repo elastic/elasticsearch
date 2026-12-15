@@ -847,6 +847,14 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
         public BlockLoader loader() {
             return loader;
         }
+
+        /**
+         * Fields that load from the same shard with equal, non-{@code null} identities can share one read.
+         */
+        @Nullable
+        public Object identity() {
+            return identity;
+        }
     }
 
     public interface ConverterFactory {

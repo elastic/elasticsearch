@@ -663,3 +663,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testPolicyFailure
+  issue: https://github.com/elastic/elasticsearch/issues/170273

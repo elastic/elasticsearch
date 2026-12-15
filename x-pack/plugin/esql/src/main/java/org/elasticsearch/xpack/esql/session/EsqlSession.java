@@ -176,6 +176,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.CombineDisjunctions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceRegexMatch;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
@@ -1426,7 +1427,11 @@ public class EsqlSession {
             case FastPathParser.Or or -> {
                 Expression left = fastPathCondition(or.left(), byName, optimizerContext);
                 Expression right = fastPathCondition(or.right(), byName, optimizerContext);
-                yield left == null || right == null ? null : new Or(or.source(), left, right);
+                // The logical optimizer's rewrite of equalities on one field into an IN, which is what the data nodes are sent:
+                // nodes of older versions do not report the same warnings for the disjunction.
+                yield left == null || right == null
+                    ? null
+                    : new CombineDisjunctions().rule(new Or(or.source(), left, right), optimizerContext);
             }
             case FastPathParser.Not not -> {
                 Expression child = fastPathCondition(not.child(), byName, optimizerContext);

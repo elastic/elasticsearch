@@ -490,11 +490,11 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         );
         DatasetField items = new DatasetField(
             "items",
-            DataType.KEYWORD,
+            DataType.UNSUPPORTED,
             true,
             Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true), "dims", dims)
         );
-        DatasetField tags = new DatasetField("tags", DataType.KEYWORD, true, Map.of("v", datasetColumn("v", DataType.KEYWORD, true)));
+        DatasetField tags = new DatasetField("tags", DataType.UNSUPPORTED, true, Map.of("v", datasetColumn("v", DataType.KEYWORD, true)));
         List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), items, tags);
         List<Attribute> output = List.of(referenceAttribute("id", DataType.LONG), referenceAttribute("items", DataType.KEYWORD));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(

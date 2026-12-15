@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.Build;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -78,11 +81,49 @@ public class DatasetFieldSerializerTests extends ESTestCase {
     public void testChildDepthIsBounded() throws IOException {
         assertRoundTrip(nested(DatasetFieldSerializer.MAX_CHILD_DEPTH));
 
+        String refusal = "dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels";
+        DatasetField tooDeep = nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1);
+        // The writer refuses it, so a schema this deep fails where it was built and not on every node it is sent to.
+        IOException onWrite = expectThrows(IOException.class, () -> DatasetFieldSerializer.writeChildren(new BytesStreamOutput(), tooDeep));
+        assertEquals(refusal, onWrite.getMessage());
+
         BytesStreamOutput out = new BytesStreamOutput();
-        DatasetFieldSerializer.writeChildren(out, nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1));
+        writeUnchecked(out, tooDeep);
         StreamInput in = out.bytes().streamInput();
-        IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
-        assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());
+        IOException onRead = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
+        assertEquals(refusal, onRead.getMessage());
+    }
+
+    /** Writes {@code field}'s children as the serializer does, without its depth check, for a stream no writer produces. */
+    private static void writeUnchecked(BytesStreamOutput out, DatasetField field) throws IOException {
+        out.writeVInt(field.children().size());
+        for (DatasetField child : field.children().values()) {
+            out.writeString(child.name());
+            out.writeString(child.dataType().typeName());
+            out.writeBoolean(child.nullable());
+            writeUnchecked(out, child);
+        }
+    }
+
+    /** A type the peer's version does not know is refused by the writer, as {@link DataType#writeTo} refuses it. */
+    public void testTypeUnknownToThePeerIsRefusedOnWrite() throws IOException {
+        TransportVersion old = TransportVersion.minimumCompatible();
+        DataType unknownToOld = null;
+        for (DataType type : DataType.values()) {
+            if (type.supportedVersion().supportedOn(old, Build.current().isSnapshot()) == false) {
+                unknownToOld = type;
+                break;
+            }
+        }
+        assumeTrue("needs a data type the oldest compatible version does not know", unknownToOld != null);
+        DatasetField field = DatasetField.value("f", unknownToOld, true);
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(old);
+        QlIllegalArgumentException e = expectThrows(
+            QlIllegalArgumentException.class,
+            () -> DatasetFieldSerializer.writeField(out, field, false)
+        );
+        assertEquals("remote node at version [" + old + "] doesn't understand data type [" + unknownToOld + "]", e.getMessage());
     }
 
     /**
@@ -93,7 +134,7 @@ public class DatasetFieldSerializerTests extends ESTestCase {
         BytesStreamOutput leaf = new BytesStreamOutput();
         DatasetFieldSerializer.writeField(leaf, DatasetField.value("leaf", DataType.KEYWORD, true), true);
         BytesStreamOutput out = new BytesStreamOutput();
-        DatasetFieldSerializer.writeChildren(out, nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1));
+        writeUnchecked(out, nested(DatasetFieldSerializer.MAX_CHILD_DEPTH + 1));
         StreamInput in = out.bytes().slice(0, out.size() - leaf.size()).streamInput();
         IOException e = expectThrows(IOException.class, () -> DatasetFieldSerializer.readChildren(in));
         assertEquals("dataset field children nest deeper than [" + DatasetFieldSerializer.MAX_CHILD_DEPTH + "] levels", e.getMessage());

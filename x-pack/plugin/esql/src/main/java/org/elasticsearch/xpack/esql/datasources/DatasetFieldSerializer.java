@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -25,20 +27,32 @@ import java.util.Map;
 public final class DatasetFieldSerializer {
 
     /**
-     * How deep children may nest in a stream this class reads. A reader describes one level today; the bound stops a
-     * corrupt stream from recursing until the stack overflows.
+     * How deep children may nest in a stream this class writes or reads: as deep as schema inference follows structs.
+     * The bound stops a corrupt stream from recursing until the stack overflows, and the writer refuses what the reader
+     * would.
      */
-    static final int MAX_CHILD_DEPTH = 16;
+    static final int MAX_CHILD_DEPTH = 64;
 
     private DatasetFieldSerializer() {}
 
     /** Writes {@code field}, and its children if {@code withChildren}. */
     static void writeField(StreamOutput out, DatasetField field, boolean withChildren) throws IOException {
+        writeField(out, field, withChildren, 0);
+    }
+
+    private static void writeField(StreamOutput out, DatasetField field, boolean withChildren, int depth) throws IOException {
+        DataType type = field.dataType();
+        if (type.supportedVersion().supportedOn(out.getTransportVersion(), Build.current().isSnapshot()) == false) {
+            // As DataType#writeTo refuses it: the type is written by name here, so the name is checked here.
+            throw new QlIllegalArgumentException(
+                "remote node at version [" + out.getTransportVersion() + "] doesn't understand data type [" + type + "]"
+            );
+        }
         out.writeString(field.name());
-        out.writeString(field.dataType().typeName());
+        out.writeString(type.typeName());
         out.writeBoolean(field.nullable());
         if (withChildren) {
-            writeChildren(out, field);
+            writeChildren(out, field, depth + 1);
         }
     }
 
@@ -68,9 +82,17 @@ public final class DatasetFieldSerializer {
 
     /** Writes {@code field}'s children, recursively. A field without children writes a zero count. */
     static void writeChildren(StreamOutput out, DatasetField field) throws IOException {
+        writeChildren(out, field, 1);
+    }
+
+    private static void writeChildren(StreamOutput out, DatasetField field, int depth) throws IOException {
+        if (depth > MAX_CHILD_DEPTH && field.children().isEmpty() == false) {
+            // What the reader would refuse is refused here, where the schema was built, not on every node it is sent to.
+            throw new IOException("dataset field children nest deeper than [" + MAX_CHILD_DEPTH + "] levels");
+        }
         out.writeVInt(field.children().size());
         for (DatasetField child : field.children().values()) {
-            writeField(out, child, true);
+            writeField(out, child, true, depth);
         }
     }
 

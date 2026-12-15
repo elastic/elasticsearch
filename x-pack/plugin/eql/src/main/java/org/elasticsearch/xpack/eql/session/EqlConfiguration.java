@@ -17,6 +17,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.eql.action.EqlSearchTask;
+import org.elasticsearch.xpack.eql.action.ExternalPointInTime;
 import org.elasticsearch.xpack.eql.action.RequestDefaults;
 
 import java.time.ZoneId;
@@ -37,6 +38,7 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
     private final boolean allowPartialSearchResults;
     private final boolean allowPartialSequenceResults;
     private final boolean ccsMinimizeRoundtrips;
+    private final boolean fetchSource;
     private final String projectRouting;
     private final boolean crossProjectEnabled;
     private final ResolvedIndexExpressions resolvedIndexExpressions;
@@ -45,6 +47,8 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
     // EqlSearchRequest.resolvedTargetProjects: never serialized, because a caller's resolution describes the caller's
     // view of the mapping — a cross-cluster-proxied request must re-resolve on the executing cluster.
     private final transient FieldCapabilitiesResponse preResolvedFieldCaps;
+    @Nullable
+    private final transient ExternalPointInTime externalPointInTime;
 
     @Nullable
     private final QueryBuilder filter;
@@ -95,7 +99,9 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
             false,
             null,
             null,
-            RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS
+            RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS,
+            true,
+            null
         );
     }
 
@@ -121,7 +127,9 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         boolean crossProjectEnabled,
         ResolvedIndexExpressions resolvedIndexExpressions,
         @Nullable FieldCapabilitiesResponse preResolvedFieldCaps,
-        boolean ccsMinimizeRoundtrips
+        boolean ccsMinimizeRoundtrips,
+        boolean fetchSource,
+        @Nullable ExternalPointInTime externalPointInTime
     ) {
         super(zi, username, clusterName);
 
@@ -144,6 +152,18 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         this.crossProjectEnabled = crossProjectEnabled;
         this.resolvedIndexExpressions = resolvedIndexExpressions;
         this.preResolvedFieldCaps = preResolvedFieldCaps;
+        this.fetchSource = fetchSource;
+        this.externalPointInTime = externalPointInTime;
+    }
+
+    @Nullable
+    public ExternalPointInTime externalPointInTime() {
+        return externalPointInTime;
+    }
+
+    /** Whether the event query and the fetch of sequence and sample hits load {@code _source}, as {@code EqlSearchRequest} sets it. */
+    public boolean fetchSource() {
+        return fetchSource;
     }
 
     /** The caller-supplied merged field-caps for these indices, or {@code null} if the engine should self-resolve. */

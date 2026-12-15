@@ -448,14 +448,14 @@ public class IndexingShardRelocationAvoidListIT extends AbstractStatelessPluginI
         final long preMergeMaxFlushGen = sourceCommitService.getMaxPendingOrUploadedGeneration(sourceShard.shardId());
 
         // Fire force merge asynchronously. The merge itself plus onCommitCreation (which adds the
-        // phantom BlobReference to primaryTermAndGenToBlobReference) will complete, but the
+        // phantom BlobReference to blobReferenceMap) will complete, but the
         // subsequent flush's waitForCommitDurability will block forever because pauseUpload prevents
         // the upload of the new generation. We don't wait for the client response.
         client(indexNodeA).admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).execute(ActionListener.noop());
 
         // Poll until the force merge's flush has advanced maxGenerationToUploadForFlush.
         // getMaxGenerationToUploadForFlush advances after onCommitCreation (which adds the phantom
-        // entry to primaryTermAndGenToBlobReference) but before waitForCommitDurability (which blocks
+        // entry to blobReferenceMap) but before waitForCommitDurability (which blocks
         // because pauseUpload prevents the upload of generations > maxGenerationToUpload).
         assertBusy(() -> {
             assertThat(sourceCommitService.getMaxPendingOrUploadedGeneration(sourceShard.shardId()), greaterThan(preMergeMaxFlushGen));

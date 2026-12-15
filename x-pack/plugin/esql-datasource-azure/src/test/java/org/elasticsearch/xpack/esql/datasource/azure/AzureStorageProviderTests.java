@@ -68,6 +68,15 @@ public class AzureStorageProviderTests extends ESTestCase {
         assertEquals(List.of("wasbs", "wasb"), provider.supportedSchemes());
     }
 
+    public void testNullConfigurationNamesTheMissingAuthSettingsOnFirstUse() {
+        AzureStorageProvider provider = new AzureStorageProvider((AzureConfiguration) null, null, null);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> provider.newObject(StoragePath.of("wasbs://myaccount.blob.core.windows.net/container/data/sales.parquet"))
+        );
+        assertEquals(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
+    }
+
     public void testInvalidSchemeThrows() {
         AzureStorageProvider provider = new AzureStorageProvider(null, null, null);
         StoragePath s3Path = StoragePath.of("s3://my-bucket/path/to/file.parquet");

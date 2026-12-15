@@ -50,6 +50,7 @@ public final class ParquetReaderCounters implements FormatReadCounters {
     private final LongAdder rowGroupsTotal = new LongAdder();
     private final LongAdder rowGroupsKept = new LongAdder();
     private final LongAdder rowGroupsDictionaryFilterSkipped = new LongAdder();
+    private final LongAdder rowGroupsBloomFilterSkipped = new LongAdder();
 
     // Predicate pushdown (set when a non-null filter predicate was passed into the read path —
     // mirror of OrcReaderCounters.predicatePushdownUsed for cross-format consistency).
@@ -92,8 +93,9 @@ public final class ParquetReaderCounters implements FormatReadCounters {
      * Records one row group seen by the filter. {@code kept} is true when the row group survived
      * all filter levels and remains a candidate for column-index page filtering. parquet-mr does
      * not expose which level (stats / dictionary / bloom) rejected a group, so per-level rejections
-     * are not tracked; see {@link #addRowGroupsDictionaryFilterSkipped} for the groups on which the
-     * DICTIONARY level did not run at all.
+     * are not tracked; see {@link #addRowGroupsDictionaryFilterSkipped} and
+     * {@link #addRowGroupsBloomFilterSkipped} for the groups on which the DICTIONARY or BLOOMFILTER
+     * level did not run at all.
      */
     public void addRowGroupFiltered(boolean kept) {
         rowGroupsTotal.increment();
@@ -103,15 +105,28 @@ public final class ParquetReaderCounters implements FormatReadCounters {
     }
 
     /**
-     * Records row groups the filter ran without parquet-mr's DICTIONARY level. That includes groups
-     * whose dictionary pages were not pre-warmed (missing pages, sequential-preload fallback) and
-     * groups {@link FilterLevelUsefulness} marked not dictionary-useful after STATISTICS. Such
-     * groups can only be pruned by statistics and bloom filters. A dedicated bloom-skip counter
-     * is a follow-up (needs a transport version).
+     * Records row groups whose dictionary probe did not run. That includes groups already rejected
+     * by statistics or bloom, groups whose dictionary pages were not pre-warmed, and groups with no
+     * column a dictionary can prove false. A group the probe runs on is not counted, including one
+     * the probe drops. See {@link #addRowGroupsBloomFilterSkipped} for the bloom counterpart.
      */
     public void addRowGroupsDictionaryFilterSkipped(int count) {
         if (count > 0) {
             rowGroupsDictionaryFilterSkipped.add(count);
+        }
+    }
+
+    /**
+     * Records row groups whose bloom filter level did not run. That includes groups already
+     * rejected by statistics, and groups whose bloom pages of the predicate columns were not all
+     * pre-warmed (unknown bloom length or no pre-warm range). A group the bloom level runs on is
+     * not counted, including one it drops. Statistics rejections are counted exactly only when the
+     * statistics result is known per group; parquet-mr filters the other buckets in one call, so
+     * there a statistics rejection inside a bucket where bloom was allowed is not counted.
+     */
+    public void addRowGroupsBloomFilterSkipped(int count) {
+        if (count > 0) {
+            rowGroupsBloomFilterSkipped.add(count);
         }
     }
 
@@ -199,6 +214,7 @@ public final class ParquetReaderCounters implements FormatReadCounters {
             rowGroupsTotal.sum(),
             rowGroupsKept.sum(),
             rowGroupsDictionaryFilterSkipped.sum(),
+            rowGroupsBloomFilterSkipped.sum(),
             pageIndexUsed,
             rowsInKeptRowGroups.sum(),
             rowsAfterPageIndex.sum(),

@@ -24,7 +24,10 @@ import java.util.List;
 public record SliceSelection(Kind kind, List<String> names) {
 
     public enum Kind {
-        /** No slice was selected. Every slice is read, unless the field mapper that builds a query needs them by name. */
+        /**
+         * No slice was selected. Every slice is read, unless the field mapper that builds a query needs them by name. On a
+         * slice-enabled index only an internal reader such as reindex gets this far; a search is rejected first.
+         */
         UNSPECIFIED,
         /** One or more slices were selected by name. */
         NAMED

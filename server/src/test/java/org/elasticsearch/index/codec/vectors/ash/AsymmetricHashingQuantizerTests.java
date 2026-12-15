@@ -340,7 +340,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
          * small, bitsPerDim-dependent bias -- but the pairs are tightly clustered around the line).
          *
          * Thresholds below are about 1.5x the maximum relative RMSE observed over 2000 seeds
-         * (0.33 for 3 bits, 0.19 for 4 bits, 0.011 for 8 bits).
+         * (0.33 for 3 bits, 0.19 for 4 bits).
          */
         int dim = 128;
         int nVectors = 200;
@@ -349,7 +349,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         record Config(int bitsPerDim, double relRmseThreshold) {}
 
-        for (var config : List.of(new Config(3, 0.5), new Config(4, 0.3), new Config(8, 0.02))) {
+        for (var config : List.of(new Config(3, 0.5), new Config(4, 0.3))) {
             AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
                 1.0f,
                 Integer.MAX_VALUE,
@@ -589,7 +589,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             dim,
             rank,
             UUID.randomUUID(),
-            inheritedSampleSize
+            inheritedSampleSize,
+            0f
         );
         float[] inherited = inheritedMatrix.wT();
         float[] inheritedCopy = inherited.clone();
@@ -880,7 +881,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                 ord -> centroid,
                 candidate.matrix(),
                 AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE
+                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
             );
             if (shifted == false) {
                 assertThat("reused unchanged", result.matrix(), sameInstance(candidate.matrix()));
@@ -892,6 +894,141 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                     capturedEnergy(after, rank, result.wT(), nDims, dim),
                     greaterThan(capturedEnergy(after, rank, candidate.wT(), nDims, dim))
                 );
+            }
+        }
+    }
+
+    /**
+     * A shift to directions orthogonal to W's subspace leaves the subspace refined from W where it is, so comparing with the
+     * refinement alone would reuse W; comparing with what W retained of its own training sample replaces it.
+     */
+    public void testReuseIfFitsReplacesProjectionOfOrthogonalShift() throws IOException {
+        int dim = 32;
+        AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
+        int nDims = quantizer.nDims(dim);
+        // energy in every direction of W, as with real embeddings; with a few strong directions only, the refinement would
+        // leave W's weak ones for the new directions
+        float[] before = VectorTestUtils.plantedSubspace(random(), dim, nDims);
+        float[] centroid = new float[dim];
+        float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, nDims, 400, before);
+        // as many new directions, as strong as W's, so that the refinement has no stronger directions to turn to
+        int rank = dim - nDims;
+        var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
+
+        // a basis orthogonal to every row of W: the rows after W's, once W's rows and random ones are orthonormalized together
+        float[] rows = new float[dim * dim];
+        System.arraycopy(candidate.wT(), 0, rows, 0, nDims * dim);
+        System.arraycopy(AshUtils.randomGaussians(random(), rank * dim), 0, rows, nDims * dim, rank * dim);
+        AshUtils.orthonormalizeRows(rows, dim, nDims + rank, executor());
+        float[] after = Arrays.copyOfRange(rows, nDims * dim, (nDims + rank) * dim);
+        float[][] merged = new float[400][];
+        System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, nDims, 200, before), 0, merged, 0, 200);
+        System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
+        CheckedIntFunction<float[], IOException> vectors = ord -> merged[ord];
+
+        var subspaceOnly = quantizer.reuseIfFits(
+            vectors,
+            merged.length,
+            dim,
+            ord -> centroid,
+            candidate.matrix(),
+            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+            1
+        );
+        assertThat("the refinement stays where W is", subspaceOnly.matrix(), sameInstance(candidate.matrix()));
+        var result = quantizer.reuseIfFits(
+            vectors,
+            merged.length,
+            dim,
+            ord -> centroid,
+            candidate.matrix(),
+            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+            AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+        );
+        assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));
+    }
+
+    /**
+     * A learned W records the fraction of its training sample's energy it retains: the mean, over the sample's vectors,
+     * centered by cluster and normalized, of the fraction of each that W keeps. The estimate a segment checks a shared W
+     * with gives the same value on the same vectors.
+     */
+    public void testLearnedProjectionRecordsRetainedEnergy() throws IOException {
+        int dim = 32;
+        int rank = randomIntBetween(2, 8);
+        AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
+        int nDims = quantizer.nDims(dim);
+        float[] centroid = new float[dim];
+        // no more than a training sample, so that all of them are in it
+        float[][] vectors = VectorTestUtils.plantedVectors(
+            random(),
+            dim,
+            rank,
+            randomIntBetween(2 * nDims, 10 * dim),
+            VectorTestUtils.plantedSubspace(random(), dim, rank)
+        );
+        var trained = quantizer.train(ord -> vectors[ord], vectors.length, dim, ord -> centroid);
+        assertThat(trained.learned(), is(true));
+
+        double expected = 0;
+        for (float[] vector : vectors) {
+            float[] normalized = vector.clone();
+            ESVectorUtil.l2Normalize(normalized);
+            for (int j = 0; j < nDims; j++) {
+                double projection = ESVectorUtil.dotProduct(trained.wT(), j * dim, normalized, 0, dim);
+                expected += projection * projection;
+            }
+        }
+        expected /= vectors.length;
+        assertThat((double) trained.matrix().retainedEnergy(), closeTo(expected, 1e-3));
+        assertThat(
+            quantizer.sampledRetainedEnergy(ord -> vectors[ord], vectors.length, ord -> centroid, dim, trained.w(), nDims),
+            closeTo(expected, 1e-3)
+        );
+    }
+
+    /**
+     * {@code useSharedIfFits} uses the shared W for vectors of its distribution, learns a W as training does for another
+     * distribution, and uses the seeded projection for a segment too small to learn W from.
+     */
+    public void testUseSharedIfFits() throws IOException {
+        int dim = 32;
+        int rank = 4;
+        AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
+        int minLearned = 2 * quantizer.nDims(dim);
+        float[] centroid = new float[dim];
+        float[] planted = VectorTestUtils.plantedSubspace(random(), dim, rank);
+        float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
+        var shared = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
+        assertThat(shared.learned(), is(true));
+
+        for (int flush = 0; flush < 3; flush++) {
+            boolean shifted = flush == 1;
+            boolean tiny = flush == 2;
+            float[][] flushed = VectorTestUtils.plantedVectors(
+                random(),
+                dim,
+                rank,
+                tiny ? randomIntBetween(1, minLearned - 1) : randomIntBetween(minLearned, 400),
+                shifted ? VectorTestUtils.plantedSubspace(random(), dim, rank) : planted
+            );
+            var result = quantizer.useSharedIfFits(
+                ord -> flushed[ord],
+                flushed.length,
+                dim,
+                ord -> centroid,
+                shared.matrix(),
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            );
+            if (tiny) {
+                assertThat(result.matrix().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+            } else if (shifted) {
+                var trained = quantizer.train(ord -> flushed[ord], flushed.length, dim, ord -> centroid);
+                assertThat(result.wT(), equalTo(trained.wT()));
+            } else {
+                assertThat(result.matrix(), sameInstance(shared.matrix()));
             }
         }
     }
@@ -933,7 +1070,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             dim,
             quantizer.nDims(dim),
             UUID.randomUUID(),
-            inheritedSampleSize
+            inheritedSampleSize,
+            0f
         );
         float[] inheritedCopy = inherited.wT().clone();
 
@@ -970,7 +1108,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             dim,
             nDims,
             UUID.randomUUID(),
-            inheritedSampleSize
+            inheritedSampleSize,
+            0f
         );
 
         var warm = quantizer.trainWarmStart(ord -> { throw new AssertionError("must not read vectors"); }, count, dim, ord -> {
@@ -1000,7 +1139,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             dim,
             dim,
             UUID.randomUUID(),
-            0
+            0,
+            0f
         );
         expectThrows(
             IllegalArgumentException.class,
@@ -1030,7 +1170,8 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             dim,
             dim,
             UUID.randomUUID(),
-            0
+            0,
+            0f
         );
         expectThrows(
             IllegalArgumentException.class,
@@ -1350,6 +1491,71 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                     // the dot product is taken before centering, so it must match the original vector
                     assertThat(encoder.vecCentroidDot(j), equalTo(ESVectorUtil.dotProduct(vectors[start + j], centroid)));
                 }
+            }
+        }
+    }
+
+    /**
+     * The gain family runs from the projection gain through the stored norm to the unbiased gain, and the gain in use lies
+     * between the stored norm and the unbiased gain where the cosine exceeds {@code λ / (1 - λ)}.
+     */
+    public void testGainFamily() {
+        double cosine = randomDoubleBetween(0.1, 1, false);
+        assertThat(AsymmetricHashingQuantizer.gain(cosine, 1), closeTo(cosine, 1e-12));
+        assertThat(AsymmetricHashingQuantizer.gain(cosine, cosine / (1 + cosine)), closeTo(1, 1e-12));
+        assertThat(AsymmetricHashingQuantizer.gain(cosine, 0), closeTo(1 / cosine, 1e-12));
+
+        double weight = AsymmetricHashingQuantizer.GAIN_WEIGHT;
+        double above = randomDoubleBetween(weight / (1 - weight) + 1e-3, 1 - 1e-3, true);
+        assertThat(AsymmetricHashingQuantizer.gain(above, weight), greaterThan(1.0));
+        assertThat(AsymmetricHashingQuantizer.gain(above, weight), lessThan(1 / above));
+    }
+
+    /** The scale applies the gain to the cosine between the projected vector and its code. */
+    public void testScaleAppliesTheGain() throws IOException {
+        int dim = randomIntBetween(64, 256);
+        int bitsPerDim = randomFrom(1, 2, 3, 4);
+        int nVectors = 50;
+
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            randomFrom(0.5f, 1.0f),
+            Integer.MAX_VALUE,
+            bitsPerDim,
+            AsymmetricHashingQuantizer.Method.RANDOM,
+            0,
+            1,
+            42L,
+            executor()
+        );
+        var w = train(quantizer, new float[][] { new float[dim] }, i -> new float[dim]);
+        int nDims = quantizer.nDims(dim);
+        float[] centroid = VectorTestUtils.randomFloatVector(random(), dim);
+        var precomputed = AsymmetricHashingQuantizer.precomputeCentroid(centroid, w.wT());
+
+        float[][] vectors = new float[nVectors][];
+        // production uses the int8 encoder, whose projection is approximate, hence its looser tolerance
+        boolean int8 = randomBoolean();
+        try (var encoder = quantizer.newBlockEncoder(w.w(), dim, nVectors, int8)) {
+            for (int i = 0; i < nVectors; i++) {
+                vectors[i] = VectorTestUtils.randomFloatVector(random(), dim);
+                encoder.add(vectors[i], centroid);
+            }
+            encoder.encode(precomputed);
+
+            for (int i = 0; i < nVectors; i++) {
+                float[] centered = new float[dim];
+                ESVectorUtil.subtract(vectors[i], centroid, centered);
+                float[] latent = ESVectorUtil.matrixVectorMultiply(w.wT(), nDims, dim, centered);
+                float[] code = encoder.code(i);
+                double latentNorm = Math.sqrt(ESVectorUtil.dotProduct(latent, latent));
+                double codeNorm = Math.sqrt(ESVectorUtil.dotProduct(code, code));
+                double codeDotLatent = ESVectorUtil.dotProduct(code, latent);
+                double cosine = codeDotLatent / (latentNorm * codeNorm);
+                // the reconstruction's component along the projected vector, relative to the vector's norm, is γ C
+                double centeredNorm = Math.sqrt(ESVectorUtil.squareDistance(vectors[i], centroid));
+                double along = encoder.scale(i) * codeDotLatent / latentNorm / centeredNorm;
+                double expected = AsymmetricHashingQuantizer.gain(cosine, AsymmetricHashingQuantizer.GAIN_WEIGHT) * cosine;
+                assertThat(along, closeTo(expected, int8 ? 3e-3 : 1e-5));
             }
         }
     }

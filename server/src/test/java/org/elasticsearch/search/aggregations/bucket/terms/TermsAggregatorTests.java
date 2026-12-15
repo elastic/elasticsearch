@@ -143,6 +143,7 @@ import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -808,6 +809,37 @@ public class TermsAggregatorTests extends AggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(1).getDocCount());
             assertTrue(AggregationInspectionHelper.hasValue(result));
         }, new AggTestConfig(builder, ft1, ft2));
+    }
+
+    /**
+     * An unmapped field builds no filter, so the include/exclude regex is validated before the aggregator is built: a
+     * malformed pattern is rejected on it as on a mapped field.
+     */
+    public void testIncludeExcludeRegexIsValidated() throws Exception {
+        MappedFieldType ft = new KeywordFieldMapper.KeywordFieldType("field");
+        CheckedConsumer<RandomIndexWriter, IOException> buildIndex = iw -> iw.addDocument(
+            List.of(new SortedSetDocValuesField("field", new BytesRef("val000")))
+        );
+        for (String field : List.of("field", "unmapped")) {
+            for (IncludeExclude includeExclude : List.of(
+                new IncludeExclude("[", null, null, null),
+                new IncludeExclude(null, "[", null, null)
+            )) {
+                AggregationBuilder builder = new TermsAggregationBuilder("_name").userValueTypeHint(ValueType.STRING)
+                    .executionHint(randomFrom(TermsAggregatorFactory.ExecutionMode.values()).toString())
+                    .includeExclude(includeExclude)
+                    .field(field);
+                IllegalArgumentException e = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> testCase(
+                        buildIndex,
+                        (InternalAggregation result) -> fail("the regex must be rejected"),
+                        new AggTestConfig(builder, ft)
+                    )
+                );
+                assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+            }
+        }
     }
 
     private List<IndexableField> doc(MappedFieldType ft1, MappedFieldType ft2, String f1v1, String f1v2, String f2v) {

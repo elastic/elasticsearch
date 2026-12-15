@@ -47,6 +47,7 @@ import java.util.TreeSet;
 
 import static org.elasticsearch.search.aggregations.AggregationBuilders.sampler;
 import static org.elasticsearch.search.aggregations.AggregationBuilders.significantText;
+import static org.hamcrest.Matchers.containsString;
 
 public class SignificantTextAggregatorTests extends AggregatorTestCase {
     @Override
@@ -176,6 +177,35 @@ public class SignificantTextAggregatorTests extends AggregatorTestCase {
                     assertNull(terms.getBucketByKey("duplicate"));
                     assertTrue(AggregationInspectionHelper.hasValue(sampler));
 
+                }
+            }
+        }
+    }
+
+    /**
+     * An unmapped field builds no filter, so the include/exclude regex is validated before the aggregator is built: a
+     * malformed pattern is rejected on it as on a mapped field.
+     */
+    public void testIncludeExcludeRegexIsValidated() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean());
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(new StandardAnalyzer()))) {
+            indexDocuments(w);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                for (String field : List.of("text", "unmapped_text")) {
+                    for (IncludeExclude includeExclude : List.of(
+                        new IncludeExclude("[", null, null, null),
+                        new IncludeExclude(null, "[", null, null)
+                    )) {
+                        SignificantTextAggregationBuilder sigAgg = new SignificantTextAggregationBuilder("sig_text", field).includeExclude(
+                            includeExclude
+                        );
+                        SamplerAggregationBuilder aggBuilder = new SamplerAggregationBuilder("sampler").subAggregation(sigAgg);
+                        IllegalArgumentException e = expectThrows(
+                            IllegalArgumentException.class,
+                            () -> searchAndReduce(reader, new AggTestConfig(aggBuilder, textFieldType))
+                        );
+                        assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+                    }
                 }
             }
         }

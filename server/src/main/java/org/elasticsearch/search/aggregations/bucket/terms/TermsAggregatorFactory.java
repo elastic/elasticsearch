@@ -254,6 +254,7 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
         this.aggregatorSupplier = aggregatorSupplier;
         this.order = order;
         this.includeExclude = includeExclude;
+        IncludeExclude.validateRegex(includeExclude);
         this.executionHint = executionHint;
         this.collectMode = collectMode;
         this.bucketCountThresholds = bucketCountThresholds;

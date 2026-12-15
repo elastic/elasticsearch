@@ -10,172 +10,158 @@
 package org.elasticsearch.search.vectors;
 
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
+import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.VectorUtil;
-import org.elasticsearch.index.codec.vectors.cluster.BulkNeighborQueue;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
-import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
-import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
-import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
-import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextRescoreOversampleTestFixture;
+import org.elasticsearch.index.codec.vectors.diskbbq.TestIvfQueryConfigResolver;
+import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
 import org.elasticsearch.test.ESTestCase;
 
-import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
-import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextRescoreOversampleTestFixture.FIELD_NAME;
-import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.empty;
-import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * A leaf can retain candidates at or below the cutoff it shares with the other leaves, depending on when it adopted that
- * cutoff. A post-filter delegate hands its un-merged per-leaf candidates to {@link PostFilterKnnQuery}, where they would make
- * results unrepeatable and stand in for better matches, so it must not hand those over.
+ * A leaf can retain candidates below the cutoff it shares with the other leaves, depending on when it adopted that cutoff.
+ * {@link PostFilterKnnQuery} filters its delegate's un-merged per-leaf candidates, where those would make results differ
+ * between runs on the same reader, so a post-filter delegate must search its leaves independently.
  */
 public class IVFPostFilterSharedCutoffTests extends ESTestCase {
 
-    public void testCandidatesAtOrBelowCutoffAreDropped() {
-        long cutoff = BulkNeighborQueue.encodeRaw(7, 0.5f);
-        TopDocs mixed = topDocs(new ScoreDoc(1, 0.9f), new ScoreDoc(2, 0.5f), new ScoreDoc(3, 0.1f), new ScoreDoc(4, 0.6f));
-        TopDocs allAbove = topDocs(new ScoreDoc(5, 0.7f));
-        TopDocs none = topDocs();
-
-        TopDocs[] trimmed = AbstractIVFKnnVectorQuery.aboveSharedCutoff(new TopDocs[] { mixed, allAbove, none }, cutoff);
-
-        assertThat(trimmed[0].scoreDocs, arrayWithSize(2));
-        assertEquals(1, trimmed[0].scoreDocs[0].doc);
-        assertEquals(4, trimmed[0].scoreDocs[1].doc);
-        assertEquals(mixed.totalHits, trimmed[0].totalHits);
-        assertThat(trimmed[1], sameInstance(allAbove));
-        assertThat(trimmed[2], sameInstance(none));
-    }
-
-    public void testNothingDroppedWhenNoCutoffWasPublished() {
-        TopDocs[] perLeaf = { topDocs(new ScoreDoc(1, Float.NEGATIVE_INFINITY), new ScoreDoc(2, -3f)) };
-        assertThat(
-            AbstractIVFKnnVectorQuery.aboveSharedCutoff(perLeaf, AbstractMaxScoreKnnCollector.LEAST_COMPETITIVE),
-            sameInstance(perLeaf)
-        );
-    }
+    private static final String FIELD = "vector";
+    private static final int DIMS = 64;
+    private static final int K = 10;
+    private static final float OVERSAMPLE = 3f;
 
     /**
-     * The first segment holds only vectors far from the query, the second only near ones. Without an executor the far
-     * segment is searched first, before any cutoff exists, so it fills its queue; the near segment then publishes a cutoff
-     * above all of them.
+     * Clustered vectors over two large and many small segments, with a filter that rejects every doc of the query's own
+     * cluster so the result is drawn from the low end of each leaf's candidates. The same query on the same reader must
+     * return the same hits whether the leaves are searched one after another or concurrently.
      */
-    public void testPostFilterCandidatesScoreAboveSharedCutoff() throws IOException {
-        int dims = 64;
-        float[] queryVector = randomUnitVector(dims);
-        float[] opposite = new float[dims];
-        for (int i = 0; i < dims; i++) {
-            opposite[i] = -queryVector[i];
+    public void testPostFilteredResultsDoNotDependOnLeafSchedule() throws Exception {
+        int numCenters = 100;
+        float[][] centers = new float[numCenters][];
+        for (int c = 0; c < numCenters; c++) {
+            centers[c] = randomUnitVector();
         }
-        IvfSegmentConfig config = IvfSegmentConfig.of(
-            CentroidIndexFormat.FLAT,
-            new IvfSegmentConfig.OsqConfig(QuantEncoding.ONE_BIT_4BIT_QUERY),
-            false,
-            3f
+        int[] segmentSizes = new int[32];
+        Arrays.fill(segmentSizes, 150);
+        segmentSizes[0] = 12000;
+        segmentSizes[1] = 8000;
+        IndexWriterConfig iwc = new IndexWriterConfig().setCodec(TestUtil.alwaysKnnVectorsFormat(new ES950DiskBBQVectorsFormat(128, 4)))
+            .setMergePolicy(NoMergePolicy.INSTANCE);
+        List<ExecutorService> executors = List.of(
+            Executors.newFixedThreadPool(2),
+            Executors.newFixedThreadPool(4),
+            Executors.newFixedThreadPool(8)
         );
-        IndexWriterConfig iwc = new IndexWriterConfig().setCodec(
-            ESNextRescoreOversampleTestFixture.createDiskBbqCodec(
-                (state, fieldInfo) -> Optional.of(config),
-                IvfMergeConfigResolver.useCodecDefault()
-            )
-        ).setMergePolicy(NoMergePolicy.INSTANCE);
         try (Directory dir = newDirectory()) {
             try (IndexWriter writer = new IndexWriter(dir, iwc)) {
-                for (float[] center : new float[][] { opposite, queryVector }) {
-                    for (int i = 0; i < 2000; i++) {
+                int id = 0;
+                for (int size : segmentSizes) {
+                    for (int d = 0; d < size; d++) {
+                        int center = randomInt(numCenters - 1);
                         Document doc = new Document();
-                        doc.add(new KnnFloatVectorField(FIELD_NAME, near(center), VectorSimilarityFunction.EUCLIDEAN));
+                        doc.add(new KnnFloatVectorField(FIELD, near(centers[center]), VectorSimilarityFunction.DOT_PRODUCT));
+                        doc.add(new StringField("id", Integer.toString(id++), Field.Store.NO));
+                        doc.add(new StringField("pass", center % 5 != 0 ? "y" : "n", Field.Store.NO));
                         writer.addDocument(doc);
                     }
                     writer.commit();
                 }
+                for (int d = 0; d < id / 10; d++) {
+                    writer.deleteDocuments(new Term("id", Integer.toString(randomInt(id - 1))));
+                }
+                writer.commit();
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                assertEquals(2, reader.leaves().size());
-                AtomicReference<SharedMinCompetitiveScore> shared = new AtomicReference<>();
-                var query = new IVFKnnFloatVectorQuery(
-                    FIELD_NAME,
-                    queryVector,
-                    10,
-                    500,
-                    null,
-                    1f,
-                    IvfQueryConfigResolver.from(true, false, 4, 3f, null),
-                    true
-                ) {
-                    @Override
-                    protected IVFCollectorManager getKnnCollectorManager(int k, SharedMinCompetitiveScore sharedScore) {
-                        shared.set(sharedScore);
-                        return super.getKnnCollectorManager(k, sharedScore);
-                    }
-                };
-
-                query.rewrite(new IndexSearcher(reader));
-
-                assertNotNull("two leaves must share a cutoff", shared.get());
-                long cutoff = shared.get().get();
-                assertNotEquals("a leaf must have published a cutoff", AbstractMaxScoreKnnCollector.LEAST_COMPETITIVE, cutoff);
-                float cutoffScore = BulkNeighborQueue.decodeScoreRaw(cutoff);
-
-                List<String> atOrBelow = new ArrayList<>();
-                int candidates = 0;
-                ScoreDoc[][] perLeafCandidates = query.getPostFilterCandidates();
-                for (int leaf = 0; leaf < perLeafCandidates.length; leaf++) {
-                    if (perLeafCandidates[leaf] == null) {
-                        continue;
-                    }
-                    for (ScoreDoc candidate : perLeafCandidates[leaf]) {
-                        candidates++;
-                        if (candidate.score <= cutoffScore) {
-                            atOrBelow.add("leaf=" + leaf + " doc=" + candidate.doc + " score=" + candidate.score);
+                List<String> differing = new ArrayList<>();
+                for (int q = 0; q < 40; q++) {
+                    float[] queryVector = near(centers[5 * randomInt(numCenters / 5 - 1)]);
+                    List<Integer> expected = search(new IndexSearcher(reader), queryVector);
+                    for (ExecutorService executor : executors) {
+                        for (int run = 0; run < 3; run++) {
+                            List<Integer> actual = search(new IndexSearcher(reader, executor), queryVector);
+                            if (expected.equals(actual) == false) {
+                                differing.add("query " + q + ": sequential " + expected + " concurrent " + actual);
+                            }
                         }
                     }
                 }
-                assertThat("the pool must not be empty", candidates, greaterThan(0));
-                assertThat("candidates at or below the shared cutoff " + cutoffScore, atOrBelow, empty());
+                assertThat(differing, empty());
+            }
+        } finally {
+            for (ExecutorService executor : executors) {
+                executor.shutdown();
+            }
+            for (ExecutorService executor : executors) {
+                assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
             }
         }
+    }
+
+    /** The sorted doc ids of the hits. Scores are left out: they can shift by a few ulps once the scoring kernels are compiled. */
+    private static List<Integer> search(IndexSearcher searcher, float[] queryVector) throws Exception {
+        // a cached filter reports a different cost than an uncached one, which is a separate source of variation
+        searcher.setQueryCache(null);
+        Query filter = new TermQuery(new Term("pass", "y"));
+        IVFKnnFloatVectorQuery inner = new IVFKnnFloatVectorQuery(
+            FIELD,
+            queryVector,
+            K,
+            100,
+            filter,
+            0f,
+            new TestIvfQueryConfigResolver(CentroidIndexFormat.FLAT, QuantEncoding.ONE_BIT_4BIT_QUERY, false, OVERSAMPLE)
+        );
+        Query query = new PostFilterKnnQuery(inner, filter, K, FIELD, null, PostFilterKnnQuery.DEFAULT_POST_FILTERING_THRESHOLD);
+        TopDocs topDocs = searcher.search(query, (int) Math.ceil(K * OVERSAMPLE));
+        List<Integer> hits = new ArrayList<>();
+        for (ScoreDoc scoreDoc : topDocs.scoreDocs) {
+            hits.add(scoreDoc.doc);
+        }
+        Collections.sort(hits);
+        return hits;
     }
 
     /** A unit vector close to {@code center}. */
     private static float[] near(float[] center) {
-        float[] vector = new float[center.length];
-        for (int i = 0; i < vector.length; i++) {
-            vector[i] = center[i] + 0.05f * (randomFloat() - 0.5f);
+        float[] vector = new float[DIMS];
+        for (int i = 0; i < DIMS; i++) {
+            vector[i] = center[i] + 0.3f * (randomFloat() - 0.5f);
         }
         VectorUtil.l2normalize(vector);
         return vector;
     }
 
-    private static float[] randomUnitVector(int dims) {
-        float[] vector = new float[dims];
-        for (int i = 0; i < dims; i++) {
+    private static float[] randomUnitVector() {
+        float[] vector = new float[DIMS];
+        for (int i = 0; i < DIMS; i++) {
             vector[i] = randomFloat() - 0.5f;
         }
         VectorUtil.l2normalize(vector);
         return vector;
-    }
-
-    private static TopDocs topDocs(ScoreDoc... scoreDocs) {
-        return new TopDocs(new TotalHits(scoreDocs.length, TotalHits.Relation.EQUAL_TO), scoreDocs);
     }
 }

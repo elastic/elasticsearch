@@ -783,13 +783,7 @@ public abstract class FullTextFunction extends Function
             return;
         }
         failures.add(
-            fail(
-                field,
-                "[{}] {} cannot search [{}]: only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched",
-                functionName(),
-                functionType(),
-                field.sourceText()
-            )
+            cannotSearchExpandedChild(this, field, "only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched")
         );
     }
 
@@ -810,24 +804,20 @@ public abstract class FullTextFunction extends Function
             );
         }
         if (field instanceof Attribute == false) {
-            return fail(
+            return cannotSearchExpandedChild(
+                function,
                 field,
-                "[{}] {} cannot search [{}]: only a field of an expanded nested field itself can be searched, not an expression over it",
-                function.functionName(),
-                function.functionType(),
-                field.sourceText()
+                "only a field of an expanded nested field itself can be searched, not an expression over it"
             );
         }
         if (plan instanceof Filter == false) {
-            return fail(
-                field,
-                "[{}] {} cannot search [{}], a field of an expanded nested field, outside a WHERE",
-                function.functionName(),
-                function.functionType(),
-                field.sourceText()
-            );
+            return cannotSearchExpandedChild(function, field, "it is a field of an expanded nested field, searched outside a WHERE");
         }
         return null;
+    }
+
+    private static Failure cannotSearchExpandedChild(FullTextFunction function, Expression field, String reason) {
+        return fail(field, "[{}] {} cannot search [{}]: {}", function.functionName(), function.functionType(), field.sourceText(), reason);
     }
 
     /**

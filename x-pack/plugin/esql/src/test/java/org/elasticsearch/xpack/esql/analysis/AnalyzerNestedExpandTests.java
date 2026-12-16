@@ -330,7 +330,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testMatchOnExpandedChildInAStatsFilterIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.sku, \"a\")",
-            containsString("[MATCH] function cannot search [items.sku], a field of an expanded nested field, outside a WHERE")
+            containsString(
+                "[MATCH] function cannot search [items.sku]: it is a field of an expanded nested field, searched outside a WHERE"
+            )
         );
     }
 

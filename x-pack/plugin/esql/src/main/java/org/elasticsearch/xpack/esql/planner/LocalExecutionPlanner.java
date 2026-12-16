@@ -198,6 +198,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -3092,12 +3093,11 @@ public class LocalExecutionPlanner {
             if (isIndexSearch(function)
                 && function instanceof Knn == false
                 && function.field().anyMatch(e -> e instanceof Attribute column && unreadable.contains(column.id()))) {
-                throw new IllegalArgumentException(
-                    "["
-                        + function.functionName()
-                        + "] cannot search ["
-                        + Expressions.name(function.field())
-                        + "]: only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched"
+                throw NestedPredicate.cannotSearch(
+                    "NESTED_EXPAND",
+                    function,
+                    Expressions.name(function.field()),
+                    "only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched"
                 );
             }
         });

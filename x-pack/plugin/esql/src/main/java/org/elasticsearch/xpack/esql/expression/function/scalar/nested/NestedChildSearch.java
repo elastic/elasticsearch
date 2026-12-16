@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -168,14 +169,14 @@ public final class NestedChildSearch {
                 String name = ((FieldAttribute) function.field()).fieldName().string();
                 for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
                     if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
-                        throw new IllegalArgumentException(
-                            "NESTED_EXPAND cannot search ["
-                                + name
-                                + "] with ["
-                                + function.functionName()
-                                + "]: it is a key of a flattened field in ["
-                                + shard.shardIdentifier()
-                                + "], which the expansion reads as a converted value"
+                        throw NestedPredicate.cannotSearch(
+                            "NESTED_EXPAND",
+                            function,
+                            name,
+                            Strings.format(
+                                "it is a key of a flattened field in [%s], which the expansion reads as a converted value",
+                                shard.shardIdentifier()
+                            )
                         );
                     }
                 }

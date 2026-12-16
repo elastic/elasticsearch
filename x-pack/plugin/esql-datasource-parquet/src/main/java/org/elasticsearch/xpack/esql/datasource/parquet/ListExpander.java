@@ -377,7 +377,7 @@ final class ListExpander implements Releasable {
         if (starts == reference) {
             return;
         }
-        if (rowsRead == 0 && starts.size() > 0 && continuesRow == false && starts.get(0) == false) {
+        if (rowsRead == 0 && starts.size() > 0 && starts.get(0) == false) {
             throw startsInsideRow(child.name);
         }
         int same = starts.firstDifference(reference, Math.min(entries, starts.size()));

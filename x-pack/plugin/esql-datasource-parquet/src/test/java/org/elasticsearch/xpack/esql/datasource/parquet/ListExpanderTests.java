@@ -25,6 +25,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
 import org.elasticsearch.xpack.esql.datasource.parquet.ListExpander.Expanded;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -42,10 +43,14 @@ import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 
 public class ListExpanderTests extends ListReadTestCase {
 
     private static final String NULL_ELEMENTS = "column [items]: lists with null elements";
+
+    /** Where values that cannot be converted are reported, as null; {@code null} fails the read instead. */
+    private SkipWarnings coercionWarnings;
 
     /** Two elements, an empty list, a null list, an element without a field, and a null element beside a real one. */
     public void testWorkedExample() throws IOException {
@@ -497,6 +502,33 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    public void testValuesThatCannotBeConverted() throws IOException {
+        File file = file(
+            "optional int64 qty; optional int64 ts (TIMESTAMP(MICROS,true));",
+            List.of(Map.of("qty", -1L, "ts", 1L), Map.of("qty", 5L, "ts", Long.MAX_VALUE)),
+            List.of(Map.of("qty", -2L, "ts", 2L)),
+            List.of(Map.of("qty", 6L, "ts", 3L))
+        );
+        DatasetField[] read = { value("qty", DataType.UNSIGNED_LONG), value("ts", DataType.DATE_NANOS) };
+        Exception e = expectThrows(Exception.class, () -> expand(file, 64, row -> true, read));
+        assertThat(e.getMessage(), containsString("column [items.qty]: cannot read [long] as [unsigned_long]"));
+
+        long five = NumericUtils.asLongUnsigned(5);
+        long six = NumericUtils.asLongUnsigned(6);
+        for (boolean filter : new boolean[] { false, true }) {
+            warnings.clear();
+            coercionWarnings = new SkipWarnings("conversion", warnings::add);
+            List<String> expected = new ArrayList<>(List.of("0: [null, 1000]", "0: [" + five + ", null]"));
+            if (filter == false) {
+                expected.add("1: [null, 2000]");
+            }
+            expected.add("2: [" + six + ", 3000]");
+            assertEquals(expected, expand(file, 64, row -> filter == false || row != 1, read));
+            assertThat(warnings, hasItem(containsString("column [items.qty]: cannot read [long] as [unsigned_long]")));
+            assertThat(warnings, hasItem(containsString("column [items.ts]: timestamps outside the [date_nanos] range")));
+        }
+    }
+
     public void testReadFailureNamesTheChildAndTheFile() {
         DataPageV1 page = v1(reps(0), defs(4), 1);
         int size = page.getUncompressedSize();
@@ -574,7 +606,18 @@ public class ListExpanderTests extends ListReadTestCase {
         BlockFactory factory
     ) {
         SkipWarnings nullElements = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warnings::add);
-        return new ListExpander(plan, pages, allPages, rows, rowsBefore, FILE, factory.breaker(), null, nullElements, warnings::add);
+        return new ListExpander(
+            plan,
+            pages,
+            allPages,
+            rows,
+            rowsBefore,
+            FILE,
+            factory.breaker(),
+            coercionWarnings,
+            nullElements,
+            warnings::add
+        );
     }
 
     private List<String> expand(

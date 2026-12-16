@@ -14,6 +14,7 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.junit.ClassRule;
@@ -77,6 +78,7 @@ public class ColumnarDocValuesSettingsFullClusterRestartIT extends Parameterized
 
     /** A single index template sets both the strict columnar mode and the guarded setting. */
     public void testSettingAndModeInSameTemplate() throws Exception {
+        assumeOldClusterAcceptsGuardedSettings();
         if (isRunningAgainstOldCluster()) {
             for (Combination combination : supportedCombinations("direct")) {
                 putIndexTemplate(combination, List.of(), settingsJson(combination.mode(), combination.setting()));
@@ -95,6 +97,7 @@ public class ColumnarDocValuesSettingsFullClusterRestartIT extends Parameterized
      * component template that holds it, the way an operator would fix a shared building block.
      */
     public void testSettingAndModeInDifferentComponentTemplates() throws Exception {
+        assumeOldClusterAcceptsGuardedSettings();
         if (isRunningAgainstOldCluster()) {
             for (Combination combination : supportedCombinations("component")) {
                 putComponentTemplate(combination.modeComponent(), settingsJson(combination.mode(), null));
@@ -108,6 +111,17 @@ public class ColumnarDocValuesSettingsFullClusterRestartIT extends Parameterized
                 combination -> putComponentTemplate(combination.settingComponent(), settingsJson(null, null))
             );
         }
+    }
+
+    /**
+     * Assume that the old cluster version predates the version that start rejecting the settings
+     * in columnar modes.
+     */
+    private static void assumeOldClusterAcceptsGuardedSettings() {
+        assumeTrue(
+            "the old cluster already rejects the doc values format settings on strict columnar indices",
+            getOldClusterIndexVersion().before(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS)
+        );
     }
 
     /**

@@ -61,6 +61,16 @@ final class MissingElements implements Releasable {
         return missing.get(entry);
     }
 
+    /** The first missing one in {@code [from, to)}, or {@code to}. */
+    int nextMissing(int from, int to) {
+        return missing.nextSet(from, to);
+    }
+
+    /** Whether any of the first {@code count} is a null element. */
+    boolean hasNullElement(int count) {
+        return nullElements != null && nullElements.nextSet(0, count) < count;
+    }
+
     boolean isNullElement(int entry) {
         return nullElements != null && nullElements.get(entry);
     }

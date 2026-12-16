@@ -21,8 +21,12 @@ import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerTests;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
+import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -88,6 +92,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class PlanFetchTests extends ESTestCase {
@@ -737,6 +742,23 @@ public class PlanFetchTests extends ESTestCase {
         );
         assertThat(fetched.collect(Fetch.class), hasSize(1));
         assertThat(applyTo(fetched), sameInstance(fetched));
+    }
+
+    /**
+     * Approximation checks the optimized plan again and fails on a {@link Fetch}, so an approximated plan stays eager.
+     * The plan needs a {@code FORK}: approximation accepts no other cut before its {@code STATS}.
+     */
+    public void testAnApproximatedPlanStaysEager() {
+        assumeTrue("needs approximation of a fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
+        LogicalPlan plan = logicalPlan(
+            "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | STATS s = SUM(salary)",
+            DISABLED
+        );
+        ApproximationVerifier.QueryProperties properties = ApproximationVerifier.verifyPlan(plan, TransportVersion.current());
+        assertThat("approximation accepts the plan", properties, notNullValue());
+        LogicalPlan approximated = ApproximationPlan.get(plan, properties, ApproximationSettings.DEFAULT);
+        assertThat(applyTo(approximated), sameInstance(approximated));
+        assertThat("the plan can use the fetch phase", applyTo(plan).collect(Fetch.class), hasSize(1));
     }
 
     /** One fetch loads the documents of every branch, so the branches must read the same indices. */

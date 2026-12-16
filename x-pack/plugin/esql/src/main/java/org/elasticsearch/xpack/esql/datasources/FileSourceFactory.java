@@ -77,6 +77,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -664,7 +665,12 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
-                List<Expression> pruningConditions = physicalPruningConditions(context);
+                // Built once: the pruning conditions and every file's projection both ask it of the scan's columns.
+                Map<String, String> renames = context.declaredReadSpec().renames();
+                Predicate<String> belowExpandedColumn = context.expandedColumns().isEmpty()
+                    ? name -> false
+                    : name -> ExpandedListFields.isBelowAny(context.expandedColumns(), name, renames);
+                List<Expression> pruningConditions = physicalPruningConditions(context, belowExpandedColumn);
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
                 }
@@ -735,9 +741,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // Additionally, deferred extraction is disabled when skip_row is active with declared-type
                 // coercion columns: the extractor runs after the page shape is fixed and cannot drop rows
                 // that fail coercion; the columnar iterator must do the filtering at emit time instead.
+                // Nor does a read that expands read any column late: every column is read with the elements.
                 boolean deferredExtraction = format instanceof ColumnExtractorAware
                     && context.deferredExtraction()
-                    && dropsRowsOnCoercionFailure == false;
+                    && dropsRowsOnCoercionFailure == false
+                    && context.expandedColumns().isEmpty();
 
                 // Once per read, so the two stats arguments below cannot straddle a toggle. An expanding read harvests nothing:
                 // its rows are elements, and a count of them recorded as the file's would answer a later COUNT(*) wrongly.
@@ -781,7 +789,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .deferredExtraction(deferredExtraction)
                     // Declared `path` renames, applied to reader-facing names (projection + read schema) at the last mile.
                     .renames(context.declaredReadSpec().renames())
-                    .expandedColumns(context.expandedColumns())
+                    .belowExpandedColumn(belowExpandedColumn)
                     // How a file's bytes get interpreted, bound to this query's declaration and applied per file by
                     // the operator factory. Computed here because the declared spec lives here; derived rather than
                     // shipped, so both sides reach the same value from what the coordinator already minted.
@@ -1000,7 +1008,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
         return physical;
     }
 
-    private static List<Expression> physicalPruningConditions(SourceOperatorContext context) {
+    private static List<Expression> physicalPruningConditions(SourceOperatorContext context, Predicate<String> belowExpandedColumn) {
         List<Expression> conditions = context.pruningConditions();
         List<Attribute> attrs = context.attributes();
         if (conditions.isEmpty() || attrs == null || attrs.isEmpty()) {
@@ -1014,7 +1022,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             // columns and statistics, which do not have it.
             if (isDataFieldBinding(attr)
                 && (partitionCols == null || partitionCols.contains(attr.name()) == false)
-                && ExpandedListFields.isBelowAny(context.expandedColumns(), attr.name(), renames) == false) {
+                && belowExpandedColumn.test(attr.name()) == false) {
                 bindings.put(attr.id(), attr);
             }
         }

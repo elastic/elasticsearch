@@ -217,10 +217,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // at the last mile via PhysicalNames, so readers stay rename-agnostic. Empty when the dataset declares no rename.
     private final Map<String, String> renames;
     /**
-     * The columns the reader expands, as {@link FormatReader#withExpansion} was given them; empty when it expands none. Their
-     * children are read under their names in the file, which a file's read schema does not list.
+     * Whether a query column is a child of a column the reader expands (see {@link FormatReader#withExpansion}), which a
+     * file's read schema does not list. Always false when the reader expands nothing.
      */
-    private final List<DatasetField> expandedColumns;
+    private final Predicate<String> belowExpandedColumn;
     /**
      * Turns one file's coordinator-minted read schema into the identity of how that file is being read, bound to this
      * query's declared read spec by the caller. Applied per FILE at each producing seam, never to the schema a reader
@@ -430,7 +430,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         Set<String> partitionColumnNames,
         Map<String, Object> partitionValues,
         Map<String, String> renames,
-        List<DatasetField> expandedColumns,
+        Predicate<String> belowExpandedColumn,
         Function<List<DatasetField>, String> readConfigFingerprinter,
         @Nullable List<DatasetField> unifiedReadSchema,
         ExternalSliceQueue sliceQueue,
@@ -526,7 +526,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.queryDataSchema = ExternalSchema.dataAttributesOf(attributes, this.partitionColumnNames);
         this.partitionValues = partitionValues != null ? partitionValues : Map.of();
         this.renames = renames == null ? Map.of() : renames;
-        this.expandedColumns = expandedColumns == null ? List.of() : List.copyOf(expandedColumns);
+        this.belowExpandedColumn = belowExpandedColumn == null ? name -> false : belowExpandedColumn;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
         this.sliceQueue = sliceQueue;
@@ -615,7 +615,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Set<String> partitionColumnNames;
         private Map<String, Object> partitionValues;
         private Map<String, String> renames = Map.of();
-        private List<DatasetField> expandedColumns = List.of();
+        private Predicate<String> belowExpandedColumn = name -> false;
         /** Turns one file's read schema into its read-configuration identity; see the factory field. */
         private Function<List<DatasetField>, String> readConfigFingerprinter = schema -> "";
         @Nullable
@@ -703,9 +703,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
-        /** The columns the reader was told to expand; their children stay in every file's projection. */
-        public Builder expandedColumns(List<DatasetField> expandedColumns) {
-            this.expandedColumns = expandedColumns == null ? List.of() : expandedColumns;
+        /** Whether a query column is a child of a column the reader was told to expand; such columns stay in every file's projection. */
+        public Builder belowExpandedColumn(Predicate<String> belowExpandedColumn) {
+            this.belowExpandedColumn = belowExpandedColumn;
             return this;
         }
 
@@ -899,7 +899,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 partitionColumnNames,
                 partitionValues,
                 renames,
-                expandedColumns,
+                belowExpandedColumn,
                 readConfigFingerprinter,
                 unifiedReadSchema,
                 sliceQueue,
@@ -1538,15 +1538,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * every name in {@code queryProjection}, so the result equals {@code queryProjection} (modulo
      * order). When {@code perFileReadSchema} is null (no pin from the coordinator), the original
      * projection passes through unchanged.
-     */
-    static List<String> perFileQueryProjection(List<String> queryProjection, @Nullable List<DatasetField> perFileReadSchema) {
-        return perFileQueryProjection(queryProjection, perFileReadSchema, name -> false);
-    }
-
-    /**
-     * As {@link #perFileQueryProjection(List, List)}, but every column {@code belowExpandedColumn} accepts is kept, after the
-     * file's own columns: a child of an expanded column is not a column of the file, so its read schema does not list it, and
-     * the reader fills it from the elements.
+     * <p>
+     * When the query reads a child of an expanded column ({@code belowExpandedColumn}), the children are kept although the
+     * read schema does not list them, the reader fills them from the elements, and the projection keeps the query's order.
      */
     static List<String> perFileQueryProjection(
         List<String> queryProjection,
@@ -1558,14 +1552,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         Set<String> wanted = new HashSet<>(queryProjection);
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
-        for (DatasetField attr : perFileReadSchema) {
-            if (wanted.contains(attr.name())) {
-                result.add(attr.name());
+        if (queryProjection.stream().anyMatch(belowExpandedColumn)) {
+            // A read that expands is asked for its columns in the query's order, the children among them: they are not columns
+            // of the file, so no file order places them, and a split with no column mapping takes the page as it comes.
+            Set<String> inFile = new HashSet<>();
+            for (DatasetField attr : perFileReadSchema) {
+                inFile.add(attr.name());
             }
-        }
-        for (String name : queryProjection) {
-            if (belowExpandedColumn.test(name) && result.contains(name) == false) {
-                result.add(name);
+            for (String name : queryProjection) {
+                if (ColumnExtractor.ROW_POSITION_COLUMN.equals(name) == false
+                    && (inFile.contains(name) || belowExpandedColumn.test(name))) {
+                    result.add(name);
+                }
+            }
+        } else {
+            for (DatasetField attr : perFileReadSchema) {
+                if (wanted.contains(attr.name())) {
+                    result.add(attr.name());
+                }
             }
         }
         // The synthetic deferred-extraction signal is never present in the file's read schema (it
@@ -1581,11 +1585,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             }
         }
         return result;
-    }
-
-    /** Whether a query column is a child of a column this factory's reader expands; see {@link ExpandedListFields#isBelow}. */
-    private boolean isBelowExpandedColumn(String columnName) {
-        return ExpandedListFields.isBelowAny(expandedColumns, columnName, renames);
     }
 
     /**
@@ -3126,7 +3125,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // may include columns absent from this file; perFileQueryProjection narrows to the columns
         // actually present, and the adapter (SchemaAdaptingIterator) null-fills the rest.
         List<DatasetField> perFileReadSchema = fileSplit.readSchema();
-        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, this::isBelowExpandedColumn);
+        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, belowExpandedColumn);
 
         CloseableIterator<Page> pages = null;
         SharedErrorBudget splitBudget = SharedErrorBudget.forPolicy(errorPolicy, fileSplit.path().objectName());
@@ -3498,7 +3497,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
-            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, this::isBelowExpandedColumn);
+            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, belowExpandedColumn);
             if (mapping != null && queryDataSchema.isEmpty() == false) {
                 mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols);
             }

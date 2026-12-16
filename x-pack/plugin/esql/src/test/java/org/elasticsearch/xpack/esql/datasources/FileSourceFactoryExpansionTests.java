@@ -17,6 +17,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -41,7 +43,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrate
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
-import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -189,7 +190,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
             .sliceQueue(new ExternalSliceQueue(List.of(split())))
             .build();
         List<List<Object>> rows = drive(factory(recording, false), context);
-        assertEquals(List.of("id", "items.qty"), recording.reads.getFirst().projectedColumns());
+        assertEquals("in the scan's order", List.of("items.qty", "id"), recording.reads.getFirst().projectedColumns());
         assertEquals(List.of(List.of(10L, 1L), List.of(20L, 1L), row(null, 2L), List.of(30L, 3L)), rows);
     }
 
@@ -239,53 +240,80 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals(expected, rows);
     }
 
-    /** Only the file factory hands the columns to a reader; the registry refuses any other source that is asked to expand. */
-    public void testTheRegistryRefusesToExpandThroughAnotherSource() throws IOException {
-        Recording recording = new Recording();
-        List<SourceOperatorContext> otherContexts = new ArrayList<>();
-        SourceOperatorFactoryProvider other = context -> {
-            otherContexts.add(context);
-            return new SourceOperator.SourceOperatorFactory() {
-                @Override
-                public SourceOperator get(DriverContext driverContext) {
-                    throw new UnsupportedOperationException("not driven");
-                }
-
-                @Override
-                public String describe() {
-                    return "other";
-                }
-            };
-        };
-        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(
-            Map.of("file", factory(recording, false)),
-            Map.of("other", other),
-            Runnable::run
+    /**
+     * Discovery sends no column mapping when the file's columns need none, and the page is then taken as it comes. The
+     * children are not columns of the file, so they must come back where the scan has them, whatever the mapping: first, in
+     * the middle or last, and also when the column they would swap with has the same type.
+     */
+    public void testASplitReadReturnsTheChildrenWhereTheScanHasThem() throws IOException {
+        FieldAttribute name = field("name", DataType.KEYWORD);
+        List<List<Attribute>> outputs = List.of(
+            List.of(qty, id, name),
+            List.of(id, qty, name),
+            List.of(id, name, qty),
+            List.of(qty, id),
+            List.of(id, qty)
         );
+        List<ColumnMapping> mappings = new ArrayList<>();
+        mappings.add(null);
+        mappings.add(new ColumnMapping(new int[] { 0, 1, 2 }, null));
+        for (ColumnMapping mapping : mappings) {
+            for (List<Attribute> output : outputs) {
+                Recording recording = new Recording();
+                SourceOperatorContext context = context(output).expandedColumns(List.of(ITEMS_QTY))
+                    .sliceQueue(new ExternalSliceQueue(List.of(split(mapping, ListExpansionContractTestCase.FILE_SCHEMA))))
+                    .build();
+                String what = "mapping " + (mapping == null ? "null" : "set") + ", output " + output.stream().map(Attribute::name).toList();
+                assertEquals(what, expectedRows(output), drive(factory(recording, false), context));
+            }
+        }
+    }
 
-        UnsupportedOperationException e = expectThrows(
-            UnsupportedOperationException.class,
-            () -> registry.factory(context(List.of(id, qty)).sourceType("other").expandedColumns(List.of(ITEMS_QTY)).build())
-        );
-        assertEquals("source type [other] cannot expand [items]", e.getMessage());
-        assertEquals("the source was never asked", List.of(), otherContexts);
+    /** The rows a scan with {@code output} reads from {@link #ROWS}, expanding {@code items}. */
+    private static List<List<Object>> expectedRows(List<Attribute> output) {
+        List<List<Object>> rows = new ArrayList<>();
+        for (Row row : ROWS) {
+            List<Element> elements = row.items() == null || row.items().isEmpty() ? Arrays.asList((Element) null) : row.items();
+            for (Element element : elements) {
+                List<Object> values = new ArrayList<>();
+                for (Attribute column : output) {
+                    values.add(switch (column.name()) {
+                        case "id" -> row.id();
+                        case "name" -> row.name();
+                        case "items.qty" -> element == null ? null : element.qty();
+                        default -> throw new IllegalArgumentException(column.name());
+                    });
+                }
+                rows.add(values);
+            }
+        }
+        return rows;
+    }
 
-        registry.factory(context(List.of(id)).sourceType("other").build());
-        assertEquals("with nothing to expand it reads as before", 1, otherContexts.size());
-
-        registry.factory(context(List.of(id, qty)).expandedColumns(List.of(ITEMS_QTY)).build());
-        assertEquals("the file factory still expands", List.of(List.of(ITEMS_QTY)), recording.expansions);
+    /** No column is read late over a read that expands. */
+    public void testAnExpandingReadDefersNoColumn() {
+        FileSourceFactory factory = fileSourceFactory(new ExtractorAwareReader(), false);
+        SourceOperatorContext.Builder context = context(List.of(id, qty)).deferredExtraction(true);
+        AsyncExternalSourceOperatorFactory plain = (AsyncExternalSourceOperatorFactory) factory.operatorFactory().create(context.build());
+        assertTrue("the control: without an expansion the read defers", plain.deferredExtractionEnabled());
+        AsyncExternalSourceOperatorFactory expanding = (AsyncExternalSourceOperatorFactory) factory.operatorFactory()
+            .create(context.expandedColumns(List.of(ITEMS_QTY)).build());
+        assertFalse(expanding.deferredExtractionEnabled());
     }
 
     /** Without the column, the split read keeps today's narrowing to the file's own columns. */
     public void testASplitReadWithoutAnExpansionAsksForTheFileColumnsOnly() {
         assertEquals(
             List.of("id"),
-            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("items.qty", "id"), splitReadSchema())
+            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("items.qty", "id"), splitReadSchema(), name -> false)
         );
     }
 
     private static FileSplit split() {
+        return split(new ColumnMapping(new int[] { 0, 1 }, null), splitReadSchema());
+    }
+
+    private static FileSplit split(@Nullable ColumnMapping mapping, List<DatasetField> readSchema) {
         return FileSplit.withReadSchema(
             "file",
             PATH,
@@ -294,8 +322,8 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
             "in-memory",
             Map.of(),
             Map.of(),
-            new ColumnMapping(new int[] { 0, 1 }, null),
-            splitReadSchema()
+            mapping,
+            readSchema
         );
     }
 
@@ -437,6 +465,42 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         @Override
         public List<String> fileExtensions() {
             return delegate.fileExtensions();
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /** A reader that can read columns late, and takes any expansion without changing. Never read. */
+    private static final class ExtractorAwareReader implements NoConfigFormatReader, ColumnExtractorAware {
+        @Override
+        public FormatReader withExpansion(List<DatasetField> columns) {
+            return this;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException("not read");
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public String formatName() {
+            return "in-memory";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".mem");
         }
 
         @Override

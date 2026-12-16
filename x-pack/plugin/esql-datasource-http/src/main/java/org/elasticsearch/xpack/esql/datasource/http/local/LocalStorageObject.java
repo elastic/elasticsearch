@@ -46,6 +46,7 @@ public final class LocalStorageObject extends AbstractMeteredStorageObject {
     private Long cachedLength;
     private Instant cachedLastModified;
     private Boolean cachedExists;
+    private Boolean cachedRegularFile;
     /** The modification time the listing reported, when this object was made from a listing entry. */
     private volatile String seededVersion;
 
@@ -139,6 +140,11 @@ public final class LocalStorageObject extends AbstractMeteredStorageObject {
         }
         long startNanos = System.nanoTime();
         try {
+            // The ranged open is what a retry layer pins. Fill the cache here so a short file is EOF,
+            // not a premature end of a range that ran past it.
+            if (cachedLength == null) {
+                cachedLength = Files.size(filePath);
+            }
             // READ_TO_END: read from position to the end of the file (no length() / size() lookup).
             return metered(new RangeInputStream(filePath, position, length));
         } finally {
@@ -171,14 +177,24 @@ public final class LocalStorageObject extends AbstractMeteredStorageObject {
     }
 
     @Override
+    public long knownLength() {
+        return cachedLength != null ? cachedLength : READ_TO_END;
+    }
+
+    @Override
     public long length() throws IOException {
-        if (cachedLength == null) {
+        Long len = cachedLength;
+        if (len == null) {
             fetchMetadata();
+            len = cachedLength;
         }
         if (cachedExists == Boolean.FALSE) {
             throw new NoSuchFileException(storagePath.objectName());
         }
-        return cachedLength;
+        if (cachedRegularFile == Boolean.FALSE || len == null) {
+            throw new IOException("Path is not a regular file: " + storagePath.objectName());
+        }
+        return len;
     }
 
     @Override
@@ -230,14 +246,17 @@ public final class LocalStorageObject extends AbstractMeteredStorageObject {
 
     private void fetchMetadata() throws IOException {
         if (Files.exists(filePath)) {
-            cachedExists = Boolean.TRUE;
             BasicFileAttributes attrs = Files.readAttributes(filePath, BasicFileAttributes.class);
-            cachedLength = attrs.size();
+            cachedRegularFile = attrs.isRegularFile();
+            // Directory size is OS-dependent (0 on NTFS, non-zero on POSIX); only regular files have a byte length.
+            cachedLength = attrs.isRegularFile() ? attrs.size() : null;
             cachedLastModified = attrs.lastModifiedTime().toInstant();
+            cachedExists = Boolean.TRUE;
         } else {
-            cachedExists = Boolean.FALSE;
-            cachedLength = 0L;
+            cachedRegularFile = Boolean.FALSE;
+            cachedLength = null;
             cachedLastModified = null;
+            cachedExists = Boolean.FALSE;
         }
     }
 

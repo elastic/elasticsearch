@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromSeq;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
@@ -87,12 +88,12 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         try {
             long rows = 0;
             for (int i = 0; i < pages.length; i++) {
-                int positions = randomIntBetween(1, 5);
-                pages[i] = new TestPage(i + 1, rows, positions);
-                rows += positions;
+                int size = randomIntBetween(1, 5);
+                pages[i] = new TestPage(i, rows, size);
+                rows += size;
             }
             var complete = new CountDownLatch(1);
-            appendPages(writer, pages, 0, rows, complete);
+            appendPages(writer, pages, 0, complete);
             safeAwait(complete);
 
             assertMetadata(
@@ -100,7 +101,40 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                 StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings)
                     .complete(false, 10, pages.length, rows)
             );
-            assertPages(streamId, pages, version);
+            assertPagesRead(streamId, pages, version, true);
+        } finally {
+            Releasables.close(pages);
+        }
+    }
+
+    public void testReadPagesOfIncompleteStream() throws Exception {
+        TransportVersion version = TransportVersion.current();
+        var writer = newWriter(version);
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
+        Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
+        List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
+
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
+        awaitCapacity(writer);
+
+        TestPage[] pages = new TestPage[randomIntBetween(1, 8)];
+        try {
+            long rows = 0;
+            for (int i = 0; i < pages.length; i++) {
+                int size = randomIntBetween(1, 5);
+                pages[i] = new TestPage(i, rows, size);
+                rows += size;
+                writer.appendPage(pages[i].offset(), pages[i].page());
+                awaitCapacity(writer);
+            }
+
+            assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings));
+            // the index is not refreshed while the stream runs, so the reads have to make the pages visible: only a read that finds
+            // nothing refreshes, so advance from the last seen page like a client would instead of expecting one read to see them all
+            assertBusy(() -> assertAllPagesRead(streamId, pages, version));
         } finally {
             Releasables.close(pages);
         }
@@ -117,13 +151,13 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
         String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
-        writer.markComplete(false, 10, 0, 0);
+        writer.markComplete(false, 10);
         awaitCapacity(writer);
 
-        writer.markFailed(false, 20, new RuntimeException("test"));
-        writer.markCanceled();
+        writer.markFailed(20, new RuntimeException("test"));
+        writer.markCanceled(20);
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
-            writer.appendPage(1, 0, page);
+            writer.appendPage(0, page);
         }
         awaitCapacity(writer);
 
@@ -131,6 +165,37 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             streamId,
             StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, 0, 0)
         );
+        assertFalse(client().prepareGet(INDEX, pageId(streamId, 0)).setRouting(streamId).get().isExists());
+    }
+
+    public void testPagesAppendedAfterFinalStatusAreIgnored() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
+        Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
+        List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
+
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
+        awaitCapacity(writer);
+        int storedRows = randomIntBetween(1, 5);
+        int storedPages = 1;
+        try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(0, storedRows))) {
+            writer.appendPage(0, page);
+        }
+        long took = randomNegativeLong();
+        writer.markCanceled(took);
+        try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, randomIntBetween(1, 5)))) {
+            writer.appendPage(storedRows, page);
+        }
+        awaitCapacity(writer);
+
+        assertMetadata(
+            streamId,
+            StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled(took, storedPages, storedRows)
+        );
+        assertTrue(client().prepareGet(INDEX, pageId(streamId, 0)).setRouting(streamId).get().isExists());
         assertFalse(client().prepareGet(INDEX, pageId(streamId, 1)).setRouting(streamId).get().isExists());
     }
 
@@ -144,10 +209,13 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         ZoneId zoneId = randomZone();
 
         String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
-        writer.markCanceled();
+        writer.markCanceled(7);
         awaitCapacity(writer);
 
-        assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled());
+        assertMetadata(
+            streamId,
+            StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled(7, 0, 0)
+        );
     }
 
     public void testReadMissingStream() {
@@ -185,22 +253,22 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
     public void testFailedItemFailsTheWriter() {
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
-        var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
-        writer.createStarted(
-            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
-            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
-            randomZone(),
-            List.of(),
-            Map.of(),
-            List.of()
-        );
+        var streamId = StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong()));
+        var expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        var first = newWriter(client(), TransportVersion.current(), failure::onResponse);
+        var second = newWriter(client(), TransportVersion.current(), failure::onResponse);
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
-            writer.appendPage(1, 0, page);
-            writer.appendPage(1, 0, page); // storing the same page twice is causing a conflict on non-metadata document
+            first.createStarted(streamId, expiration, randomZone(), List.of(), Map.of(), List.of());
+            first.appendPage(0, page);
+            awaitCapacity(first);
+
+            second.createStarted(streamId, expiration, randomZone(), List.of(), Map.of(), List.of());
+            second.appendPage(0, page);
         }
 
         assertThat(safeGet(failure).getMessage(), containsString("failed to store stream results"));
-        awaitCapacity(writer);
+        awaitCapacity(first);
+        awaitCapacity(second);
     }
 
     public void testFailedBulkFailsTheWriter() {
@@ -265,45 +333,65 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    private static void appendPages(SystemIndexStreamWriter writer, TestPage[] pages, int index, long rows, CountDownLatch complete) {
+    private static void appendPages(SystemIndexStreamWriter writer, TestPage[] pages, int index, CountDownLatch complete) {
         writer.onCapacity(() -> {
             var p = pages[index];
-            writer.appendPage(p.seq(), p.offset(), p.page);
+            writer.appendPage(p.offset(), p.page);
             if (index + 1 < pages.length) {
-                appendPages(writer, pages, index + 1, rows, complete);
+                appendPages(writer, pages, index + 1, complete);
             } else {
-                writer.markComplete(false, 10, pages.length, rows);
+                writer.markComplete(false, 10);
                 writer.onCapacity(complete::countDown);
             }
         });
     }
 
-    private void assertPages(String streamId, TestPage[] specs, TransportVersion version) throws IOException {
-        Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
-        systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
-        PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
-        new SystemIndexStreamReader(systemIndexClient).getStreamPages(
-            TransportReadStreamPagesAction.Request.fromSeq(streamId, specs[0].seq()),
-            future.delegateFailure((l, response) -> {
-                response.incRef();
-                l.onResponse(response);
-            })
-        );
-        var response = future.actionGet();
+    private void assertPagesRead(String streamId, TestPage[] specs, TransportVersion version, boolean resultEnded) throws IOException {
+        var response = readPages(streamId, specs[0].seq());
         try {
             assertThat(response.pages().size(), equalTo(specs.length));
             for (int i = 0; i < specs.length; i++) {
-                PageDocument page = response.pages().get(i);
-                assertThat(page.seq(), equalTo(specs[i].seq()));
-                assertThat(page.offset(), equalTo(specs[i].offset()));
-                assertThat(page.size(), equalTo(specs[i].size()));
-                assertThat(page.version(), equalTo(version));
-                try (var actual = page.asPage(TestBlockFactory.getNonBreakingInstance())) {
-                    assertThat(actual, equalTo(specs[i].page()));
-                }
+                assertPage(response.pages().get(i), specs[i], version);
             }
+            assertThat(response.resultEnded(), equalTo(resultEnded));
         } finally {
             response.decRef();
+        }
+    }
+
+    private void assertAllPagesRead(String streamId, TestPage[] specs, TransportVersion version) throws IOException {
+        int seq = 0;
+        while (seq < specs.length) {
+            var response = readPages(streamId, seq);
+            try {
+                assertFalse("no page from [" + seq + "] is visible", response.pages().isEmpty());
+                for (PageDocument page : response.pages()) {
+                    assertPage(page, specs[seq++], version);
+                }
+                assertFalse(response.resultEnded());
+            } finally {
+                response.decRef();
+            }
+        }
+    }
+
+    private TransportReadStreamPagesAction.Response readPages(String streamId, int fromSeq) {
+        Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
+        PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
+        new SystemIndexStreamReader(systemIndexClient).getStreamPages(fromSeq(streamId, fromSeq), future.delegateFailure((l, response) -> {
+            response.incRef();
+            l.onResponse(response);
+        }));
+        return future.actionGet();
+    }
+
+    private static void assertPage(PageDocument page, TestPage spec, TransportVersion version) throws IOException {
+        assertThat(page.seq(), equalTo(spec.seq()));
+        assertThat(page.offset(), equalTo(spec.offset()));
+        assertThat(page.size(), equalTo(spec.size()));
+        assertThat(page.version(), equalTo(version));
+        try (var actual = page.asPage(TestBlockFactory.getNonBreakingInstance())) {
+            assertThat(actual, equalTo(spec.page()));
         }
     }
 }

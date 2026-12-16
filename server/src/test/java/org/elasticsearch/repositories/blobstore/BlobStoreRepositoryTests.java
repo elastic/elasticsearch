@@ -53,6 +53,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.FinalizeSnapshotContext.UpdatedShardGenerations;
@@ -65,6 +66,7 @@ import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.ShardSnapshotResult;
 import org.elasticsearch.repositories.SnapshotShardContext;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.repositories.fs.FsRepository;
 import org.elasticsearch.snapshots.AbstractSnapshotIntegTestCase;
 import org.elasticsearch.snapshots.SnapshotId;
@@ -91,6 +93,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -200,6 +203,33 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
         assertEquals(repoData, ESBlobStoreRepositoryIntegTestCase.getRepositoryData(repository));
     }
 
+    public void testWriteLegacyIndexGenReturnsNoShardGenerations() {
+        final BlobStoreRepository repository = setupRepo();
+        final IndexId indexId = new IndexId("index", UUIDs.randomBase64UUID());
+        final SnapshotId snapshotId = new SnapshotId("snapshot", UUIDs.randomBase64UUID());
+        final IndexVersion version = IndexVersions.V_7_5_0;
+        final var details = new RepositoryData.SnapshotDetails(SnapshotState.SUCCESS, version, 1L, 2L, "");
+        final var updatedShardGenerations = new UpdatedShardGenerations(
+            ShardGenerations.builder().put(indexId, 0, new ShardGeneration(0L)).build(),
+            ShardGenerations.EMPTY
+        );
+        final RepositoryData repositoryData = RepositoryData.EMPTY.addSnapshot(snapshotId, details, updatedShardGenerations, null, null);
+        assertEquals(updatedShardGenerations.liveIndices(), repositoryData.shardGenerations());
+        final RepositoryData written = safeAwait(
+            listener -> repository.writeIndexGen(
+                repositoryData,
+                repositoryData.getGenId(),
+                version,
+                Function.identity(),
+                RepositoryDataPublicationHandler.NO_OP,
+                listener
+            )
+        );
+
+        assertEquals(ShardGenerations.EMPTY, written.shardGenerations());
+        assertEquals(List.of(snapshotId), written.getSnapshots(indexId));
+    }
+
     public void testIndexGenerationalFiles() throws Exception {
         final BlobStoreRepository repository = setupRepo();
         assertEquals(ESBlobStoreRepositoryIntegTestCase.getRepositoryData(repository), RepositoryData.EMPTY);
@@ -240,6 +270,7 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
                 newRepositoryData.getGenId(),
                 IndexVersion.current(),
                 Function.identity(),
+                updatedRepositoryData -> fail("failed write must not publish repository data"),
                 ActionTestUtils.assertNoSuccessListener(e -> {
                     assertThat(
                         asInstanceOf(RepositoryException.class, e).getMessage(),
@@ -359,6 +390,7 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
                     repositoryData.getGenId(),
                     IndexVersion.current(),
                     Function.identity(),
+                    RepositoryDataPublicationHandler.NO_OP,
                     listener
                 )
             ),
@@ -450,13 +482,21 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
     }
 
     private static void writeIndexGen(BlobStoreRepository repository, RepositoryData repositoryData, long generation) {
+        final var publishedData = new AtomicReference<RepositoryData>();
         safeAwait(
             (ActionListener<RepositoryData> listener) -> repository.writeIndexGen(
                 repositoryData,
                 generation,
                 IndexVersion.current(),
                 Function.identity(),
-                listener
+                updatedRepositoryData -> {
+                    assertEquals(updatedRepositoryData.getGenId(), repository.getMetadata().generation());
+                    assertTrue(publishedData.compareAndSet(null, updatedRepositoryData));
+                },
+                listener.safeMap(data -> {
+                    assertSame(data, publishedData.get());
+                    return data;
+                })
             )
         );
     }

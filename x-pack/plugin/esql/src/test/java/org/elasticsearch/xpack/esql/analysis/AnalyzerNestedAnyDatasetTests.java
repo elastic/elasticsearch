@@ -510,6 +510,14 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
+    public void testFullTextFunctionOverAnElementFieldIsNotBound() {
+        error(
+            datasetAnalyzer().minimumTransportVersion(NestedPredicate.FULL_TEXT),
+            "FROM dns | WHERE NESTED_ANY(answers, MATCH(answers.name, \"a\"))",
+            containsString("NESTED_ANY can only search a field")
+        );
+    }
+
     public void testStructChildIsNotAValue() {
         error(
             "FROM dns | WHERE NESTED_ANY(answers, answers.meta IS NOT NULL)",

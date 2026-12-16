@@ -26,7 +26,6 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
-import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
 import org.elasticsearch.xpack.esql.datasource.parquet.ListExpander.Expanded;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -51,6 +50,7 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** Where values that cannot be converted are reported, as null; {@code null} fails the read instead. */
     private SkipWarnings coercionWarnings;
+    private boolean dropsFailed;
 
     /** Two elements, an empty list, a null list, an element without a field, and a null element beside a real one. */
     public void testWorkedExample() throws IOException {
@@ -178,6 +178,8 @@ public class ListExpanderTests extends ListReadTestCase {
                 ) {
                     assertEquals(filter ? 500 : 1000, expanded.rows().length);
                     assertNotNull(((BytesRefBlock) expanded.children()[0]).asOrdinals());
+                    List<String> first = filter ? List.of("a0", "b", "a2", "b", "a1") : List.of("a0", "b", "a1", "b", "a2");
+                    assertEquals(first, values(expanded.children()[0]).subList(0, 5));
                 }
                 return null;
             });
@@ -232,7 +234,7 @@ public class ListExpanderTests extends ListReadTestCase {
         onRowGroup(file, blockFactory, List.of(value("qty", DataType.LONG)), expander -> {
             while (expander.nextBatch(10)) {
                 try (Expanded expanded = expander.read(null, expander.rows(), blockFactory)) {
-                    batches.add(expander.rows() + " rows, " + expanded.rows().length + " out, again " + expander.needsLastRowAgain());
+                    batches.add(expander.rows() + " rows, " + expanded.rows().length + " out, again " + expanded.lastRowGoesOn());
                 }
             }
             return null;
@@ -278,10 +280,6 @@ public class ListExpanderTests extends ListReadTestCase {
             pages(page(reps(0, 1), defs(4, 4), 1))
         );
         assertMalformed("[items.y] has [2] entries in the row group after row [100] where [items.x] has [3]", pages, 1);
-        // The same when the column declares the entries and its pages do not have them.
-        PageReader lying = new FakePages(3, List.of(page(reps(0, 1), defs(4, 4), 1)));
-        pages = Map.of("x", pages(page(reps(0, 1, 1), defs(4, 4, 4), 1)), "y", lying);
-        assertMalformed("[items.y] and [items.x] have different numbers of elements in row [101]", pages, 1);
     }
 
     public void testValueWhereTheReferenceHasNoElementFails() {
@@ -379,7 +377,7 @@ public class ListExpanderTests extends ListReadTestCase {
             rows = expandFake(Map.of("x", x, "y", y), 3, batch);
             assertEquals("the row has none", List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), rows);
             // A page without entries after it, as the row's end.
-            x = new FakePages(3, List.of(v1(reps(0, 0), defs(4, 2), 1), v1(reps(1), defs(2), 2), v1(reps(), defs(), 2)));
+            x = pages(v1(reps(0, 0), defs(4, 2), 1), v1(reps(1), defs(2), 2), v1(reps(), defs(), 2));
             y = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1));
             rows = expandFake(Map.of("x", x, "y", y), 2, batch);
             assertEquals("the last row has none", List.of("0: [1, 1]", "1: [null, null]"), rows);
@@ -399,12 +397,11 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** With no child to read, only levels are: the values are not even valid. */
     public void testCountWithoutChildren() {
-        Plan plan = ElementLeaves.resolve(
+        ExpansionPlan plan = ExpansionPlan.resolve(
             MessageTypeParser.parseMessageType(items("optional binary sku (STRING);")),
             request(),
-            FILE,
-            new ArrayList<>()
-        );
+            FILE
+        ).plan();
         assertEquals(List.of(), plan.fields());
         PageReader sku = pages(page(reps(0, 1, 0, 0, 0, 1), defs(4, 3, 0, 1, 2, 4), 1));
         assertEquals(List.of("0: []", "0: []", "1: []", "2: []", "3: []"), expand(plan, name -> sku, 4, 0, 3, row -> true, blockFactory));
@@ -420,6 +417,15 @@ public class ListExpanderTests extends ListReadTestCase {
             null
         );
         assertEquals(List.of("0: []", "0: []", "0: []", "1: []", "2: []", "3: []"), expand(file, between(1, 8), row -> true));
+    }
+
+    /** The last page can hold only more of an inner list, so it is no batch though pages were left. */
+    public void testLastPageWithoutEntries() {
+        MessageType schema = MessageTypeParser.parseMessageType(items(TAGS));
+        ExpansionPlan count = ExpansionPlan.resolve(schema, request(), FILE).plan();
+        int def = count.reference().maxDefLevel();
+        PageReader pages = pages(v1(reps(0, 1), 2, defs(def, def), 1), v1(reps(2, 2), 2, defs(def, def), 1));
+        assertEquals(List.of("0: []", "0: []"), expand(count, x -> pages, 1, 0, 64, row -> true, blockFactory));
     }
 
     /** The limit climbs from far too small until the read succeeds; every limit below that trips and leaves nothing charged. */
@@ -522,6 +528,41 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** An element with a value that cannot be converted gives no row, and takes no other element with it. */
+    public void testElementsThatCannotBeConvertedAreDropped() throws IOException {
+        dropsFailed = true;
+        coercionWarnings = new SkipWarnings("conversion", warnings::add);
+        Map<String, Object> bad = Map.of("qty", -1L, "s", "bad");
+        Map<String, Object> good = Map.of("qty", 5L, "s", "good");
+        String qty = Long.toString(NumericUtils.asLongUnsigned(5));
+        File file = file(
+            "optional int64 qty; optional binary s (STRING);",
+            List.of(good, bad, good),
+            List.of(bad),
+            Arrays.asList(null, bad, null),
+            List.of(),
+            List.of(bad, good)
+        );
+        DatasetField[] read = { value("qty", DataType.UNSIGNED_LONG), value("s", DataType.KEYWORD) };
+        String row = ": [" + qty + ", good]";
+        for (int maxEntries : new int[] { 1, 2, 64 }) {
+            for (int without : new int[] { -1, 0, 2 }) {
+                List<String> expected = new ArrayList<>(List.of("0" + row, "0" + row, "3: [null, null]", "4" + row));
+                expected.removeIf(r -> r.startsWith(without + ":"));
+                int[] failed = new int[1];
+                List<String> actual = onRowGroup(
+                    file,
+                    blockFactory,
+                    List.of(read),
+                    expander -> drain(expander, maxEntries, r -> r != without, blockFactory, () -> failed[0] += expander.failedElements())
+                );
+                assertEquals("batches of " + maxEntries + " without " + without, expected, actual);
+                assertEquals(without == -1 ? 4 : 3, failed[0]);
+            }
+        }
+        assertThat(warnings, hasItem(containsString("column [items.qty]: cannot read [long] as [unsigned_long]")));
+    }
+
     public void testReadFailureNamesTheChildAndTheFile() {
         DataPageV1 page = v1(reps(0), defs(4), 1);
         int size = page.getUncompressedSize();
@@ -534,7 +575,7 @@ public class ListExpanderTests extends ListReadTestCase {
         }
         // A count reads no child, so the failure names the list.
         MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x;"));
-        Plan count = ElementLeaves.resolve(schema, request(), FILE, new ArrayList<>());
+        ExpansionPlan count = ExpansionPlan.resolve(schema, request(), FILE).plan();
         Exception e = expectThrows(Exception.class, () -> expand(count, x -> pages(unreadable), 1, 0, 64, row -> true, blockFactory));
         assertThat(e.getMessage(), containsString("Failed to read Parquet column [items] in file [" + FILE + "]"));
     }
@@ -543,10 +584,20 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** Reads every batch, following the columns outside the list by their file row: {@code "row: [children]"}. */
     private static List<String> drain(ListExpander expander, int maxEntries, IntPredicate keep, BlockFactory factory) {
+        return drain(expander, maxEntries, keep, factory, () -> {});
+    }
+
+    private static List<String> drain(ListExpander expander, int maxEntries, IntPredicate keep, BlockFactory factory, Runnable afterBatch) {
         List<String> out = new ArrayList<>();
         int nextRow = 0;
         int lastRow = -1;
-        while (expander.nextBatch(maxEntries)) {
+        while (true) {
+            boolean hasMore = expander.hasMore();
+            if (expander.nextBatch(maxEntries) == false) {
+                assertFalse("there was another batch", hasMore);
+                return out;
+            }
+            assertTrue(hasMore);
             int[] kept = new int[expander.rows()];
             int count = 0;
             for (int r = 0; r < expander.rows(); r++) {
@@ -555,7 +606,9 @@ public class ListExpanderTests extends ListReadTestCase {
                 }
             }
             boolean keepsAll = count == expander.rows() && randomBoolean();
+            boolean goesOn;
             try (Expanded expanded = expander.read(keepsAll ? null : kept, count, factory)) {
+                goesOn = expanded.lastRowGoesOn();
                 assertTrue(expanded.rows().length <= maxEntries);
                 for (int i = 0; i < expanded.rows().length; i++) {
                     int row = expander.continuesRow() ? lastRow : nextRow + kept[expanded.rows()[i]];
@@ -567,18 +620,18 @@ public class ListExpanderTests extends ListReadTestCase {
                     out.add(row + ": " + children);
                 }
             }
+            afterBatch.run();
             if (expander.continuesRow() == false) {
                 nextRow += expander.rows();
                 lastRow = count == 0 ? -1 : nextRow - expander.rows() + kept[count - 1];
             }
-            assertTrue("a row that is needed again was kept", expander.needsLastRowAgain() == false || keep.test(nextRow - 1));
+            assertTrue("a row that is needed again was kept", goesOn == false || keep.test(nextRow - 1));
         }
-        return out;
     }
 
     private <T> T onRowGroup(File file, BlockFactory factory, List<DatasetField> read, CheckedFunction<ListExpander, T, IOException> use)
         throws IOException {
-        Plan plan = ElementLeaves.resolve(file.schema(), request(read.toArray(DatasetField[]::new)), FILE, warnings);
+        ExpansionPlan plan = ExpansionPlan.resolve(file.schema(), request(read.toArray(DatasetField[]::new)), FILE).plan();
         return onRowGroup(file.data(), rowGroup -> {
             try (ListExpander expander = expander(plan, rowGroup::getPageReader, true, rowGroup.getRowCount(), 0, factory)) {
                 return use.apply(expander);
@@ -591,7 +644,7 @@ public class ListExpanderTests extends ListReadTestCase {
     }
 
     private ListExpander expander(
-        Plan plan,
+        ExpansionPlan plan,
         Function<ColumnDescriptor, PageReader> pages,
         boolean allPages,
         long rows,
@@ -607,6 +660,7 @@ public class ListExpanderTests extends ListReadTestCase {
             rowsBefore,
             FILE,
             factory.breaker(),
+            dropsFailed,
             coercionWarnings,
             nullElements,
             warnings::add
@@ -614,7 +668,7 @@ public class ListExpanderTests extends ListReadTestCase {
     }
 
     private List<String> expand(
-        Plan plan,
+        ExpansionPlan plan,
         Function<String, PageReader> pages,
         long rows,
         long rowsBefore,

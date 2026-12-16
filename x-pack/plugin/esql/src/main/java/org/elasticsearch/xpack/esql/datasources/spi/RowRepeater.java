@@ -14,12 +14,14 @@ import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
+import org.elasticsearch.compute.data.arrow.BytesRefArrowBufBlock;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 /**
  * Repeats the rows of a batch once per element of an expanded list, for the columns outside the list. The result equals
- * {@link Block#filter}, without copying strings where that can be avoided.
+ * {@link Block#filter}, without copying strings where that can be avoided. A dictionary made here can hold equal strings twice,
+ * and strings that no row has. Grouping handles both.
  * <p>
  * Serves one batch, so that its string columns can share their ordinals.
  */
@@ -27,25 +29,24 @@ public final class RowRepeater implements Releasable {
 
     private final BlockFactory blockFactory;
     private final int[] rows;
-    private final int length;
+    private final int rowCount;
     private final boolean unchanged;
     private IntVector rowOrdinals;
 
     /**
      * @param rows for each output row, the batch row to take. Kept by the blocks this returns, so it must not change. It should
      *             name nearly every row of the batch: strings keep the whole batch's values alive.
-     * @param length how many entries of {@code rows} are used
      * @param rowCount how many rows the batch has
      */
-    public RowRepeater(BlockFactory blockFactory, int[] rows, int length, int rowCount) {
+    public RowRepeater(BlockFactory blockFactory, int[] rows, int rowCount) {
         this.blockFactory = blockFactory;
         this.rows = rows;
-        this.length = length;
-        this.unchanged = length == rowCount && isIdentity(rows, length);
+        this.rowCount = rowCount;
+        this.unchanged = rows.length == rowCount && isIdentity(rows);
     }
 
-    private static boolean isIdentity(int[] rows, int length) {
-        for (int i = 0; i < length; i++) {
+    private static boolean isIdentity(int[] rows) {
+        for (int i = 0; i < rows.length; i++) {
             if (rows[i] != i) {
                 return false;
             }
@@ -55,20 +56,23 @@ public final class RowRepeater implements Releasable {
 
     /** The repeated block. The caller closes both it and {@code block}. */
     public Block repeat(Block block) {
+        assert block.getPositionCount() == rowCount : block.getPositionCount() + " positions, expected " + rowCount;
         if (unchanged) {
             block.incRef();
             return block;
         }
-        if (block instanceof BytesRefBlock strings) {
+        // An Arrow block's vector is a view that does not keep the block's buffers, so its strings are copied.
+        if (block instanceof BytesRefBlock strings && block instanceof BytesRefArrowBufBlock == false) {
             OrdinalBytesRefBlock encoded = strings.asOrdinals();
             if (encoded != null) {
                 return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
             }
+            BytesRefVector vector = strings.asVector();
+            if (vector != null && vector.isConstant() == false) {
+                return withDictionary(rowOrdinals(), vector);
+            }
         }
-        if (block.asVector() instanceof BytesRefVector strings && strings.isConstant() == false) {
-            return withDictionary(rowOrdinals(), strings);
-        }
-        return block.filter(true, rows, 0, length);
+        return block.filter(true, rows);
     }
 
     private static Block withDictionary(Block ordinals, BytesRefVector dictionary) {
@@ -78,7 +82,7 @@ public final class RowRepeater implements Releasable {
 
     private Block rowOrdinals() {
         if (rowOrdinals == null) {
-            rowOrdinals = blockFactory.newIntArrayVector(rows, length);
+            rowOrdinals = blockFactory.newIntArrayVector(rows, rows.length);
         }
         rowOrdinals.incRef();
         return rowOrdinals.asBlock();

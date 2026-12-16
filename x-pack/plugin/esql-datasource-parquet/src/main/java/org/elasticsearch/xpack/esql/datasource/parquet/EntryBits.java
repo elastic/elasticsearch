@@ -41,7 +41,7 @@ final class EntryBits implements Releasable {
         if (count == 0) {
             return;
         }
-        if (head + size + count > words.length * 64L) {
+        if ((long) head + size + count > words.length * 64L) {
             makeRoom(count);
         }
         bits &= -1L >>> -count;

@@ -474,6 +474,24 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
+    /** Below the threshold is null, at or above it is not, in repeated and in bit-packed runs. */
+    public void testThresholdBelowTheMaximum() throws IOException {
+        int[] levels = new int[500];
+        for (int i = 0; i < levels.length; i++) {
+            levels[i] = i < 200 ? i / 50 : between(0, 3);
+        }
+        for (int threshold = 1; threshold <= 3; threshold++) {
+            DefinitionLevelDecoder decoder = newDecoder(levels, 3, threshold, false);
+            WordMask mask = new WordMask();
+            mask.reset(levels.length);
+            int notNull = decoder.readBatch(levels.length, mask, 0);
+            assertThat(notNull, equalTo(levels.length - mask.popCount()));
+            for (int i = 0; i < levels.length; i++) {
+                assertThat("threshold " + threshold + " at " + i, mask.get(i), equalTo(levels[i] < threshold));
+            }
+        }
+    }
+
     // --- helpers ---
 
     /**
@@ -481,6 +499,11 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
      * mimicking what a parquet-mr writer would emit for a page with this set of def levels.
      */
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
+        return newDecoder(defs, maxDefLevel, maxDefLevel, withLengthPrefix);
+    }
+
+    private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, int threshold, boolean withLengthPrefix)
+        throws IOException {
         int bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (
@@ -508,7 +531,7 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
             }
 
             DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
-            decoder.init(buf, maxDefLevel, withLengthPrefix);
+            decoder.init(buf, maxDefLevel, threshold, withLengthPrefix);
             return decoder;
         }
     }

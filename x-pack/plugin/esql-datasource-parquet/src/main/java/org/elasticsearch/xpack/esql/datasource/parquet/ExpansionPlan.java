@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -30,16 +31,16 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Finds the children of an expanded list in one file's schema: the Parquet leaf each is read from, the definition level of
- * an element, and the leaf whose levels say where rows and elements start.
- * <p>
- * A child follows the rules of an inferred column, also when its type is declared. One the file does not have is null. One
- * the file holds at a type that does not widen to the requested type is null, with a reason to warn about. A file that holds
- * the column as anything but a list of structs has no elements, with a reason too.
+ * Where one Parquet file holds an expanded list: the column each requested child is read from, and the column whose levels say
+ * where rows and elements start.
+ *
+ * @param column          the list's name
+ * @param elementDefLevel the definition level from which an entry is an element
+ * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
+ * @param fields          one per requested child, in path order
+ * @param reference       the narrowest child that is read, or another column of the element when none is
  */
-final class ElementLeaves {
-
-    private ElementLeaves() {}
+record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional, List<Field> fields, ColumnInfo reference) {
 
     /**
      * One requested child, named by its path below the element.
@@ -50,71 +51,73 @@ final class ElementLeaves {
     record Field(String name, @Nullable ColumnInfo info, boolean inFile) {}
 
     /**
-     * The list as one file holds it.
+     * What a file has of the request.
      *
-     * @param column          the list column's name
-     * @param elementDefLevel the definition level from which an entry is an element
-     * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
-     * @param fields          one per requested child, in path order
-     * @param reference       the leaf whose levels give the rows and elements: the narrowest child that is read, or another
-     *                        leaf of the element when none is
+     * @param plan        {@code null} when the file has no such list of structs, so that no row has elements
+     * @param nullReasons why the list, or a child, reads as null although the file has it
      */
-    record Plan(String column, int elementDefLevel, boolean elementOptional, List<Field> fields, ColumnInfo reference) {
-
-        /** Every leaf to read. */
-        Set<ColumnDescriptor> leaves() {
-            Set<ColumnDescriptor> leaves = new LinkedHashSet<>();
-            for (Field field : fields) {
-                if (field.info() != null) {
-                    leaves.add(field.info().descriptor());
-                }
-            }
-            leaves.add(reference.descriptor());
-            return leaves;
-        }
-
-        /** The dotted path of every leaf to read, as the iterator keys column chunks. */
-        Set<String> leafPaths() {
-            Set<String> paths = new LinkedHashSet<>();
-            leaves().forEach(leaf -> paths.add(String.join(".", leaf.getPath())));
-            return paths;
-        }
-
-        /** Which of {@link #fields} a projection means by {@code name}, or {@code -1} for a column outside the list. */
-        int indexOf(String name) {
-            for (int i = 0; i < fields.size(); i++) {
-                if (name.equals(column + "." + fields.get(i).name())) {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        /** Whether {@code name} is a requested child that the file has. */
+    record Resolved(@Nullable ExpansionPlan plan, List<String> nullReasons) {
+        /** Whether the file has the child a projection calls {@code name}, or has the list in another shape. */
         boolean isInFile(String name) {
-            int index = indexOf(name);
-            return index >= 0 && fields.get(index).inFile();
+            return plan == null ? nullReasons.isEmpty() == false : plan.isInFile(name);
         }
     }
 
     /**
-     * One child as the file holds it.
+     * One field of the element as the file holds it.
      *
-     * @param type             the field's node: a primitive when {@code typed}, otherwise the node described as unsupported
-     * @param pathBelowElement the schema path from the element to {@code type}
-     * @param typed            whether inference gives the field a type of its own rather than {@link DataType#UNSUPPORTED}
+     * @param typed whether inference gives it a type of its own rather than {@link DataType#UNSUPPORTED}
      */
     record Terminal(Type type, String[] pathBelowElement, boolean typed) {}
 
+    /** Every column to read. */
+    Set<ColumnDescriptor> leaves() {
+        Set<ColumnDescriptor> leaves = new LinkedHashSet<>();
+        for (Field field : fields) {
+            if (field.info() != null) {
+                leaves.add(field.info().descriptor());
+            }
+        }
+        leaves.add(reference.descriptor());
+        return leaves;
+    }
+
+    /** The dotted path of every column to read, as the iterator keys column chunks. */
+    Set<String> leafPaths() {
+        Set<String> paths = new LinkedHashSet<>();
+        leaves().forEach(leaf -> paths.add(String.join(".", leaf.getPath())));
+        return paths;
+    }
+
+    /** Which of {@link #fields} a projection calls {@code name}, negative for any other column. */
+    int indexOf(String name) {
+        if (name.startsWith(column + ".") == false) {
+            return -1;
+        }
+        Field child = new Field(name.substring(column.length() + 1), null, false);
+        return Collections.binarySearch(fields, child, Comparator.comparing(Field::name));
+    }
+
+    private boolean isInFile(String name) {
+        int index = indexOf(name);
+        return index >= 0 && fields.get(index).inFile();
+    }
+
     /**
-     * @param requested   the list column, pruned to the children to read
-     * @param nullReasons receives why the list, or a child, that the file has reads as null
-     * @return {@code null} when the file does not have the column as a list of structs, so no row has elements
-     * @throws IllegalArgumentException when the request is not for values of a list of structs, or the file has two fields of a
-     *                                  requested child's name, or an element without fields
+     * Finds the list in {@code fileSchema}. A child follows the rules of an inferred column: it is null when the file does not
+     * have it, or has it at a type that does not widen to the requested one.
+     *
+     * @param requested the list and the children to read
+     * @throws IllegalArgumentException when the request is not for values of a list of structs, or a name in it or in the file
+     *                                  is ambiguous, or the element has no columns
      */
+    static Resolved resolve(MessageType fileSchema, DatasetField requested, String fileLocation) {
+        List<String> nullReasons = new ArrayList<>();
+        return new Resolved(resolve(fileSchema, requested, fileLocation, nullReasons), nullReasons);
+    }
+
     @Nullable
-    static Plan resolve(MessageType fileSchema, DatasetField requested, String fileLocation, List<String> nullReasons) {
+    private static ExpansionPlan resolve(MessageType fileSchema, DatasetField requested, String fileLocation, List<String> nullReasons) {
         String column = requested.name();
         List<DatasetField> children = requestedChildren(requested, fileLocation);
         String[] colPath = find(fileSchema, column);
@@ -130,7 +133,7 @@ final class ElementLeaves {
         Type repeated = collection.asGroupType().getType(0);
         String[] repeatedPath = append(colPath, repeated.getName());
         if (fileSchema.getMaxRepetitionLevel(repeatedPath) != 1) {
-            nullReasons.add(notAListOfStructs(column, "a list inside a repeated field"));
+            nullReasons.add(notAListOfStructs(column, "a repeated list, or a list inside a repeated field"));
             return null;
         }
         // Two-level lists use the repeated group itself as the element.
@@ -138,24 +141,39 @@ final class ElementLeaves {
         int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
         boolean elementOptional = elementDef > fileSchema.getMaxDefinitionLevel(repeatedPath);
 
-        Map<String, Terminal> terminals = elementFields(element, colPath.length);
+        Set<String> structs = new HashSet<>();
+        Map<String, Terminal> terminals = elementFields(element, colPath.length, structs);
         List<Field> fields = new ArrayList<>(children.size());
         for (DatasetField child : children) {
-            ColumnInfo info = resolveField(fileSchema, elementPath, column, terminals, child, fileLocation, nullReasons);
-            fields.add(new Field(child.name(), info, isInFile(terminals, child.name())));
+            ColumnInfo info = resolveField(fileSchema, elementPath, column, terminals, structs, child, fileLocation, nullReasons);
+            fields.add(new Field(child.name(), info, terminals.containsKey(child.name()) || structs.contains(child.name())));
         }
+        List<ColumnDescriptor> fileColumns = fileSchema.getColumns();
         ColumnInfo reference = fields.stream()
             .map(Field::info)
             .filter(Objects::nonNull)
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
-            .orElseGet(() -> countLeaf(fileSchema, elementPath, column, fileLocation));
-        return new Plan(column, elementDef, elementOptional, List.copyOf(fields), reference);
+            .orElseGet(() -> countLeaf(fileColumns, elementPath, column, fileLocation));
+        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference);
+        checkUnambiguous(fileColumns, plan, fileLocation);
+        return plan;
+    }
+
+    /** The iterator keys column chunks by dotted path, so it could not tell two leaves with the same one apart. */
+    private static void checkUnambiguous(List<ColumnDescriptor> fileColumns, ExpansionPlan plan, String fileLocation) {
+        Set<ColumnDescriptor> leaves = plan.leaves();
+        Set<String> paths = plan.leafPaths();
+        for (ColumnDescriptor leaf : fileColumns) {
+            String path = String.join(".", leaf.getPath());
+            if (paths.contains(path) && leaves.contains(leaf) == false) {
+                throw refusal(plan.column(), fileLocation, "the file has two columns with the path [" + path + "]");
+            }
+        }
     }
 
     /**
-     * The schema path of a dotted column name. Any field on the way may have dots in its own name, so every one the name
-     * starts with is tried; a field with the whole name wins. The groups that encode a list, a map or a variant are no
-     * fields a name can mean.
+     * The schema path of a dotted column name. A field can have dots in its own name, so every field the name starts with is
+     * tried. A name does not go through the groups that encode a list, a map or a variant.
      */
     @Nullable
     static String[] find(GroupType group, String name) {
@@ -181,19 +199,20 @@ final class ElementLeaves {
         if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
             throw refusal(requested.name(), fileLocation, "only a list of structs can be expanded");
         }
+        Map<String, DatasetField> leaves;
+        try {
+            leaves = element.leaves();
+        } catch (IllegalArgumentException e) {
+            throw refusal(requested.name(), fileLocation, e.getMessage());
+        }
         List<DatasetField> children = new ArrayList<>();
-        element.leaves().forEach((path, child) -> {
+        leaves.forEach((path, child) -> {
             if (child.kind() != DatasetField.Kind.VALUE) {
                 throw refusal(requested.name(), fileLocation, "its child [" + path + "] is a list or a map");
             }
             children.add(child.withName(path));
         });
         return children;
-    }
-
-    /** Whether the element has a field, or a struct of fields, named {@code child}. */
-    private static boolean isInFile(Map<String, Terminal> terminals, String child) {
-        return terminals.containsKey(child) || terminals.keySet().stream().anyMatch(other -> other.startsWith(child + "."));
     }
 
     /** How one child is read, or {@code null} when it is null in every element. */
@@ -203,6 +222,7 @@ final class ElementLeaves {
         String[] elementPath,
         String column,
         Map<String, Terminal> terminals,
+        Set<String> structs,
         DatasetField requested,
         String fileLocation,
         List<String> nullReasons
@@ -217,7 +237,7 @@ final class ElementLeaves {
             if (terminals.containsKey(name)) {
                 throw refusal(column, fileLocation, "two of its children have the name [" + name + "]");
             }
-            if (isInFile(terminals, name)) {
+            if (structs.contains(name)) {
                 nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column + "." + name, DataType.UNSUPPORTED, wanted));
             }
             return null;
@@ -231,10 +251,10 @@ final class ElementLeaves {
     }
 
     /**
-     * The struct that inference ({@code ParquetFormatReader.describe}) describes as the element of {@code list}, or
-     * {@code null} when it describes the element as anything else, or does not describe it.
+     * The element of {@code list}, or {@code null} unless inference ({@code ParquetFormatReader.describe}) describes it as a
+     * struct.
      *
-     * @param listDepth the depth of the list column itself, counted from {@code 1} at the schema's top-level fields
+     * @param listDepth the depth of the list, {@code 1} for a top-level field
      */
     @Nullable
     static GroupType structElement(GroupType list, int listDepth) {
@@ -260,29 +280,29 @@ final class ElementLeaves {
     }
 
     /**
-     * The element's fields keyed by their dotted name below the element. Inference describes a tree
-     * ({@code ParquetFormatReader.describe}); this walk types exactly the values that tree types, under the dotted path a
-     * request names each by: a struct's fields flatten into its name, and a repeated field, a list, a map, anything
-     * inference leaves unsupported, or anything past {@link DatasetField#MAX_DEPTH}, is one untyped field.
+     * The element's fields by their dotted name below the element, going through structs only. It types exactly the fields that
+     * inference ({@code ParquetFormatReader.describe}) types; a repeated field, a list or a map is one untyped field.
      *
-     * @param listDepth the depth of the list column itself, counted from {@code 1} at the schema's top-level fields
+     * @param listDepth the depth of the list, {@code 1} for a top-level field
+     * @param structs   receives the dotted name of every struct gone through
      * @return the fields in schema order; a name that two of them share has a {@code null} value
      */
-    static Map<String, Terminal> elementFields(GroupType element, int listDepth) {
+    static Map<String, Terminal> elementFields(GroupType element, int listDepth, Set<String> structs) {
         Map<String, Terminal> out = new LinkedHashMap<>();
         for (Type field : element.getFields()) {
             // The list is at listDepth and its element one below, so the element's fields are two below.
-            collect(field, field.getName(), new String[] { field.getName() }, listDepth + 2, out);
+            collect(field, field.getName(), new String[] { field.getName() }, listDepth + 2, out, structs);
         }
         return out;
     }
 
-    private static void collect(Type field, String name, String[] path, int depth, Map<String, Terminal> out) {
+    private static void collect(Type field, String name, String[] path, int depth, Map<String, Terminal> out, Set<String> structs) {
         boolean withinDepth = depth <= DatasetField.MAX_DEPTH;
         boolean single = field.isRepetition(Type.Repetition.REPEATED) == false;
         if (withinDepth && single && field.isPrimitive() == false && isDescribedStruct(field.asGroupType())) {
+            structs.add(name);
             for (Type child : field.asGroupType().getFields()) {
-                collect(child, name + "." + child.getName(), append(path, child.getName()), depth + 1, out);
+                collect(child, name + "." + child.getName(), append(path, child.getName()), depth + 1, out, structs);
             }
             return;
         }
@@ -294,15 +314,14 @@ final class ElementLeaves {
      * The leaf to take levels from when no child is read. Every leaf of the element has an entry per element, so prefer one
      * outside an inner list, then the narrowest.
      */
-    private static ColumnInfo countLeaf(MessageType fileSchema, String[] elementPath, String column, String fileLocation) {
-        ColumnDescriptor best = fileSchema.getColumns()
-            .stream()
+    private static ColumnInfo countLeaf(List<ColumnDescriptor> fileColumns, String[] elementPath, String column, String fileLocation) {
+        ColumnDescriptor best = fileColumns.stream()
             .filter(desc -> isBelow(desc.getPath(), elementPath))
             .min(
                 Comparator.comparingInt(ColumnDescriptor::getMaxRepetitionLevel)
                     .thenComparingInt(desc -> widthRank(desc.getPrimitiveType().getPrimitiveTypeName()))
             )
-            .orElseThrow(() -> refusal(column, fileLocation, "its element has no fields"));
+            .orElseThrow(() -> refusal(column, fileLocation, "its element has no columns"));
         return leafInfo(best, ParquetFormatReader.convertParquetTypeToEsql(best.getPrimitiveType()));
     }
 

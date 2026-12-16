@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
@@ -22,11 +24,13 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.arrow.BytesRefArrowBufBlock;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.RandomBlock;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
@@ -61,10 +65,33 @@ public class RowRepeaterTests extends ComputeTestCase {
                 for (int maxValues : new int[] { 1, 3 }) {
                     int[] rows = randomRows(rowCount);
                     Block random = RandomBlock.randomBlock(factory, type, rowCount, nulls, 1, maxValues, 0, 0).block();
-                    try (random; RowRepeater repeater = new RowRepeater(factory, rows, rows.length, rowCount)) {
+                    try (random; RowRepeater repeater = new RowRepeater(factory, rows, rowCount)) {
                         assertMatchesFilter(repeater, random, rows);
                     }
                 }
+            }
+        }
+    }
+
+    /** An Arrow block's vector does not keep its buffers, so the result must not point into them. */
+    public void testArrowStringsOutliveTheirBlock() {
+        BlockFactory factory = blockFactory();
+        try (RootAllocator allocator = new RootAllocator(); VarCharVector arrow = new VarCharVector("strings", allocator)) {
+            arrow.allocateNew();
+            arrow.setSafe(0, "a".getBytes(StandardCharsets.UTF_8));
+            arrow.setSafe(1, "bb".getBytes(StandardCharsets.UTF_8));
+            arrow.setValueCount(2);
+            int[] rows = { 0, 0, 1 };
+            BytesRefBlock repeated;
+            try (BytesRefBlock block = BytesRefArrowBufBlock.of(arrow, factory); RowRepeater repeater = new RowRepeater(factory, rows, 2)) {
+                repeated = (BytesRefBlock) repeater.repeat(block);
+            }
+            arrow.clear();
+            try (repeated) {
+                BytesRef scratch = new BytesRef();
+                assertThat(repeated.getBytesRef(0, scratch).utf8ToString(), equalTo("a"));
+                assertThat(repeated.getBytesRef(1, scratch).utf8ToString(), equalTo("a"));
+                assertThat(repeated.getBytesRef(2, scratch).utf8ToString(), equalTo("bb"));
             }
         }
     }
@@ -75,7 +102,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         try (
             BytesRefBlock dictionary = strings(factory, "a", "b");
             IntVector ordinals = factory.newIntArrayVector(new int[] { 1, 0, 1 }, 3);
-            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 3)
+            RowRepeater repeater = new RowRepeater(factory, rows, 3)
         ) {
             ordinals.incRef();
             dictionary.asVector().incRef();
@@ -95,7 +122,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         try (
             BytesRefBlock first = strings(factory, "a", "b", "c");
             BytesRefBlock second = strings(factory, "x", "y", "x");
-            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 3);
+            RowRepeater repeater = new RowRepeater(factory, rows, 3);
             Block repeatedFirst = repeater.repeat(first);
             Block repeatedSecond = repeater.repeat(second)
         ) {
@@ -118,7 +145,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         try (
             BytesRefBlock dictionary = strings(factory, "a", "b");
             IntBlock.Builder ordinals = factory.newIntBlockBuilder(4);
-            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 4)
+            RowRepeater repeater = new RowRepeater(factory, rows, 4)
         ) {
             ordinals.appendInt(1).appendNull().beginPositionEntry().appendInt(0).appendInt(1).endPositionEntry().appendInt(0);
             dictionary.asVector().incRef();
@@ -132,10 +159,7 @@ public class RowRepeaterTests extends ComputeTestCase {
     public void testRepeatedBlockOutlivesItsSource() {
         BlockFactory factory = blockFactory();
         Block repeated;
-        try (
-            BytesRefBlock source = strings(factory, "a", "b");
-            RowRepeater repeater = new RowRepeater(factory, new int[] { 0, 1, 1 }, 3, 2)
-        ) {
+        try (BytesRefBlock source = strings(factory, "a", "b"); RowRepeater repeater = new RowRepeater(factory, new int[] { 0, 1, 1 }, 2)) {
             repeated = repeater.repeat(source);
         }
         try (repeated) {
@@ -150,7 +174,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         for (ElementType type : TYPES) {
             try (
                 Block block = RandomBlock.randomBlock(factory, type, rowCount, true, 1, 3, 0, 0).block();
-                RowRepeater repeater = new RowRepeater(factory, rows, rowCount, rowCount);
+                RowRepeater repeater = new RowRepeater(factory, rows, rowCount);
                 Block repeated = repeater.repeat(block)
             ) {
                 assertThat(repeated, sameInstance(block));
@@ -165,7 +189,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         try (
             Block number = factory.newConstantLongBlockWith(7L, 3);
             Block string = factory.newConstantBytesRefBlockWith(new BytesRef("p"), 3);
-            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 3)
+            RowRepeater repeater = new RowRepeater(factory, rows, 3)
         ) {
             for (Block constant : List.of(number, string)) {
                 assertMatchesFilter(repeater, constant, rows);
@@ -181,18 +205,8 @@ public class RowRepeaterTests extends ComputeTestCase {
     public void testSameLengthWithOtherRowsIsNotPassedThrough() {
         BlockFactory factory = blockFactory();
         int[] rows = { 0, 0, 2 };
-        try (BytesRefBlock block = strings(factory, "a", "b", "c"); RowRepeater repeater = new RowRepeater(factory, rows, 3, 3)) {
+        try (BytesRefBlock block = strings(factory, "a", "b", "c"); RowRepeater repeater = new RowRepeater(factory, rows, 3)) {
             assertMatchesFilter(repeater, block, rows);
-        }
-    }
-
-    public void testOnlyTheUsedPartOfRowsCounts() {
-        BlockFactory factory = blockFactory();
-        try (
-            BytesRefBlock block = strings(factory, "a", "b", "c");
-            RowRepeater repeater = new RowRepeater(factory, new int[] { 0, 0, 2, 7, 9 }, 3, 3)
-        ) {
-            assertMatchesFilter(repeater, block, new int[] { 0, 0, 2 });
         }
     }
 
@@ -202,7 +216,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         int[] rows = IntStream.range(0, 40).map(i -> i / 10).toArray();
         try (
             BytesRefBlock block = strings(factory, "a", "b", "a", "b", "unused");
-            RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 5);
+            RowRepeater repeater = new RowRepeater(factory, rows, 5);
             Block repeated = repeater.repeat(block);
             BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF)), factory, 1000, false)
         ) {
@@ -241,7 +255,7 @@ public class RowRepeaterTests extends ComputeTestCase {
             int[] rows = IntStream.range(0, 4 * perRow).map(i -> i / perRow).toArray();
             try (
                 BytesRefBlock block = strings(factory, "a", "b", "a", "d", "e");
-                RowRepeater repeater = new RowRepeater(factory, rows, rows.length, 5);
+                RowRepeater repeater = new RowRepeater(factory, rows, 5);
                 Block repeated = repeater.repeat(block);
                 BytesStreamOutput out = new BytesStreamOutput()
             ) {

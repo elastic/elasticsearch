@@ -148,8 +148,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final String fileLocation;
     /** See {@link #coercionWarnings()}. */
     private SkipWarnings coercionWarnings;
-    /** See {@link #childCoercionWarnings()}. */
-    private SkipWarnings childCoercionWarnings;
     /** See {@link #nullElementWarnings()}. */
     private SkipWarnings nullElementWarnings;
     private final ParquetColumnDecoding.ListCorruptionHandler listCorruptionHandler;
@@ -175,7 +173,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final ColumnInfo[] columnInfos;
     /** The list this read expands, as the file holds it; {@code null} when it expands none or the file does not have it. */
     @Nullable
-    private final ElementLeaves.Plan expansionPlan;
+    private final ExpansionPlan expansionPlan;
     /** Per column, which child of the expanded list it is, or {@code -1}; {@code null} without {@link #expansionPlan}. */
     @Nullable
     private final int[] childOfColumn;
@@ -347,10 +345,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /** Reads the expanded list in the current row group; {@code null} without {@link #expansionPlan}. */
     @Nullable
     private ListExpander expander;
-    /**
-     * One position per column, null for a child: the last row of the last batch, while its list may go on in the next one.
-     * {@code null} when it does not, or the row was dropped.
-     */
+    /** The last row of the last batch, one position per column, while its list may go on in the next one and it is kept. */
     @Nullable
     private Block[] heldRow;
     private boolean validateListExhaustion;
@@ -548,7 +543,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         String createdBy,
         String fileLocation,
         ColumnInfo[] columnInfos,
-        @Nullable ElementLeaves.Plan expansionPlan,
+        @Nullable ExpansionPlan expansionPlan,
         PreloadedRowGroupMetadata preloadedMetadata,
         StorageObject storageObject,
         ParquetStorageObjectAdapter adapter,
@@ -2249,12 +2244,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     /**
-     * Whether the current row group already has an emit-ready batch, which can be more elements of a row
-     * already counted as read. Drains leading fully-filtered two-phase batches and zeros
-     * {@link #rowsRemainingInGroup} when no batches remain, so a leftover source-row count
-     * (LIMIT-truncated two-phase) cannot look like data. Mutates the two-phase cursor. Must not read
-     * {@link DynamicThreshold#noFurtherCandidates()}: that volatile flag can flip between a caller's
-     * {@link #hasNext()} and {@link #next()}, and buffered rows must still be served.
+     * Whether the current row group already has an emit-ready batch. Drains leading fully-filtered
+     * two-phase batches and zeros {@link #rowsRemainingInGroup} when no batches remain, so a leftover
+     * source-row count (LIMIT-truncated two-phase) cannot look like data. Mutates the two-phase
+     * cursor. Must not read {@link DynamicThreshold#noFurtherCandidates()}: that volatile flag can
+     * flip between a caller's {@link #hasNext()} and {@link #next()}, and buffered rows must still
+     * be served. A row that is being expanded counts until its last element is emitted.
      */
     private boolean hasBufferedRows() {
         if (exhausted) {
@@ -2316,6 +2311,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (rowGroup != null) {
             rowsBeforeCurrentGroup += currentGroupRowsForBudget;
             currentGroupRowsForBudget = 0;
+            // Before the pages it reads from, as the next row group may not be ready for a while.
+            closeExpander();
             rowGroup.close();
             rowGroup = null;
         }
@@ -3925,7 +3922,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 rowGroupFirstRowGlobal[rowGroupOrdinal],
                 fileLocation,
                 breaker,
-                childCoercionWarnings(),
+                rowDropHelper != null,
+                coercionWarnings(),
                 nullElementWarnings(),
                 warningSink
             );
@@ -4604,9 +4602,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         int countedRows = rowsToRead;
         if (expander != null) {
-            // The adapter above sees only output rows and shares this budget, so rows and drops are both counted in those.
-            countedRows = result.getPositionCount() + expander.removedEntries();
-            droppedRows = useLateMaterialization ? 0 : expander.removedEntries();
+            // The adapter above sees only output rows and shares this budget, so count those, and a dropped row as its entries.
+            countedRows = result.getPositionCount() + expander.removedEntries() + expander.failedElements();
+            droppedRows = expander.failedElements() + (useLateMaterialization ? 0 : expander.removedEntries());
         }
         try {
             listCorruptionHandler.completeBatch(countedRows, droppedRows);
@@ -4676,9 +4674,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int emitted = keptCount;
         if (expander != null) {
             try (ListExpander.Expanded expanded = expander.read(keptRows, keptCount, blockFactory)) {
-                holdLastRow(blocks, keptCount);
+                releaseHeldRow();
+                if (expanded.lastRowGoesOn()) {
+                    holdRow(blocks, keptCount - 1);
+                }
                 emitted = expanded.rows().length;
-                try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), emitted, keptCount)) {
+                try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), keptCount)) {
                     for (int col = 0; col < blocks.length; col++) {
                         Block row = blocks[col];
                         int child = childOfColumn[col];
@@ -4699,13 +4700,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return emitted;
     }
 
-    private void holdLastRow(Block[] blocks, int keptCount) {
-        releaseHeldRow();
-        if (expander.needsLastRowAgain()) {
-            heldRow = new Block[blocks.length];
-            for (int col = 0; col < blocks.length; col++) {
-                heldRow[col] = blocks[col].filter(false, keptCount - 1);
-            }
+    private void holdRow(Block[] blocks, int position) {
+        heldRow = new Block[blocks.length];
+        for (int col = 0; col < blocks.length; col++) {
+            heldRow[col] = blocks[col].filter(false, position);
         }
     }
 
@@ -5320,22 +5318,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return coercionWarnings;
     }
 
-    /**
-     * {@link #coercionWarnings} for the children of an expanded list. Such a value is null also under {@code skip_row}: its
-     * row may already have been emitted for an earlier element, and the row's other elements are good.
-     */
-    @Nullable
-    private SkipWarnings childCoercionWarnings() {
-        if (errorPolicy.mode() != ErrorPolicy.Mode.SKIP_ROW) {
-            return coercionWarnings();
-        }
-        if (childCoercionWarnings == null) {
-            String summary = "Some values in [" + fileLocation + "] cannot be read as their declared type; returning null";
-            childCoercionWarnings = new SkipWarnings(summary, warningSink);
-        }
-        return childCoercionWarnings;
-    }
-
     /** {@link #nullListElementWarnings()} for an expanded list, shared by every row group so that the list is named once. */
     private SkipWarnings nullElementWarnings() {
         if (nullElementWarnings == null) {
@@ -5488,9 +5470,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         pageColumnReaders = null;
         clearDictionaryIds();
-        ListExpander children = expander;
+        Releasables.close(Releasables.wrap(readers), this::closeExpander);
+    }
+
+    private void closeExpander() {
+        ListExpander closing = expander;
         expander = null;
-        Releasables.close(Releasables.wrap(readers), children, this::releaseHeldRow);
+        Releasables.close(closing, this::releaseHeldRow);
     }
 
     /** The memo's integer dictionary ids hold buffers charged to the readers, so they go when those readers close. */

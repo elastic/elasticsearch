@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -26,6 +27,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Lifecycle gate over {@link OrcFormatReader}'s mutable state. Counters are now passed via
@@ -140,7 +142,7 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
             "wither(s) "
                 + undeclared
                 + " with no declared lifecycle: decide how it treats state — CREATES_COPY (all ordinary withers)"
-                + " or IDENTITY_NO_COPY (returns this) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
+                + " or IDENTITY_NO_COPY (returns this) or REFUSES (throws) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
                 + " add a pin to the status-snapshot suite",
             undeclared.isEmpty()
         );
@@ -155,6 +157,10 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
             if (lifecycle == WitherLifecycle.REFUSES) {
+                Object[] args = sampleArgsFor(m.getName());
+                Throwable refusal = expectThrows(InvocationTargetException.class, () -> m.invoke(receiver, args)).getCause();
+                assertThat(refusal, instanceOf(UnsupportedOperationException.class));
+                assertThat(refusal.getMessage(), containsString("[items]"));
                 continue;
             }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
@@ -200,13 +206,6 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
                 }
             }
         }
-    }
-
-    public void testExpansionIsRefused() {
-        OrcFormatReader receiver = new OrcFormatReader(BLOCK_FACTORY);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     private static List<Method> witherMethods() {
@@ -255,6 +254,7 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
             case "withBlockFactory" -> new Object[] {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
+            case "withExpansion" -> new Object[] { DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())) };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

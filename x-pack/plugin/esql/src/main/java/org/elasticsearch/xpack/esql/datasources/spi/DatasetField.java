@@ -11,9 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
-import java.util.Collection;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -26,7 +24,7 @@ import java.util.TreeMap;
  * <li>A {@link Kind#STRUCT} is {@link DataType#OBJECT}; its children are its fields. It is never a column: a source gives
  *     a top-level struct's fields as columns under dotted names.</li>
  * <li>A {@link Kind#LIST} has one child, its {@link #element()}.</li>
- * <li>A {@link Kind#MAP} has two, its {@link #key()} and its {@link #value()}, unless {@link #prune} left them out.</li>
+ * <li>A {@link Kind#MAP} has two, its {@link #key()} and its {@link #value()}.</li>
  * </ul>
  * Elasticsearch has no type for a list or a map, so both are {@link DataType#UNSUPPORTED}.
  */
@@ -121,50 +119,8 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     }
 
     /**
-     * This field keeping only the children on the given paths. A path is child names joined by dots, counted from this
-     * field: {@code _element.sku} for a child of a list's element, {@code _key} for a map's key. A child a path names is
-     * kept with everything below it; a child on the way to one is kept with only what the paths name. A list keeps its
-     * element even when no path reaches into it.
-     *
-     * @throws IllegalArgumentException when a path names nothing
-     */
-    public DatasetField prune(Collection<String> paths) {
-        for (String path : paths) {
-            if (has(path) == false) {
-                throw new IllegalArgumentException("field [" + name + "] has nothing at [" + path + "]");
-            }
-        }
-        Map<String, DatasetField> kept = new HashMap<>();
-        for (DatasetField child : children.values()) {
-            if (paths.contains(child.name())) {
-                kept.put(child.name(), child);
-                continue;
-            }
-            String prefix = child.name() + ".";
-            List<String> below = paths.stream()
-                .filter(path -> path.startsWith(prefix))
-                .map(path -> path.substring(prefix.length()))
-                .filter(child::has)
-                .toList();
-            if (below.isEmpty() == false || kind == Kind.LIST) {
-                kept.put(child.name(), child.prune(below));
-            }
-        }
-        return new DatasetField(name, kind, dataType, nullable, kept);
-    }
-
-    private boolean has(String path) {
-        for (DatasetField child : children.values()) {
-            if (path.equals(child.name()) || path.startsWith(child.name() + ".") && child.has(path.substring(child.name().length() + 1))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * The values, lists and maps below this field, each under its path from this field, in path order. What is inside such a
-     * list or map is not included.
+     * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
+     * value inside the struct {@code price}.
      *
      * @throws IllegalArgumentException when two of them have the same path, as {@code a.b} and {@code b} inside {@code a} do
      */
@@ -179,8 +135,11 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
             String path = prefix + child.name();
             if (child.kind == Kind.STRUCT) {
                 child.collectLeaves(path + ".", leaves);
-            } else if (leaves.put(path, child) != null) {
-                throw new IllegalArgumentException("more than one field has the path [" + path + "]");
+            } else {
+                DatasetField samePath = leaves.put(path, child);
+                if (samePath != null) {
+                    throw new IllegalArgumentException("more than one field has the path [" + path + "]");
+                }
             }
         }
     }

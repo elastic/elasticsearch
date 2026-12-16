@@ -39,15 +39,18 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -79,6 +82,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -241,26 +245,49 @@ public class ParquetListExpandTests extends ESTestCase {
         assertThat(String.join(";", warnings), not(containsString("is not present")));
     }
 
-    /**
-     * A value that fails conversion is null with a warning, also under {@code skip_row}: the row's other elements stay.
-     */
-    public void testChildThatFailsConversionIsNull() throws IOException {
-        List<List<Elem>> rows = List.of(List.of(new Elem(1L, "a"), new Elem(-5L, "b"), new Elem(3L, "c")));
+    /** A value that fails conversion follows the error mode: it is null, its element gives no row, or the read fails. */
+    public void testChildThatFailsConversionFollowsTheErrorMode() throws IOException {
+        List<List<Elem>> rows = List.of(List.of(new Elem(1L, "a"), new Elem(-5L, "b"), new Elem(3L, "c")), List.of(new Elem(-6L, "d")));
         byte[] file = write("standard", rows, 5, 5, i -> "c");
         FormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
-        for (ErrorPolicy policy : List.of(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+        List<String> columns = List.of("items.s", "items.x");
+        String one = "a," + NumericUtils.asLongUnsigned(1);
+        String three = "c," + NumericUtils.asLongUnsigned(3);
+        for (int batchSize : new int[] { 1, 2, 5 }) {
             warnings.clear();
-            FormatReadContext ctx = contextBuilder(List.of("items.s", "items.x"), 5).errorPolicy(policy).build();
-            List<String> actual = read(reader, storage(file), ctx);
-            assertEquals(3, actual.size());
-            assertEquals(policy.toString(), "b,null", actual.get(1));
-            assertNotEquals("a,null", actual.get(0));
+            FormatReadContext nulls = contextBuilder(columns, batchSize).errorPolicy(ErrorPolicy.PERMISSIVE).build();
+            assertEquals(List.of(one, "b,null", three, "d,null"), read(reader, storage(file), nulls));
             assertThat(String.join(";", warnings), containsString("returning null"));
             assertThat(String.join(";", warnings), containsString("[items.x]"));
+
+            warnings.clear();
+            FormatReadContext skips = contextBuilder(columns, batchSize).errorPolicy(ErrorPolicy.LENIENT).build();
+            assertEquals(List.of(one, three), read(reader, storage(file), skips));
+            assertThat(String.join(";", warnings), containsString("skipping their rows"));
+            assertThat(String.join(";", warnings), containsString("[items.x]"));
         }
-        FormatReadContext strict = contextBuilder(List.of("items.s", "items.x"), 5).errorPolicy(ErrorPolicy.STRICT).build();
+        FormatReadContext strict = contextBuilder(columns, 5).errorPolicy(ErrorPolicy.STRICT).build();
         Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
+    }
+
+    /** A dropped element is one error among the rows, and a limit is met by rows that were not dropped. */
+    public void testDroppedElementsAndTheErrorBudgetAndLimit() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(10, List.of(new Elem(-1L, "bad"), new Elem(2L, "good")));
+        byte[] file = write("standard", rows, 2, 10, i -> "c");
+        FormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
+        List<String> columns = List.of("items.s", "items.x");
+        for (ErrorPolicy enough : List.of(new ErrorPolicy(10, false), new ErrorPolicy(Long.MAX_VALUE, 0.5, false))) {
+            assertEquals(10, read(reader, storage(file), contextBuilder(columns, 3).errorPolicy(enough).build()).size());
+        }
+        for (ErrorPolicy tooFew : List.of(new ErrorPolicy(9, false), new ErrorPolicy(Long.MAX_VALUE, 0.49, false))) {
+            FormatReadContext context = contextBuilder(columns, 3).errorPolicy(tooFew).build();
+            Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), context));
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
+        }
+        FormatReadContext limited = contextBuilder(columns, 100).errorPolicy(ErrorPolicy.LENIENT).rowLimit(7).build();
+        List<String> seven = read(reader, storage(file), limited);
+        assertEquals(Collections.nCopies(7, "good," + NumericUtils.asLongUnsigned(2)), seven);
     }
 
     /**
@@ -319,6 +346,20 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> columns = List.of("id", "code", "items.x", "items.s");
         List<String> expected = expected(rows, columns, i -> i == 2 || i == 4 || i == 8);
         assertEquals(expected, read(reader, storage(file), context(columns, between(3, 120))));
+    }
+
+    /** The strings of the other columns are not copied for each element. */
+    public void testRepeatedStringsAreShared() throws IOException {
+        byte[] file = write("standard", Collections.nCopies(20, List.of(new Elem(1L, "s"), new Elem(2L, "t"))), 20_000, 50, i -> "c" + i);
+        try (CloseableIterator<Page> pages = reader(X).read(storage(file), context(List.of("code", "items.x"), 100))) {
+            Page page = pages.next();
+            try {
+                OrdinalBytesRefBlock code = asInstanceOf(OrdinalBytesRefBlock.class, page.getBlock(0));
+                assertThat(code.getDictionaryVector().getPositionCount(), lessThan(page.getPositionCount()));
+            } finally {
+                page.releaseBlocks();
+            }
+        }
     }
 
     /** A column outside the list that is itself multivalued, and one inside the struct that holds the list. */
@@ -515,6 +556,24 @@ public class ParquetListExpandTests extends ESTestCase {
         for (int limit = 1; limit < 30; limit++) {
             FormatReadContext ctx = contextBuilder(List.of("id", "items.x"), between(1, 12)).rowLimit(limit).build();
             assertEquals(expected(rows, List.of("id", "items.x"), i -> true).subList(0, limit), read(reader(X, S), storage(file), ctx));
+        }
+    }
+
+    /** While a failed read of a row group is tried again, nothing of the row group before it is read. */
+    public void testReadOfARowGroupIsTriedAgain() throws IOException {
+        List<List<Elem>> rows = randomRows(90, true);
+        // Large, as a small file is read whole at the start.
+        byte[] file = write("standard", rows, 20_000, 30, i -> randomAlphaOfLength(60_000));
+        for (List<String> columns : List.of(List.of("id"), List.of("id", "items.x"))) {
+            ParquetFormatReader reader = columns.contains("items.x") ? reader(X) : reader();
+            Set<Long> failed = new HashSet<>();
+            StorageObject storage = asyncStorage(file, new AtomicLong(), position -> {
+                if (failed.add(position)) {
+                    throw new IOException("first read at [" + position + "]");
+                }
+            });
+            assertEquals(expected(rows, columns, i -> true), read(reader, storage, context(columns, 7)));
+            assertThat(failed.size(), greaterThan(1));
         }
     }
 
@@ -715,12 +774,15 @@ public class ParquetListExpandTests extends ESTestCase {
                 new Literal(Source.EMPTY, new BytesRef("a"), DataType.KEYWORD),
                 null
             );
-            FormatReader filtered = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(onList)));
-            IllegalStateException predicate = expectThrows(
-                IllegalStateException.class,
-                () -> filtered.read(storage(file), context(List.of("id", "items.x"), 4))
-            );
-            assertEquals("a filter on [" + name + "] cannot be pushed to a read that expands it", predicate.getMessage());
+            // The second does not ask for the child the filter is on.
+            for (ParquetFormatReader expanding : List.of(reader(X, S), reader(X))) {
+                FormatReader filtered = expanding.withPushedFilter(new ParquetPushedExpressions(List.of(onList)));
+                IllegalStateException predicate = expectThrows(
+                    IllegalStateException.class,
+                    () -> filtered.read(storage(file), context(List.of("id", "items.x"), 4))
+                );
+                assertEquals("a filter on [" + name + "] cannot be pushed to a read that expands it", predicate.getMessage());
+            }
         }
 
         ParquetMetadata footer;
@@ -754,6 +816,7 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> all = IntStream.range(0, 10).mapToObj(Integer::toString).toList();
         FormatReader reader = reader(X).withPruningConditions(List.of(condition));
         assertEquals(all, read(reader, storage(file), context(List.of("items.x"), 4)));
+        assertEquals(10, read(reader, storage(file), context(List.of(), 4)).size());
     }
 
     private DatasetField inferredItems(StorageObject storage) throws IOException {
@@ -921,7 +984,7 @@ public class ParquetListExpandTests extends ESTestCase {
         MessageType schema = MessageTypeParser.parseMessageType(schemaText);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(ElementLeavesTests.outputFile(bytes))
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(ExpansionPlanTests.outputFile(bytes))
                 .withConf(new PlainParquetConfiguration())
                 .withCodecFactory(new PlainCompressionCodecFactory())
                 .withType(schema)
@@ -957,7 +1020,7 @@ public class ParquetListExpandTests extends ESTestCase {
         try (ParquetFileReader baseReader = openFile(base); ParquetFileReader donorReader = openFile(donor)) {
             MessageType schema = baseReader.getFooter().getFileMetaData().getSchema();
             ParquetFileWriter writer = new ParquetFileWriter(
-                ElementLeavesTests.outputFile(bytes),
+                ExpansionPlanTests.outputFile(bytes),
                 schema,
                 ParquetFileWriter.Mode.CREATE,
                 1 << 26,
@@ -1005,11 +1068,15 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     private static StorageObject storage(byte[] data) {
-        return ElementLeavesTests.storageObject(data);
+        return ExpansionPlanTests.storageObject(data);
     }
 
     /** Storage that reports native async reads, the condition for prefetching and two-phase I/O, and serves them inline. */
     private static StorageObject asyncStorage(byte[] data, AtomicLong bytesRead) {
+        return asyncStorage(data, bytesRead, position -> {});
+    }
+
+    private static StorageObject asyncStorage(byte[] data, AtomicLong bytesRead, CheckedConsumer<Long, IOException> beforeRead) {
         StorageObject delegate = storage(data);
         return new AbstractTestStorageObject() {
             @Override
@@ -1062,6 +1129,7 @@ public class ParquetListExpandTests extends ESTestCase {
             ) {
                 bytesRead.addAndGet(length);
                 try (InputStream stream = newStream(position, length)) {
+                    beforeRead.accept(position);
                     l.onResponse(new DirectReadBuffer(ByteBuffer.wrap(stream.readAllBytes()), () -> {}));
                 } catch (Exception e) {
                     l.onFailure(e);

@@ -7,12 +7,16 @@
 
 package org.elasticsearch.benchmark._nightly.esql;
 
+import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
@@ -54,9 +58,10 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Reads a list of structs from a Parquet file as rows. The {@code flat} layout is a file that already holds those rows, so it
- * also repeats the other columns. Every file gives the same number of rows, however many elements a list has.
+ * also repeats the other columns. Every file gives about the same number of rows, however many elements a list has.
  * <p>
- * The file is in memory, so this shows nothing of what a read from a remote store costs.
+ * The file is in memory, so this shows nothing of what a read from a remote store costs. Compare reads or rows per second:
+ * the files are padded, so bytes per second mean nothing.
  */
 @Fork(1)
 @Warmup(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -66,16 +71,17 @@ import java.util.concurrent.TimeUnit;
 @State(Scope.Thread)
 public class ParquetListExpandBenchmark {
 
+    private static final int OUTPUT_ROWS = 100_000;
+    private static final int LIMIT = 100;
+    private static final int SMALL_PAGE_ELEMENTS = 500;
+    /** The reader fetches a file of up to 4 MB whole, so every file is made larger by a column that is not projected. */
+    private static final int PADDING = 5 * 1024 * 1024;
+
     static {
         if (false == "true".equals(System.getProperty("skipSelfTest"))) {
             selfTest();
         }
     }
-
-    private static final int OUTPUT_ROWS = 100_000;
-    private static final int LIMIT = 100;
-    /** The reader fetches a file of up to 4 MB whole, so every file is made larger by a column that is not projected. */
-    private static final int PADDING = 5 * 1024 * 1024;
 
     /** Rows read after expanding. */
     int outputRows = OUTPUT_ROWS;
@@ -115,7 +121,8 @@ public class ParquetListExpandBenchmark {
         pushedFilter = switch (query) {
             case "filter1pct" -> bucketBelow(1);
             case "filter50pct" -> bucketBelow(50);
-            default -> null;
+            case "all", "limit100" -> null;
+            default -> throw new IllegalArgumentException("unknown query: " + query);
         };
     }
 
@@ -175,7 +182,8 @@ public class ParquetListExpandBenchmark {
             case "filter1pct" -> elements * survivors(fileRows, 1);
             case "filter50pct" -> elements * survivors(fileRows, 50);
             case "limit100" -> LIMIT;
-            default -> elements * fileRows;
+            case "all" -> elements * fileRows;
+            default -> throw new IllegalArgumentException("unknown query: " + query);
         };
         String cell = "ParquetListExpandBenchmark[" + String.join("/", layout, Integer.toString(elements), child, pageSize, query) + "]";
         try {
@@ -205,7 +213,11 @@ public class ParquetListExpandBenchmark {
     }
 
     private boolean isList() {
-        return "list".equals(layout);
+        return switch (layout) {
+            case "list" -> true;
+            case "flat" -> false;
+            default -> throw new IllegalArgumentException("unknown layout: " + layout);
+        };
     }
 
     private static Object bucketBelow(int bound) {
@@ -229,11 +241,14 @@ public class ParquetListExpandBenchmark {
             .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
             .withDictionaryEncoding("name", false)
             .withDictionaryEncoding("padding", false)
-            .withDictionaryEncoding(isList() ? "items.list.element.x" : "x", "dictionary".equals(child));
-        if ("small".equals(pageSize)) {
-            builder.withPageRowCountLimit(isList() ? 500 / elements : 500);
+            .withDictionaryEncoding(childPath(), "dictionary".equals(child));
+        if (hasSmallPages()) {
+            // The writer looks at the row limit only when it checks the page size, by default not before 100 rows.
+            builder.withPageRowCountLimit(isList() ? SMALL_PAGE_ELEMENTS / elements : SMALL_PAGE_ELEMENTS)
+                .withMinRowCountForPageSizeCheck(1);
         }
-        try (ParquetWriter<Group> writer = builder.build()) {
+        ParquetWriter<Group> writer = builder.build();
+        try (writer) {
             for (int row = 0; row < outputRows / elements; row++) {
                 if (isList()) {
                     Group group = newRow(groups, row, row == 0);
@@ -251,7 +266,41 @@ public class ParquetListExpandBenchmark {
                 }
             }
         }
+        checkPages(writer.getFooter());
         return out.toByteArray();
+    }
+
+    private String childPath() {
+        return isList() ? "items.list.element.x" : "x";
+    }
+
+    private boolean hasSmallPages() {
+        return switch (pageSize) {
+            case "small" -> true;
+            case "default" -> false;
+            default -> throw new IllegalArgumentException("unknown page size: " + pageSize);
+        };
+    }
+
+    /** The writer can fall back from a dictionary and has its own idea of when a page ends, so look at what it wrote. */
+    private void checkPages(ParquetMetadata footer) {
+        for (BlockMetaData rowGroup : footer.getBlocks()) {
+            for (ColumnChunkMetaData chunk : rowGroup.getColumns()) {
+                if (chunk.getPath().toDotString().equals(childPath()) == false) {
+                    continue;
+                }
+                EncodingStats pages = chunk.getEncodingStats();
+                boolean dictionary = "dictionary".equals(child);
+                if (pages.hasDictionaryEncodedPages() != dictionary || pages.hasNonDictionaryEncodedPages() == dictionary) {
+                    throw new AssertionError("wrong encoding for [" + child + "]: " + pages);
+                }
+                int count = pages.getDataEncodings().stream().mapToInt(pages::getNumDataPagesEncodedAs).sum();
+                long perPage = chunk.getValueCount() / count;
+                if (hasSmallPages() && (perPage < SMALL_PAGE_ELEMENTS / 2 || perPage > SMALL_PAGE_ELEMENTS)) {
+                    throw new AssertionError("[" + count + "] pages for [" + chunk.getValueCount() + "] elements");
+                }
+            }
+        }
     }
 
     private static Group newRow(SimpleGroupFactory groups, int row, boolean padded) {
@@ -262,8 +311,8 @@ public class ParquetListExpandBenchmark {
     private void addChild(Group group, int value) {
         switch (child) {
             case "long" -> group.add("x", (long) value);
-            case "dictionary" -> group.add("x", "value " + value % 50);
-            case "plain" -> group.add("x", "the value of element " + value);
+            // The same strings, so that only the encoding differs.
+            case "dictionary", "plain" -> group.add("x", "the value of element " + value % 50);
             default -> throw new IllegalArgumentException("unknown child: " + child);
         }
     }

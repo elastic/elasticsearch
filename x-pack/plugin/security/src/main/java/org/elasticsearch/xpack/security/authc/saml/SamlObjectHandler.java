@@ -453,6 +453,8 @@ public class SamlObjectHandler {
             return out.toByteArray();
         } catch (IOException e) {
             throw samlException("SAML message cannot be inflated", e);
+        } finally {
+            inflater.end();
         }
     }
 

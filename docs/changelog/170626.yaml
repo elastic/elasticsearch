@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 170626
+summary: Check cluster state is current before deleting stale commits
+type: bug

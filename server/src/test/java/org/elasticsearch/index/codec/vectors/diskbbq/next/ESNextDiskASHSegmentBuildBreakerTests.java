@@ -106,7 +106,6 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
                     ESNextDiskASHVectorsFormat.MIN_VECTORS_PER_CLUSTER,
                     ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                     DenseVectorFieldMapper.ElementType.FLOAT,
-                    false,
                     null,
                     1,
                     null,
@@ -114,7 +113,6 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
                     null,
                     IvfFlushConfigSource.empty(),
                     IvfMergeConfigResolver.useCodecDefault(),
-                    false,
                     breaker
                 )
             )

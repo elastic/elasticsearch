@@ -1075,9 +1075,12 @@ public class CsvModeReadTests extends ESTestCase {
 
     /** Reads every page and renders each value as a string ({@code null} stays null). */
     private static List<List<String>> readAll(CsvFormatReader reader, String content) throws IOException {
-        StorageObject object = new InMemoryStorageObject(content.getBytes(StandardCharsets.UTF_8));
+        return readAll(reader, new InMemoryStorageObject(content.getBytes(StandardCharsets.UTF_8)), FormatReadContext.of(null, 100));
+    }
+
+    private static List<List<String>> readAll(CsvFormatReader reader, StorageObject object, FormatReadContext context) throws IOException {
         List<List<String>> rows = new ArrayList<>();
-        try (CloseableIterator<Page> pages = reader.read(object, FormatReadContext.of(null, 100))) {
+        try (CloseableIterator<Page> pages = reader.read(object, context)) {
             while (pages.hasNext()) {
                 Page page = pages.next();
                 try {
@@ -1099,6 +1102,47 @@ public class CsvModeReadTests extends ESTestCase {
             }
         }
         return rows;
+    }
+
+    /**
+     * Trips the record cap exactly on each lookahead branch (doubled quote, escaped follower inside and
+     * outside quotes, and LF in CRLF) on the direct-block path, pinning {@code fail_fast} error and
+     * {@code skip_row} recovery.
+     */
+    public void testOverCapLookaheadBranchesFailStrictAndRecoverLenient() throws IOException {
+        int cap = 20;
+        FormatReadContext context = FormatReadContext.builder()
+            .batchSize(100)
+            .firstSplit(true)
+            .lastSplit(true)
+            .recordAligned(false)
+            .readSchema(TWO_KEYWORDS)
+            .fileHeaderColumns(List.of("a", "b"))
+            .maxRecordBytes(cap)
+            .build();
+        List<String> cases = List.of(
+            "a,b\n\"" + "x".repeat(18) + "\"\"zz\",2\nu,v\n", // doubled quote
+            "a,b\n\"" + "x".repeat(18) + "\\azz\",2\nu,v\n", // escaped inside quotes
+            "a,b\n" + "x".repeat(19) + "\\azz,2\nu,v\n", // escaped outside quotes
+            "a,b\r\n" + "x".repeat(17) + ",2\r\nu,v\r\n" // LF after CR (17 + ",2" + '\r' = 20, '\n' = 21)
+        );
+        for (int i = 0; i < cases.size(); i++) {
+            String csv = cases.get(i);
+            Map<String, Object> strictConfig = i == 1 || i == 2
+                ? Map.of("escape", "\\", "error_mode", "fail_fast")
+                : Map.of("error_mode", "fail_fast");
+            CsvFormatReader strictReader = csvReader(strictConfig).withDirectBlockEnabled(true).withSchema(TWO_KEYWORDS);
+            Exception ex = expectThrows(ExternalClientException.class, () -> drain(strictReader, bytes(csv), context));
+            assertThat(ex.getCause(), instanceOf(CsvRecordTooLargeException.class));
+
+            Map<String, Object> lenientConfig = i == 1 || i == 2
+                ? Map.of("escape", "\\", "error_mode", "skip_row")
+                : Map.of("error_mode", "skip_row");
+            CsvFormatReader lenientReader = csvReader(lenientConfig).withDirectBlockEnabled(true).withSchema(TWO_KEYWORDS);
+            assertEquals(List.of(List.of("u", "v")), readAll(lenientReader, bytes(csv), context));
+            List<String> warnings = drainWarnings();
+            assertTrue("expected skip_row warning, got: " + warnings, warnings.stream().anyMatch(w -> w.contains("record exceeds [20b]")));
+        }
     }
 
     private record InMemoryStorageObject(byte[] bytes) implements StorageObject {

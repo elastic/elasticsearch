@@ -14,10 +14,16 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.Reader;
 import java.io.StringReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.function.IntSupplier;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -464,6 +470,332 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Differential test comparing {@link CsvLogicalRecordReader#readRecord(boolean)} against
+     * bulk {@link CsvLogicalRecordReader#nextRecord()} under ordinary buffering and forced tiny
+     * 1–3-char read chunks so every refill seam in {@code nextRecord()} is crossed.
+     */
+    public void testNextRecordMatchesReadRecordAcrossTinyForcedAndOrdinaryBuffers() throws IOException {
+        Random rnd = random();
+        Charset[] charsets = { StandardCharsets.UTF_8, StandardCharsets.ISO_8859_1 };
+        for (int iter = 0; iter < 40; iter++) {
+            boolean quoteAware = rnd.nextBoolean();
+            boolean escapeAware = rnd.nextBoolean();
+            boolean failOnLineSpan = rnd.nextBoolean();
+            Charset charset = charsets[rnd.nextInt(charsets.length)];
+            boolean allowMultiline = failOnLineSpan == false;
+            String input = generateRandomCsv(rnd, quoteAware, escapeAware, allowMultiline, charset);
+
+            List<RecordSnapshot> expected = readAllViaReadRecord(input, quoteAware, escapeAware, failOnLineSpan, charset);
+
+            // Ordinary 8192-char bulk buffer.
+            List<RecordSnapshot> ordinary = readAllViaNextRecord(
+                new BufferedReader(new StringReader(input)),
+                quoteAware,
+                escapeAware,
+                failOnLineSpan,
+                charset
+            );
+            assertEquals("ordinary bulk mismatch iter=" + iter, expected, ordinary);
+
+            // Fixed tiny forced buffers (1, 2, 3 chars) and randomized 1..3-char chunks.
+            for (int chunkSize : new int[] { 1, 2, 3 }) {
+                List<RecordSnapshot> tiny = readAllViaNextRecord(
+                    new ChunkedMarkReader(input, () -> chunkSize),
+                    quoteAware,
+                    escapeAware,
+                    failOnLineSpan,
+                    charset
+                );
+                assertEquals("chunkSize=" + chunkSize + " mismatch iter=" + iter, expected, tiny);
+            }
+            long chunkSeed = rnd.nextLong();
+            Random chunkRnd = new Random(chunkSeed);
+            List<RecordSnapshot> jitter = readAllViaNextRecord(
+                new ChunkedMarkReader(input, () -> 1 + chunkRnd.nextInt(3)),
+                quoteAware,
+                escapeAware,
+                failOnLineSpan,
+                charset
+            );
+            assertEquals("jitter chunk mismatch iter=" + iter, expected, jitter);
+        }
+    }
+
+    /**
+     * Deterministic seam test placing each lookahead pair across the 8192-char bulk refill boundary
+     * and, in a fresh reader whose {@code recBuf} still has length 256, across the 256-char output-buffer
+     * growth boundary.
+     */
+    public void testNextRecordMatchesReadRecordAcross8192SeamAnd256Growth() throws IOException {
+        String[] seamPairs = { "\"\"", "\",", "\\\"", "\\a", "\r\n", "\rx", ",\"" };
+        for (String pair : seamPairs) {
+            for (boolean escapeAware : new boolean[] { true, false }) {
+                for (boolean allowMultiline : new boolean[] { true, false }) {
+                    boolean failOnLineSpan = allowMultiline == false;
+
+                    // 1. Place pair[0] at offset 8191 and pair[1] at offset 8192 (input refill seam).
+                    StringBuilder seamSb = new StringBuilder();
+                    boolean startsQuoted = pair.equals("\"\"") || pair.equals("\",") || pair.equals("\\\"");
+                    String prefix = startsQuoted ? "\"" : "p";
+                    int padLen = 8191 - prefix.length();
+                    seamSb.append(prefix).append("a".repeat(padLen)).append(pair);
+                    if (startsQuoted) {
+                        if (pair.equals("\",")) {
+                            seamSb.append("tail\n");
+                        } else {
+                            seamSb.append("tail\",ok\n");
+                        }
+                    } else if (pair.equals(",\"")) {
+                        seamSb.append("tail\",ok\n");
+                    } else {
+                        seamSb.append("tail,ok\n");
+                    }
+                    if (allowMultiline && escapeAware) {
+                        seamSb.append("\"ml\nline\",\\\\\nnext\n");
+                    }
+                    seamSb.append("last_unterminated");
+                    String seamInput = seamSb.toString();
+
+                    List<RecordSnapshot> expectedSeam = readAllViaReadRecord(
+                        seamInput,
+                        true,
+                        escapeAware,
+                        failOnLineSpan,
+                        StandardCharsets.UTF_8
+                    );
+                    List<RecordSnapshot> ordinarySeam = readAllViaNextRecord(
+                        new BufferedReader(new StringReader(seamInput)),
+                        true,
+                        escapeAware,
+                        failOnLineSpan,
+                        StandardCharsets.UTF_8
+                    );
+                    assertEquals("8192 ordinary mismatch pair=" + pair, expectedSeam, ordinarySeam);
+
+                    List<RecordSnapshot> oneCharSeam = readAllViaNextRecord(
+                        new ChunkedMarkReader(seamInput, () -> 1),
+                        true,
+                        escapeAware,
+                        failOnLineSpan,
+                        StandardCharsets.UTF_8
+                    );
+                    assertEquals("8192 1-char mismatch pair=" + pair, expectedSeam, oneCharSeam);
+
+                    // 2. Fresh reader (recBuf starts at 256): place pair[0] at recBuf[255] and pair[1] at recBuf[256] so growth triggers.
+                    StringBuilder growthSb = new StringBuilder();
+                    growthSb.append(prefix).append("b".repeat(255 - prefix.length())).append(pair);
+                    if (startsQuoted) {
+                        if (pair.equals("\",")) {
+                            growthSb.append("end\n");
+                        } else {
+                            growthSb.append("end\",ok\n");
+                        }
+                    } else if (pair.equals(",\"")) {
+                        growthSb.append("end\",ok\n");
+                    } else {
+                        growthSb.append("end,ok\n");
+                    }
+                    growthSb.append("last_unterminated");
+                    String growthInput = growthSb.toString();
+
+                    List<RecordSnapshot> expectedGrowth = readAllViaReadRecord(
+                        growthInput,
+                        true,
+                        escapeAware,
+                        failOnLineSpan,
+                        StandardCharsets.UTF_8
+                    );
+                    for (boolean forcedRefill : new boolean[] { false, true }) {
+                        Reader src = forcedRefill
+                            ? new ChunkedMarkReader(growthInput, () -> 1)
+                            : new BufferedReader(new StringReader(growthInput));
+                        CsvLogicalRecordReader growthReader = new CsvLogicalRecordReader(
+                            src,
+                            '"',
+                            ',',
+                            '\\',
+                            MAX_BYTES,
+                            StandardCharsets.UTF_8,
+                            true,
+                            escapeAware
+                        ).enableBulkBuffering();
+                        if (failOnLineSpan) {
+                            growthReader.failOnLineSpan();
+                        }
+                        assertEquals(256, growthReader.recordBuffer().length);
+                        List<RecordSnapshot> actualGrowth = new ArrayList<>();
+                        while (growthReader.nextRecord()) {
+                            if (actualGrowth.isEmpty() && pair.startsWith("\r") == false) {
+                                assertEquals(
+                                    "recBuf must grow from 256 to 512 on record 1 for pair=" + pair,
+                                    512,
+                                    growthReader.recordBuffer().length
+                                );
+                            }
+                            actualGrowth.add(
+                                new RecordSnapshot(
+                                    new String(growthReader.recordBuffer(), 0, growthReader.recordLength()),
+                                    growthReader.lastRecordBytes(),
+                                    growthReader.bytesRead()
+                                )
+                            );
+                        }
+                        assertFalse(growthReader.nextRecord());
+                        actualGrowth.add(new RecordSnapshot("<EOF>", growthReader.lastRecordBytes(), growthReader.bytesRead()));
+                        assertEquals("256 growth mismatch forcedRefill=" + forcedRefill + " pair=" + pair, expectedGrowth, actualGrowth);
+                    }
+                }
+            }
+        }
+    }
+
+    public void testCapTrippedByDoubledQuoteFollowerInBufferAndAtRefillSeam() throws IOException {
+        // Record 2: "\"" (1) + 18*'x' (18) + '"' (1) = 20 == cap; second '"' pushes to 21 > cap.
+        String input = "ok,1\n\"" + "x".repeat(18) + "\"\"zz\",2\nfin,3\n";
+        long expectedDrainedBytes = 5L + (1 + 18 + 2 + 3 + 2 + 1); // "ok,1\n" + "\"xxx...\"\"zz\",2\n"
+
+        for (boolean failOnLineSpan : new boolean[] { false, true }) {
+            for (boolean forcedRefill : new boolean[] { false, true }) {
+                CsvLogicalRecordReader reader = newBulkCappedReader(input, 20, false, failOnLineSpan, forcedRefill);
+                assertTrue(reader.nextRecord());
+                assertEquals("ok,1", new String(reader.recordBuffer(), 0, reader.recordLength()));
+                assertEquals(5, reader.lastRecordBytes());
+
+                assertThrows(CsvRecordTooLargeException.class, reader::nextRecord);
+                assertEquals(expectedDrainedBytes, reader.bytesRead());
+                assertEquals(5, reader.lastRecordBytes());
+
+                assertTrue(reader.nextRecord());
+                assertEquals("fin,3", new String(reader.recordBuffer(), 0, reader.recordLength()));
+            }
+        }
+
+        // Strict precedence: when a quoted field spans a line after a doubled-quote cap trip, failOnLineSpan wins during drain.
+        String lineSpanAfterDoubleQuote = "ok,1\n\"" + "x".repeat(18) + "\"\"\nzz\",2\nfin,3\n";
+        for (boolean forcedRefill : new boolean[] { false, true }) {
+            CsvLogicalRecordReader strictReader = newBulkCappedReader(lineSpanAfterDoubleQuote, 20, false, true, forcedRefill);
+            assertTrue(strictReader.nextRecord());
+            ExternalClientException ex = expectThrows(ExternalClientException.class, strictReader::nextRecord);
+            assertThat(ex.getCause(), instanceOf(CsvLogicalRecordReader.LineSpanningRecordException.class));
+        }
+    }
+
+    public void testCapTrippedByEscapedFollowerInsideQuotesInBufferAndAtRefillSeam() throws IOException {
+        // Record 2: "\"" (1) + 18*'x' (18) + '\\' (1) = 20 == cap; 'a' pushes to 21 > cap.
+        String input = "ok,1\n\"" + "x".repeat(18) + "\\azz\",2\nfin,3\n";
+        long expectedDrainedBytes = 5L + (1 + 18 + 2 + 3 + 2 + 1);
+
+        for (boolean failOnLineSpan : new boolean[] { false, true }) {
+            for (boolean forcedRefill : new boolean[] { false, true }) {
+                CsvLogicalRecordReader reader = newBulkCappedReader(input, 20, true, failOnLineSpan, forcedRefill);
+                assertTrue(reader.nextRecord());
+                assertThrows(CsvRecordTooLargeException.class, reader::nextRecord);
+                assertEquals(expectedDrainedBytes, reader.bytesRead());
+                assertEquals(5, reader.lastRecordBytes());
+
+                assertTrue(reader.nextRecord());
+                assertEquals("fin,3", new String(reader.recordBuffer(), 0, reader.recordLength()));
+            }
+        }
+
+        // Strict precedence: forbidden escaped newline at exact byte 21 throws LineSpanningRecordException, not cap.
+        String newlineFollower = "ok,1\n\"" + "x".repeat(18) + "\\\nzz\",2\nfin,3\n";
+        for (boolean forcedRefill : new boolean[] { false, true }) {
+            CsvLogicalRecordReader strictReader = newBulkCappedReader(newlineFollower, 20, true, true, forcedRefill);
+            assertTrue(strictReader.nextRecord());
+            ExternalClientException ex = expectThrows(ExternalClientException.class, strictReader::nextRecord);
+            assertThat(ex.getCause(), instanceOf(CsvLogicalRecordReader.LineSpanningRecordException.class));
+        }
+
+        // Consumed follower: an escaped backslash at exact byte 21 followed by a closing quote and newline is only too large.
+        String escapedBackslashThenClose = "ok,1\n\"" + "x".repeat(18) + "\\\\\",2\nfin,3\n";
+        for (boolean forcedRefill : new boolean[] { false, true }) {
+            CsvLogicalRecordReader strictReader = newBulkCappedReader(escapedBackslashThenClose, 20, true, true, forcedRefill);
+            assertTrue(strictReader.nextRecord());
+            assertThrows(CsvRecordTooLargeException.class, strictReader::nextRecord);
+            assertTrue(strictReader.nextRecord());
+            assertEquals("fin,3", new String(strictReader.recordBuffer(), 0, strictReader.recordLength()));
+        }
+    }
+
+    public void testCapTrippedByEscapedFollowerOutsideQuotesInBufferAndAtRefillSeam() throws IOException {
+        // Record 2: 19*'x' (19) + '\\' (1) = 20 == cap; 'a' pushes to 21 > cap.
+        String input = "ok,1\n" + "x".repeat(19) + "\\azz,2\nfin,3\n";
+        long expectedDrainedBytes = 5L + (19 + 2 + 2 + 2 + 1);
+
+        for (boolean failOnLineSpan : new boolean[] { false, true }) {
+            for (boolean forcedRefill : new boolean[] { false, true }) {
+                CsvLogicalRecordReader reader = newBulkCappedReader(input, 20, true, failOnLineSpan, forcedRefill);
+                assertTrue(reader.nextRecord());
+                assertThrows(CsvRecordTooLargeException.class, reader::nextRecord);
+                assertEquals(expectedDrainedBytes, reader.bytesRead());
+                assertEquals(5, reader.lastRecordBytes());
+
+                assertTrue(reader.nextRecord());
+                assertEquals("fin,3", new String(reader.recordBuffer(), 0, reader.recordLength()));
+            }
+        }
+
+        // Strict precedence: forbidden escaped newline outside quotes at exact byte 21 throws LineSpanningRecordException.
+        String newlineFollower = "ok,1\n" + "x".repeat(19) + "\\\nzz,2\nfin,3\n";
+        for (boolean forcedRefill : new boolean[] { false, true }) {
+            CsvLogicalRecordReader strictReader = newBulkCappedReader(newlineFollower, 20, true, true, forcedRefill);
+            assertTrue(strictReader.nextRecord());
+            ExternalClientException ex = expectThrows(ExternalClientException.class, strictReader::nextRecord);
+            assertThat(ex.getCause(), instanceOf(CsvLogicalRecordReader.LineSpanningRecordException.class));
+        }
+
+        // Consumed follower: an escaped backslash at exact byte 21 followed by '\n' ends the physical line, not an escaped newline.
+        String escapedBackslashBeforeNewline = "ok,1\n" + "x".repeat(19) + "\\\\\nfin,3\n";
+        for (boolean forcedRefill : new boolean[] { false, true }) {
+            CsvLogicalRecordReader strictReader = newBulkCappedReader(escapedBackslashBeforeNewline, 20, true, true, forcedRefill);
+            assertTrue(strictReader.nextRecord());
+            assertThrows(CsvRecordTooLargeException.class, strictReader::nextRecord);
+            assertEquals(5L + 22L, strictReader.bytesRead());
+            assertTrue(strictReader.nextRecord());
+            assertEquals("fin,3", new String(strictReader.recordBuffer(), 0, strictReader.recordLength()));
+        }
+    }
+
+    public void testCapTrippedByLfInCrlfInBufferAndAtRefillSeam() throws IOException {
+        // Record 2: 19*'x' (19) + '\r' (1) = 20 == cap; '\n' pushes to 21 > cap.
+        String input = "ok,1\r\n" + "x".repeat(19) + "\r\nfin,3\r\n";
+        long expectedDrainedBytes = 6L + 21L;
+
+        for (boolean failOnLineSpan : new boolean[] { false, true }) {
+            for (boolean forcedRefill : new boolean[] { false, true }) {
+                CsvLogicalRecordReader reader = newBulkCappedReader(input, 20, false, failOnLineSpan, forcedRefill);
+                assertTrue(reader.nextRecord());
+                assertEquals("ok,1", new String(reader.recordBuffer(), 0, reader.recordLength()));
+                assertEquals(6, reader.lastRecordBytes());
+
+                CsvRecordTooLargeException ex = expectThrows(CsvRecordTooLargeException.class, reader::nextRecord);
+                assertThat(ex.getMessage(), containsString("[20b]"));
+                assertEquals(expectedDrainedBytes, reader.bytesRead());
+                assertEquals(6, reader.lastRecordBytes());
+
+                assertTrue(reader.nextRecord());
+                assertEquals("fin,3", new String(reader.recordBuffer(), 0, reader.recordLength()));
+                assertEquals(7, reader.lastRecordBytes());
+                assertEquals(34L, reader.bytesRead());
+            }
+        }
+    }
+
+    private static CsvLogicalRecordReader newBulkCappedReader(
+        String input,
+        int cap,
+        boolean escapeAware,
+        boolean failOnLineSpan,
+        boolean forcedRefill
+    ) {
+        Reader source = forcedRefill ? new ChunkedMarkReader(input, () -> 1) : new BufferedReader(new StringReader(input));
+        CsvLogicalRecordReader reader = new CsvLogicalRecordReader(source, '"', ',', '\\', cap, StandardCharsets.UTF_8, true, escapeAware)
+            .enableBulkBuffering();
+        return failOnLineSpan ? reader.failOnLineSpan() : reader;
+    }
+
     private static CsvLogicalRecordReader newFailOnLineSpanCappedReader(String input, int cap, boolean escapeAware, boolean bulk) {
         CsvLogicalRecordReader reader = new CsvLogicalRecordReader(
             new BufferedReader(new StringReader(input)),
@@ -486,5 +818,214 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
             return null;
         }
         return new String(reader.recordBuffer(), 0, reader.recordLength());
+    }
+
+    private record RecordSnapshot(String record, int lastRecordBytes, long bytesRead) {}
+
+    private static List<RecordSnapshot> readAllViaReadRecord(
+        String input,
+        boolean quoteAware,
+        boolean escapeAware,
+        boolean failOnLineSpan,
+        Charset charset
+    ) throws IOException {
+        CsvLogicalRecordReader reader = new CsvLogicalRecordReader(
+            new BufferedReader(new StringReader(input)),
+            '"',
+            ',',
+            '\\',
+            MAX_BYTES,
+            charset,
+            quoteAware,
+            escapeAware
+        );
+        if (failOnLineSpan) {
+            reader.failOnLineSpan();
+        }
+        List<RecordSnapshot> records = new ArrayList<>();
+        String rec;
+        while ((rec = reader.readRecord(false)) != null) {
+            records.add(new RecordSnapshot(rec, reader.lastRecordBytes(), reader.bytesRead()));
+        }
+        records.add(new RecordSnapshot("<EOF>", reader.lastRecordBytes(), reader.bytesRead()));
+        return records;
+    }
+
+    private static List<RecordSnapshot> readAllViaNextRecord(
+        Reader source,
+        boolean quoteAware,
+        boolean escapeAware,
+        boolean failOnLineSpan,
+        Charset charset
+    ) throws IOException {
+        CsvLogicalRecordReader reader = new CsvLogicalRecordReader(source, '"', ',', '\\', MAX_BYTES, charset, quoteAware, escapeAware)
+            .enableBulkBuffering();
+        if (failOnLineSpan) {
+            reader.failOnLineSpan();
+        }
+        List<RecordSnapshot> records = new ArrayList<>();
+        while (reader.nextRecord()) {
+            records.add(
+                new RecordSnapshot(
+                    new String(reader.recordBuffer(), 0, reader.recordLength()),
+                    reader.lastRecordBytes(),
+                    reader.bytesRead()
+                )
+            );
+        }
+        assertFalse(reader.nextRecord());
+        records.add(new RecordSnapshot("<EOF>", reader.lastRecordBytes(), reader.bytesRead()));
+        return records;
+    }
+
+    private static String generateRandomCsv(Random rnd, boolean quoteAware, boolean escapeAware, boolean allowMultiline, Charset charset) {
+        StringBuilder sb = new StringBuilder();
+        int rows = 10 + rnd.nextInt(25);
+        for (int r = 0; r < rows; r++) {
+            int cols = 1 + rnd.nextInt(4);
+            for (int c = 0; c < cols; c++) {
+                if (c > 0) {
+                    sb.append(',');
+                }
+                if (rnd.nextInt(8) == 0) {
+                    continue; // empty field
+                }
+                boolean quoted = quoteAware && rnd.nextInt(3) == 0;
+                if (quoted) {
+                    if (rnd.nextBoolean()) {
+                        sb.append(' ');
+                    }
+                    sb.append('"');
+                }
+                int tokens = 1 + rnd.nextInt(8);
+                if (rnd.nextInt(15) == 0) {
+                    tokens = 40 + rnd.nextInt(30); // push past 256-char recBuf
+                }
+                boolean hasNonWs = quoted;
+                for (int t = 0; t < tokens; t++) {
+                    int choice = rnd.nextInt(12);
+                    switch (choice) {
+                        case 0 -> {
+                            sb.append("abc");
+                            hasNonWs = true;
+                        }
+                        case 1 -> sb.append("  ");
+                        case 2 -> {
+                            if (quoted) {
+                                sb.append("\"\"");
+                            } else if (hasNonWs) {
+                                sb.append('"');
+                            } else {
+                                sb.append('q');
+                            }
+                            hasNonWs = true;
+                        }
+                        case 3 -> {
+                            if (escapeAware) {
+                                sb.append('\\');
+                                if (allowMultiline && rnd.nextInt(3) == 0) {
+                                    sb.append(rnd.nextBoolean() ? '\n' : '\r');
+                                } else {
+                                    sb.append(rnd.nextBoolean() ? '"' : '\\');
+                                }
+                            } else {
+                                sb.append('\\');
+                            }
+                            hasNonWs = true;
+                        }
+                        case 4 -> {
+                            if (quoted && allowMultiline) {
+                                sb.append(rnd.nextInt(3) == 0 ? "\r\n" : (rnd.nextBoolean() ? "\n" : "\r"));
+                            } else {
+                                sb.append('x');
+                            }
+                            hasNonWs = true;
+                        }
+                        case 5 -> {
+                            sb.append('é');
+                            hasNonWs = true;
+                        }
+                        case 6 -> {
+                            if (StandardCharsets.UTF_8.equals(charset)) {
+                                sb.append(rnd.nextBoolean() ? "€" : "\uD83D\uDE00");
+                            } else {
+                                sb.append('z');
+                            }
+                            hasNonWs = true;
+                        }
+                        default -> {
+                            sb.append((char) ('a' + rnd.nextInt(10)));
+                            hasNonWs = true;
+                        }
+                    }
+                }
+                if (quoted) {
+                    sb.append('"');
+                }
+            }
+            if (r < rows - 1 || rnd.nextBoolean()) {
+                int eol = rnd.nextInt(3);
+                sb.append(eol == 0 ? "\n" : (eol == 1 ? "\r\n" : "\r"));
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Mark-capable {@link Reader} that yields at most {@code chunkLimit.getAsInt()} characters per
+     * bulk {@code read(char[], int, int)} call so every buffer-refill seam in {@link CsvLogicalRecordReader}
+     * can be exercised deterministically.
+     */
+    private static final class ChunkedMarkReader extends Reader {
+        private final String data;
+        private final IntSupplier chunkLimit;
+        private int pos;
+        private int markPos = -1;
+
+        ChunkedMarkReader(String data, IntSupplier chunkLimit) {
+            this.data = data;
+            this.chunkLimit = chunkLimit;
+        }
+
+        @Override
+        public boolean markSupported() {
+            return true;
+        }
+
+        @Override
+        public void mark(int readAheadLimit) {
+            markPos = pos;
+        }
+
+        @Override
+        public void reset() throws IOException {
+            if (markPos < 0) {
+                throw new IOException("not marked");
+            }
+            pos = markPos;
+        }
+
+        @Override
+        public int read() {
+            return pos < data.length() ? data.charAt(pos++) : -1;
+        }
+
+        @Override
+        public int read(char[] cbuf, int off, int len) {
+            if (len == 0) {
+                return 0;
+            }
+            if (pos >= data.length()) {
+                return -1;
+            }
+            int limit = Math.max(1, chunkLimit.getAsInt());
+            int n = Math.min(len, Math.min(limit, data.length() - pos));
+            data.getChars(pos, pos + n, cbuf, off);
+            pos += n;
+            return n;
+        }
+
+        @Override
+        public void close() {}
     }
 }

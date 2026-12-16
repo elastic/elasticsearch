@@ -548,6 +548,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         listener.onResponse(ActionResponse.Empty.INSTANCE);
                     }
                 }));
+                CancellableTask cancellableTask = (CancellableTask) task;
+                cancellableTask.addListener(() -> publisher.failStream(new TaskCancelledException(cancellableTask.getReasonCancelled())));
             }, failure -> {
                 computeDone.set(true);
                 // A query that was cut by the cap on its CPU time is reported with the failure that names the cap

@@ -44,6 +44,7 @@ import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
@@ -427,6 +428,50 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(errorFooter.get().error(), sameInstance(failure));
         assertFalse(errorFooter.get().complete());
         expectThrows(ElasticsearchException.class, containsString("the consumer failed"), () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+    }
+
+    public void testCancellationAfterTheQueryFinishedFailsTheAction() throws Exception {
+        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        CountDownLatch firstPage = new CountDownLatch(1);
+        CountDownLatch errored = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(Page page) {
+                page.releaseBlocks();
+                firstPage.countDown();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {
+                streamError.set(throwable);
+                errored.countDown();
+            }
+        };
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"), consumer, false)
+        );
+
+        safeAwait(firstPage);
+        assertBusy(
+            () -> assertThat(
+                client().admin().cluster().prepareListTasks().setActions(DriverTaskRunner.ACTION_NAME).get().getTasks(),
+                empty()
+            )
+        );
+        clusterAdmin().prepareCancelTasks().setActions(EsqlStreamQueryAction.NAME).get(TEST_REQUEST_TIMEOUT);
+
+        safeAwait(errored);
+        assertThat(streamError.get(), instanceOf(TaskCancelledException.class));
+        expectThrows(TaskCancelledException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
     }
 
     public void testConsumerDemandHoldsBackTheQuery() throws Exception {

@@ -20,6 +20,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -71,6 +72,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
@@ -817,9 +819,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     restorable,
                     cont.planningIo(),
                     ActionListener.wrap(listed -> {
+                        Releasable listingReservation = listed.listingReservation();
                         try {
                             ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
-                                Releasables.close(listed.listingReservation());
+                                Releasables.close(listingReservation);
                                 listener.onFailure(e);
                             });
                             runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
@@ -827,7 +830,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                                 ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
                             });
                         } catch (Exception e) {
-                            Releasables.close(listed.listingReservation());
+                            Releasables.close(listingReservation);
                             listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
                         }
                     }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
@@ -845,9 +848,13 @@ final class FileSourceFactory implements ExternalSourceFactory {
             });
         });
         if (provider instanceof FileSplitProvider files) {
-            queue.setPrefetch((cont, cancelled, listener) -> {
+            queue.setPrefetch((cont, abortBeforeList, listener) -> {
                 if (cont.resume().hasFanOut()) {
-                    SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                    if (abortBeforeList.getAsBoolean()) {
+                        listener.onFailure(new TaskCancelledException("cancelled"));
+                        return;
+                    }
+                    SplitDiscoveryContext ctx = cont.refillContext(abortBeforeList, cont.seed().listingMemory());
                     files.listListingPageAsync(
                         ctx,
                         prefetchCapPrior(queue),
@@ -861,15 +868,27 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     );
                     return;
                 }
-                runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                    // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
-                    // not resident until planned); planPage checks remainder plus this page.
-                    FileSplitProvider.ListedPage listed = files.listListingPage(
-                        cont.refillContext(cancelled, cont.seed().listingMemory()),
-                        prefetchCapPrior(queue)
-                    );
-                    listener.onResponse(listed.toPrefetch(cont.resume()));
-                });
+                List<Releasable> hooks = new CopyOnWriteArrayList<>();
+                Releasable registration = queue.registerPrefetchCancel(() -> hooks.forEach(StorageRetryCancellation::closeAbortBestEffort));
+                ActionListener<ExternalSliceQueue.PrefetchedPage> cleanupListener = ActionListener.runAfter(listener, registration::close);
+                runPagedIo(
+                    io,
+                    restorable,
+                    abortBeforeList,
+                    cont,
+                    cleanupListener,
+                    () -> StorageRetryCancellation.callWithCancelHooks(hooks, () -> {
+                        // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
+                        // not resident until planned); planPage checks remainder plus this page.
+                        FileSplitProvider.ListedPage listed = files.listListingPage(
+                            cont.refillContext(abortBeforeList, cont.seed().listingMemory()),
+                            prefetchCapPrior(queue),
+                            abortBeforeList
+                        );
+                        cleanupListener.onResponse(listed.toPrefetch(cont.resume()));
+                        return null;
+                    })
+                );
             });
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
@@ -880,7 +899,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     )
                 );
             }));
-            queue.kickPrefetch();
+            queue.setPrefetchPublisher(files::publishPrefetchedPage);
         }
     }
 

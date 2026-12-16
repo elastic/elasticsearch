@@ -218,6 +218,11 @@ final class ListExpander implements Releasable {
         return true;
     }
 
+    /** Whether there may be another batch; reads nothing. */
+    boolean hasMore() {
+        return referencePages.rowStarts().size() > 0 || referencePages.allPagesRead() == false;
+    }
+
     private int entriesLeftInPage() {
         EntryBits starts = referencePages.rowStarts();
         while (starts.size() == 0) {

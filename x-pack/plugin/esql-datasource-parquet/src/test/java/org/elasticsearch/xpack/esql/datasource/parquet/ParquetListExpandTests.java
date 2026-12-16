@@ -458,7 +458,8 @@ public class ParquetListExpandTests extends ESTestCase {
             if (maxErrors == 40) {
                 assertEquals(List.of(), drain(reader.readRange(storage(file), ctx)));
             } else {
-                expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
+                Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
+                assertThat(ExceptionsHelper.stackTrace(e), containsString("[40] dropped rows"));
             }
         }
     }

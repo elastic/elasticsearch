@@ -58,6 +58,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
 
 /** Verifies that real searches deliver completed semantic inference results to a sink loaded through SPI. */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
@@ -122,7 +124,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
             null
         );
         assertCapturesInference(query);
-        assertNotNull(query.queryVectorBuilder());
+        assertThat(query.queryVectorBuilder(), notNullValue());
     }
 
     private void assertCapturesInference(QueryBuilder query) throws Exception {
@@ -183,7 +185,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
         assertThat(expectedResults, hasSize(1));
         InferenceResults expected = expectedResults.getFirst();
         assertThat(expected, instanceOf(MlDenseEmbeddingResults.class));
-        assertEquals(16, ((MlDenseEmbeddingResults) expected).getInference().length);
+        assertThat(((MlDenseEmbeddingResults) expected).getInference().length, equalTo(16));
 
         var plugin = internalCluster().getInstance(PluginsService.class).filterPlugins(CapturePlugin.class).findFirst().orElseThrow();
         assertThat(plugin.captures, hasSize(0));
@@ -192,18 +194,18 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
         plugin.enabled = true;
         SearchRequest request = new SearchRequest(INDEX_NAME).source(new SearchSourceBuilder().query(query));
         String originalQuery = request.source().toString(ToXContent.EMPTY_PARAMS);
-        assertResponse(client().search(request), response -> assertEquals(1, response.getHits().getHits().length));
+        assertResponse(client().search(request), response -> assertThat(response.getHits().getHits().length, equalTo(1)));
 
         assertThat(plugin.captures, hasSize(1));
         CapturedSearch capture = plugin.captures.getFirst();
-        assertTrue(capture.success());
+        assertThat(capture.success(), is(true));
         // The captured query is still what the user sent, including any query vector builder text
-        assertEquals(originalQuery, capture.query());
+        assertThat(capture.query(), equalTo(originalQuery));
         assertThat(capture.query(), containsString(QUERY_TEXT));
         if (query instanceof KnnVectorQueryBuilder) {
-            assertFalse(capture.hasQueryVectorBuilder());
+            assertThat(capture.hasQueryVectorBuilder(), is(false));
             assertArrayEquals(((MlDenseEmbeddingResults) expected).getInferenceAsFloat(), capture.queryVector(), 0.0f);
-            assertTrue(capture.results().isEmpty());
+            assertThat(capture.results().isEmpty(), is(true));
         } else {
             assertThat(capture.results(), equalTo(Map.of(new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID), expected)));
         }
@@ -242,7 +244,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
                 @Override
                 public void accept(QueryCaptureContext context) {
                     if (context instanceof SearchCaptureContext searchContext && Arrays.asList(context.getIndices()).contains(INDEX_NAME)) {
-                        assertNotNull("rewritten source must be captured", searchContext.getRewrittenSource());
+                        assertThat("rewritten source must be captured", searchContext.getRewrittenSource(), notNullValue());
                         QueryBuilder rewritten = searchContext.getRewrittenSource().query();
                         if (rewritten instanceof InterceptedQueryBuilderWrapper wrapper) {
                             rewritten = wrapper.query();

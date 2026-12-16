@@ -25,7 +25,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.Mockito.mock;
 
@@ -80,7 +82,7 @@ public class QueryInterceptorTests extends ESTestCase {
         interceptor(List.of(sink.sink)).wrap(listener, new TestContextBuilder()).onResponse("done");
 
         assertThat(sink.accepted.size(), equalTo(1));
-        assertTrue(sink.accepted.get(0).isSuccess());
+        assertThat(sink.accepted.get(0).isSuccess(), is(true));
         assertThat(responses, contains("done"));
     }
 
@@ -91,7 +93,7 @@ public class QueryInterceptorTests extends ESTestCase {
         interceptor(List.of(sink.sink)).wrap(listener, new TestContextBuilder()).onFailure(failure);
 
         assertThat(sink.accepted.size(), equalTo(1));
-        assertFalse(sink.accepted.get(0).isSuccess());
+        assertThat(sink.accepted.get(0).isSuccess(), is(false));
         assertThat(sink.accepted.get(0).getErrorMessage(), equalTo("boom"));
         assertThat(failures, contains(sameInstance(failure)));
     }
@@ -222,7 +224,7 @@ public class QueryInterceptorTests extends ESTestCase {
 
         assertThat(thrown, sameInstance(failure));
         assertThat(sink.accepted.size(), equalTo(1));
-        assertFalse(sink.accepted.get(0).isSuccess());
+        assertThat(sink.accepted.get(0).isSuccess(), is(false));
     }
 
     public void testWrapAndRunWithSupplierDoesNotCreateBuilderWhenNoSinkIsEnabled() {
@@ -243,7 +245,7 @@ public class QueryInterceptorTests extends ESTestCase {
         assertThat(received.size(), equalTo(1));
         assertThat(received.get(0), sameInstance(listener));
         assertThat(receivedBuilders.size(), equalTo(1));
-        assertNull(receivedBuilders.get(0));
+        assertThat(receivedBuilders.get(0), nullValue());
     }
 
     public void testWrapAndRunWithSupplierCreatesBuilderOnceWhenASinkIsEnabled() {
@@ -269,7 +271,7 @@ public class QueryInterceptorTests extends ESTestCase {
         assertThat(receivedBuilders, contains(sameInstance(supplied.get(0))));
         received.get(0).onResponse("done");
         assertThat(sink.accepted.size(), equalTo(1));
-        assertTrue(sink.accepted.get(0).isSuccess());
+        assertThat(sink.accepted.get(0).isSuccess(), is(true));
         assertThat(responses, contains("done"));
     }
 
@@ -286,7 +288,7 @@ public class QueryInterceptorTests extends ESTestCase {
 
         assertThat(thrown, sameInstance(failure));
         assertThat(sink.accepted.size(), equalTo(1));
-        assertFalse(sink.accepted.get(0).isSuccess());
+        assertThat(sink.accepted.get(0).isSuccess(), is(false));
         assertThat(sink.accepted.get(0).getErrorMessage(), equalTo("thrown by the action"));
     }
 

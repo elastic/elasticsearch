@@ -22,7 +22,10 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /** Verifies that capture retains the rewritten source without replacing the request's own source used for logging. */
 public class SearchCaptureContextBuilderTests extends ESTestCase {
@@ -38,14 +41,13 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
         SearchResponse response = SearchResponse.emptyResponseBuilder().build();
         try {
             SearchCaptureContext context = builder.build(response);
-            assertTrue(context.isSuccess());
-            assertSame(request.source(), context.getRequestSource());
-            assertSame(rewrittenSource, context.getRewrittenSource());
-            assertSame(vectorQuery, context.getRewrittenSource().query());
+            assertThat(context.isSuccess(), is(true));
+            assertThat(context.getRequestSource(), sameInstance(request.source()));
+            assertThat(context.getRewrittenSource(), sameInstance(rewrittenSource));
+            assertThat(context.getRewrittenSource().query(), sameInstance(vectorQuery));
             // The logged query is still what the user sent
-            assertEquals(originalQuery, context.getQuery(ToXContent.EMPTY_PARAMS));
+            assertThat(context.getQuery(ToXContent.EMPTY_PARAMS), equalTo(originalQuery));
             assertThat(context.getQuery(ToXContent.EMPTY_PARAMS), containsString("query text"));
-            assertThat(context.getQuery(ToXContent.EMPTY_PARAMS), not(containsString("semantic.embeddings")));
         } finally {
             response.decRef();
         }
@@ -55,10 +57,10 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
         var query = QueryBuilders.termQuery("field", "value");
         var request = new SearchRequest().source(new SearchSourceBuilder().query(query));
         var context = newBuilder(request).build(new IllegalStateException("rewrite failed"));
-        assertSame(request.source(), context.getRequestSource());
-        assertNull(context.getRewrittenSource());
-        assertFalse(context.isSuccess());
-        assertEquals("rewrite failed", context.getErrorMessage());
+        assertThat(context.getRequestSource(), sameInstance(request.source()));
+        assertThat(context.getRewrittenSource(), nullValue());
+        assertThat(context.isSuccess(), is(false));
+        assertThat(context.getErrorMessage(), equalTo("rewrite failed"));
     }
 
     public void testFailureAfterRewrite() {
@@ -68,10 +70,10 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
         var rewrittenQuery = QueryBuilders.termQuery("field", "rewritten");
         builder.setRewrittenSource(new SearchSourceBuilder().query(rewrittenQuery));
         var context = builder.build(new IllegalStateException("search failed"));
-        assertSame(requestQuery, context.getRequestSource().query());
-        assertSame(rewrittenQuery, context.getRewrittenSource().query());
-        assertFalse(context.isSuccess());
-        assertEquals("search failed", context.getErrorMessage());
+        assertThat(context.getRequestSource().query(), sameInstance(requestQuery));
+        assertThat(context.getRewrittenSource().query(), sameInstance(rewrittenQuery));
+        assertThat(context.isSuccess(), is(false));
+        assertThat(context.getErrorMessage(), equalTo("search failed"));
     }
 
     public void testRequestWithoutSource() {
@@ -79,9 +81,9 @@ public class SearchCaptureContextBuilderTests extends ESTestCase {
         SearchResponse response = SearchResponse.emptyResponseBuilder().build();
         try {
             var context = builder.build(response);
-            assertNull(context.getRequestSource());
-            assertNull(context.getRewrittenSource());
-            assertEquals("{}", context.getQuery(ToXContent.EMPTY_PARAMS));
+            assertThat(context.getRequestSource(), nullValue());
+            assertThat(context.getRewrittenSource(), nullValue());
+            assertThat(context.getQuery(ToXContent.EMPTY_PARAMS), equalTo("{}"));
         } finally {
             response.decRef();
         }

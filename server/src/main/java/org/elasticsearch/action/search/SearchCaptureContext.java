@@ -97,7 +97,7 @@ public class SearchCaptureContext extends QueryCaptureContext {
     /** The user's query (see {@link #getRequestSource()}) rendered with {@code params}, which select how float vectors are written. */
     @Override
     public String getQuery(ToXContent.Params params) {
-        var source = request.source();
+        var source = getRequestSource();
         if (source == null) {
             return "{}";
         } else {

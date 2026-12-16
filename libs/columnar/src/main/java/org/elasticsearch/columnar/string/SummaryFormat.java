@@ -12,6 +12,7 @@ package org.elasticsearch.columnar.string;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
@@ -46,7 +47,13 @@ final class SummaryFormat {
         ValueStream.Metadata terms = null;
         if (dictionaryHoldsTheTerms == false) {
             final BytesRef term = new BytesRef();
-            final ValueStream.Writer writer = new ValueStream.Writer(chunkCodec, sizes.escapeChunks(), sizes.valuesPerBlock(), outputs);
+            final ValueStream.Writer writer = new ValueStream.Writer(
+                chunkCodec,
+                sizes.escapeChunks(),
+                BlockWindows.NONE,
+                sizes.valuesPerBlock(),
+                outputs
+            );
             for (int ordinal = 0; ordinal < size; ordinal++) {
                 vocabulary.terms().get(vocabulary.summaryIds()[ordinal], term);
                 writer.add(term);

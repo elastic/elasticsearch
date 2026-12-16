@@ -57,8 +57,16 @@ final class BlobSlices {
         }
         assert reader.length() > 0 : "empty slice";
         final long offset = length.get();
-        readersByOffset.put(offset, reader);
+        assert readersByOffset.isEmpty() ? offset == 0 : endOfLastSlice() == offset
+            : "the slice at [" + offset + "] must start where the previous one ends [" + endOfLastSlice() + "]";
+        final var previous = readersByOffset.put(offset, reader);
+        assert previous == null : "there is a slice at [" + offset + "] already";
         length.set(offset + reader.length());
+    }
+
+    private long endOfLastSlice() {
+        final var last = readersByOffset.lastEntry();
+        return last == null ? 0L : last.getKey() + last.getValue().length();
     }
 
     long length() {

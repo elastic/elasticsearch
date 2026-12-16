@@ -671,3 +671,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLimitTenListsOnePage
   issue: https://github.com/elastic/elasticsearch/issues/170527
+- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
+  tasks:
+  - :qa:smoke-test-multinode:yamlRestTest
+  method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
+  issue: https://github.com/elastic/elasticsearch/issues/170644

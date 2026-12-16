@@ -868,7 +868,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                             claimLease -> {
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
                                 claimLease.run();
-                                wrapped.onResponse(files.planListedPage(ctx, listed));
+                                files.planListedPageAsync(ctx, listed, io, wrapped);
                             }
                         );
                     }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
@@ -879,7 +879,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 if (provider instanceof FileSplitProvider files) {
                     FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue), cancelled);
-                    coalescingRefillListener(cont, queue, listener).onResponse(files.planListedPage(ctx, listed));
+                    files.planListedPageAsync(ctx, listed, io, coalescingRefillListener(cont, queue, listener));
                 } else {
                     listener.onResponse(provider.discoverSplits(ctx));
                 }
@@ -942,7 +942,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                         files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
                         SplitDiscoveryContext refillCtx = cont.refillContext(cancelled, cont.seed().listingMemory());
                         claimLease.run();
-                        wrapped.onResponse(files.planListedPage(refillCtx, page));
+                        files.planListedPageAsync(refillCtx, page, io, wrapped);
                     }
                 );
             });

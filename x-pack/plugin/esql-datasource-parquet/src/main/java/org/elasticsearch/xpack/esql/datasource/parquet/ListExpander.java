@@ -53,7 +53,7 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /** One leaf of the element in this row group, of which only the levels are read. */
+    /** One leaf of the element in this row group, read for its levels. */
     private class Leaf implements Releasable {
         final String name;
         final ChildPageReader pages;
@@ -183,7 +183,7 @@ final class ListExpander implements Releasable {
                     field.name(),
                     fileLocation,
                     breaker,
-                    isReference ? missingElements : null
+                    isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
                 children[slot] = new Child(field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
                 leaves.add(children[slot]);
@@ -410,10 +410,8 @@ final class ListExpander implements Releasable {
     }
 
     private void checkNoValues(Block[] blocks) {
-        for (int entry = missingElements.nextMissing(0, entries); entry < entries; entry = missingElements.nextMissing(
-            entry + 1,
-            entries
-        )) {
+        int entry = missingElements.nextMissing(0, entries);
+        while (entry < entries) {
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] != null && blocks[slot].isNull(entry) == false) {
                     throw malformed(
@@ -424,6 +422,7 @@ final class ListExpander implements Releasable {
                     );
                 }
             }
+            entry = missingElements.nextMissing(entry + 1, entries);
         }
     }
 

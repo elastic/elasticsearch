@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -41,6 +42,30 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
         assertThat(resultLimit.child(), instanceOf(ExternalSourceExec.class));
         ExternalSourceExec resultExt = (ExternalSourceExec) resultLimit.child();
         assertEquals(10, resultExt.pushedLimit());
+    }
+
+    /**
+     * A scan that expands a list still takes the limit, and keeps the list: every file row gives at least one row, so
+     * stopping after that many file rows cannot return too few.
+     */
+    public void testLimitPushedToAScanThatExpandsAList() {
+        List<Attribute> attrs = List.of(
+            new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER),
+            new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)
+        );
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
+        );
+        ExternalSourceExec ext = new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", attrs, Map.of(), Map.of(), null)
+            .withExpandedList(items);
+
+        LimitExec result = (LimitExec) applyRule(new LimitExec(Source.EMPTY, ext, literal(10), null));
+
+        ExternalSourceExec resultExt = (ExternalSourceExec) result.child();
+        assertEquals(10, resultExt.pushedLimit());
+        assertEquals(items, resultExt.expandedList());
     }
 
     public void testLimitNotPushedToNonExternalSource() {

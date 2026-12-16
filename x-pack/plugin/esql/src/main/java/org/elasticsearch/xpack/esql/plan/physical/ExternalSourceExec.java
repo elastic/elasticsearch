@@ -187,11 +187,12 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final boolean pagedListing;
     private final PruningConditions pruningConditions;
     /**
-     * The list this scan expands, or {@code null} when it expands none. An expanding scan returns one row per element, and
-     * one row with nulls for a file row whose list is empty or missing, so a file's row count is not the number of rows it
-     * gives but is never more than it. The limit pushed into the scan and the row budget of split discovery both count
-     * file rows and rely on that. It has the list's full name in the file and only the element fields to read, which are
-     * columns of the scan named {@code <list>.<path>}. {@link #writeTo} refuses a scan that has one.
+     * The list this scan expands, or {@code null} when it expands none. A reader that expands must return one row per
+     * element, and one row with nulls for a file row whose list is empty or missing, so a file's row count is not the
+     * number of rows it gives but is never more than it. The reader applies the limit pushed into the scan to file rows,
+     * and the row budget of split discovery counts file rows; both rely on that. It has the list's full name in the file
+     * and only the element fields to read, which are columns of the scan named {@code <list>.<path>} by their name in the
+     * file. {@link #writeTo} refuses a scan that has one.
      */
     @Nullable
     private final DatasetField expandedList;

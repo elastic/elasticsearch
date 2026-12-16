@@ -4004,6 +4004,16 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), paths);
 
             // Arm 2: wired LIMIT path (lowWater = 0, prefetch active); live tail prefetch + plan must fit after final cached slice.
+            cache.invalidateListingsAt(StoragePath.of(PATTERN), "");
+            assertTrue(
+                cache.publishPrefixListingIfLonger(
+                    key,
+                    files.subList(0, prefixCount),
+                    Integer.toString(prefixCount),
+                    prefixCount,
+                    cache.captureListingGeneration(key)
+                ) > 0
+            );
             AtomicLong wiredHeld = new AtomicLong();
             SplitDiscoveryContext wiredCtx = pagedContext().withLive(
                 () -> false,
@@ -4034,10 +4044,21 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             } finally {
                 wiredQueue.close();
             }
+            assertEquals("wired LIMIT arm must issue 1 live tail LIST", 2, harness.listObjectPages());
             assertEquals(0L, wiredHeld.get());
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), wiredPaths);
 
             // Arm 3: wired reducing path (lowWater = 1) with prefetch + planPage; live tail prefetch and plan must both fit.
+            cache.invalidateListingsAt(StoragePath.of(PATTERN), "");
+            assertTrue(
+                cache.publishPrefixListingIfLonger(
+                    key,
+                    files.subList(0, prefixCount),
+                    Integer.toString(prefixCount),
+                    prefixCount,
+                    cache.captureListingGeneration(key)
+                ) > 0
+            );
             AtomicLong reducingHeld = new AtomicLong();
             SplitDiscoveryContext reducingCtx = reducingPagedContext(PATTERN).withLive(
                 () -> false,
@@ -4070,6 +4091,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             } finally {
                 reducingQueue.close();
             }
+            assertEquals("wired reducing arm must issue 1 live tail LIST", 3, harness.listObjectPages());
             assertEquals(0L, reducingHeld.get());
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), reducingPaths);
         } finally {

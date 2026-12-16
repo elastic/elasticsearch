@@ -42,7 +42,6 @@ import java.util.Objects;
 import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasToString;
 
 /**
  * Checks that {@link PresenceFromBytesRefDocValuesBlockLoader} answers {@code true} exactly where the value loader of the same doc
@@ -55,88 +54,67 @@ public class PresenceFromBytesRefDocValuesBlockLoaderTests extends ESTestCase {
     private static final String FIELD = "field";
     private static final CircuitBreaker BREAKER = NoopCircuitBreaker.INSTANCE;
 
-    public void testSortedSet() throws IOException {
-        check(PresenceFromBytesRefDocValuesBlockLoaderTests::sortedSet, null, ordsReference(), "PresenceFromBytesRefDocValues.Ords");
+    /** How a keyword field writes its doc values, and the loader that reads the values back. */
+    private enum Framing {
+        SORTED_SET(null, PresenceFromBytesRefDocValuesBlockLoaderTests::sortedSet),
+        SORTED(null, PresenceFromBytesRefDocValuesBlockLoaderTests::sorted),
+        PLAIN(BinaryDocValuesFormat.PLAIN, PresenceFromBytesRefDocValuesBlockLoaderTests::plain),
+        SEPARATE_COUNT(BinaryDocValuesFormat.SEPARATE_COUNT, PresenceFromBytesRefDocValuesBlockLoaderTests::separateCount),
+        ARRAY_ORDER_INLINE_NULL(BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL, PresenceFromBytesRefDocValuesBlockLoaderTests::arrayOrder),
+        /** The framing that can write a payload holding only null slots, or none at all, for a document. */
+        COLUMNAR_PAYLOAD(BinaryDocValuesFormat.COLUMNAR_PAYLOAD, PresenceFromBytesRefDocValuesBlockLoaderTests::columnarPayload);
+
+        private final BinaryDocValuesFormat format;
+        private final Function<List<BytesRef>, List<IndexableField>> fields;
+
+        Framing(BinaryDocValuesFormat format, Function<List<BytesRef>, List<IndexableField>> fields) {
+            this.format = format;
+            this.fields = fields;
+        }
+
+        BlockDocValuesReader.DocValuesBlockLoader valueLoader() {
+            return switch (this) {
+                case SORTED_SET, SORTED -> new BytesRefsFromOrdsBlockLoader(FIELD, ordinalsSize());
+                case PLAIN -> new BytesRefsFromBinaryBlockLoader(FIELD);
+                case SEPARATE_COUNT, ARRAY_ORDER_INLINE_NULL, COLUMNAR_PAYLOAD -> new BytesRefsFromBinaryMultiSeparateCountBlockLoader(
+                    FIELD,
+                    format
+                );
+            };
+        }
     }
 
-    public void testSorted() throws IOException {
-        check(PresenceFromBytesRefDocValuesBlockLoaderTests::sorted, null, ordsReference(), "PresenceFromBytesRefDocValues.Ords");
-    }
-
-    public void testPlain() throws IOException {
-        check(
-            PresenceFromBytesRefDocValuesBlockLoaderTests::plain,
-            BinaryDocValuesFormat.PLAIN,
-            new BytesRefsFromBinaryBlockLoader(FIELD),
-            "PresenceFromBytesRefDocValues.Binary"
-        );
-    }
-
-    public void testSeparateCount() throws IOException {
-        check(
-            PresenceFromBytesRefDocValuesBlockLoaderTests::separateCount,
-            BinaryDocValuesFormat.SEPARATE_COUNT,
-            new BytesRefsFromBinaryMultiSeparateCountBlockLoader(FIELD, BinaryDocValuesFormat.SEPARATE_COUNT),
-            "PresenceFromBytesRefDocValues.Binary"
-        );
-    }
-
-    public void testArrayOrderInlineNull() throws IOException {
-        check(
-            PresenceFromBytesRefDocValuesBlockLoaderTests::arrayOrderInlineNull,
-            BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL,
-            new BytesRefsFromBinaryMultiSeparateCountBlockLoader(FIELD, BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL),
-            "PresenceFromBytesRefDocValues.Binary"
-        );
-    }
-
-    /** The format that can write a payload holding only null slots, or none at all, for a document. */
-    public void testColumnarPayload() throws IOException {
-        check(
-            PresenceFromBytesRefDocValuesBlockLoaderTests::columnarPayload,
-            BinaryDocValuesFormat.COLUMNAR_PAYLOAD,
-            new BytesRefsFromBinaryMultiSeparateCountBlockLoader(FIELD, BinaryDocValuesFormat.COLUMNAR_PAYLOAD),
-            "PresenceFromBytesRefDocValues.ColumnarPayload"
-        );
+    public void testSameAsValueLoader() throws IOException {
+        for (Framing framing : Framing.values()) {
+            check(framing);
+        }
     }
 
     /** A segment where no document has the field reads as absent everywhere. */
     public void testFieldMissingFromSegment() throws IOException {
-        for (BinaryDocValuesFormat format : new BinaryDocValuesFormat[] { null, BinaryDocValuesFormat.COLUMNAR_PAYLOAD }) {
-            List<List<BytesRef>> docs = Collections.nCopies(between(1, 20), null);
-            withIndex(docs, slots -> List.of(), ctx -> {
-                var loader = new PresenceFromBytesRefDocValuesBlockLoader(FIELD, ordinalsSize(), format);
-                try (var reader = loader.reader(BREAKER, ctx); TestBlock block = read(reader, TestBlock.docs(ctx))) {
-                    assertThat(reader, hasToString("PresenceFromBytesRefDocValues.Absent"));
-                    for (int i = 0; i < block.size(); i++) {
-                        assertThat(block.get(i), equalTo(false));
-                    }
+        List<List<BytesRef>> docs = Collections.nCopies(between(1, 20), null);
+        withIndex(docs, slots -> List.of(), ctx -> {
+            var loader = new PresenceFromBytesRefDocValuesBlockLoader(FIELD, ordinalsSize(), randomFrom(Framing.values()).format);
+            try (var reader = loader.reader(BREAKER, ctx); TestBlock block = read(reader, TestBlock.docs(ctx))) {
+                for (int i = 0; i < block.size(); i++) {
+                    assertThat(block.get(i), equalTo(false));
                 }
-            });
-        }
-    }
-
-    private static BytesRefsFromOrdsBlockLoader ordsReference() {
-        return new BytesRefsFromOrdsBlockLoader(FIELD, ordinalsSize());
+            }
+        });
     }
 
     private static ByteSizeValue ordinalsSize() {
         return ByteSizeValue.ofBytes(randomLongBetween(1, 1000));
     }
 
-    private void check(
-        Function<List<BytesRef>, List<IndexableField>> fields,
-        BinaryDocValuesFormat format,
-        BlockDocValuesReader.DocValuesBlockLoader reference,
-        String readerName
-    ) throws IOException {
-        withIndex(scenarioDocs(), fields, ctx -> {
-            var loader = new PresenceFromBytesRefDocValuesBlockLoader(FIELD, ordinalsSize(), format);
+    private void check(Framing framing) throws IOException {
+        withIndex(scenarioDocs(), framing.fields, ctx -> {
+            var loader = new PresenceFromBytesRefDocValuesBlockLoader(FIELD, ordinalsSize(), framing.format);
+            var reference = framing.valueLoader();
             try (var referenceReader = reference.reader(BREAKER, ctx); var reader = loader.reader(BREAKER, ctx)) {
-                assertThat(reader, hasToString(readerName));
                 BlockLoader.Docs docs = TestBlock.docs(ctx);
                 try (TestBlock values = read(referenceReader, docs); TestBlock presence = read(reader, docs)) {
-                    checkBlocks(values, presence);
+                    checkBlocks(framing, values, presence);
                 }
             }
             // Read in small ascending batches, reusing the readers, as the values reader does across pages.
@@ -148,17 +126,17 @@ public class PresenceFromBytesRefDocValuesBlockLoaderTests extends ESTestCase {
                     }
                     BlockLoader.Docs docs = TestBlock.docs(batch);
                     try (TestBlock values = read(referenceReader, docs); TestBlock presence = read(reader, docs)) {
-                        checkBlocks(values, presence);
+                        checkBlocks(framing, values, presence);
                     }
                 }
             }
         });
     }
 
-    private static void checkBlocks(TestBlock values, TestBlock presence) {
+    private static void checkBlocks(Framing framing, TestBlock values, TestBlock presence) {
         assertThat(presence.size(), equalTo(values.size()));
         for (int i = 0; i < values.size(); i++) {
-            assertThat("position " + i + " holds " + values.get(i), presence.get(i), equalTo(values.get(i) != null));
+            assertThat(framing + " position " + i + " holds " + values.get(i), presence.get(i), equalTo(values.get(i) != null));
         }
     }
 
@@ -230,7 +208,7 @@ public class PresenceFromBytesRefDocValuesBlockLoaderTests extends ESTestCase {
         return List.of(field, NumericDocValuesField.indexedField(field.countFieldName(), field.count()));
     }
 
-    private static List<IndexableField> arrayOrderInlineNull(List<BytesRef> slots) {
+    private static List<IndexableField> arrayOrder(List<BytesRef> slots) {
         var field = new MultiValuedBinaryDocValuesField.ArrayOrderInlineNull(FIELD);
         for (BytesRef slot : slots) {
             if (slot == null) {

@@ -9,7 +9,9 @@
 
 package org.elasticsearch.index.mapper.blockloader.docvalues.fn;
 
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SortedSetDocValues;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
@@ -63,18 +65,22 @@ public class PresenceFromBytesRefDocValuesBlockLoader extends BlockDocValuesRead
     public ColumnAtATimeReader reader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
         if (binaryFormat == null) {
             SortedDvSingletonOrSet dv = SortedDvSingletonOrSet.get(breaker, ordinalsByteSize, context, fieldName);
+            if (dv == null) {
+                return new Presence(null, null, false, () -> {});
+            }
             // A sorted-set view of single-valued doc values positions the same way, so one reader covers both.
-            return dv == null ? new Absent() : new FromOrds(dv.forceSet());
+            TrackingSortedSetDocValues set = dv.forceSet();
+            return new Presence(set.docValues(), null, false, set);
         }
         TrackingBinaryDocValues binary = TrackingBinaryDocValues.get(breaker, context, fieldName);
         if (binary == null) {
-            return new Absent();
+            return new Presence(null, null, false, () -> {});
         }
         return switch (binaryFormat) {
-            // The payload carries its slots, nulls included, so a document can hold a payload of nulls only.
-            case COLUMNAR_PAYLOAD -> new FromColumnarPayload(binary);
+            // The payload carries its slots, nulls included, so a document can hold a payload of nulls only, or of none.
+            case COLUMNAR_PAYLOAD -> new Presence(null, binary.docValues(), true, binary);
             // A document without a non-null value writes no blob, at most a count in the .counts companion.
-            case PLAIN, SEPARATE_COUNT, ARRAY_ORDER_INLINE_NULL -> new FromBinary(binary);
+            case PLAIN, SEPARATE_COUNT, ARRAY_ORDER_INLINE_NULL -> new Presence(null, binary.docValues(), false, binary);
         };
     }
 
@@ -83,14 +89,27 @@ public class PresenceFromBytesRefDocValuesBlockLoader extends BlockDocValuesRead
         return "PresenceFromBytesRefDocValues[" + fieldName + "]";
     }
 
-    /** Reads one {@code boolean} per document. */
-    private abstract static class PresenceReader extends BlockDocValuesReader {
-        PresenceReader() {
+    /** Reads sorted-set or binary doc values, or neither for a segment without any value for the field. */
+    private static final class Presence extends BlockDocValuesReader {
+        @Nullable
+        private final SortedSetDocValues ords;
+        @Nullable
+        private final BinaryDocValues binary;
+        /** Whether {@link #binary} holds columnar payloads, whose slots must hold a non-null one. */
+        private final boolean payloads;
+        private final MultiValueColumnarPayloadBinaryDocValuesReader payload = new MultiValueColumnarPayloadBinaryDocValuesReader();
+        private final Releasable tracking;
+
+        Presence(@Nullable SortedSetDocValues ords, @Nullable BinaryDocValues binary, boolean payloads, Releasable tracking) {
             super(null);
+            this.ords = ords;
+            this.binary = binary;
+            this.payloads = payloads;
+            this.tracking = tracking;
         }
 
         @Override
-        public final BlockLoader.Block read(BlockLoader.BlockFactory factory, BlockLoader.Docs docs, int offset, boolean nullsFiltered)
+        public BlockLoader.Block read(BlockLoader.BlockFactory factory, BlockLoader.Docs docs, int offset, boolean nullsFiltered)
             throws IOException {
             try (BlockLoader.BooleanBuilder builder = factory.booleans(docs.count() - offset)) {
                 for (int i = offset; i < docs.count(); i++) {
@@ -100,101 +119,29 @@ public class PresenceFromBytesRefDocValuesBlockLoader extends BlockDocValuesRead
             }
         }
 
-        abstract boolean present(int doc) throws IOException;
-    }
-
-    private static final class FromOrds extends PresenceReader {
-        private final TrackingSortedSetDocValues docValues;
-
-        FromOrds(TrackingSortedSetDocValues docValues) {
-            this.docValues = docValues;
-        }
-
-        @Override
-        boolean present(int doc) throws IOException {
-            return docValues.docValues().advanceExact(doc);
-        }
-
-        @Override
-        protected int docId() {
-            return docValues.docValues().docID();
-        }
-
-        @Override
-        public String toString() {
-            return "PresenceFromBytesRefDocValues.Ords";
-        }
-
-        @Override
-        public void close() {
-            docValues.close();
-        }
-    }
-
-    private static class FromBinary extends PresenceReader implements Releasable {
-        protected final TrackingBinaryDocValues docValues;
-
-        FromBinary(TrackingBinaryDocValues docValues) {
-            this.docValues = docValues;
-        }
-
-        @Override
-        boolean present(int doc) throws IOException {
-            return docValues.docValues().advanceExact(doc);
-        }
-
-        @Override
-        protected int docId() {
-            return docValues.docValues().docID();
-        }
-
-        @Override
-        public String toString() {
-            return "PresenceFromBytesRefDocValues.Binary";
-        }
-
-        @Override
-        public void close() {
-            docValues.close();
-        }
-    }
-
-    private static final class FromColumnarPayload extends FromBinary {
-        private final MultiValueColumnarPayloadBinaryDocValuesReader payload = new MultiValueColumnarPayloadBinaryDocValuesReader();
-
-        FromColumnarPayload(TrackingBinaryDocValues docValues) {
-            super(docValues);
-        }
-
-        @Override
-        boolean present(int doc) throws IOException {
-            return docValues.docValues().advanceExact(doc) && payload.hasNonNull(docValues.docValues().binaryValue());
-        }
-
-        @Override
-        public String toString() {
-            return "PresenceFromBytesRefDocValues.ColumnarPayload";
-        }
-    }
-
-    /** A segment without any value for the field: every document is absent. */
-    private static final class Absent extends PresenceReader {
-        @Override
-        boolean present(int doc) {
+        private boolean present(int doc) throws IOException {
+            if (ords != null) {
+                return ords.advanceExact(doc);
+            }
+            if (binary != null && binary.advanceExact(doc)) {
+                return payloads == false || payload.hasNonNull(binary.binaryValue());
+            }
             return false;
         }
 
         @Override
         protected int docId() {
-            return -1;
+            return ords != null ? ords.docID() : binary != null ? binary.docID() : -1;
         }
 
         @Override
         public String toString() {
-            return "PresenceFromBytesRefDocValues.Absent";
+            return "PresenceFromBytesRefDocValues";
         }
 
         @Override
-        public void close() {}
+        public void close() {
+            tracking.close();
+        }
     }
 }

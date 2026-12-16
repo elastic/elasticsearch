@@ -257,50 +257,39 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertThat(findExtracted(plan, "last_name"), empty());
     }
 
-    /** A field read for its values anyway gains nothing from also loading its presence. */
-    public void testIsNotNullNotPushedWhenFieldIsAlsoRead() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
+    /**
+     * Not pushed where presence is not enough or buys nothing: a field read for its values anyway, a filter, which Lucene
+     * answers, or a field that is not a keyword.
+     */
+    public void testIsNotNullNotPushed() {
+        for (String query : List.of("""
             FROM test
             | EVAL has = last_name IS NOT NULL, l = last_name
             | SORT emp_no
             | LIMIT 10
             | KEEP has, l
-            """);
-
-        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
-    }
-
-    public void testIsNotNullNotPushedWhenFieldIsAlsoAggregated() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
+            """, """
             FROM test
             | EVAL seen = CASE(last_name IS NOT NULL, emp_no, null)
             | STATS m = MAX(seen), v = VALUES(last_name) BY languages
-            """);
-
-        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
-    }
-
-    /** A filter on {@code IS NOT NULL} is answered by Lucene, not by loading presence. */
-    public void testIsNotNullInWhereNotPushed() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
+            """, """
             FROM test
             | WHERE last_name IS NOT NULL
             | KEEP emp_no
-            """);
-
-        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
-    }
-
-    public void testIsNotNullOnNonKeywordNotPushed() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
+            """, """
             FROM test
             | EVAL has = salary IS NOT NULL
             | SORT emp_no
             | LIMIT 10
             | KEEP has
-            """);
-
-        assertThat(findPushedFields(plan, "salary", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+            """)) {
+            PhysicalPlan plan = plannerOptimizer.plan(query);
+            List<FieldAttribute> pushed = new ArrayList<>();
+            for (String field : List.of("last_name", "salary")) {
+                pushed.addAll(findPushedFields(plan, field, BlockLoaderFunctionConfig.Function.IS_NOT_NULL));
+            }
+            assertThat(query, pushed, empty());
+        }
     }
 
     // ---- ROUND_TO push tests ----

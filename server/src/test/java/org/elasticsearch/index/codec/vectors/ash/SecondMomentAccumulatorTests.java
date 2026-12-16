@@ -467,37 +467,38 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
      */
     public void testReservesWhatItHolds() {
         AsymmetricHashingQuantizer quantizer = quantizer();
-        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
-        List<Completed> completed = new ArrayList<>();
-        int required = randomIntBetween(BATCH_ROWS, 4 * BUFFER_ROWS);
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, required, (a, sum) -> completed.add(sum), breaker);
-        boolean discard = randomBoolean();
-        int steps = randomIntBetween(1, 20);
-        while (completed.isEmpty() && (discard == false || steps-- > 0)) {
-            Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-            if (randomBoolean()) {
-                Optional<Batch> batch = flush.depositIn(accumulator, quantizer);
-                assertReserved(breaker, accumulator, 0);
-                if (batch.isPresent() && discard && randomBoolean()) {
-                    accumulator.discard();
-                    assertThat("the batch building", breaker.getUsed(), equalTo(buildingBytes(batch.get())));
-                    accumulator.sum(quantizer, batch.get());
-                    break;
+        for (boolean discard : new boolean[] { false, true }) {
+            CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
+            List<Completed> completed = new ArrayList<>();
+            int required = randomIntBetween(BATCH_ROWS, 4 * BUFFER_ROWS);
+            SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, required, (a, sum) -> completed.add(sum), breaker);
+            int steps = randomIntBetween(1, 20);
+            while (completed.isEmpty() && (discard == false || steps-- > 0)) {
+                Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
+                if (randomBoolean()) {
+                    Optional<Batch> batch = flush.depositIn(accumulator, quantizer);
+                    assertReserved(breaker, accumulator, 0);
+                    if (batch.isPresent() && discard && randomBoolean()) {
+                        accumulator.discard();
+                        assertThat("the batch building", breaker.getUsed(), equalTo(buildingBytes(batch.get())));
+                        accumulator.sum(quantizer, batch.get());
+                        break;
+                    }
+                    batch.ifPresent(b -> accumulator.sum(quantizer, b));
+                } else {
+                    accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
                 }
-                batch.ifPresent(b -> accumulator.sum(quantizer, b));
-            } else {
-                accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
+                assertReserved(breaker, accumulator, completed.isEmpty() ? 0 : SUM_BYTES);
             }
-            assertReserved(breaker, accumulator, completed.isEmpty() ? 0 : SUM_BYTES);
+            if (completed.isEmpty()) {
+                accumulator.discard();
+            } else {
+                assertThat("the completed sum keeps its reservation", breaker.getUsed(), equalTo(SUM_BYTES));
+                completed.getFirst().close();
+            }
+            assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+            assertThat(breaker.getUsed(), equalTo(0L));
         }
-        if (completed.isEmpty()) {
-            accumulator.discard();
-        } else {
-            assertThat("the completed sum keeps its reservation", breaker.getUsed(), equalTo(SUM_BYTES));
-            completed.getFirst().close();
-        }
-        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
-        assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     /**

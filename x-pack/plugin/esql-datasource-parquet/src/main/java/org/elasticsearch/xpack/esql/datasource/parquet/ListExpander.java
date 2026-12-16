@@ -77,7 +77,7 @@ final class ListExpander implements Releasable {
     private int rows;
     private boolean continuesRow;
     private boolean rowMayContinue;
-    private int removedRows;
+    private int removedEntries;
 
     /** Whether the last row read was kept, and whether it has given an output row yet. */
     private boolean lastRowKept;
@@ -163,7 +163,12 @@ final class ListExpander implements Releasable {
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
-        int left = entriesLeftInPage();
+        int left;
+        try {
+            left = entriesLeftInPage();
+        } catch (RuntimeException e) {
+            throw readFailure(e, referenceName);
+        }
         EntryBits starts = referencePages.rowStarts();
         boolean startsRow = left == 0 || starts.get(0);
         if (started == false && startsRow == false) {
@@ -258,8 +263,8 @@ final class ListExpander implements Releasable {
     /**
      * How many entries of the last batch were in rows that were not kept, null elements included. Valid after {@link #read}.
      */
-    int removedRows() {
-        return removedRows;
+    int removedEntries() {
+        return removedEntries;
     }
 
     /**
@@ -272,7 +277,7 @@ final class ListExpander implements Releasable {
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         started = true;
         if (entries == 0) {
-            removedRows = 0;
+            removedEntries = 0;
             lastRowGiven = true;
             return new Expanded(nullRow(blockFactory), new int[1]);
         }
@@ -280,7 +285,7 @@ final class ListExpander implements Releasable {
         int[] rowOf = new int[entries];
         int[] kept = keepsAll ? null : new int[entries];
         int keptEntries = keepsAll ? allEntries(rowOf) : continuesRow ? 0 : entriesOf(keptRows, keptCount, kept, rowOf);
-        removedRows = entries - keptEntries;
+        removedEntries = entries - keptEntries;
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
@@ -294,7 +299,7 @@ final class ListExpander implements Releasable {
                         blocks[child.slot] = child.values.readSurvivors(entries, blockFactory, kept, keptEntries);
                     }
                 } catch (RuntimeException e) {
-                    throw ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + child.name + "] in file [" + fileLocation + "]");
+                    throw readFailure(e, child.name);
                 }
                 checkRowStarts(child);
             }
@@ -388,7 +393,8 @@ final class ListExpander implements Releasable {
 
     /**
      * Takes the null elements out of the output, except one for a row that has nothing else. They are rare, so the children
-     * are first read with them, which also shows whether a child has a value where the reference has no element.
+     * are first read with them, which also shows whether a child has a value where the reference has no element. A child without a value
+     * where the reference has an element reads as null.
      *
      * @param kept the entries the blocks hold, {@code null} for all
      * @return the number of output rows
@@ -473,6 +479,10 @@ final class ListExpander implements Releasable {
         }
     }
 
+    private RuntimeException readFailure(RuntimeException e, String name) {
+        return ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+    }
+
     private IllegalArgumentException startsInsideRow(String name) {
         return malformed("[%s] starts the row group after row [%d] inside a row", name, rowsBeforeGroup);
     }
@@ -488,6 +498,8 @@ final class ListExpander implements Releasable {
         for (Child child : children) {
             Releasables.close(child.values, child.pages);
         }
-        referencePages.close();
+        if (referenceValues == null) {
+            referencePages.close();
+        }
     }
 }

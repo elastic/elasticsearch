@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.IgnoreNullMetr
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.InferIsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.InferNonNullAggConstraint;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.InjectTemporality;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.LowerMapValueReads;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.ReplaceDateTruncBucketWithRoundTo;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.ReplaceEmptyStringWithNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.ReplaceFieldWithConstantOrNull;
@@ -47,6 +48,7 @@ public class LocalLogicalPlanOptimizer extends ParameterizedRuleExecutor<Logical
         new Batch<>(
             "Local rewrite",
             Limiter.ONCE,
+            new LowerMapValueReads(),
             new IgnoreNullMetrics(),
             new InjectTemporality(),
             new ReplaceTopNWithLimitAndSort(),

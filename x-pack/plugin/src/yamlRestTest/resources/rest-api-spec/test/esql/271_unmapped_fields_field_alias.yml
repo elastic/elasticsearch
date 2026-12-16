@@ -337,25 +337,32 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [ flattened_keys ]
-      reason: "A name under a flattened field is a field"
+          capabilities: [ flattened_keys, map_value_reads ]
+      reason: "A name under a flattened field is read from the value of the field"
   - do:
       esql.query:
         body:
-          query: 'SET unmapped_fields="load"; FROM fa-flat | KEEP attributes.sub, attributes_alias.sub | LIMIT 10'
-  - match: { columns.0: { name: attributes.sub, type: keyword } }
-  - match: { columns.1: { name: attributes_alias.sub, type: keyword } }
+          query: 'SET unmapped_fields="load"; FROM fa-flat | EVAL sub = attributes.sub, alias_sub = attributes_alias.sub | KEEP sub, alias_sub | LIMIT 10'
+  - match: { columns.0: { name: sub, type: keyword } }
+  - match: { columns.1: { name: alias_sub, type: keyword } }
   - match: { values: [ [ "v", "v" ] ] }
   - do:
       esql.query:
         body:
-          query: 'SET unmapped_fields="nullify"; FROM fa-flat | KEEP attributes_alias.sub | LIMIT 10'
-  - match: { columns.0: { name: attributes_alias.sub, type: keyword } }
+          query: 'SET unmapped_fields="nullify"; FROM fa-flat | EVAL alias_sub = attributes_alias.sub | KEEP alias_sub | LIMIT 10'
+  - match: { columns.0: { name: alias_sub, type: keyword } }
   - match: { values: [ [ "v" ] ] }
+  # A root that is flattened in one index and keyword in another is a conflict. A name under it is no key while the conflict
+  # stands, and it is not loaded from _source either.
   - do:
+      catch: bad_request
       esql.query:
         body:
-          # a root that is flattened in one index and keyword in another is a conflict, its keys are not
           query: 'SET unmapped_fields="load"; FROM fa-flat, fa-flat-kw | KEEP attributes_alias.sub | SORT attributes_alias.sub | LIMIT 10'
-  - match: { columns.0: { name: attributes_alias.sub, type: keyword } }
-  - match: { values: [ [ "v" ], [ null ] ] }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attributes_alias.sub\\].*/" }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM fa-flat, fa-flat-kw | EVAL s = attributes_alias.sub | KEEP s | LIMIT 10'
+  - match: { error.reason: "/(?s).*Cannot.read.\\[attributes_alias.sub\\].from.\\[attributes_alias\\],.which.has.conflicting.types.\\[flattened,.keyword\\].*/" }

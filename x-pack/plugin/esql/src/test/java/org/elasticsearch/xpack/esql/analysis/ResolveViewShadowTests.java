@@ -12,8 +12,11 @@ import org.elasticsearch.xpack.esql.LoadMapping;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
+import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
@@ -333,5 +336,30 @@ public class ResolveViewShadowTests extends AnalyzerTestCase {
     /** Walks past one analyzer-inserted {@link Project} wrapper to expose the underlying relation. */
     private static LogicalPlan unwrapProject(LogicalPlan plan) {
         return plan instanceof Project p ? p.child() : plan;
+    }
+
+    /**
+     * A name that no index maps as a field, here the key {@code attrs.host} of a flattened field, is not a column of the relation
+     * that replaces the shadow, as it is not one of a relation over an index that the query names.
+     */
+    public void testShadowHasNoColumnForAChildOfAMap() {
+        EsField host = new EsField("host", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField attrs = new EsField("attrs", DataType.FLATTENED, Map.of("host", host), true, EsField.TimeSeriesFieldType.NONE);
+        EsIndex remote = new EsIndex(
+            "v1",
+            Map.of("attrs", attrs),
+            Map.of("v1", new IndexProperties(IndexMode.STANDARD, 0)),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Set.of("attrs.host")
+        );
+        var analyzer = analyzer().addLenientResolution(remote).buildAnalyzer();
+
+        LogicalPlan plan = analyzer.analyze(new ViewShadowRelation(EMPTY, "v1", LinkedIndexPattern.Kind.OPTIONAL, "v1"));
+
+        var esRelation = as(unwrapProject(as(plan, Limit.class).child()), EsRelation.class);
+        assertEquals(List.of("attrs"), esRelation.output().stream().map(Attribute::name).toList());
+        assertWarnings(NO_LIMIT_WARNING);
     }
 }

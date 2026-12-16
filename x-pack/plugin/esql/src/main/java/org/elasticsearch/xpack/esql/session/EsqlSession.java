@@ -869,8 +869,11 @@ public class EsqlSession {
             analyzerSettings.timeseriesResultTruncationDefaultSize(),
             resolved,
             viewResolution.viewQueries()
-        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled())
-            .withUnlimitedResults(request.unlimitedResults());
+        ).withFlattenedKeys(
+            EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled()
+                && indexResolver.flattenedDataTypeEnabled()
+                && request.pragmas().flattenedKeys()
+        ).withUnlimitedResults(request.unlimitedResults());
 
         // Pre-analysis pass over the uncompacted plan from ViewResolver: reshape user-written
         // Subquery/UnionAll structures into BranchPlan. ViewShadowRelation siblings and nested
@@ -3128,7 +3131,8 @@ public class EsqlSession {
                 Map.of(indexName, new IndexProperties(IndexMode.LOOKUP, 0)),
                 lookupIndexResolution.get().originalIndices(),
                 lookupIndexResolution.get().concreteIndices(),
-                lookupIndexResolution.get().fieldSemantics()
+                lookupIndexResolution.get().fieldSemantics(),
+                lookupIndexResolution.get().childNames()
             );
             return IndexResolution.valid(newIndex, newIndex.concreteQualifiedIndices(), lookupIndexResolution.failures());
         }

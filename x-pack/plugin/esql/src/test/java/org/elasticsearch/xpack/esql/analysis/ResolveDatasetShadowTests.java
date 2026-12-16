@@ -15,12 +15,15 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
+import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
@@ -539,5 +542,30 @@ public class ResolveDatasetShadowTests extends AnalyzerTestCase {
         plan.forEachDown(nodeType, found::add);
         assertEquals("expected exactly one " + nodeType.getSimpleName() + ", got: " + plan, 1, found.size());
         return found.get(0);
+    }
+
+    /**
+     * A name that no index maps as a field, here the key {@code attrs.host} of a flattened field, is not a column of the relation
+     * that replaces the shadow, as it is not one of a relation over an index that the query names.
+     */
+    public void testShadowHasNoColumnForAChildOfAMap() {
+        EsField host = new EsField("host", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField attrs = new EsField("attrs", DataType.FLATTENED, Map.of("host", host), true, EsField.TimeSeriesFieldType.NONE);
+        EsIndex remote = new EsIndex(
+            "ds",
+            Map.of("attrs", attrs),
+            Map.of("ds", new IndexProperties(IndexMode.STANDARD, 0)),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Set.of("attrs.host")
+        );
+        var analyzer = analyzer().addLenientResolution(remote).buildAnalyzer();
+
+        LogicalPlan plan = analyzer.analyze(new DatasetShadowRelation(EMPTY, "ds", LinkedIndexPattern.Kind.OPTIONAL, "ds"));
+
+        var esRelation = as(unwrapProject(as(plan, Limit.class).child()), EsRelation.class);
+        assertEquals(List.of("attrs"), esRelation.output().stream().map(Attribute::name).toList());
+        assertWarnings(NO_LIMIT_WARNING);
     }
 }

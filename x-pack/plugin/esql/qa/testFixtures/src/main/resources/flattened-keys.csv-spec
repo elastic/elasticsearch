@@ -207,9 +207,12 @@ c:long
 // [attributes.host] is a key of the flattened [attributes] in [flattened_paths_mapped], a keyword in
 // [flattened_paths_keyword] and unmapped in [flattened_paths_unmapped].
 
+// A union asks every branch for a column that one of its branches has, as unmapped_fields="load_all" does: the subquery has
+// attributes.host, so the main index answers with its key
 keyInSubquery
 skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: subquery_in_from_command
 
 FROM flattened_paths_mapped, (FROM flattened_paths_keyword | KEEP attributes.host)
@@ -228,7 +231,7 @@ skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_keys
 required_capability: subquery_in_from_command
 
-FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP attributes.host)
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | EVAL attributes.host = attributes.host | KEEP attributes.host)
 | KEEP attributes.host
 | SORT attributes.host
 ;
@@ -244,7 +247,7 @@ skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_keys
 required_capability: subquery_in_from_command
 
-FROM flattened_paths_keyword, (FROM flattened_paths_mapped | WHERE attributes.host == "a" | KEEP attributes.host)
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | WHERE attributes.host == "a" | EVAL attributes.host = attributes.host | KEEP attributes.host)
 | WHERE attributes.host >= "a"
 | KEEP attributes.host
 | SORT attributes.host
@@ -255,14 +258,16 @@ a
 k
 ;
 
-// [attributes.env] is a key of the flattened [attributes] in every branch, but the subquery drops it with its KEEP: the outer
-// KEEP still reads it from the main branch and null-fills it in the subquery, whatever the mode of unmapped fields.
+// [attributes.env] is a key of the flattened [attributes] in every branch, but the subquery drops the map with its KEEP: the
+// outer EVAL reads the key from the [attributes] of the union, which is null in the rows of the subquery, whatever the mode of
+// unmapped fields.
 
 keyOnlyNamedAboveSubquery
 required_capability: flattened_keys
 required_capability: subquery_in_from_command
 
-FROM flattened_paths_mapped, (FROM flattened_paths_mapped | KEEP attributes.host)
+FROM flattened_paths_mapped, (FROM flattened_paths_mapped | EVAL attributes.host = attributes.host | KEEP attributes.host)
+| EVAL attributes.env = attributes.env
 | KEEP attributes.env
 | SORT attributes.env
 ;
@@ -280,7 +285,8 @@ required_capability: subquery_in_from_command
 required_capability: optional_fields_load_with_fork_subqueries_and_views
 
 SET unmapped_fields="load"\;
-FROM flattened_paths_mapped, (FROM flattened_paths_mapped | KEEP attributes.host)
+FROM flattened_paths_mapped, (FROM flattened_paths_mapped | EVAL attributes.host = attributes.host | KEEP attributes.host)
+| EVAL attributes.env = attributes.env
 | KEEP attributes.env
 | SORT attributes.env
 ;
@@ -298,7 +304,8 @@ required_capability: subquery_in_from_command
 required_capability: optional_fields_load_all_v2
 
 SET unmapped_fields="load_all"\;
-FROM flattened_paths_mapped, (FROM flattened_paths_mapped | KEEP attributes.host)
+FROM flattened_paths_mapped, (FROM flattened_paths_mapped | EVAL attributes.host = attributes.host | KEEP attributes.host)
+| EVAL attributes.env = attributes.env
 | KEEP attributes.env
 | SORT attributes.env
 ;
@@ -310,8 +317,10 @@ null
 null
 ;
 
+// The subquery names the field and loads it. The main index is asked for its key, which load would not do for an unmapped field
 keyInSubqueryUnderLoad
 required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: subquery_in_from_command
 required_capability: optional_fields_load_with_fork_subqueries_and_views
 
@@ -334,7 +343,7 @@ required_capability: subquery_in_from_command
 required_capability: optional_fields_load_with_fork_subqueries_and_views
 
 SET unmapped_fields="load"\;
-FROM flattened_paths_unmapped, (FROM flattened_paths_mapped | KEEP attributes.host)
+FROM flattened_paths_unmapped, (FROM flattened_paths_mapped | EVAL attributes.host = attributes.host | KEEP attributes.host)
 | KEEP attributes.host
 | SORT attributes.host
 ;
@@ -345,13 +354,17 @@ c
 null
 ;
 
+// Above the union the name is an expression on its column [attributes], which is null for the rows of the subquery. That the
+// subquery's index has attributes.host in _source makes no difference, as in a FROM over the two indices.
 keyUnderLoadNotNamedBySubquery
 required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: subquery_in_from_command
 required_capability: optional_fields_load_with_fork_subqueries_and_views
 
 SET unmapped_fields="load"\;
 FROM flattened_paths_mapped, (FROM flattened_paths_unmapped)
+| EVAL attributes.host = attributes.host
 | KEEP attributes.host
 | SORT attributes.host
 ;
@@ -368,7 +381,7 @@ required_capability: subquery_in_from_command
 required_capability: optional_fields_load_all_v2
 
 SET unmapped_fields="load_all"\;
-FROM flattened_paths_unmapped, (FROM flattened_paths_mapped | KEEP attributes.host)
+FROM flattened_paths_unmapped, (FROM flattened_paths_mapped | EVAL attributes.host = attributes.host | KEEP attributes.host)
 | KEEP attributes.host
 | SORT attributes.host
 ;
@@ -401,6 +414,7 @@ required_capability: fork_v9
 
 FROM flattened_paths_mapped
 | FORK (WHERE attributes.host == "a") (WHERE attributes.host IS NULL)
+| EVAL attributes.host = attributes.host
 | KEEP _fork, attributes.host
 | SORT _fork
 ;
@@ -409,6 +423,8 @@ _fork:keyword | attributes.host:keyword
 fork1         | a
 ;
 
+// The name is an expression on [attributes], which is null for the index that does not map it, so no row has the value that
+// the unmapped index has in _source
 keyInForkUnderLoad
 required_capability: flattened_keys
 required_capability: optional_fields_load_with_fork_subqueries_and_views
@@ -416,34 +432,190 @@ required_capability: optional_fields_load_with_fork_subqueries_and_views
 SET unmapped_fields="load"\;
 FROM flattened_paths_mapped, flattened_paths_unmapped
 | FORK (WHERE attributes.host == "a") (WHERE attributes.host == "d")
+| EVAL attributes.host = attributes.host
 | KEEP _fork, attributes.host
 | SORT _fork
 ;
 warning:Field [attributes] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices
 _fork:keyword | attributes.host:keyword
 fork1         | a
-fork2         | d
 ;
 
-// The name keeps reading the field of the main index: a lookup index contributes no keys
-keywordWithLookupJoin
+// MV_EXPAND replaces the column it expands with a new one of the same name and type, which is still the flattened column
+keyAfterMvExpandOfFlattened
 required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| MV_EXPAND attributes
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+;
+
+// A key that an EVAL made a column survives the replacement of its parent
+keyMadeAColumnBeforeTheParentIsReplaced
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
+| EVAL attributes = "x"
+| KEEP id, attributes, attributes.host
+| SORT id
+;
+
+id:keyword | attributes:keyword | attributes.host:keyword
+f1         | x                  | a
+f2         | x                  | c
+;
+
+// The flattened column comes from the command, not from FROM
+keyOfFlattenedFromRowAndLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: join_lookup_v12
+
+ROW id = "f1"
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.host = attributes.host, attributes.zone = attributes.zone
+| KEEP id, attributes.host, attributes.zone
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword
+f1         | L                       | L
+;
+
+keyOfFlattenedFromRowAndEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+ROW id = "f1"
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.host = attributes.host, attributes.zone = attributes.zone
+| KEEP id, attributes.host, attributes.zone
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword
+f1         | L                       | L
+;
+
+// [attributes] is flattened in every branch and no branch names a key: after the union it is one flattened column, and a key is read
+// from the value of whichever branch a row comes from
+keyAfterUnionOfSubqueriesThatAllHoldFlattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: subquery_in_from_command
+
+FROM (FROM flattened_paths_mapped), (FROM flattened_paths_lookup)
+| EVAL attributes.host = attributes.host, attributes.zone = attributes.zone
+| KEEP id, attributes.host, attributes.zone
+| SORT id, attributes.host
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword
+f1         | L                       | L
+f1         | a                       | null
+f2         | c                       | null
+k1         | L                       | L
+;
+
+keyAfterIndexAndSubqueryThatAllHoldFlattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: subquery_in_from_command
+
+FROM flattened_paths_mapped, (FROM flattened_paths_lookup)
+| EVAL attributes.host = attributes.host, attributes.zone = attributes.zone
+| KEEP id, attributes.host, attributes.zone
+| SORT id, attributes.host
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword
+f1         | L                       | L
+f1         | a                       | null
+f2         | c                       | null
+k1         | L                       | L
+;
+
+keyOfReplacedUnmappedUnderLoad
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: optional_fields_load_with_fork_subqueries_and_views
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_unmapped
+| EVAL attributes = "x"
+| KEEP id, attributes, attributes.host
+;
+
+id:keyword | attributes:keyword | attributes.host:keyword
+u1         | x                  | d
+;
+
+// A key never shadows a mapped field: attributes.host keeps reading the main index, next to the attributes of the lookup index
+mappedKeepsItsNameLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+required_capability: flattened_datatype_sorted_keys
 
 FROM flattened_paths_keyword
 | LOOKUP JOIN flattened_paths_lookup ON id
-| KEEP attributes.host
 ;
 
-attributes.host:keyword
-k
+attributes.host:keyword | id:keyword | notes:text | notes.text:keyword | attributes:flattened
+k                       | k1         | hi         | hi                 | "{""host"":""L"",""zone"":""L""}"
 ;
 
-keyWithLookupJoin
+mappedWinsOverKeyLookupJoin
 required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+required_capability: flattened_datatype_sorted_keys
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| WHERE attributes.host == "k"
+| KEEP id, attributes.host, attributes
+;
+
+id:keyword | attributes.host:keyword | attributes:flattened
+k1         | k                       | "{""host"":""L"",""zone"":""L""}"
+;
+
+// A key never shadows a computed column
+computedWinsOverKeyLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: join_lookup_v12
 
 FROM flattened_paths_mapped
+| EVAL attributes.host = "e"
+| LOOKUP JOIN flattened_paths_lookup ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | e
+f2         | e
+;
+
+copiedKeyWinsOverKeyLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
 | LOOKUP JOIN flattened_paths_lookup ON id
 | KEEP id, attributes.host
 | SORT id
@@ -454,17 +626,380 @@ f1         | a
 f2         | c
 ;
 
-keyOnlyTheLookupIndexHolds
+// Once the mapped field is dropped, the name is the key of the attributes of the lookup index
+keyAfterDroppingMappedLookupJoin
 required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| DROP attributes.host
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+k1         | L
+;
+
+// A key of the attributes of the lookup index replaces the key of the attributes it replaces; f2 has no match
+keyReplacesKeyLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
 required_capability: join_lookup_v12
 
 FROM flattened_paths_mapped
 | LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | L
+f2         | null
+;
+
+// Naming a key in a WHERE does not make it a column, so after the join the name is read from the attributes it brought in
+keyFilteredBeforeIsNotAColumnLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| WHERE attributes.host == "a"
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | L
+;
+
+keyKeptBeforeIsPinnedLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+| LOOKUP JOIN flattened_paths_lookup ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+;
+
+// Naming one key does not make the other keys of the attributes columns
+keyNamedBeforeDoesNotPinOtherKeysLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| WHERE attributes.env == "prod"
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | L
+;
+
+// The attributes of FROM are flattened, and host is named in a WHERE before the command that replaces them. That makes no column,
+// so host, zone and env are all read from the attributes the command brings in. f2 has no match
+keysNamedBeforeAndAfterReplacingTheFlattenedFieldLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| WHERE attributes.host IS NOT NULL
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.host = attributes.host, attributes.zone = attributes.zone, attributes.env = attributes.env
+| KEEP id, attributes.host, attributes.zone, attributes.env
+| SORT id
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword | attributes.env:keyword
+f1         | L                       | L                       | null
+f2         | null                    | null                    | null
+;
+
+keyOnlyTheNewFieldHoldsLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.zone = attributes.zone
+| KEEP id, attributes.zone
+;
+
+id:keyword | attributes.zone:keyword
+k1         | L
+;
+
+// The map in scope answers: after the command that is the [attributes] it brings in, and not the one of FROM. f2 has no match
+keyAlsoTheOldFieldHoldsLookupJoin
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.zone = attributes.zone
 | KEEP id, attributes.zone
 | SORT id
 ;
 
 id:keyword | attributes.zone:keyword
-f1         | null
+f1         | L
 f2         | null
+;
+
+// A key never shadows a mapped field: attributes.host keeps reading the main index, next to the attributes of the enrich index
+mappedKeepsItsNameEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+required_capability: flattened_datatype_sorted_keys
+
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+;
+
+attributes.host:keyword | id:keyword | notes:text | notes.text:keyword | attributes:flattened
+k                       | k1         | hi         | hi                 | "{""host"":""L"",""zone"":""L""}"
+;
+
+mappedWinsOverKeyEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+required_capability: flattened_datatype_sorted_keys
+
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+| WHERE attributes.host == "k"
+| KEEP id, attributes.host, attributes
+;
+
+id:keyword | attributes.host:keyword | attributes:flattened
+k1         | k                       | "{""host"":""L"",""zone"":""L""}"
+;
+
+// A key never shadows a computed column
+computedWinsOverKeyEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = "e"
+| ENRICH flattened_attributes_policy ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | e
+f2         | e
+;
+
+copiedKeyWinsOverKeyEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
+| ENRICH flattened_attributes_policy ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+;
+
+// Once the mapped field is dropped, the name is the key of the attributes of the enrich index
+keyAfterDroppingMappedEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_keyword
+| DROP attributes.host
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+k1         | L
+;
+
+// A key of the attributes of the enrich index replaces the key of the attributes it replaces; f2 has no match
+keyReplacesKeyEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | L
+f2         | null
+;
+
+// Naming a key in a WHERE does not make it a column, so after the enrich the name is read from the attributes it brought in
+keyFilteredBeforeIsNotAColumnEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| WHERE attributes.host == "a"
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | L
+;
+
+keyKeptBeforeIsPinnedEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+| ENRICH flattened_attributes_policy ON id
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+;
+
+// Naming one key does not make the other keys of the attributes columns
+keyNamedBeforeDoesNotPinOtherKeysEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| WHERE attributes.env == "prod"
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | L
+;
+
+// The attributes of FROM are flattened, and host is named in a WHERE before the command that replaces them. That makes no column,
+// so host, zone and env are all read from the attributes the command brings in. f2 has no match
+keysNamedBeforeAndAfterReplacingTheFlattenedFieldEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| WHERE attributes.host IS NOT NULL
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.host = attributes.host, attributes.zone = attributes.zone, attributes.env = attributes.env
+| KEEP id, attributes.host, attributes.zone, attributes.env
+| SORT id
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword | attributes.env:keyword
+f1         | L                       | L                       | null
+f2         | null                    | null                    | null
+;
+
+keyOnlyTheNewFieldHoldsEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.zone = attributes.zone
+| KEEP id, attributes.zone
+;
+
+id:keyword | attributes.zone:keyword
+k1         | L
+;
+
+// The map in scope answers: after the command that is the [attributes] it brings in, and not the one of FROM. f2 has no match
+keyAlsoTheOldFieldHoldsEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| ENRICH flattened_attributes_policy ON id
+| EVAL attributes.zone = attributes.zone
+| KEEP id, attributes.zone
+| SORT id
+;
+
+id:keyword | attributes.zone:keyword
+f1         | L
+f2         | null
+;
+
+// Under nullify a key is a keyword, so [COALESCE(attributes.host, 0)] is a verification error, not a null of the null type.
+// See 269_flattened_keys_lookup.yml.
+
+// The same name where a keyword fits is the key
+nullifyReadsAKeyThatTypeChecks
+required_capability: flattened_keys
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_mapped
+| EVAL host = COALESCE(attributes.host, "none")
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+f2         | c
 ;

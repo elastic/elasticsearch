@@ -916,6 +916,11 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
 
         var capsName = EsqlCapabilities.Cap.FLATTENED_KEYS.name().toLowerCase(Locale.ROOT);
         boolean keys = clusterHasCapability("POST", "/_query", List.of(), List.of(capsName)).orElse(false);
+        // Nodes that read keys agree on the result only if all of them read a key from the value of its field
+        assumeTrue(
+            "whether a key is read depends on the node that coordinates",
+            keys == false || clusterHasCapability(EsqlCapabilities.Cap.MAP_VALUE_READS)
+        );
         Map<String, Object> result = runEsql(
             "FROM test* | KEEP attrs.bar | SORT attrs.bar | LIMIT 2",
             keys ? new AssertWarnings.NoWarnings() : withoutKeysWarnings()

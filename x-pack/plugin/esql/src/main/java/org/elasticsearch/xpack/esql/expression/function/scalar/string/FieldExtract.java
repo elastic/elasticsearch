@@ -241,14 +241,27 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     }
 
     private static void extractTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
+        if (appendTopLevelKey(builder, str, key) == false) {
+            throw new IllegalArgumentException("path [" + key + "] does not exist");
+        }
+    }
+
+    /**
+     * Appends the value that the JSON object {@code str} holds under {@code key} to {@code builder}.
+     *
+     * @return {@code false}, with nothing appended, when {@code str} does not hold {@code key}
+     * @throws IllegalArgumentException when {@code str} is not valid JSON
+     */
+    public static boolean appendTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
         try (
             XContentParser parser = XContentType.JSON.xContent()
                 .createParser(XContentParserConfiguration.EMPTY, str.bytes, str.offset, str.length)
         ) {
             if (advanceToTopLevelKey(parser, key) == false) {
-                throw new IllegalArgumentException("path [" + key + "] does not exist");
+                return false;
             }
             appendValueAtCurrentToken(builder, parser, key);
+            return true;
         } catch (IOException | XContentParseException e) {
             throw new IllegalArgumentException("invalid JSON input");
         }

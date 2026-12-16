@@ -287,6 +287,30 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         );
     }
 
+    public void testReadingAnExpandedCollectionWhoseFieldsAreInAnObjectSaysItIsAlreadyExpanded() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_object",
+            resolution(
+                "ne_object",
+                index(
+                    "ne_object",
+                    IndexMode.STANDARD,
+                    field("id", "keyword"),
+                    field("items", "nested"),
+                    field("items.dims", "object"),
+                    field("items.dims.w", "long")
+                )
+            )
+        );
+        analyzer.error(
+            "FROM ne_object | NESTED_EXPAND items | WHERE items IS NOT NULL",
+            equalTo(
+                "1:46: [items] is a nested collection [items] that NESTED_EXPAND already expanded; "
+                    + "read its fields, such as [items.<field>]"
+            )
+        );
+    }
+
     public void testANameThatIsNestedInSomeIndicesIsTheValueOfTheOthers() {
         for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
             LogicalPlan plan = nestedAnalyzer().statement(mode + "FROM ne_clash | NESTED_EXPAND items | EVAL v = x::long | KEEP v");

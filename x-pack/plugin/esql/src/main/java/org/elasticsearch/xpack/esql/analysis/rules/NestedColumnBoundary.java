@@ -49,18 +49,30 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         }
         Map<NameId, FieldAttribute> origins = found.origins();
         Set<String> expanded = new HashSet<>();
-        plan.forEachDown(NestedExpand.class, expand -> expand.expanded().forEach(a -> {
-            int dot = a.name().lastIndexOf('.');
-            if (dot > 0) {
-                expanded.add(a.name().substring(0, dot));
-            }
-        }));
+        plan.forEachDown(NestedExpand.class, expand -> expanded.addAll(expandedColumns(expand)));
         plan.forEachDown(p -> checkNoCollectionRead(p, origins, collections, expanded));
         LogicalPlan written = plan.transformDown(Into.class, into -> {
             LogicalPlan rows = withoutCollections(into.child(), collections);
             return rows == into.child() ? into : into.replaceChild(rows);
         });
         return withoutCollections(written, collections);
+    }
+
+    /**
+     * The names of the collection columns {@code expand} expanded: each expanded column is named by the collection column followed by
+     * the field's path in the nested object, which may hold dots. Columns that are not named that way, such as the generated columns of
+     * a type conversion, name no collection column.
+     */
+    private static Set<String> expandedColumns(NestedExpand expand) {
+        Set<String> columns = new HashSet<>();
+        for (int i = 0; i < expand.expanded().size(); i++) {
+            String name = expand.expanded().get(i).name();
+            String field = "." + expand.paths().get(i);
+            if (name.endsWith(field)) {
+                columns.add(name.substring(0, name.length() - field.length()));
+            }
+        }
+        return columns;
     }
 
     /** The rows of {@code plan} without the collection columns: those of the result, and those {@code INTO} writes. */

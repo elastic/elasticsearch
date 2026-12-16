@@ -1,0 +1,21 @@
+config:
+  trigger-phrase: ".*run\\W+elasticsearch-ci/rolled-log-windows-2019.*"
+steps:
+  - label: rolled-log-windows-2019
+    command: .\.buildkite\scripts\run-script.ps1 bash .buildkite/scripts/windows-run-gradle.sh
+    timeout_in_minutes: 90
+    agents:
+      provider: gcp
+      image: family/elasticsearch-windows-2019
+      machineType: n1-standard-16
+      diskType: pd-ssd
+      diskSizeGb: 350
+    env:
+      GRADLE_TASK: ":test:test-clusters:test --tests org.elasticsearch.test.cluster.local.RolledLogReaderTests"
+    retry:
+      automatic:
+        - exit_status: "-1"
+          limit: 3
+          signal_reason: none
+        - signal_reason: agent_stop
+          limit: 3

@@ -849,6 +849,16 @@ public class BytesRefArrayTests extends ESTestCase {
         expectThrows(NullPointerException.class, () -> array.append(newValue));
     }
 
+    public void testFirstPageHintAvoidsGrowingAnAlreadyPagedArray() {
+        int count = between(HALF_PAGE_SIZE, PageCacheRecycler.PAGE_SIZE_IN_BYTES);
+        int hint = BytesRefArray.firstPageByteHint(count, randomLongBetween(1, Long.MAX_VALUE));
+        try (BytesRefArray array = new BytesRefArray(count, mockBigArrays(), hint)) {
+            long initialBytes = array.ramBytesUsed();
+            array.append(new BytesRef(new byte[PageCacheRecycler.PAGE_SIZE_IN_BYTES]));
+            assertThat(array.ramBytesUsed(), equalTo(initialBytes));
+        }
+    }
+
     /**
      * The first byte page grows as a small array and switches to a full recycled page only once the grown size reaches
      * half a page, so a column with a small payload is not accounted as a full page.

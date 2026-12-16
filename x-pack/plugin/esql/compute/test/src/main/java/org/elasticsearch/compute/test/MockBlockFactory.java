@@ -542,8 +542,8 @@ public class MockBlockFactory extends BlockFactory {
     }
 
     @Override
-    public BytesRefVector.Builder newBytesRefVectorBuilder(int estimatedSize) {
-        var b = super.newBytesRefVectorBuilder(estimatedSize);
+    public BytesRefVector.Builder newBytesRefVectorBuilder(int estimatedSize, long byteHint) {
+        var b = super.newBytesRefVectorBuilder(estimatedSize, byteHint);
         track(b, trackDetail());
         return b;
     }

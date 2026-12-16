@@ -116,7 +116,10 @@ public final class BytesRefArrayVector extends AbstractVector implements BytesRe
     @Override
     public BytesRefVector filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
         final var scratch = new BytesRef();
-        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(length)) {
+        // The selection can repeat or omit values, so the input's average is only an estimate.
+        long estimate = values.size() == 0 ? 0 : (long) Math.ceil((double) values.totalBytes() * length / values.size());
+        int byteHint = BytesRefArray.firstPageByteHint(length, estimate);
+        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(length, byteHint)) {
             for (int i = offset, end = offset + length; i < end; i++) {
                 int pos = positions[i];
                 builder.appendBytesRef(values.get(pos, scratch));

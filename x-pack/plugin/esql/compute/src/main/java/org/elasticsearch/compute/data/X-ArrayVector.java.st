@@ -194,8 +194,11 @@ $endif$
     public $Type$Vector filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
     $if(BytesRef)$
         final var scratch = new BytesRef();
+        // The selection can repeat or omit values, so the input's average is only an estimate.
+        long estimate = values.size() == 0 ? 0 : (long) Math.ceil((double) values.totalBytes() * length / values.size());
+        int byteHint = BytesRefArray.firstPageByteHint(length, estimate);
     $endif$
-        try ($Type$Vector.Builder builder = blockFactory().new$Type$VectorBuilder(length)) {
+        try ($Type$Vector.Builder builder = blockFactory().new$Type$VectorBuilder(length$if(BytesRef)$, byteHint$endif$)) {
             for (int i = offset, end = offset + length; i < end; i++) {
                 int pos = positions[i];
             $if(BytesRef)$

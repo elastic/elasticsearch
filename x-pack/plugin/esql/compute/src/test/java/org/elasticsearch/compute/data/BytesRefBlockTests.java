@@ -220,6 +220,19 @@ public class BytesRefBlockTests extends BlockTestCase<BytesRefBlock, BytesRefBlo
         }
     }
 
+    public void testFilteredVectorSizesBytesForSelectedPositions() {
+        BytesRef first = new BytesRef("abcdefghij");
+        BytesRef second = new BytesRef("0123456789");
+        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(2)) {
+            builder.appendBytesRef(first);
+            builder.appendBytesRef(second);
+            try (BytesRefVector input = builder.build(); BytesRefVector output = input.filter(true, new int[] { 0, 1, 0, 1, 0 }, 1, 3)) {
+                assertBytesRefVector(output, List.of(second, first, second));
+                assertThat(output.getBytesRef(0, new BytesRef()).bytes.length, equalTo(3 * first.length));
+            }
+        }
+    }
+
     public void testVectorBuilder() {
         int positionCount = randomIntBetween(1, 1024);
         List<BytesRef> expectedVector = new ArrayList<>(positionCount);

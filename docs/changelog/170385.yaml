@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170385
+summary: Honor live listing caps in paged external scans
+type: bug

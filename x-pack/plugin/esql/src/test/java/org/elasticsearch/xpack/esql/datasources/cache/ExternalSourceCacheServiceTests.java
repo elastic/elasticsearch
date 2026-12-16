@@ -16,6 +16,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.MemorySizeValue;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -2483,9 +2485,9 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     /**
-     * The stripe rail's half of the cross-store case. A contribution names a path, an mtime, a format config and a
-     * read config — never which store it was read from — so two entries that differ only in the identity they were
-     * derived under are both matches, and a stripe delta from one store would otherwise be folded into the other's
+     * The stripe rail's half of the cross-store case. An unstamped contribution (an older node) names a path, an mtime,
+     * a format config and a read config — never which store it was read from — so two entries that differ only in the
+     * identity they were derived under are both matches, and a stripe delta from one store would otherwise be folded into the other's
      * cover. That is worse on this rail than on the whole-file one: the cover accumulates, so a foreign fragment can
      * complete a span and make a partial read answer as a whole one.
      * <p>
@@ -2537,6 +2539,257 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 );
             }
         }
+    }
+
+    /**
+     * Competing reads in one reconcile: two stores serving one path at one mtime under one format config. Stamped with
+     * their source, each harvest enriches only its own store's record, where an unstamped one enriches neither (see
+     * {@link #testStripeDeltaFromAnotherStoreEntersNeitherCover}).
+     */
+    public void testStampedContributionsFromTwoStoresEnrichOnlyTheirOwnRecords() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            SchemaCacheKey storeB = storeKey(path, mtime, null, "endpoint=b");
+            seedSchemaCache(service, storeA, path, "fp");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            boolean stripes = randomBoolean();
+            Map<String, Object> fromA = stamped(stripes ? eofStripe(mtime, 10L) : wholeFileStats(mtime, "fp", 10L), "endpoint=a", null);
+            Map<String, Object> fromB = stamped(stripes ? eofStripe(mtime, 20L) : wholeFileStats(mtime, "fp", 20L), "endpoint=b", null);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(fromA, fromB)));
+
+            assertEquals(10L, warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A source that names no cached record enriches nothing, even when path, mtime and config match. */
+    public void testContributionFromAnUncachedSourceEnrichesNothing() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, storeA, path, "fp");
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=c", null)))
+            );
+
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * Competing reads in one reconcile: one store, one path, one mtime, two object versions (a rewrite within the
+     * mtime's granularity). Each version's harvest lands on its own record; unstamped they would disagree on the row
+     * count and neither would be filed.
+     */
+    public void testStampedContributionsOfTwoObjectVersionsEnrichOnlyTheirOwnRecords() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(path, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+            seedSchemaCache(service, v2, path, "fp");
+
+            boolean stripes = randomBoolean();
+            Map<String, Object> atV1 = stamped(stripes ? eofStripe(mtime, 10L) : wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1");
+            Map<String, Object> atV2 = stamped(stripes ? eofStripe(mtime, 20L) : wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2");
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(atV1, atV2)));
+
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A record of another version is not enriched, while one with no version known keeps matching on the mtime. */
+    public void testContributionOfAnotherObjectVersionDoesNotEnrich() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")))
+            );
+            assertNull(warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            SchemaCacheKey unversioned = storeKey("s3://bucket/data/b.ndjson", mtime, null, "endpoint=a");
+            seedSchemaCache(service, unversioned, unversioned.location(), "fp");
+            service.reconcileSourceStatsFromContributions(
+                Map.of(unversioned.location(), List.of(stamped(wholeFileStats(mtime, "fp", 30L), "endpoint=a", "v2")))
+            );
+            assertEquals(30L, warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A fragment whose node saw no version joins its source's only known version, so one stripe cover is not split in
+     * two by the read that could not see it.
+     */
+    public void testUnversionedFragmentJoinsItsSourcesVersion() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", "v1");
+            Map<String, Object> tail = stamped(stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true), "endpoint=a", null);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail)));
+
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A contribution with no version, from a source that read two versions, would match both versions' records: it is
+     * dropped, and each version keeps its own count.
+     */
+    public void testUnversionedContributionOfASourceThatReadTwoVersionsIsDropped() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(path, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+            seedSchemaCache(service, v2, path, "fp");
+
+            List<Map<String, Object>> contributions = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2"),
+                    stamped(wholeFileStats(mtime, "fp", 99L), "endpoint=a", null)
+                )
+            );
+            Collections.shuffle(contributions, random());
+            service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
+
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * In a mixed cluster an older node stamps nothing. Beside one stamped group its contribution joins that group, so a
+     * cover split across old and new nodes still completes; beside several it could belong to any, and is dropped.
+     */
+    public void testUnstampedContributionJoinsTheOnlyStampedGroupAndIsDroppedBesideSeveral() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            long mtime = 1000L;
+            String single = "s3://bucket/data/a.ndjson";
+            SchemaCacheKey onlyA = storeKey(single, mtime, null, "endpoint=a");
+            seedSchemaCache(service, onlyA, single, "fp");
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(single, List.of(head, tail)));
+            assertEquals(10L, warm(service, onlyA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            // Two groups of one store: the participants agree, so only dropping it keeps it off both records.
+            String shared = "s3://bucket/data/b.ndjson";
+            SchemaCacheKey v1 = storeKey(shared, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(shared, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, shared, "fp");
+            seedSchemaCache(service, v2, shared, "fp");
+            service.reconcileSourceStatsFromContributions(
+                Map.of(
+                    shared,
+                    List.of(
+                        stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                        stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2"),
+                        wholeFileStats(mtime, "fp", 99L)
+                    )
+                )
+            );
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A dataset promise sums what its own source measured, not what another store serving the same paths did. */
+    public void testDatasetAggregateSumsItsOwnSourcesCounts() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String pathA = "s3://bucket/data/a.csv";
+            String pathB = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=a", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, mtime, pathB, mtime),
+                2,
+                "fp",
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+
+            List<Map<String, Object>> a = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 99L), "endpoint=b", null),
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null)
+                )
+            );
+            Collections.shuffle(a, random());
+            service.reconcileSourceStatsFromContributions(
+                Map.of(pathA, a, pathB, List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", null)))
+            );
+
+            Map<String, Object> aggregate = service.getDatasetAggregate(key);
+            assertNotNull(aggregate);
+            assertEquals(30L, ((Number) aggregate.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+    }
+
+    /** A poison marker from a node that stamps nothing cannot be attributed, so it discards every source's harvest. */
+    public void testUnstampedPoisonDiscardsEveryGroup() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, storeA, path, "fp");
+
+            Map<String, Object> poison = new LinkedHashMap<>();
+            poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+            Map<String, Object> stampedPoison = stamped(new LinkedHashMap<>(poison), "endpoint=b", null);
+            Map<String, Object> fromA = stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null);
+
+            // Another source's poison leaves this source's harvest alone; an unattributable one does not.
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(fromA, stampedPoison)));
+            assertEquals(10L, warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            SchemaCacheKey other = storeKey("s3://bucket/data/b.ndjson", mtime, null, "endpoint=a");
+            seedSchemaCache(service, other, other.location(), "fp");
+            service.reconcileSourceStatsFromContributions(
+                Map.of(other.location(), List.of(stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null), poison))
+            );
+            assertNull(warm(service, other).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    private static SchemaCacheKey storeKey(String path, long mtime, @Nullable String version, String storageIdentity) {
+        return SchemaCacheKey.build(path, mtime, version, TestDatasetIdentities.identity(".ndjson", storageIdentity, Map.of()), false);
+    }
+
+    /** {@code raw} as a data node reading through {@code storageIdentity} stamps it; see {@link TestDatasetIdentities}. */
+    private static Map<String, Object> stamped(Map<String, Object> raw, String storageIdentity, @Nullable String version) {
+        raw.put(ExternalStats.SOURCE_IDENTITY_KEY, DatasetIdentity.producerOf(storageIdentity, ""));
+        if (version != null) {
+            raw.put(ExternalStats.OBJECT_VERSION_KEY, version);
+        }
+        return raw;
+    }
+
+    /** A single fragment covering the whole of a one-stripe file. */
+    private static Map<String, Object> eofStripe(long mtime, long rows) {
+        return stripeFragment(mtime, "fp", rows, 100L, 0, 0, 100, true, true, true);
     }
 
     /**

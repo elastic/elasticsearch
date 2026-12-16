@@ -55,6 +55,20 @@ public final class ExternalStats {
     public static final String READ_CONFIG_FINGERPRINT_KEY = "_stats.read_config_fingerprint";
 
     /**
+     * Which source produced a contribution: {@link DatasetIdentity#producerOf} of the storage and coordinator identities
+     * the data node read under. Two stores can serve one path at one mtime under one format config, and only this
+     * tells their measurements apart. Absent (an older node) keeps the path, mtime and config matching alone.
+     */
+    public static final String SOURCE_IDENTITY_KEY = "_stats.source_identity";
+
+    /**
+     * The object version (ETag or generation) the listing reported for the file a contribution measured. A rewrite
+     * can keep the mtime and move the version, so a known version that differs from the record's is not this file.
+     * Absent when the read had no listed version.
+     */
+    public static final String OBJECT_VERSION_KEY = "_stats.object_version";
+
+    /**
      * Set by a producer whose error policy makes the harvested row count INDEPENDENT of the resolved read configuration: under
      * {@code FAIL_FAST} any structural mismatch aborts the query before publish, so a committed row count is the
      * file's physical record count and is the same number for every way of reading it. That is the one statistic

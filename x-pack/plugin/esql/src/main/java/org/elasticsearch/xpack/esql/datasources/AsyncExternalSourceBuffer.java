@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
 /**
@@ -125,6 +127,8 @@ public final class AsyncExternalSourceBuffer {
     private final ConcurrentMap<String, List<Map<String, Object>>> capturedSourceMetadata = new ConcurrentHashMap<>();
     private volatile Map<String, List<Map<String, Object>>> cachedMetadataSnapshot = Map.of();
     private volatile int cachedMetadataPathCount = 0;
+    /** Provenance keys per path, stamped on the final snapshot's contributions; see {@link #statsProvenance}. */
+    private volatile Function<String, Map<String, Object>> statsProvenance = path -> Map.of();
 
     /**
      * Client-visible warnings recorded by the background reader path — both genuine partial-results
@@ -183,6 +187,14 @@ public final class AsyncExternalSourceBuffer {
             throw new IllegalArgumentException("max_buffer_bytes must be at least one; got=" + maxBufferBytes);
         }
         this.maxBufferBytes = maxBufferBytes;
+    }
+
+    /**
+     * Sets the provenance keys (source identity, object version) every contribution for a path carries back to the
+     * coordinator. Stamped here rather than by each producer, so every kind (whole-file, stripe, poison) gets it.
+     */
+    void statsProvenance(Function<String, Map<String, Object>> statsProvenance) {
+        this.statsProvenance = statsProvenance;
     }
 
     /** The mutable per-file capture sink shared with the iterator wrapping. */
@@ -281,6 +293,8 @@ public final class AsyncExternalSourceBuffer {
         if (currentSize == cachedMetadataPathCount && isFinished() == false) {
             return cachedMetadataSnapshot;
         }
+        // Only the final snapshot reaches DriverCompletionInfo, so only it pays for the provenance copy.
+        boolean stamp = isFinished();
         HashMap<String, List<Map<String, Object>>> snapshot = new HashMap<>(currentSize);
         for (var entry : capturedSourceMetadata.entrySet()) {
             List<Map<String, Object>> list = entry.getValue();
@@ -288,7 +302,7 @@ public final class AsyncExternalSourceBuffer {
             synchronized (list) {
                 copy = List.copyOf(list);
             }
-            snapshot.put(entry.getKey(), copy);
+            snapshot.put(entry.getKey(), stamp ? withProvenance(copy, statsProvenance.apply(entry.getKey())) : copy);
         }
         Map<String, List<Map<String, Object>>> result = Collections.unmodifiableMap(snapshot);
         // Write snapshot before count so that a reader observing the new count via the volatile
@@ -296,6 +310,19 @@ public final class AsyncExternalSourceBuffer {
         cachedMetadataSnapshot = result;
         cachedMetadataPathCount = currentSize;
         return result;
+    }
+
+    private static List<Map<String, Object>> withProvenance(List<Map<String, Object>> contributions, Map<String, Object> provenance) {
+        if (provenance.isEmpty()) {
+            return contributions;
+        }
+        List<Map<String, Object>> stamped = new ArrayList<>(contributions.size());
+        for (Map<String, Object> contribution : contributions) {
+            Map<String, Object> copy = new HashMap<>(contribution);
+            provenance.forEach(copy::putIfAbsent); // a producer's own key wins
+            stamped.add(copy);
+        }
+        return List.copyOf(stamped);
     }
 
     /**

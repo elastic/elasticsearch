@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
@@ -96,6 +97,32 @@ sealed interface SourceStatsContribution {
      * survivor statistics, and the readers themselves suppress the publish when the projection decided the drops.
      */
     record Poison() implements SourceStatsContribution {}
+
+    /**
+     * Which source produced a contribution and which object version it read, as the data node stamped them
+     * ({@link ExternalStats#SOURCE_IDENTITY_KEY}, {@link ExternalStats#OBJECT_VERSION_KEY}). Either is {@code null} when
+     * not known: an older node stamps neither, and a read with no listed version stamps no version.
+     */
+    record Provenance(@Nullable String source, @Nullable String version) {
+        static final Provenance UNKNOWN = new Provenance(null, null);
+
+        static Provenance of(Map<String, Object> raw) {
+            return new Provenance(
+                raw.get(ExternalStats.SOURCE_IDENTITY_KEY) instanceof String s ? s : null,
+                raw.get(ExternalStats.OBJECT_VERSION_KEY) instanceof String v ? v : null
+            );
+        }
+
+        /**
+         * Whether a contribution with this provenance may describe the record at {@code key}: a known source must be
+         * the record's, and a version known on both sides must be the same. Unknown on either side matches, as before
+         * provenance was carried.
+         */
+        boolean matches(SchemaCacheKey key) {
+            return (source == null || source.equals(key.dataset().producer()))
+                && (version == null || key.version() == null || version.equals(key.version()));
+        }
+    }
 
     /**
      * Classifies a raw wire contribution by its marker keys. A poison marker is its own entry; a

@@ -79,6 +79,19 @@ public class DatasetIdentityTests extends ESTestCase {
         assertThat(none, equalTo(DatasetIdentity.of("defv1", "", "s3|eu-west-1", "csv", "coord1")));
     }
 
+    /**
+     * The token a data node stamps on a statistics contribution is derived from the storage and coordinator identities
+     * alone, so it equals {@link DatasetIdentity#producerOf} of those two, separates stores, and ignores the reader identity,
+     * the definition version and the secret digest.
+     */
+    public void testProducerNamesTheStorageAndCoordinatorOnly() {
+        DatasetIdentity identity = DatasetIdentity.of("v1", "secret-a", "endpoint=a", "csv", "coordinator");
+        assertThat(identity.producer(), equalTo(DatasetIdentity.producerOf("endpoint=a", "coordinator")));
+        assertThat(DatasetIdentity.of("v2", "secret-b", "endpoint=a", "ndjson", "coordinator").producer(), equalTo(identity.producer()));
+        assertThat(DatasetIdentity.of("v1", "secret-a", "endpoint=b", "csv", "coordinator").producer(), not(equalTo(identity.producer())));
+        assertThat(DatasetIdentity.of("v1", "secret-a", "endpoint=a", "csv", "other").producer(), not(equalTo(identity.producer())));
+    }
+
     /** The three lanes render separately, so a log line names which part moved. */
     public void testToStringNamesEachLaneSeparately() {
         String rendered = base().toString();

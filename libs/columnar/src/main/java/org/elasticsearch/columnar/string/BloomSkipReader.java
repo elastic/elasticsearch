@@ -130,15 +130,15 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     }
 
     /**
-     * The probe for the terms of {@code query}, or null where the filters cannot help: the query holds no terms, or more than
-     * they pay for. A probe reads a bucket a term in each entry, and the more terms there are the likelier an entry holds
-     * one. Terms that are all held keep about {@code 1 - (1 - 1/e)^n} of {@code e} entries, so the filters pay while the
+     * The probe for the terms of {@code query}, or null where the filters cannot help: the query is null, holds no terms, or
+     * holds more than they pay for. A probe reads a bucket a term in each entry, and the more terms there are the likelier an
+     * entry holds one. Terms that are all held keep about {@code 1 - (1 - 1/e)^n} of {@code e} entries, so the filters pay while the
      * terms are no more than the entries, which measured about even at twice that, and are capped where the probes alone
      * cost too much. The escapes are asked about by interval, not for every entry, so only the cap holds them back.
      */
     private MembershipProbe probeOf(PlainSkipQuery query) {
         if (query != probedQuery) {
-            final var terms = query.terms();
+            final var terms = query == null ? null : query.terms();
             if (terms == null
                 || terms.isEmpty()
                 || terms.size() > (escapes ? BloomSkip.ANY_OF_MAX_TERMS : Math.min(entryCount, BloomSkip.ANY_OF_MAX_TERMS))) {

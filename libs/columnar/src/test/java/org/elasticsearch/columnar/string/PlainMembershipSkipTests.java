@@ -135,6 +135,8 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
             assertFalse(bounds.mayExclude(PlainSkipQuery.anyOf(List.of())));
             assertFalse(bounds.mayExclude(PlainSkipQuery.range(pool[0], true, pool[1], true)));
             assertFalse(bounds.mayExclude(PlainSkipQuery.prefix(pool[0])));
+            // A null query, which a dictionary column passes when no escape can match, offers nothing to probe.
+            assertFalse(bounds.mayExclude(null));
         });
     }
 
@@ -246,7 +248,7 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 256, 64);
         final BytesRef[] pool = PlainSkipTestValues.sortedPool(1500);
         final BytesRef[][] docSlots = new BytesRef[3000][];
-        final int turn = between(1, 2999);
+        final int turn = between(3, 2999);
         for (int doc = 0; doc < docSlots.length; doc++) {
             // Ascending until the turn, then back to the start, so the filters waiting for a sorted column are wanted.
             docSlots[doc] = new BytesRef[] { pool[(doc < turn ? doc : doc - turn) / 2] };

@@ -55,7 +55,7 @@ public final class ExternalSliceQueue {
     private static final Logger logger = LogManager.getLogger(ExternalSliceQueue.class);
 
     /** Lock-free path: data nodes, and coordinator scans that listed eagerly. */
-    private static final PrefetchedPage NOT_ABANDONED = new PrefetchedPage(FileList.EMPTY, null, List.of(), null, null, null);
+    private static final PrefetchedPage NOT_ABANDONED = new PrefetchedPage(FileList.EMPTY, null, List.of(), null, null, null, null);
 
     @Nullable
     private final ExternalSplit[] splits;
@@ -137,6 +137,9 @@ public final class ExternalSliceQueue {
     @Nullable
     private volatile Consumer<PrefetchedPage> prefetchPublisher;
 
+    /** Payload carried across the page boundary only when an eligible listing reaches EOF. */
+    public record EofPromotion(ListingCacheKey key, long listedSoFar, long startGen, @Nullable String listedFromToken, long chainId) {}
+
     /**
      * One prefetched LIST+filter page awaiting consumption on {@link #refill}. {@code resume} is
      * the token for the page after this one ({@code null} means this was the last listing page);
@@ -156,6 +159,8 @@ public final class ExternalSliceQueue {
         private final Releasable listingReservation;
         @Nullable
         private final ListingCacheKey prefixKey;
+        @Nullable
+        private final EofPromotion eof;
 
         public PrefetchedPage(
             FileList files,
@@ -163,7 +168,8 @@ public final class ExternalSliceQueue {
             List<String> warnings,
             @Nullable ListingResume listedFrom,
             @Nullable Releasable listingReservation,
-            @Nullable ListingCacheKey prefixKey
+            @Nullable ListingCacheKey prefixKey,
+            @Nullable EofPromotion eof
         ) {
             this.files = files;
             this.resume = resume;
@@ -171,6 +177,7 @@ public final class ExternalSliceQueue {
             this.listedFrom = listedFrom;
             this.listingReservation = listingReservation;
             this.prefixKey = prefixKey;
+            this.eof = eof;
         }
 
         public PrefetchedPage(
@@ -180,11 +187,11 @@ public final class ExternalSliceQueue {
             @Nullable ListingResume listedFrom,
             @Nullable Releasable listingReservation
         ) {
-            this(files, resume, warnings, listedFrom, listingReservation, null);
+            this(files, resume, warnings, listedFrom, listingReservation, null, null);
         }
 
         public PrefetchedPage(FileList files, @Nullable ListingResume resume, List<String> warnings, @Nullable ListingResume listedFrom) {
-            this(files, resume, warnings, listedFrom, null, null);
+            this(files, resume, warnings, listedFrom, null, null, null);
         }
 
         public FileList files() {
@@ -213,6 +220,11 @@ public final class ExternalSliceQueue {
         @Nullable
         public ListingCacheKey prefixKey() {
             return prefixKey;
+        }
+
+        @Nullable
+        public EofPromotion eof() {
+            return eof;
         }
 
         void releaseFiles() {
@@ -1128,7 +1140,15 @@ public final class ExternalSliceQueue {
         if (page == null || Objects.equals(page.listedFrom(), listedFrom)) {
             return page;
         }
-        return new PrefetchedPage(page.files(), page.resume(), page.warnings(), listedFrom, page.listingReservation(), page.prefixKey());
+        return new PrefetchedPage(
+            page.files(),
+            page.resume(),
+            page.warnings(),
+            listedFrom,
+            page.listingReservation(),
+            page.prefixKey(),
+            page.eof()
+        );
     }
 
     void appendPageForTest(SplitDiscoveryResult result) {

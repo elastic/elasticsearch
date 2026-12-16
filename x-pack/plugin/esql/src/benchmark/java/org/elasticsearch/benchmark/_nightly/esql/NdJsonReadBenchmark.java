@@ -120,17 +120,25 @@ public class NdJsonReadBenchmark {
 
     @Benchmark
     public int readAll(ReadMetrics metrics) throws IOException {
+        int totalRows = readPages(storageObject, null);
+        metrics.record(totalRows, fixtureBytes);
+        return totalRows;
+    }
+
+    private int readPages(StorageObject target, Runnable onOpen) throws IOException {
         NdJsonFormatReader reader = new NdJsonFormatReader(Settings.EMPTY, blockFactory, null);
         FormatReadContext ctx = FormatReadContext.builder().projectedColumns(projectedColumns).batchSize(1000).build();
         int totalRows = 0;
-        try (CloseableIterator<Page> iter = reader.read(storageObject, ctx)) {
+        try (CloseableIterator<Page> iter = reader.read(target, ctx)) {
+            if (onOpen != null) {
+                onOpen.run();
+            }
             while (iter.hasNext()) {
                 Page page = iter.next();
                 totalRows += page.getPositionCount();
                 page.releaseBlocks();
             }
         }
-        metrics.record(totalRows, fixtureBytes);
         return totalRows;
     }
 
@@ -165,14 +173,8 @@ public class NdJsonReadBenchmark {
                     try {
                         bench.setup();
                         LaneObservingStorageObject observed = new LaneObservingStorageObject(bench.storageObject);
-                        NdJsonFormatReader reader = new NdJsonFormatReader(Settings.EMPTY, bench.blockFactory, null);
-                        FormatReadContext ctx = FormatReadContext.builder()
-                            .projectedColumns(bench.projectedColumns)
-                            .batchSize(1000)
-                            .build();
-                        int actual = 0;
-                        try (CloseableIterator<Page> iter = reader.read(observed, ctx)) {
-                            boolean expectedFastPath = "byteArray".equals(readPath);
+                        boolean expectedFastPath = "byteArray".equals(readPath);
+                        int actual = bench.readPages(observed, () -> {
                             if (observed.lastStreamClosed != expectedFastPath) {
                                 throw new AssertionError(
                                     "NdJsonReadBenchmark["
@@ -187,12 +189,7 @@ public class NdJsonReadBenchmark {
                                         + expectedFastPath
                                 );
                             }
-                            while (iter.hasNext()) {
-                                Page page = iter.next();
-                                actual += page.getPositionCount();
-                                page.releaseBlocks();
-                            }
-                        }
+                        });
                         if (actual != bench.rowCount) {
                             throw new AssertionError(
                                 "NdJsonReadBenchmark["

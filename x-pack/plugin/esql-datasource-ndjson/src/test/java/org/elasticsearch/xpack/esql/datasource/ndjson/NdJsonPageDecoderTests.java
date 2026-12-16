@@ -15,11 +15,12 @@ import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.core.util.JsonParserDelegate;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
@@ -1772,7 +1773,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             assertThat(collisionBreaker.seenSetChargedTotal, Matchers.greaterThanOrEqualTo(totalKeys * 128L));
             assertThat(collisionBreaker.seenSetMaxCharge, Matchers.greaterThan(4096L));
         }
-        assertEquals("collision fallback charges must be released on close", 0L, collisionBreaker.used);
+        assertEquals("collision fallback charges must be released on close", 0L, collisionBreaker.getUsed());
 
         // Duplicates of first, middle, and last colliding keys must all be rejected.
         String basePrefix = wide.substring(0, wide.length() - 2);
@@ -1862,7 +1863,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
                 assertTrue("retained capacity across stack must stay bounded", totalRetainedCapacity <= 8 * 4096);
             }
         }
-        assertEquals("all breaker charges must be released on close", 0L, breaker.used);
+        assertEquals("all breaker charges must be released on close", 0L, breaker.getUsed());
     }
 
     public void testSeenSetObjectExitRefundsBeforeTrim() throws IOException {
@@ -1973,7 +1974,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             );
         }
         assertEquals("depth-0 >4096 table must be discarded at popSeen() before trim", 0, rootCapAfterDepth0Wide.get());
-        assertEquals("all breaker charges must be released on close", 0L, breaker.used);
+        assertEquals("all breaker charges must be released on close", 0L, breaker.getUsed());
     }
 
     public void testSeenSetBreakerTripReleasesAllCharges() throws IOException {
@@ -2000,7 +2001,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         ) {
             expectThrows(CircuitBreakingException.class, decoder::decodePage);
         }
-        assertEquals("all breaker charges must be released after breaker trip and close", 0L, breaker.used);
+        assertEquals("all breaker charges must be released after breaker trip and close", 0L, breaker.getUsed());
     }
 
     public void testSeenSetFallbackInitAndGrowthTripsReleaseAllCharges() throws IOException {
@@ -2040,9 +2041,9 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             long liveAfterTrip = decoder.seenSetBytesChargedForTesting();
             assertThat("only the intact open table stays charged before close", liveAfterTrip, Matchers.greaterThan(0L));
             assertThat(liveAfterTrip, Matchers.lessThan(4096L));
-            assertEquals(initTripBreaker.chunkUsed + liveAfterTrip, initTripBreaker.used);
+            assertEquals(initTripBreaker.chunkUsed + liveAfterTrip, initTripBreaker.getUsed());
         }
-        assertEquals("all charges must be released after fallback init trip and close", 0L, initTripBreaker.used);
+        assertEquals("all charges must be released after fallback init trip and close", 0L, initTripBreaker.getUsed());
 
         // Phase B: allow fallback initialization, then force fallback bucket resize (64 -> 128) to trip.
         AtomicBoolean spillSeen = new AtomicBoolean();
@@ -2078,10 +2079,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             assertEquals(
                 "only chunk charge may remain live after fallback growth trip",
                 growthTripBreaker.chunkUsed,
-                growthTripBreaker.used
+                growthTripBreaker.getUsed()
             );
         }
-        assertEquals("all charges must be released after fallback growth trip and close", 0L, growthTripBreaker.used);
+        assertEquals("all charges must be released after fallback growth trip and close", 0L, growthTripBreaker.getUsed());
     }
 
     public void testDuplicateAtHalfCapacityDoesNotTripBreaker() throws IOException {
@@ -2122,7 +2123,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
                 }
             }
             assertNull("duplicate at half capacity must not trip breaker under " + policy, breaker.trippedLabel);
-            assertEquals(0L, breaker.used);
+            assertEquals(0L, breaker.getUsed());
         }
     }
 
@@ -2162,7 +2163,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             assertNotNull(page);
             assertEquals(1, page.getPositionCount());
         }
-        assertThat("chunk and retained seen-set must be charged before close()", breaker.used, Matchers.greaterThan(0L));
+        assertThat("chunk and retained seen-set must be charged before close()", breaker.getUsed(), Matchers.greaterThan(0L));
         assertThat(decoder.seenSetBytesChargedForTesting(), Matchers.greaterThan(0L));
 
         IllegalStateException ex = expectThrows(IllegalStateException.class, decoder::close);
@@ -2170,13 +2171,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertTrue("input stream must still close when warning sink throws", inputClosed.get());
         assertEquals("seen-set stack must be cleared even when warning sink throws", 0, decoder.seenStackSizeForTesting());
         assertEquals("seen-set charges must be refunded even when warning sink throws", 0L, decoder.seenSetBytesChargedForTesting());
-        assertEquals("all breaker charges must be released when warning sink throws", 0L, breaker.used);
+        assertEquals("all breaker charges must be released when warning sink throws", 0L, breaker.getUsed());
     }
 
-    private static final class PeakTrackingTestBreaker implements CircuitBreaker {
-        private final long limit;
+    private static final class PeakTrackingTestBreaker extends LimitedBreaker {
         private final LongPredicate rejectSeenSetCharge;
-        long used;
         long peakUsed;
         long seenSetChargedTotal;
         long seenSetMaxCharge;
@@ -2189,30 +2188,28 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
 
         PeakTrackingTestBreaker(long limit, LongPredicate rejectSeenSetCharge) {
-            this.limit = limit;
+            super("test", ByteSizeValue.ofBytes(limit));
             this.rejectSeenSetCharge = rejectSeenSetCharge;
         }
 
         @Override
-        public void circuitBreak(String fieldName, long bytesNeeded) {
-            trippedLabel = fieldName;
-            throw new CircuitBreakingException(
-                "test limit exceeded on [" + fieldName + "]",
-                used + bytesNeeded,
-                limit,
-                Durability.PERMANENT
-            );
-        }
-
-        @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (bytes > 0 && "esql_ndjson_seen_set".equals(label) && rejectSeenSetCharge != null && rejectSeenSetCharge.test(bytes)) {
+                trippedLabel = label;
+                throw new CircuitBreakingException(
+                    "test limit exceeded on [" + label + "]",
+                    getUsed() + bytes,
+                    getLimit(),
+                    Durability.PERMANENT
+                );
+            }
+            try {
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            } catch (CircuitBreakingException e) {
+                trippedLabel = label;
+                throw e;
+            }
             if (bytes > 0) {
-                if ("esql_ndjson_seen_set".equals(label) && rejectSeenSetCharge != null && rejectSeenSetCharge.test(bytes)) {
-                    circuitBreak(label, bytes);
-                }
-                if (used + bytes > limit) {
-                    circuitBreak(label, bytes);
-                }
                 if ("esql_ndjson_seen_set".equals(label)) {
                     seenSetChargedTotal += bytes;
                     if (bytes > seenSetMaxCharge) {
@@ -2223,48 +2220,17 @@ public class NdJsonPageDecoderTests extends ESTestCase {
                     chunkChargeCount++;
                 }
             }
-            used += bytes;
-            if (used > peakUsed) {
-                peakUsed = used;
+            if (getUsed() > peakUsed) {
+                peakUsed = getUsed();
             }
         }
 
         @Override
         public void addWithoutBreaking(long bytes) {
-            used += bytes;
-        }
-
-        @Override
-        public void setLimitAndOverhead(long limit, double overhead) {}
-
-        @Override
-        public long getUsed() {
-            return used;
-        }
-
-        @Override
-        public long getLimit() {
-            return limit;
-        }
-
-        @Override
-        public double getOverhead() {
-            return 1.0;
-        }
-
-        @Override
-        public long getTrippedCount() {
-            return 0;
-        }
-
-        @Override
-        public String getName() {
-            return "test";
-        }
-
-        @Override
-        public Durability getDurability() {
-            return Durability.PERMANENT;
+            super.addWithoutBreaking(bytes);
+            if (getUsed() > peakUsed) {
+                peakUsed = getUsed();
+            }
         }
     }
 

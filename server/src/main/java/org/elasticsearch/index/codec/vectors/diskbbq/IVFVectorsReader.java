@@ -30,6 +30,7 @@ import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.packed.DirectWriter;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
@@ -207,8 +208,11 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         float visitRatio
     ) throws IOException;
 
-    /** Get the number of vectors to search, which is typically the total number of vectors in the segment or the
-     *  number of vectors in a slice if the segment is sliced.*/
+    /**
+     * Returns the number of vectors in the selected slice, or the segment total if no slice is selected.
+     * Readers of sliced segments must advance {@code centroidSlice} past the per-slice vector counts
+     * even when {@code esAcceptDocs} is {@code null}.
+     */
     protected int getNumberOfVectors(E entry, KnnVectorValues values, IndexInput centroidSlice, ESAcceptDocs esAcceptDocs)
         throws IOException {
         return values.size();
@@ -735,6 +739,31 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * @return centroid data, or {@code null} if unavailable
      */
     public abstract CentroidData<?> readCentroidData(String fieldName) throws IOException;
+
+    /**
+     * Reads the posting offsets written by {@link FlatCentroidIndexWriter}. The table immediately precedes
+     * the raw centroids and includes a parent ordinal per entry only when the index has parent centroids.
+     */
+    protected final long[] readPostingListOffsets(E entry, KnnVectorValues values, IndexInput centroidSlice, long rawCentroidsSize)
+        throws IOException {
+        // Skip the per-slice counts and the vector-to-centroid lookup to reach the parent count.
+        int numVectors = values == null ? 0 : getNumberOfVectors(entry, values, centroidSlice, null);
+        int numCentroids = entry.numCentroids();
+        centroidSlice.skipBytes(DirectWriter.bytesRequired(numVectors, DirectWriter.bitsRequired(numCentroids)));
+        boolean hasParents = centroidSlice.readVInt() > 0;
+        long offsetTableEntrySize = 2L * Long.BYTES + (hasParents ? Integer.BYTES : 0);
+        centroidSlice.seek(centroidSlice.length() - rawCentroidsSize - offsetTableEntrySize * numCentroids);
+
+        long[] offsets = new long[numCentroids];
+        for (int i = 0; i < numCentroids; i++) {
+            offsets[i] = centroidSlice.readLong();
+            centroidSlice.readLong(); // length
+            if (hasParents) {
+                centroidSlice.readInt(); // parent ordinal
+            }
+        }
+        return offsets;
+    }
 
     /**
      * Container for centroid data read from an existing segment. The centroid vectors are

@@ -201,10 +201,16 @@ For a walkthrough, refer to [Search and filter with {{esql}}](esql-search-tutori
 
 ### More processing commands [esql-getting-started-more-commands]
 
-There are many other processing commands, like [`KEEP`](commands/keep.md) and [`DROP`](commands/drop.md) to keep or drop columns, [`ENRICH`](commands/enrich.md) to enrich a table with data from indices in {{es}}, and [`DISSECT`](commands/dissect.md) and [`GROK`](commands/grok.md) to process data.
+There are many other processing commands. For example:
 
-Other commands cover more advanced tasks.
-[`LOOKUP JOIN`](commands/lookup-join.md) joins your results with a lookup index, [`INLINE STATS`](commands/inlinestats-by.md) adds aggregated values to each row, [`MV_EXPAND`](commands/mv_expand.md) expands multivalued columns into rows, [`CHANGE_POINT`](commands/change-point.md) detects spikes and dips in a series of values, and [`FORK`](commands/fork.md) runs several branches of processing on the same rows.
+- [`KEEP`](commands/keep.md) and [`DROP`](commands/drop.md): Keep or drop columns.
+- [`ENRICH`](commands/enrich.md): Enrich a table with data from indices in {{es}}.
+- [`DISSECT`](commands/dissect.md) and [`GROK`](commands/grok.md): Extract structured data from strings.
+- [`LOOKUP JOIN`](commands/lookup-join.md): Join your results with a lookup index.
+- [`INLINE STATS`](commands/inlinestats-by.md): Add aggregated values to each row.
+- [`MV_EXPAND`](commands/mv_expand.md): Expand multivalued columns into rows.
+- [`CHANGE_POINT`](commands/change-point.md): Detect spikes and dips in a series of values.
+- [`FORK`](commands/fork.md): Run several branches of processing on the same rows.
 
 Refer to [Processing commands](commands/processing-commands.md) for an overview of all processing commands.
 

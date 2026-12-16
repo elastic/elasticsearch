@@ -7,14 +7,20 @@
 
 package org.elasticsearch.xpack.inference.integration;
 
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.SearchCaptureContext;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.common.Priority;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.logging.activity.QuerySink;
 import org.elasticsearch.common.logging.activity.QuerySinkProvider;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.InterceptedQueryBuilderWrapper;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -30,6 +36,7 @@ import org.elasticsearch.license.LicenseSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.reindex.ReindexPlugin;
+import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
@@ -142,6 +149,22 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
         createEndpointAndSemanticIndex();
         var retriever = new StandardRetrieverBuilder(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT));
         assertCapturesResults(new SearchSourceBuilder().retriever(retriever));
+    }
+
+    public void testSearchWithPointInTimeCapturesDenseVectors() throws Exception {
+        inferenceTaskType = TaskType.TEXT_EMBEDDING;
+        createEndpointAndSemanticIndex();
+        // Opening the point in time is a separate action from the search, and is not captured
+        var openRequest = new OpenPointInTimeRequest(INDEX_NAME).keepAlive(TimeValue.timeValueMinutes(1));
+        BytesReference pitId = client().execute(TransportOpenPointInTimeAction.TYPE, openRequest)
+            .actionGet(TEST_REQUEST_TIMEOUT)
+            .getPointInTimeId();
+        try {
+            var query = new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT);
+            assertCapturesResults(new SearchSourceBuilder().query(query).pointInTimeBuilder(new PointInTimeBuilder(pitId)));
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pitId)).actionGet(TEST_REQUEST_TIMEOUT);
+        }
     }
 
     public void testSemanticQueryCapturesSparseVectors() throws Exception {
@@ -289,7 +312,10 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
 
     private CapturedSearch searchWithCapture(SearchSourceBuilder source) throws Exception {
         var plugin = internalCluster().getInstance(PluginsService.class).filterPlugins(CapturePlugin.class).findFirst().orElseThrow();
-        SearchRequest request = new SearchRequest(INDEX_NAME).source(source);
+        // A search with a point in time takes its indices from the point in time, and must not name any
+        SearchRequest request = source.pointInTimeBuilder() == null
+            ? new SearchRequest(INDEX_NAME).source(source)
+            : new SearchRequest().source(source);
         assertResponse(client().search(request), response -> assertThat(response.getHits().getHits().length, equalTo(1)));
 
         assertThat(plugin.captures, hasSize(1));

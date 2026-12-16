@@ -41,6 +41,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamQueryAction;
+import org.elasticsearch.xpack.esql.streaming.StreamOffsetOutOfRangeException;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
@@ -1011,7 +1012,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                         b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
                         b.array("warnings", footer.warnings().toArray(String[]::new));
                         b.field("complete", complete);
-                        if (streamId != null && complete == false) {
+                        if (streamId != null && complete == false && footer.error() instanceof StreamOffsetOutOfRangeException == false) {
                             b.field("next_offset", firstRow + rowsWritten.get());
                         }
                         if (footer.completionInfo() != null) {

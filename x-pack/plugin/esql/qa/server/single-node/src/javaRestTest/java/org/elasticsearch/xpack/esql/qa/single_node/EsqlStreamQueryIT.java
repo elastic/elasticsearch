@@ -1321,6 +1321,11 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         ResponseException e = expectThrows(ResponseException.class, () -> getStoredStream(posted.streamId(), "offset=0"));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
         assertThat(e.getMessage(), containsString("the rows from [0] to [20] of the stream are not stored"));
+        List<Object> lines = parseNdjson(e.getResponse());
+        assertThat(lines, hasSize(1));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> errorLine = (Map<String, Object>) lines.get(0);
+        assertThat("the same offset is rejected again", errorLine, not(hasKey("next_offset")));
 
         // the rows after the ones of the POST can still be read, each of them once
         List<List<Object>> all = new ArrayList<>(posted.rows());

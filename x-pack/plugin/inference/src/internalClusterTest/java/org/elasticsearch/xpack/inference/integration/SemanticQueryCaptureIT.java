@@ -15,9 +15,12 @@ import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.logging.activity.QuerySink;
 import org.elasticsearch.common.logging.activity.QuerySinkProvider;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.InterceptedQueryBuilderWrapper;
+import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.inference.EmbeddingRequest;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
@@ -28,12 +31,16 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
+import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
+import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
+import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
 import org.elasticsearch.xpack.core.ml.vectors.TextEmbeddingQueryVectorBuilder;
 import org.elasticsearch.xpack.inference.FakeMlPlugin;
 import org.elasticsearch.xpack.inference.LocalStateInferencePlugin;
@@ -43,6 +50,7 @@ import org.elasticsearch.xpack.inference.queries.InterceptedInferenceQueryBuilde
 import org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder;
 import org.junit.After;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -55,6 +63,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -69,6 +78,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
     private static final String VECTOR_FIELD_NAME = "vector_field";
     private static final String INFERENCE_ID = "capture_endpoint";
     private static final String QUERY_TEXT = "query text";
+    private static final int DIMENSIONS = 16;
 
     private TaskType inferenceTaskType;
 
@@ -100,21 +110,55 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
 
     public void testSemanticTextQueryCapturesDenseVectors() throws Exception {
         inferenceTaskType = TaskType.TEXT_EMBEDDING;
-        assertCapturesInference(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT));
+        createEndpointAndSemanticIndex();
+        assertCapturesResults(new SearchSourceBuilder().query(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT)));
     }
 
     public void testSemanticFieldCapturesDenseVectors() throws Exception {
         inferenceTaskType = TaskType.EMBEDDING;
-        assertCapturesInference(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT));
+        createEndpointAndSemanticIndex();
+        assertCapturesResults(new SearchSourceBuilder().query(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT)));
     }
 
     public void testMatchQueryCapturesDenseVectors() throws Exception {
         inferenceTaskType = TaskType.TEXT_EMBEDDING;
-        assertCapturesInference(new MatchQueryBuilder(FIELD_NAME, QUERY_TEXT));
+        createEndpointAndSemanticIndex();
+        assertCapturesResults(new SearchSourceBuilder().query(new MatchQueryBuilder(FIELD_NAME, QUERY_TEXT)));
+    }
+
+    public void testSemanticQueryNestedInBoolCapturesDenseVectors() throws Exception {
+        inferenceTaskType = TaskType.TEXT_EMBEDDING;
+        createEndpointAndSemanticIndex();
+        // Both inference clauses use the same endpoint and query text so they share a single captured result
+        var query = QueryBuilders.boolQuery()
+            .must(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT))
+            .should(new MatchQueryBuilder(FIELD_NAME, QUERY_TEXT))
+            .filter(QueryBuilders.matchAllQuery());
+        assertCapturesResults(new SearchSourceBuilder().query(query));
+    }
+
+    public void testRetrieverWrappingSemanticQueryCapturesDenseVectors() throws Exception {
+        inferenceTaskType = TaskType.TEXT_EMBEDDING;
+        createEndpointAndSemanticIndex();
+        var retriever = new StandardRetrieverBuilder(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT));
+        assertCapturesResults(new SearchSourceBuilder().retriever(retriever));
+    }
+
+    public void testSemanticQueryCapturesSparseVectors() throws Exception {
+        inferenceTaskType = TaskType.SPARSE_EMBEDDING;
+        createEndpointAndSemanticIndex();
+        assertCapturesResults(new SearchSourceBuilder().query(new SemanticQueryBuilder(FIELD_NAME, QUERY_TEXT)));
+    }
+
+    public void testMatchQueryCapturesSparseVectors() throws Exception {
+        inferenceTaskType = TaskType.SPARSE_EMBEDDING;
+        createEndpointAndSemanticIndex();
+        assertCapturesResults(new SearchSourceBuilder().query(new MatchQueryBuilder(FIELD_NAME, QUERY_TEXT)));
     }
 
     public void testKnnQueryVectorBuilderCapturesDenseVectors() throws Exception {
         inferenceTaskType = TaskType.TEXT_EMBEDDING;
+        createEndpointAndDenseVectorIndex();
         var query = new KnnVectorQueryBuilder(
             VECTOR_FIELD_NAME,
             new TextEmbeddingQueryVectorBuilder(INFERENCE_ID, QUERY_TEXT),
@@ -123,39 +167,72 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
             null,
             null
         );
-        assertCapturesInference(query);
+        assertCapturesQueryVector(new SearchSourceBuilder().query(query));
         assertThat(query.queryVectorBuilder(), notNullValue());
     }
 
-    private void assertCapturesInference(QueryBuilder query) throws Exception {
+    public void testTopLevelKnnQueryVectorBuilderCapturesDenseVectors() throws Exception {
+        inferenceTaskType = TaskType.TEXT_EMBEDDING;
+        createEndpointAndDenseVectorIndex();
+        var knn = new KnnSearchBuilder(
+            VECTOR_FIELD_NAME,
+            new TextEmbeddingQueryVectorBuilder(INFERENCE_ID, QUERY_TEXT),
+            1,
+            10,
+            null,
+            null,
+            null
+        );
+        assertCapturesQueryVector(new SearchSourceBuilder().knnSearch(List.of(knn)));
+        assertThat(knn.getQueryVectorBuilder(), notNullValue());
+    }
+
+    private void createEndpoint() throws Exception {
         IntegrationTestUtils.createInferenceEndpoint(
             client(),
             inferenceTaskType,
             INFERENCE_ID,
-            Map.of("model", "my_model", "dimensions", 16, "similarity", "cosine", "api_key", "my_api_key")
+            inferenceTaskType == TaskType.SPARSE_EMBEDDING
+                ? Map.of("model", "my_model", "api_key", "my_api_key")
+                : Map.of("model", "my_model", "dimensions", DIMENSIONS, "similarity", "cosine", "api_key", "my_api_key")
         );
-        if (query instanceof KnnVectorQueryBuilder) {
-            assertAcked(
-                prepareCreate(INDEX_NAME).setMapping(
-                    Map.of("properties", Map.of(VECTOR_FIELD_NAME, Map.of("type", "dense_vector", "dims", 16, "similarity", "cosine")))
-                )
-            );
-            client().prepareIndex(INDEX_NAME).setId("1").setSource(Map.of(VECTOR_FIELD_NAME, Collections.nCopies(16, 1.0f))).get();
-        } else {
-            try (
-                var mapping = inferenceTaskType == TaskType.EMBEDDING
-                    ? IntegrationTestUtils.generateSemanticMapping(Map.of(FIELD_NAME, INFERENCE_ID))
-                    : IntegrationTestUtils.generateSemanticTextMapping(Map.of(FIELD_NAME, INFERENCE_ID))
-            ) {
-                assertAcked(prepareCreate(INDEX_NAME).setMapping(mapping));
-            }
-            // Populate the embedding mapping using ingest inference before observing query-time inference.
-            client().prepareIndex(INDEX_NAME).setId("1").setSource(Map.of(FIELD_NAME, "document text")).get();
+    }
+
+    /** Creates the endpoint and an index with a semantic field, which is populated using ingest inference. */
+    private void createEndpointAndSemanticIndex() throws Exception {
+        createEndpoint();
+        try (
+            var mapping = inferenceTaskType == TaskType.EMBEDDING
+                ? IntegrationTestUtils.generateSemanticMapping(Map.of(FIELD_NAME, INFERENCE_ID))
+                : IntegrationTestUtils.generateSemanticTextMapping(Map.of(FIELD_NAME, INFERENCE_ID))
+        ) {
+            assertAcked(prepareCreate(INDEX_NAME).setMapping(mapping));
         }
+        // Populate the embedding mapping using ingest inference before observing query-time inference.
+        client().prepareIndex(INDEX_NAME).setId("1").setSource(Map.of(FIELD_NAME, "document text")).get();
+        waitForIndexReady();
+    }
+
+    /** Creates the endpoint, for query vector builders to use, and an index with a dense_vector field. */
+    private void createEndpointAndDenseVectorIndex() throws Exception {
+        createEndpoint();
+        assertAcked(
+            prepareCreate(INDEX_NAME).setMapping(
+                Map.of("properties", Map.of(VECTOR_FIELD_NAME, Map.of("type", "dense_vector", "dims", DIMENSIONS, "similarity", "cosine")))
+            )
+        );
+        client().prepareIndex(INDEX_NAME).setId("1").setSource(Map.of(VECTOR_FIELD_NAME, Collections.nCopies(DIMENSIONS, 1.0f))).get();
+        waitForIndexReady();
+    }
+
+    private void waitForIndexReady() {
         refresh(INDEX_NAME);
         ensureGreen(INDEX_NAME);
         clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForEvents(Priority.LANGUID).get();
+    }
 
+    /** The query text embedded directly through the endpoint, in the form the coordinator holds it after rewriting. */
+    private InferenceResults expectedQueryEmbedding() {
         InferenceAction.Response inferenceResponse;
         if (inferenceTaskType == TaskType.EMBEDDING) {
             inferenceResponse = client().execute(
@@ -184,45 +261,103 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
         var expectedResults = inferenceResponse.getResults().transformToCoordinationFormat();
         assertThat(expectedResults, hasSize(1));
         InferenceResults expected = expectedResults.getFirst();
-        assertThat(expected, instanceOf(MlDenseEmbeddingResults.class));
-        assertThat(((MlDenseEmbeddingResults) expected).getInference().length, equalTo(16));
+        if (inferenceTaskType == TaskType.SPARSE_EMBEDDING) {
+            assertThat(expected, instanceOf(TextExpansionResults.class));
+        } else {
+            assertThat(expected, instanceOf(MlDenseEmbeddingResults.class));
+            assertThat(((MlDenseEmbeddingResults) expected).getInference().length, equalTo(DIMENSIONS));
+        }
+        return expected;
+    }
 
+    /** The search captures the completed inference results of every semantic clause, wherever it is in the source. */
+    private void assertCapturesResults(SearchSourceBuilder source) throws Exception {
+        InferenceResults expected = expectedQueryEmbedding();
+        CapturedSearch capture = searchWithCapture(source);
+        assertThat(capture.results(), equalTo(Map.of(new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID), expected)));
+        assertThat(capture.queryVectors(), empty());
+    }
+
+    /** The search captures the vector a query vector builder produced. */
+    private void assertCapturesQueryVector(SearchSourceBuilder source) throws Exception {
+        InferenceResults expected = expectedQueryEmbedding();
+        CapturedSearch capture = searchWithCapture(source);
+        assertThat(capture.queryVectors(), hasSize(1));
+        assertArrayEquals(((MlDenseEmbeddingResults) expected).getInferenceAsFloat(), capture.queryVectors().getFirst(), 0.0f);
+        assertThat(capture.results().isEmpty(), is(true));
+    }
+
+    private CapturedSearch searchWithCapture(SearchSourceBuilder source) throws Exception {
         var plugin = internalCluster().getInstance(PluginsService.class).filterPlugins(CapturePlugin.class).findFirst().orElseThrow();
-        assertThat(plugin.captures, hasSize(0));
-
-        // Enable query capture and search again
-        plugin.enabled = true;
-        SearchRequest request = new SearchRequest(INDEX_NAME).source(new SearchSourceBuilder().query(query));
-        String originalQuery = request.source().toString(ToXContent.EMPTY_PARAMS);
+        SearchRequest request = new SearchRequest(INDEX_NAME).source(source);
         assertResponse(client().search(request), response -> assertThat(response.getHits().getHits().length, equalTo(1)));
 
         assertThat(plugin.captures, hasSize(1));
         CapturedSearch capture = plugin.captures.getFirst();
         assertThat(capture.success(), is(true));
-        // The captured query is still what the user sent, including any query vector builder text
-        assertThat(capture.query(), equalTo(originalQuery));
+        assertThat("rewritten source must be captured", capture.hasRewrittenSource(), is(true));
+        // The captured query is the request's own source, not the rewritten one, so it still has any query vector builder text.
+        // The request source is compared after the search because rewriting a retriever extracts its query into the request source.
+        assertThat(capture.query(), equalTo(request.source().toString(ToXContent.EMPTY_PARAMS)));
         assertThat(capture.query(), containsString(QUERY_TEXT));
-        if (query instanceof KnnVectorQueryBuilder) {
-            assertThat(capture.hasQueryVectorBuilder(), is(false));
-            assertArrayEquals(((MlDenseEmbeddingResults) expected).getInferenceAsFloat(), capture.queryVector(), 0.0f);
-            assertThat(capture.results().isEmpty(), is(true));
-        } else {
-            assertThat(capture.results(), equalTo(Map.of(new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, INFERENCE_ID), expected)));
-        }
+        return capture;
     }
 
     private record CapturedSearch(
         String query,
         boolean success,
+        boolean hasRewrittenSource,
         Map<FullyQualifiedInferenceId, InferenceResults> results,
-        float[] queryVector,
-        boolean hasQueryVectorBuilder
+        List<float[]> queryVectors
     ) {}
+
+    /** Collects what the sink asserts on from the borrowed rewritten source, which must not be retained after the callback returns. */
+    private static class CaptureCollector {
+        private final Map<FullyQualifiedInferenceId, InferenceResults> results = new HashMap<>();
+        private final List<float[]> queryVectors = new ArrayList<>();
+
+        void collect(SearchSourceBuilder source) {
+            // A source with only a top-level knn section has no query
+            if (source.query() != null) {
+                collect(source.query());
+            }
+            for (KnnSearchBuilder knn : source.knnSearch()) {
+                addKnn(knn.getQueryVector());
+            }
+        }
+
+        private void collect(QueryBuilder query) {
+            QueryBuilder unwrapped = query instanceof InterceptedQueryBuilderWrapper wrapper ? wrapper.query() : query;
+            switch (unwrapped) {
+                case MatchAllQueryBuilder ignored -> {
+                }
+                case KnnVectorQueryBuilder knn -> addKnn(knn.queryVector());
+                case SemanticQueryBuilder semantic -> addResults(semantic.getInferenceResults());
+                case InterceptedInferenceQueryBuilder<?> intercepted -> addResults(intercepted.getInferenceResults());
+                case BoolQueryBuilder bool -> {
+                    bool.must().forEach(this::collect);
+                    bool.should().forEach(this::collect);
+                    bool.filter().forEach(this::collect);
+                    bool.mustNot().forEach(this::collect);
+                }
+                default -> throw new IllegalStateException("Unexpected rewritten query: " + unwrapped);
+            }
+        }
+
+        private void addKnn(VectorData queryVector) {
+            if (queryVector != null) {
+                queryVectors.add(queryVector.asFloatVector());
+            }
+        }
+
+        private void addResults(Map<FullyQualifiedInferenceId, InferenceResults> inferenceResults) {
+            results.putAll(inferenceResults);
+        }
+    }
 
     /** Keeps captures scoped to this test's node, with query logging disabled. */
     public static class CapturePlugin extends Plugin {
         private final List<CapturedSearch> captures = new CopyOnWriteArrayList<>();
-        private volatile boolean enabled;
     }
 
     /** Loaded only for nodes with CapturePlugin installed, using the production query-sink SPI. */
@@ -238,60 +373,34 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
             return List.of(new QuerySink<>(() -> "semantic inference capture test") {
                 @Override
                 public boolean isEnabled() {
-                    return plugin.enabled;
+                    return true;
                 }
 
                 @Override
                 public void accept(QueryCaptureContext context) {
-                    if (context instanceof SearchCaptureContext searchContext && Arrays.asList(context.getIndices()).contains(INDEX_NAME)) {
-                        assertThat("rewritten source must be captured", searchContext.getRewrittenSource(), notNullValue());
-                        QueryBuilder rewritten = searchContext.getRewrittenSource().query();
-                        if (rewritten instanceof InterceptedQueryBuilderWrapper wrapper) {
-                            rewritten = wrapper.query();
+                    // Searches on other indices, such as the inference plugin's own, also reach the sink
+                    if (Arrays.asList(context.getIndices()).contains(INDEX_NAME) == false) {
+                        return;
+                    }
+                    // Assertions here would run on a search thread, so the test asserts on what was recorded instead.
+                    if (context instanceof SearchCaptureContext searchContext) {
+                        var collector = new CaptureCollector();
+                        SearchSourceBuilder rewrittenSource = searchContext.getRewrittenSource();
+                        if (rewrittenSource != null) {
+                            collector.collect(rewrittenSource);
                         }
-                        if (rewritten instanceof KnnVectorQueryBuilder knn) {
-                            plugin.captures.add(
-                                new CapturedSearch(
-                                    context.getQuery(ToXContent.EMPTY_PARAMS),
-                                    context.isSuccess(),
-                                    Map.of(),
-                                    knn.queryVector() == null ? null : knn.queryVector().asFloatVector().clone(),
-                                    knn.queryVectorBuilder() != null
-                                )
-                            );
-                            return;
-                        }
-                        Map<FullyQualifiedInferenceId, InferenceResults> results = switch (rewritten) {
-                            case SemanticQueryBuilder semantic -> semantic.getInferenceResults();
-                            case InterceptedInferenceQueryBuilder<?> intercepted -> intercepted.getInferenceResults();
-                            default -> throw new IllegalStateException("Unexpected rewritten query: " + rewritten);
-                        };
-                        var copiedResults = new HashMap<FullyQualifiedInferenceId, InferenceResults>();
-                        results.forEach((id, result) -> copiedResults.put(id, copyResult(result)));
-                        // Never retain the borrowed context, response, or query builders after the callback returns.
                         plugin.captures.add(
                             new CapturedSearch(
                                 context.getQuery(ToXContent.EMPTY_PARAMS),
                                 context.isSuccess(),
-                                Map.copyOf(copiedResults),
-                                null,
-                                false
+                                rewrittenSource != null,
+                                Map.copyOf(collector.results),
+                                List.copyOf(collector.queryVectors)
                             )
                         );
                     }
                 }
             });
-        }
-
-        private static InferenceResults copyResult(InferenceResults result) {
-            return switch (result) {
-                case MlDenseEmbeddingResults dense -> new MlDenseEmbeddingResults(
-                    dense.getResultsField(),
-                    dense.getInference().clone(),
-                    dense.isTruncated()
-                );
-                default -> throw new IllegalStateException("Unexpected inference results: " + result);
-            };
         }
     }
 }

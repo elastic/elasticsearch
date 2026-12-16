@@ -19,10 +19,10 @@ import java.nio.ByteBuffer;
  * <p>
  * This is for a list whose elements cannot be null; {@link WithNullElements} also tells the null elements from the others.
  */
-class MissingElements implements Releasable {
+class MissingElements implements ChildPageReader.DefinitionLevels, Releasable {
 
-    final int elementDefLevel;
-    final ChildPageReader.Levels noElement = new ChildPageReader.Levels();
+    private final int elementDefLevel;
+    private final ChildPageReader.Levels noElement = new ChildPageReader.Levels();
     private final EntryBits missing;
 
     private MissingElements(int elementDefLevel, CircuitBreaker breaker) {
@@ -36,16 +36,18 @@ class MissingElements implements Releasable {
             : new MissingElements(plan.elementDefLevel(), breaker);
     }
 
-    void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
+    @Override
+    public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
         noElement.init(definitionLevels, maxDefLevel, elementDefLevel, lengthPrefixed);
     }
 
-    void readChunk(int levels) {
+    @Override
+    public void readChunk(int levels) {
         noElement.read(levels);
     }
 
-    /** Appends the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
-    void append(int word, long entries) {
+    @Override
+    public void append(int word, long entries) {
         missing.appendSelected(noElement.word(word), entries);
     }
 
@@ -87,22 +89,22 @@ class MissingElements implements Releasable {
         }
 
         @Override
-        void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
+        public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
             super.startPage(definitionLevels, maxDefLevel, lengthPrefixed);
             // A null element is one level below an element.
-            noListEntry.init(definitionLevels, maxDefLevel, elementDefLevel - 1, lengthPrefixed);
+            noListEntry.init(definitionLevels, maxDefLevel, super.elementDefLevel - 1, lengthPrefixed);
         }
 
         @Override
-        void readChunk(int levels) {
+        public void readChunk(int levels) {
             super.readChunk(levels);
             noListEntry.read(levels);
         }
 
         @Override
-        void append(int word, long entries) {
+        public void append(int word, long entries) {
             super.append(word, entries);
-            nullElements.appendSelected(noElement.word(word) & ~noListEntry.word(word), entries);
+            nullElements.appendSelected(super.noElement.word(word) & ~noListEntry.word(word), entries);
         }
 
         @Override

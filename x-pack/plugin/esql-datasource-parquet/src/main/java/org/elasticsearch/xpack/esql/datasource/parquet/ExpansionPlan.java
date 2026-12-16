@@ -145,11 +145,13 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
 
     /**
      * The schema path of a dotted column name. A field can have dots in its own name, so every field the name starts with is
-     * tried. A name does not go through the groups that encode a list, a map or a variant.
+     * tried. A name does not go through the groups that encode a list, a map or a variant. A struct is the last choice: it is
+     * neither a list nor a value, so another field that the name fits is what was asked for.
      */
     @Nullable
     static String[] find(GroupType group, String name) {
-        if (group.containsField(name)) {
+        boolean literal = group.containsField(name);
+        if (literal && ParquetFormatReader.isStruct(group.getType(name)) == false) {
             return new String[] { name };
         }
         for (Type field : group.getFields()) {
@@ -160,7 +162,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
                 }
             }
         }
-        return null;
+        return literal ? new String[] { name } : null;
     }
 
     /** How the child at {@code path} is read, or {@code null} when it is null in every element. */

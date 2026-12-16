@@ -249,7 +249,7 @@ The slice in the request path selects slices of a slice index. It is unrelated t
 
 The [reindex API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) takes a slice in `source._slice` and `dest._slice`:
 
-* `source._slice` restricts the documents that are read to one or more slices. Unlike a search, reindex can read from a slice index without a slice, in which case it reads every slice.
+* `source._slice` restricts the documents that are read to a single slice. Unlike a search, reindex can read from a slice index without a slice, in which case it reads every slice.
 * `dest._slice` writes every document into the given slice of the destination slice index.
 * When `dest._slice` is omitted and the destination is a slice index, each document is written to the slice it was read from. This requires every source index to be a slice index, a `source._slice`, or a script that sets `ctx._slice`.
 * When the destination isn't a slice index, the slice is dropped, and the document isn't given a routing value. `dest._slice` isn't accepted for such a destination.

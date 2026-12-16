@@ -54,58 +54,9 @@ import java.util.UUID;
  * A seeded matrix is a random orthonormal projection generated from a seed rather than learned from data, see
  * {@link SeededProjections}. Only its seed is stored, its id is derived from its shape and seed, and its W^T is shared by
  * every segment that uses it. Nothing is learned into it, so it is never inherited at merge.
- *
- * <h2>Reuse at merge</h2>
- * With dimensionality reduction, a merge keeps the W of one of its inputs as-is, with its id, if W was learned from a full
- * sample ({@code trainingFactor x dims} vectors) and fits the merged vectors: on the merged training sample, centered by
- * cluster, the subspace it spans must retain at least {@code 1 - retainedEnergyTolerance} (5%, experimental) of its recorded
- * retained energy (see {@link #retainedEnergy}). A rotation within the subspace doesn't change the energy, and the comparison
- * is of fractions of each sample's energy, so it doesn't depend on the vectors' scale. Of several such inputs, the W used by
- * the most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts, is not
- * refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from scratch
- * does (#160522). A shift between embedding models brings the fraction down (the flush check measured 0.51 of the recorded
- * value), and so does a shift to directions orthogonal to W's subspace, which a refinement of W would not follow, as W's
- * subspace is then nearly invariant under the merged second-moment matrix.
  * <p>
- * W is not compared with the subspace refined from it on the merged sample. That subspace is fitted to the sample it is
- * compared on, so it retains more of it than any W learned from other vectors of the same distribution: by more than 2% on
- * merges of a few thousand vectors, and on msmarco (1024 to 512 dimensions) even on full samples. Such a comparison
- * rejected W on merges of vectors W fit, each of which then learned its own, leaving a shard with many distinct W.
- * <p>
- * Otherwise a merge warm-starts from the learned input W with the most live vectors, or trains. Without dimensionality
- * reduction it always does: every rotation of the whole space retains all the energy, so the check cannot judge it.
- *
- * <h2>Sharing across a shard's segments</h2>
- * The segments of a shard share one W per field, so that a search projects its query once (see
- * {@code QueryTransformCache}) and flushes skip learning W. The shard's shared W is per-shard state that writers keep in
- * {@code AshProjectionRegistry}; only a W learned from a full sample, with dimensionality reduction, is shared.
- * <ul>
- *     <li>A flush uses the shared W if, on a sample of its vectors, W retains at least {@code 1 - retainedEnergyTolerance}
- *     (5%, experimental) of its recorded retained energy: 0.986-0.996 on Cohere, GIST and dbpedia, 0.51 after a shift between
- *     embedding models. This costs well under 1% of learning W, as no second-moment matrix is built. A flush too small to
- *     learn W from uses the seeded projection, to store only the seed.</li>
- *     <li>A merge tries the shared W first, with the check above.</li>
- *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
- *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
- *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
- *     flush or merge writes, or a merge learns from the flushes' sum (below), becomes shared: a merge reuses the W most of
- *     its inputs' vectors use, if it fits, and a flush learns one, onto which later merges move the older segments.</li>
- *     <li>Until a W is shared, each flush too small to learn W from a full sample itself deposits its training sample,
- *     centered by cluster and normalized, per field in the registry, where the deposits are summed into one second-moment
- *     matrix, see {@link SecondMomentAccumulator}. The field's sum starts with the first flush large enough to learn a W
- *     of its own, of at least twice as many vectors as projected dimensions, and flushes before it don't deposit: a shard
- *     that only ever flushes a few vectors at a time, as a small or quiet one, never holds a sum nor its buffer, which
- *     take dims x dims floats and more, at the cost of sharing no W learned from its flushes. Once the sum covers a full
- *     sample, the next merge of the field learns W from it, on its merge thread, so that no flush, nor the refresh waiting
- *     on it, waits for learning W. W becomes the shared W, for later flushes and merges, as soon as the merge has learned
- *     it, and the merge then checks it against its own vectors as it checks any shared W. Until then, flushes train as
- *     before. W learned from the sum is the one learned from all the deposited vectors together, as the second-moment
- *     matrix is a sum over vectors. Refresh-driven flushes have a few hundred vectors per indexing thread, so none learns W
- *     from a full sample: without the sum, the first shared W would come from a merge of enough vectors, and every merge
- *     started before it would learn a W of its own, each of which a search projects its query with. W learned from the sum
- *     is rotated randomly: Procrustes iterations would need the vectors themselves, so flushes don't deposit when they are
- *     configured, nor without dimensionality reduction, where W is the seeded rotation.</li>
- * </ul>
+ * A merge may keep an input's W as-is, see {@link AsymmetricHashingQuantizer#reuseIfFits}, and a shard's segments share
+ * one W per field, see {@code AshProjectionRegistry}.
  */
 public final class AshProjectionMatrix implements Accountable {
 

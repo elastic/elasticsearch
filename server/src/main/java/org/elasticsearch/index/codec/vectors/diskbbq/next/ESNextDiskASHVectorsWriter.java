@@ -225,7 +225,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Returns where the W of a flushed segment of {@code count} vectors comes from, see {@link AshProjectionMatrix}: the
+     * Returns where the W of a flushed segment of {@code count} vectors comes from, see {@link AshProjectionRegistry}: the
      * shard's shared W; without one, with dimensionality reduction and without Procrustes iterations, the shard's
      * {@link SecondMomentAccumulator}, which only a flush that learns W starts; or training.
      */
@@ -283,7 +283,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Returns where the merged segment's W comes from, see {@link AshProjectionMatrix}: with dimensionality reduction, the
+     * Returns where the merged segment's W comes from, see {@link AshProjectionRegistry}: with dimensionality reduction, the
      * shard's shared W ({@link AshProjectionRegistry}), a W learned from the flushes' pending sum
      * ({@link AshProjectionRegistry#takePendingSum}), which becomes the shared W, or an input W
      * ({@link #selectShareableCandidate}), reused if it fits; an input W to warm-start from

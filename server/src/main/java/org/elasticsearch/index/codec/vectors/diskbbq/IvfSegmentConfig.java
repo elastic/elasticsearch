@@ -10,7 +10,6 @@
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 
 import java.util.Collections;
 import java.util.Map;
@@ -245,7 +244,7 @@ public record IvfSegmentConfig(
             return Math.min(maxProjectedDims, (int) (originalDim * projectedDimsFraction));
         }
 
-        /** Whether a shard's flushes sum their training samples to learn a shared W from, see {@link AshProjectionMatrix}. */
+        /** Whether a shard's flushes sum their training samples to learn a shared W from, see {@code AshProjectionRegistry}. */
         public boolean sumsFlushSamples(int originalDim) {
             return projectedDims(originalDim) < originalDim && trainingIterations == 0;
         }

@@ -27,7 +27,8 @@ import java.util.function.Consumer;
 
 /**
  * The training samples of a shard's flushes of one field, summed into the second-moment matrix from which the W the
- * shard's segments share is learned, once they cover a full training sample, see {@link AshProjectionMatrix}.
+ * shard's segments share is learned, once they cover a full training sample. How the shard shares W, and when it starts
+ * and drops an accumulator, is described in {@code AshProjectionRegistry}.
  * <p>
  * A flush contributes in one of two ways. A flush too small to learn W from deposits the rows of its training sample, its
  * sampled vectors centered by cluster and normalized, in a buffer, and once the buffered rows make a batch, of at least
@@ -52,9 +53,11 @@ import java.util.function.Consumer;
  * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768), from
  * the first batch summed; the buffer, which grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims}
  * floats (12.6 MB at 3072 dimensions); and while a batch builds, its rows, their transpose and their {@code dims x dims}
- * matrix. The accumulator starts with a flush that learns its own W, see {@link AshProjectionMatrix}, so a field none of
- * whose flushes learns W never holds them; one whose flushes never complete the sample, as in a small shard, holds its sum
- * and buffer until the shard closes. A matrix a flush adds is the flush's own, as in training.
+ * matrix. All of it is reserved on the breaker before it is allocated, and released as it is dropped; a completed sum
+ * keeps its matrix's reservation until it is closed. If the breaker refuses, the accumulator discards itself, and the
+ * flush trains as without it. A field whose flushes never complete the sample, as in a small shard, holds its sum and
+ * buffer until the shard goes inactive or closes, which discards the accumulator. A matrix a flush adds is the flush's
+ * own, as in training.
  */
 public final class SecondMomentAccumulator implements Accountable {
 

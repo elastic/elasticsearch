@@ -538,7 +538,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testScanNarrowedToNoElementFieldStillPassesTheColumn() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(capturingRegistry(captured));
-        DatasetField noField = ITEMS.pruneToExisting(List.of());
+        DatasetField noField = ITEMS.retainLeaves(path -> false);
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
             "s3://test-bucket/f.parquet",

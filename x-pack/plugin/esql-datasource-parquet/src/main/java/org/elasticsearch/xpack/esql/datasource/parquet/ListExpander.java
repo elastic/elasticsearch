@@ -201,7 +201,7 @@ final class ListExpander implements Releasable {
         this.nullElementWarnings = nullElementWarnings;
         this.failedEntries = dropsFailed ? new BitSet() : null;
         this.children = new Child[plan.fields().size()];
-        this.missingElements = new MissingElements(plan, breaker);
+        this.missingElements = MissingElements.of(plan, breaker);
         Leaf reference = null;
         for (int slot = 0; slot < children.length; slot++) {
             Field field = plan.fields().get(slot);

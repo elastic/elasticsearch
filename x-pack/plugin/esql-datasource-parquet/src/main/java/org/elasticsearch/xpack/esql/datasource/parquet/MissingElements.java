@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -17,44 +16,37 @@ import java.nio.ByteBuffer;
 /**
  * Which entries of a list have no element: those of a null list, an empty list and a null element. Every leaf of the element
  * says the same, so a {@link ChildPageReader} fills this from the definition levels of only one, page by page.
+ * <p>
+ * This is for a list whose elements cannot be null; {@link WithNullElements} also tells the null elements from the others.
  */
-final class MissingElements implements Releasable {
+class MissingElements implements Releasable {
 
-    private final int elementDefLevel;
+    final int elementDefLevel;
+    final ChildPageReader.Levels noElement = new ChildPageReader.Levels();
     private final EntryBits missing;
-    /** The missing ones that are null elements; {@code null} when the file's schema rules them out. */
-    @Nullable
-    private final EntryBits nullElements;
 
-    private final ChildPageReader.Levels noElement = new ChildPageReader.Levels();
-    private final ChildPageReader.Levels noListEntry = new ChildPageReader.Levels();
-
-    MissingElements(ExpansionPlan plan, CircuitBreaker breaker) {
-        this.elementDefLevel = plan.elementDefLevel();
+    private MissingElements(int elementDefLevel, CircuitBreaker breaker) {
+        this.elementDefLevel = elementDefLevel;
         this.missing = new EntryBits(breaker);
-        this.nullElements = plan.elementOptional() ? new EntryBits(breaker) : null;
+    }
+
+    static MissingElements of(ExpansionPlan plan, CircuitBreaker breaker) {
+        return plan.elementOptional()
+            ? new WithNullElements(plan.elementDefLevel(), breaker)
+            : new MissingElements(plan.elementDefLevel(), breaker);
     }
 
     void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
         noElement.init(definitionLevels, maxDefLevel, elementDefLevel, lengthPrefixed);
-        if (nullElements != null) {
-            noListEntry.init(definitionLevels, maxDefLevel, elementDefLevel - 1, lengthPrefixed);
-        }
     }
 
     void readChunk(int levels) {
         noElement.read(levels);
-        if (nullElements != null) {
-            noListEntry.read(levels);
-        }
     }
 
     /** Appends the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
     void append(int word, long entries) {
         missing.appendSelected(noElement.word(word), entries);
-        if (nullElements != null) {
-            nullElements.appendSelected(noElement.word(word) & ~noListEntry.word(word), entries);
-        }
     }
 
     boolean isMissing(int entry) {
@@ -68,22 +60,70 @@ final class MissingElements implements Releasable {
 
     /** Whether any of the first {@code count} is a null element. */
     boolean hasNullElement(int count) {
-        return nullElements != null && nullElements.nextSet(0, count) < count;
+        return false;
     }
 
     boolean isNullElement(int entry) {
-        return nullElements != null && nullElements.get(entry);
+        return false;
     }
 
     void drop(int count) {
         missing.drop(count);
-        if (nullElements != null) {
-            nullElements.drop(count);
-        }
     }
 
     @Override
     public void close() {
-        Releasables.close(missing, nullElements);
+        missing.close();
+    }
+
+    private static final class WithNullElements extends MissingElements {
+
+        private final ChildPageReader.Levels noListEntry = new ChildPageReader.Levels();
+        private final EntryBits nullElements;
+
+        private WithNullElements(int elementDefLevel, CircuitBreaker breaker) {
+            super(elementDefLevel, breaker);
+            this.nullElements = new EntryBits(breaker);
+        }
+
+        @Override
+        void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
+            super.startPage(definitionLevels, maxDefLevel, lengthPrefixed);
+            // A null element is one level below an element.
+            noListEntry.init(definitionLevels, maxDefLevel, elementDefLevel - 1, lengthPrefixed);
+        }
+
+        @Override
+        void readChunk(int levels) {
+            super.readChunk(levels);
+            noListEntry.read(levels);
+        }
+
+        @Override
+        void append(int word, long entries) {
+            super.append(word, entries);
+            nullElements.appendSelected(noElement.word(word) & ~noListEntry.word(word), entries);
+        }
+
+        @Override
+        boolean hasNullElement(int count) {
+            return nullElements.nextSet(0, count) < count;
+        }
+
+        @Override
+        boolean isNullElement(int entry) {
+            return nullElements.get(entry);
+        }
+
+        @Override
+        void drop(int count) {
+            super.drop(count);
+            nullElements.drop(count);
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(super::close, nullElements);
+        }
     }
 }

@@ -343,7 +343,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
             try (
-                MissingElements missing = new MissingElements(plan, breaker);
+                MissingElements missing = MissingElements.of(plan, breaker);
                 ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", missing)
             ) {
                 List<String> out = new ArrayList<>();

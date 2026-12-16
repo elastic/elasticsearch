@@ -579,3 +579,10 @@ setup:
         body:
           query: 'FROM nested_any_key_flattened | WHERE NESTED_ANY(MATCH(items.attrs.score, "not-a-number")) | KEEP id'
   - match: { values: [["f"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_key_flattened | WHERE NESTED_ANY(items, QSTR("items.attrs.score:not-a-number")) | KEEP id'
+  - match: { values: [["f"]] }

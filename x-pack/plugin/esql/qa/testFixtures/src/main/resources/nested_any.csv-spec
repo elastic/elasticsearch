@@ -865,6 +865,20 @@ a
 b
 ;
 
+queryStringWithAFoldableQuery
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| WHERE NESTED_ANY(items, QSTR(CONCAT("items.note:", "hello")))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
 queryStringOnAKeywordChild
 required_capability: fn_nested_any_query_string
 

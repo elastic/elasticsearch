@@ -185,6 +185,10 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         assertSameParents("NESTED_ANY(items, QSTR(\"items.note:hello\"))", "a", "b", "f", "g");
     }
 
+    public void testQueryStringWithAFoldableQuerySearchesTheChildren() {
+        assertSameParents("NESTED_ANY(items, QSTR(CONCAT(\"items.note:\", \"hello\")))", "a", "b", "f", "g");
+    }
+
     public void testQueryStringOnAKeywordChildIsExact() {
         assertSameParents("NESTED_ANY(items, QSTR(\"items.tag:x1\"))", "a", "d");
     }
@@ -245,6 +249,32 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
                 List.of(List.of("f"))
             );
         }
+    }
+
+    public void testQueryStringOnAFlattenedKeyOfAKeywordColumnSearchesIt() {
+        assumeTrue(
+            "a key of a flattened field is a column only with the flattened keys feature flag",
+            EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()
+        );
+        createScores();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows(
+                "FROM scores_flattened | WHERE NESTED_ANY(items, QSTR(\"items.attrs.score:not-a-number\")) | KEEP id",
+                List.of(List.of("f"))
+            );
+        }
+    }
+
+    public void testQueryStringOnAFlattenedKeyOutsideTheNestedObjectsIsRejected() {
+        assertAcked(prepareCreate("labeled_notes").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "labels": {"type": "flattened"}, "items": {"type": "nested", "properties": {
+              "note": {"type": "text"}}}}}
+            """));
+        prepareIndex("labeled_notes").setId("a").setSource("""
+            {"id": "a", "labels": {"k": "v"}, "items": [{"note": "hello"}]}""", XContentType.JSON).get();
+        refresh("labeled_notes");
+        assertRejected("labeled_notes", "NESTED_ANY(items, QSTR(\"labels.k:v\"))", "Field [labels.k] is outside the nested scope");
     }
 
     /** {@code items.attrs.score} is a {@code long} in one index and a key of a {@code flattened} field in the other. */

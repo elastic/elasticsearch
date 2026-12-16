@@ -12,6 +12,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
@@ -40,7 +41,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
-import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.Options;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
@@ -199,36 +199,55 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     /**
      * The fields {@code queryString} searches, in sorted order. {@code QSTR} names them in its query string rather than as
-     * expressions, so they are read from there to hold them to the rule every field of the body is held to. The query string is
-     * parsed as {@code query_string} parses it on a shard, over a context that records each field the query resolves.
+     * expressions, so they are read from there to hold them to the rule every field of the body is held to.
      *
-     * @throws IllegalArgumentException when it does not name each field it searches, which a term without a field, a field pattern
-     *                                  or a {@code quote_field_suffix} leave to the index to decide, or when its query does not parse
+     * @throws IllegalArgumentException when its query is not constant or is null, when it does not name each field it searches,
+     *                                  which a term without a field, a field pattern or a {@code quote_field_suffix} leave to the
+     *                                  index to decide, or when its query does not parse
      */
     public static Set<String> queryStringFields(QueryString queryString) {
-        Map<String, Object> options = new HashMap<>();
-        if (queryString.options() != null) {
-            Options.populateMap((MapExpression) queryString.options(), options, queryString.source(), SECOND, QueryString.ALLOWED_OPTIONS);
+        Expression query = queryString.query();
+        if (query.foldable() == false) {
+            throw new IllegalArgumentException("NESTED_ANY requires a constant query in QSTR, found [" + query.sourceText() + "]");
         }
-        if (options.containsKey(QueryStringQueryBuilder.QUOTE_FIELD_SUFFIX_FIELD.getPreferredName())) {
+        Object value = query.fold(FoldContext.small());
+        if (value == null) {
+            throw new IllegalArgumentException("Query value cannot be null in [" + queryString.sourceText() + "]");
+        }
+        Set<String> fields = namesInQueryString(queryString.source(), BytesRefs.toString(value), (MapExpression) queryString.options());
+        if (fields.stream().anyMatch(field -> field.equals(UNNAMED) || Regex.isSimpleMatchPattern(field))) {
+            throw new IllegalArgumentException("NESTED_ANY requires QSTR to name each nested field it searches");
+        }
+        return fields;
+    }
+
+    /**
+     * The names {@code query} resolves as fields, in sorted order, parsed as {@code query_string} parses it on a shard over a
+     * context that records each field the query resolves. A term without a field is {@link #UNNAMED} unless the
+     * {@code default_field} option names one.
+     *
+     * @throws IllegalArgumentException when the options hold a {@code quote_field_suffix}, or when the query does not parse
+     */
+    public static Set<String> namesInQueryString(Source source, String query, @Nullable MapExpression options) {
+        Map<String, Object> parsed = new HashMap<>();
+        if (options != null) {
+            Options.populateMap(options, parsed, source, SECOND, QueryString.ALLOWED_OPTIONS);
+        }
+        if (parsed.containsKey(QueryStringQueryBuilder.QUOTE_FIELD_SUFFIX_FIELD.getPreferredName())) {
             throw new IllegalArgumentException(
                 "NESTED_ANY does not support [" + QueryStringQueryBuilder.QUOTE_FIELD_SUFFIX_FIELD.getPreferredName() + "] in QSTR"
             );
         }
         // The analyzers decide the terms of each field, not which fields it searches, and only a shard knows the ones they name.
-        options.remove(QueryStringQueryBuilder.ANALYZER_FIELD.getPreferredName());
-        options.remove(QueryStringQueryBuilder.QUOTE_ANALYZER_FIELD.getPreferredName());
-        options.putIfAbsent(QueryStringQueryBuilder.DEFAULT_FIELD_FIELD.getPreferredName(), UNNAMED);
-        String query = Foldables.queryAsString(queryString.query(), queryString.sourceText());
+        parsed.remove(QueryStringQueryBuilder.ANALYZER_FIELD.getPreferredName());
+        parsed.remove(QueryStringQueryBuilder.QUOTE_ANALYZER_FIELD.getPreferredName());
+        parsed.putIfAbsent(QueryStringQueryBuilder.DEFAULT_FIELD_FIELD.getPreferredName(), UNNAMED);
         Set<String> fields = new TreeSet<>();
         try {
             RuntimeSearchExecutionContext.recordingFields(fields)
-                .toQuery(new QueryStringQuery(queryString.source(), query, Map.of(), options).toQueryBuilder());
+                .toQuery(new QueryStringQuery(source, query, Map.of(), parsed).toQueryBuilder());
         } catch (QueryShardException | IllegalArgumentException e) {
             throw new IllegalArgumentException("NESTED_ANY cannot read the fields of QSTR [" + query + "]: " + e.getMessage(), e);
-        }
-        if (fields.stream().anyMatch(field -> field.equals(UNNAMED) || Regex.isSimpleMatchPattern(field))) {
-            throw new IllegalArgumentException("NESTED_ANY requires QSTR to name each nested field it searches");
         }
         return fields;
     }

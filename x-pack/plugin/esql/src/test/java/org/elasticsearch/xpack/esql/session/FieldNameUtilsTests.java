@@ -49,6 +49,7 @@ import static org.elasticsearch.xpack.esql.session.IndexResolver.ALL_FIELDS;
 import static org.elasticsearch.xpack.esql.session.IndexResolver.INDEX_METADATA_FIELD;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 
@@ -107,6 +108,21 @@ public class FieldNameUtilsTests extends ESTestCase {
         String query = "from test | where nested_any(items, true) | keep id";
         assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "_index"));
         assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateNamesTheFieldsItsQueryStringSearches() {
+        Set<String> names = namedFields(
+            "from test | where nested_any(items, qstr(\"items.attrs.score:x AND y\", {\"default_field\": \"items.note\"})) | keep id"
+        );
+        assertThat(names, hasItems("items.attrs.score", "items.note"));
+    }
+
+    public void testAQueryStringOutsideANestedPredicateNamesNoFields() {
+        assertThat(namedFields("from test | where qstr(\"a.b:x\") | keep id"), not(hasItem("a.b")));
+    }
+
+    public void testANestedQueryStringThatDoesNotParseNamesNoFields() {
+        assertThat(namedFields("from test | where nested_any(items, qstr(\"items.note:(\")) | keep id"), equalTo(Set.of("items", "id")));
     }
 
     public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
@@ -4997,6 +5013,10 @@ public class FieldNameUtilsTests extends ESTestCase {
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields);
         assertThat("Parent paths", preAnalysisResult.parentPaths(), equalTo(expected));
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
+    }
+
+    private static Set<String> namedFields(String query) {
+        return FieldNameUtils.namedFields(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false)));
     }
 
     private boolean nestedScope(String query) {

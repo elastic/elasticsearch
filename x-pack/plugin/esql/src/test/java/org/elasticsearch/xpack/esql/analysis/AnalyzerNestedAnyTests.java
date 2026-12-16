@@ -283,6 +283,27 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate.inputs(), is(empty()));
     }
 
+    public void testQueryStringWithAFoldableQuerySearchesItsChildren() {
+        NestedPredicate predicate = predicate(
+            queryStringAnalyzer().query("FROM ne | WHERE NESTED_ANY(items, QSTR(CONCAT(\"items.sku:\", \"a\")))")
+        );
+        assertThat(predicate.path(), equalTo("items"));
+    }
+
+    public void testQueryStringWithANonConstantQueryIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(items.sku))",
+            containsString("NESTED_ANY requires a constant query in QSTR, found [items.sku]")
+        );
+    }
+
+    public void testQueryStringWithAQueryThatFoldsToNullIsRejected() {
+        queryStringAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, QSTR(CONCAT(\"items.sku:\", null)))",
+            containsString("Query value cannot be null in [QSTR(CONCAT(\"items.sku:\", null))]")
+        );
+    }
+
     public void testQueryStringBesideAChildFieldSearchesThatFieldsCollection() {
         NestedPredicate predicate = predicate(
             queryStringAnalyzer().query("FROM ne | WHERE NESTED_ANY(QSTR(\"items.sku:a\") AND items.qty > 1)")

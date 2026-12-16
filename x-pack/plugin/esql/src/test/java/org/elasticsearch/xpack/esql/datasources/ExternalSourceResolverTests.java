@@ -1452,7 +1452,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.INTEGER),
             true,
-            Set.of()
+            Set.of(),
+            DeclaredTypeCoercions::supports
         );
 
         assertNotSame(frozen, aligned);
@@ -1476,7 +1477,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.UNSIGNED_LONG),
             true,
-            Set.of()
+            Set.of(),
+            DeclaredTypeCoercions::supports
         );
 
         assertEquals(DeclaredTypeCoercions.coerceToUnsignedLong(0L), aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1505,7 +1507,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.UNSIGNED_LONG),
                 Map.of("x", DataType.DOUBLE),
                 implicitNulls,
-                Set.of()
+                Set.of(),
+                DeclaredTypeCoercions::supports
             );
             assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
             assertNull(aligned.get(SourceStatisticsSerializer.columnMaxKey("x")));
@@ -1536,7 +1539,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.UNSIGNED_LONG),
             true,
-            Set.of()
+            Set.of(),
+            DeclaredTypeCoercions::supports
         );
 
         assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1565,7 +1569,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.LONG),
                 Map.of("x", DataType.INTEGER),
                 false,
-                Set.of()
+                Set.of(),
+                DeclaredTypeCoercions::supports
             )
         );
     }
@@ -1585,7 +1590,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.LONG),
                 Map.of("x", DataType.INTEGER),
                 true,
-                Set.of("x")
+                Set.of("x"),
+                DeclaredTypeCoercions::supports
             )
         );
     }
@@ -2756,6 +2762,158 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("declared type [ip] for column [x] cannot be read from the file's type [long]"));
     }
 
+    /** Resolver asks the format reader, so Parquet admits declared long->ip while ORC continues to reject it. */
+    public void testParquetSupportsDeclaredLongToIpWhileOrcRejects() throws Exception {
+        String parquetFile = "s3://bucket/data/a.parquet";
+        String orcFile = "s3://bucket/data/a.orc";
+        Map<String, List<DatasetField>> schemas = Map.of(
+            parquetFile,
+            List.of(attr("ip", DataType.LONG)),
+            orcFile,
+            List.of(attr("ip", DataType.LONG))
+        );
+        Map<String, Long> rowCounts = Map.of(parquetFile, 2L, orcFile, 2L);
+        CountingStorageProvider provider = new CountingStorageProvider(
+            Map.of(parquetFile, List.of(entry(parquetFile, 100)), orcFile, List.of(entry(orcFile, 100))),
+            schemas
+        );
+        StubFormatReaderWithStats parquetReader = new StubFormatReaderWithStats(schemas, rowCounts) {
+            @Override
+            public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+                return (from == DataType.LONG && to == DataType.IP) || super.supportsDeclaredCoercion(from, to);
+            }
+        };
+        StubFormatReaderWithStats orcReader = new StubFormatReaderWithStats(schemas, rowCounts) {
+            @Override
+            public String formatName() {
+                return "orc";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".orc");
+            }
+        };
+        ExternalSourceResolver resolver = buildResolver(
+            provider,
+            Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("orc", ".orc")),
+            Map.of("parquet", (s, bf) -> parquetReader, "orc", (s, bf) -> orcReader),
+            null,
+            Settings.EMPTY
+        );
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("ip", new DatasetFieldMapping("ip", null)))
+        );
+
+        PlainActionFuture<ExternalSourceResolution> parquetFuture = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(parquetFile),
+            Map.of(parquetFile, Map.of("format", "parquet")),
+            null,
+            Map.of(parquetFile, mapping),
+            Set.of(),
+            parquetFuture
+        );
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(parquetFuture.actionGet(), parquetFile);
+        assertEquals(DataType.IP, resolved.metadata().schema().get(0).dataType());
+
+        PlainActionFuture<ExternalSourceResolution> orcFuture = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(orcFile),
+            Map.of(orcFile, Map.of("format", "orc")),
+            null,
+            Map.of(orcFile, mapping),
+            Set.of(),
+            orcFuture
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, orcFuture::actionGet);
+        assertThat(e.getMessage(), containsString("declared type [ip] for column [ip] cannot be read from the file's type [long] — [orc]"));
+    }
+
+    /** Multi-file FIRST_FILE_WINS threads the format predicate so Parquet LONG->IP does not rewrite file stats to all-null. */
+    public void testFirstFileWinsMultiFileStatsRespectsFormatCoercionPredicate() throws Exception {
+        String firstFile = PREFIX + "a.parquet";
+        String secondFile = PREFIX + "b.parquet";
+        Map<String, List<DatasetField>> schemas = Map.of(
+            firstFile,
+            List.of(attr("ip", DataType.IP)),
+            secondFile,
+            List.of(attr("ip", DataType.LONG))
+        );
+        Map<String, Long> rowCounts = Map.of(firstFile, 2L, secondFile, 3L);
+        CountingStorageProvider provider = new CountingStorageProvider(
+            Map.of(PREFIX, List.of(entry(firstFile, 100), entry(secondFile, 100))),
+            schemas
+        );
+        StubFormatReaderWithStats parquetReader = new StubFormatReaderWithStats(schemas, rowCounts) {
+            @Override
+            public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+                return (from == DataType.LONG && to == DataType.IP) || super.supportsDeclaredCoercion(from, to);
+            }
+
+            @Override
+            Optional<Map<String, SourceStatistics.ColumnStatistics>> columnsFor(String path) {
+                long rows = rowCounts.get(path);
+                return Optional.of(Map.of("ip", new SourceStatistics.ColumnStatistics() {
+                    @Override
+                    public OptionalLong nullCount() {
+                        return OptionalLong.of(0L);
+                    }
+
+                    @Override
+                    public OptionalLong valueCount() {
+                        return OptionalLong.of(rows);
+                    }
+
+                    @Override
+                    public OptionalLong distinctCount() {
+                        return OptionalLong.empty();
+                    }
+
+                    @Override
+                    public Optional<Object> minValue() {
+                        return Optional.empty();
+                    }
+
+                    @Override
+                    public Optional<Object> maxValue() {
+                        return Optional.empty();
+                    }
+                }));
+            }
+        };
+        ExternalSourceResolver resolver = buildResolver(
+            provider,
+            Set.of(FormatSpec.of("parquet", ".parquet")),
+            Map.of("parquet", (s, bf) -> parquetReader),
+            null,
+            Settings.EMPTY
+        );
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("ip", new DatasetFieldMapping("ip", null)))
+        );
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(GLOB),
+            Map.of(GLOB, configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS)),
+            null,
+            Map.of(GLOB, mapping),
+            Set.of(GLOB),
+            future
+        );
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+        Map<String, Object> stats = resolved.metadata().sourceMetadata();
+        assertEquals(5L, ((Number) stats.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        // File 1 has an IP anchor (2 non-null values); file 2 (LONG -> IP) is admitted by Parquet's format
+        // predicate so its counts are dropped as unknown rather than rewritten to all-null (value_count=2, null_count=3).
+        assertNull(stats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
+        assertNull(stats.get(SourceStatisticsSerializer.columnNullCountKey("ip")));
+    }
+
     /** A declared column that is unsupported in every file is refused whatever the error mode: no file can be read as declared. */
     public void testNonStrictOverlayUnsupportedInEveryFileIsRefused() throws Exception {
         Map<String, List<DatasetField>> schemas = Map.of(
@@ -3603,7 +3761,22 @@ public class ExternalSourceResolverTests extends ESTestCase {
         Settings settings
     ) {
         StubFormatReaderWithStats formatReader = new StubFormatReaderWithStats(stats.schemas(), stats.rowCounts(), metadataReadCounter);
+        return buildResolver(
+            storageProvider,
+            Set.of(FormatSpec.of("parquet", ".parquet")),
+            Map.of("parquet", (s, bf) -> formatReader),
+            cacheService,
+            settings
+        );
+    }
 
+    private ExternalSourceResolver buildResolver(
+        StorageProvider storageProvider,
+        Set<FormatSpec> formatSpecs,
+        Map<String, FormatReaderFactory> formatReaders,
+        ExternalSourceCacheService cacheService,
+        Settings settings
+    ) {
         DataSourcePlugin plugin = new DataSourcePlugin() {
             @Override
             public Set<String> supportedSchemes() {
@@ -3612,7 +3785,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             @Override
             public Set<FormatSpec> formatSpecs() {
-                return Set.of(FormatSpec.of("parquet", ".parquet"));
+                return formatSpecs;
             }
 
             @Override
@@ -3622,7 +3795,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             @Override
             public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
-                return Map.of("parquet", (s, bf) -> formatReader);
+                return formatReaders;
             }
         };
 

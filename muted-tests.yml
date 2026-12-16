@@ -245,11 +245,6 @@ tests:
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   method: test {yaml=aggregations/terms/Basic test}
   issue: https://github.com/elastic/elasticsearch/issues/161650
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testReshardWithDisruption
-  issue: https://github.com/elastic/elasticsearch/issues/161494
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -636,11 +631,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFanOutPagingHonorsCapChangeBetweenPages
-  issue: https://github.com/elastic/elasticsearch/issues/170474
 - class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
   tasks:
   - :x-pack:plugin:encryption:internalClusterTest

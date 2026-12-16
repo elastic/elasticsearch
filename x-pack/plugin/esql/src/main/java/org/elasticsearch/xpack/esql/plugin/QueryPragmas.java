@@ -82,6 +82,11 @@ public final class QueryPragmas implements Writeable {
 
     public static final Setting<Boolean> NODE_LEVEL_REDUCTION = Setting.boolSetting("node_level_reduction", true);
 
+    /**
+     * Run adjacent grouped {@code LAST} aggregations that share a sort as one aggregator that picks the winning row once.
+     */
+    public static final Setting<Boolean> FUSE_LAST_AGGREGATIONS = Setting.boolSetting("fuse_last_aggregations", true);
+
     public static final Setting<Boolean> TIME_SERIES_SINGLE_PASS = Setting.boolSetting("time_series_single_pass", true);
 
     public static final Setting<Boolean> TIME_SERIES_REDUCE_PER_INDEX = Setting.boolSetting("time_series_reduce_per_index", false);
@@ -313,6 +318,7 @@ public final class QueryPragmas implements Writeable {
         MAX_CONCURRENT_SHARDS_PER_NODE,
         UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
         NODE_LEVEL_REDUCTION,
+        FUSE_LAST_AGGREGATIONS,
         FOLD_LIMIT,
         FIELD_EXTRACT_PREFERENCE,
         ROUNDTO_PUSHDOWN_THRESHOLD,
@@ -466,6 +472,13 @@ public final class QueryPragmas implements Writeable {
      */
     public boolean nodeLevelReduction() {
         return NODE_LEVEL_REDUCTION.get(settings);
+    }
+
+    /**
+     * Whether adjacent grouped {@code LAST} aggregations that share a sort pick their row once.
+     */
+    public boolean fuseLastAggregations() {
+        return FUSE_LAST_AGGREGATIONS.get(settings);
     }
 
     /**

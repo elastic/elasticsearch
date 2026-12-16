@@ -347,7 +347,7 @@ downsample reaches `success`.
    `DimensionFieldDownsampler`, `ExponentialHistogramFieldDownsampler`, `TDigestHistogramFieldDownsampler` and
    `AggregateMetricDoubleFieldDownsampler`.
 3. **Build the query.** If the state has a `_tsid`, only time series from that `_tsid` onwards are read, including that
-   one (`XSortedSetDocValuesRangeQuery` on `_tsid` with an inclusive lower bound and no upper bound); otherwise all
+   one (`SortedSetDocValuesField.newSlowRangeQuery` on `_tsid` with an inclusive lower bound and no upper bound); otherwise all
    documents. Since resuming is disabled, the state never has a `_tsid` today and all documents are read. If the query
    matches nothing, the shard is already finished.
 4. **Scan in time series order** using `TimeSeriesIndexSearcher`, which delivers documents sorted by `_tsid` ascending

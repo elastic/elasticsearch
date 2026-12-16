@@ -107,17 +107,6 @@ public final class NestedReference {
     }
 
     /**
-     * The message for reading a collection column as a value. {@code alreadyExpanded} is whether a {@code NESTED_EXPAND} already made
-     * columns of the collection's fields under that name.
-     */
-    public static String notAValueMessage(String column, String path, boolean alreadyExpanded) {
-        String advice = alreadyExpanded
-            ? " that NESTED_EXPAND already expanded; read its fields, such as [" + column + ".<field>]"
-            : "; read it with NESTED_EXPAND or NESTED_ANY";
-        return "[" + column + "] is a nested collection [" + path + "]" + advice;
-    }
-
-    /**
      * Whether the expression is the column of a nested collection: the mapped parent, as {@link #nestedPath} says, or a copy of a
      * collection column, such as an alias or a column of a merge, which has the nested type too.
      */

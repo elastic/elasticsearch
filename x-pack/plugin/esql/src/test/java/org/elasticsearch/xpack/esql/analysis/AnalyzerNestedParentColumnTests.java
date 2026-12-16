@@ -269,6 +269,24 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         nestedAnalyzer().error("FROM ne | RENAME items AS i | WHERE i IS NOT NULL", containsString(COLUMN_ERROR));
     }
 
+    public void testReadingACollectionColumnAsAValueSaysHowToReadIt() {
+        nestedAnalyzer().error(
+            "FROM ne | WHERE items IS NOT NULL",
+            equalTo("1:17: [items] is a nested collection [items]; read it with NESTED_EXPAND or NESTED_ANY")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items | NESTED_EXPAND items | WHERE o IS NOT NULL",
+            equalTo("1:56: [o] is a nested collection [items]; read it with NESTED_EXPAND or NESTED_ANY")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE items IS NOT NULL",
+            equalTo(
+                "1:39: [items] is a nested collection [items] that NESTED_EXPAND already expanded; "
+                    + "read its fields, such as [items.<field>]"
+            )
+        );
+    }
+
     public void testANameThatIsNestedInSomeIndicesIsTheValueOfTheOthers() {
         for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
             LogicalPlan plan = nestedAnalyzer().statement(mode + "FROM ne_clash | NESTED_EXPAND items | EVAL v = x::long | KEEP v");

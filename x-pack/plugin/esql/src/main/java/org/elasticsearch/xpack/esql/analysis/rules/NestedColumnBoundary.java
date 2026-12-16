@@ -33,6 +33,10 @@ import java.util.Set;
  * left are not part of the result, nor of the rows {@code INTO} writes.
  */
 public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
+    private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
+    private static final String ALREADY_EXPANDED = "[{}] is a nested collection [{}] that NESTED_EXPAND already expanded; "
+        + "read its fields, such as [{}.<field>]";
+
     @Override
     public LogicalPlan apply(LogicalPlan plan) {
         if (plan.resolved() == false) {
@@ -93,13 +97,13 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         Set<String> expanded
     ) {
         if (collections.contains(attribute.id())) {
+            String column = attribute.name();
             FieldAttribute origin = origins.get(attribute.id());
-            String path = origin == null ? attribute.name() : origin.name();
-            throw new VerificationException(
-                List.of(
-                    Failure.fail(attribute, NestedReference.notAValueMessage(attribute.name(), path, expanded.contains(attribute.name())))
-                )
-            );
+            String path = origin == null ? column : origin.name();
+            Failure failure = expanded.contains(column)
+                ? Failure.fail(attribute, ALREADY_EXPANDED, column, path, column)
+                : Failure.fail(attribute, NOT_A_VALUE, column, path);
+            throw new VerificationException(List.of(failure));
         }
     }
 }

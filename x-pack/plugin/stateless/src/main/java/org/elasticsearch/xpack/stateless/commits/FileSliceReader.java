@@ -32,6 +32,7 @@ record FileSliceReader(String filename, Directory directory, long length) implem
     @Override
     public InputStream getInputStream(long offset, long maxLength) throws IOException {
         long fileLength = directory.fileLength(filename);
+        assert length <= fileLength : "length [" + length + "] of the slice more than file length [" + fileLength + "]";
         assert offset < fileLength : "offset [" + offset + "] more than file length [" + fileLength + "]";
         long fileBytesToRead = Math.min(maxLength, fileLength - offset);
         // withHints replaces all existing hints, so re-include ReadOnceHint for segments files so that

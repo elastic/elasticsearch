@@ -5493,7 +5493,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * What {@link #rowCount} is for a read that expands a list: the list's entries, as the footer counts them. It counts too
-     * many when every field of the element is itself a list, because it then has only the entries of those.
+     * many when every value of the element is inside another list, because it then has only the entries of that one.
      */
     private static long entryCount(List<BlockMetaData> rowGroups, @Nullable boolean[] rowGroupMask, ColumnDescriptor leaf) {
         ColumnPath path = ColumnPath.get(leaf.getPath());

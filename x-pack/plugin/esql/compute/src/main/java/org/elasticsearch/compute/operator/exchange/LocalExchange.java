@@ -133,4 +133,9 @@ public final class LocalExchange {
     public boolean isFinished() {
         return buffer.isFinished();
     }
+
+    /** Whether the exchange takes no more pages, though some may still be queued. */
+    public boolean noMoreInputs() {
+        return buffer.noMoreInputs();
+    }
 }

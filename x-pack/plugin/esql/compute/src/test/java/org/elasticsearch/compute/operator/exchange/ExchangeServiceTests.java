@@ -65,6 +65,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -75,6 +76,46 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class ExchangeServiceTests extends ESTestCase {
+
+    /**
+     * STOP marks the response partial through {@code onInterrupt}, which must run before the exchange finishes: a query that the finish
+     * lets complete stores its response at once.
+     */
+    public void testFinishSessionEarlyInterruptsBeforeFinishing() {
+        try (ExchangeService exchangeService = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory())) {
+            ExchangeSourceHandler source = new ExchangeSourceHandler(10, threadPool.generic());
+            exchangeService.addExchangeSourceHandler("source", source);
+            LocalExchange local = new LocalExchange(10);
+            exchangeService.addLocalExchange("local", local);
+            assertInterruptedBeforeFinishing(exchangeService, "source", source::noMoreInputs);
+            assertInterruptedBeforeFinishing(exchangeService, "local", local::noMoreInputs);
+
+            // gone, or registered but taking no more input: nothing is interrupted
+            ExchangeSourceHandler sourceDone = new ExchangeSourceHandler(10, threadPool.generic());
+            sourceDone.addEmptySink().close();
+            exchangeService.addExchangeSourceHandler("source-done", sourceDone);
+            LocalExchange localDone = new LocalExchange(10);
+            localDone.finish(false);
+            exchangeService.addLocalExchange("local-done", localDone);
+            for (String sessionId : List.of("source", "source-done", "local-done")) {
+                PlainActionFuture<Boolean> finished = new PlainActionFuture<>();
+                exchangeService.finishSessionEarly(sessionId, () -> fail("nothing to interrupt"), finished);
+                assertFalse(finished.actionGet());
+            }
+        }
+    }
+
+    private static void assertInterruptedBeforeFinishing(ExchangeService exchangeService, String sessionId, BooleanSupplier noMoreInputs) {
+        AtomicBoolean interrupted = new AtomicBoolean();
+        PlainActionFuture<Boolean> finished = new PlainActionFuture<>();
+        exchangeService.finishSessionEarly(sessionId, () -> {
+            assertFalse("interrupted after the finish", noMoreInputs.getAsBoolean());
+            assertTrue("interrupted twice", interrupted.compareAndSet(false, true));
+        }, finished);
+        assertTrue(finished.actionGet());
+        assertTrue(interrupted.get());
+        assertTrue(noMoreInputs.getAsBoolean());
+    }
 
     private TestThreadPool threadPool;
 

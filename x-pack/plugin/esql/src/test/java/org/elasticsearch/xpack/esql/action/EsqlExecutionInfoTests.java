@@ -85,7 +85,18 @@ public class EsqlExecutionInfoTests extends ESTestCase {
         info.markAsStopped();
         info.addStopHook(() -> first.getAndSet(false));
         assertFalse("the immediate call consumed the one-shot transition", first.get());
-        assertTrue("runStopHooks must still report the cut so STOP can mark is_partial", info.runStopHooks());
+        assertTrue("runStopHooks must still report the cut", info.runStopHooks());
+        assertTrue(info.isPartial());
+    }
+
+    /** A hook that cut a driver marks the response partial itself, before the driver can complete the query. */
+    public void testRunStopHooksMarksPartialOnlyOnACut() {
+        EsqlExecutionInfo info = createEsqlExecutionInfo(false);
+        info.addStopHook(() -> false);
+        assertFalse(info.runStopHooks());
+        assertFalse(info.isPartial());
+        info.addStopHook(() -> true);
+        assertTrue(info.runStopHooks());
         assertTrue(info.isPartial());
     }
 

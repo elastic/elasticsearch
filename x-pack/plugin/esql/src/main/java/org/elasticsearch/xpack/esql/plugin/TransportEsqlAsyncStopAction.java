@@ -119,40 +119,27 @@ public class TransportEsqlAsyncStopAction extends HandledTransportAction<AsyncSt
         // reads) winds down too. Hooks return {@code true} only when they transitioned a driver from running to
         // finishing, so this gives us an honest signal of "STOP actually cut something" independent of the exchange
         // path. Hooks for distributed plans are redundant with the exchange-close cascade but idempotent, so they
-        // never double-cut a driver.
-        final boolean stopHookCutSomething = esqlExecutionInfo != null && esqlExecutionInfo.runStopHooks();
+        // never double-cut a driver. A hook that cut a driver marks the response partial.
+        if (esqlExecutionInfo != null) {
+            esqlExecutionInfo.runStopHooks();
+        }
         Runnable getResults = () -> getResultsAction.execute(task, getAsyncResultRequest, listener);
         Runnable awaitAndGet = () -> {
             if (asyncTask.addCompletionListener(() -> ActionListener.running(getResults)) == false) {
                 getResults.run();
             }
         };
-        exchangeService.finishSessionEarly(sessionId, ActionListener.wrap(interrupted -> {
-            // Mark the response partial when {@code STOP} provably interrupted execution: either {@code
-            // finishSessionEarly} closed an active exchange source (distributed plans, CCS, ES-index reads), or a
-            // task-local stop hook flipped a still-running driver into early-finishing (coordinator-only EXTERNAL
-            // reads). Either condition is a hard signal that we truncated live dataflow; without it the task can be
-            // in the async-store persistence window with a fully complete result, in which case flagging {@code
-            // is_partial=true} would be a lie.
-            //
-            // A STOP that arrives before any exchange or hook exists (parse / field_caps / split discovery) also
-            // leaves both signals false. Compute observes {@code execInfo.isStopped()} and completes empty via
-            // {@code ComputeService.completeIfStopped}, which is what marks that response partial.
-            final boolean cutLiveWork = Boolean.TRUE.equals(interrupted) || stopHookCutSomething;
-            if (cutLiveWork && esqlExecutionInfo != null) {
-                esqlExecutionInfo.markPartial();
-            }
-            awaitAndGet.run();
-        }, e -> {
+        // The response is partial only when STOP provably cuts live work: a stop hook did, above, or the session's exchange
+        // still takes input. The mark goes before that exchange is finished: the query can then complete and store its
+        // response at once. A STOP before any exchange or hook exists (parse / field_caps / split discovery) is marked
+        // partial by {@code ComputeService.completeIfStopped}, and a skipped branch by {@code SubPlansExecutor}.
+        Runnable markPartial = esqlExecutionInfo != null ? esqlExecutionInfo::markPartial : () -> {};
+        exchangeService.finishSessionEarly(sessionId, markPartial, ActionListener.wrap(interrupted -> awaitAndGet.run(), e -> {
             // {@code finishSessionEarly} failing must not discard the user's buffered rows: the pre-refactor
             // {@link ActionListener#running} continued to fetch the async result on both success and failure. Keep
             // that behaviour — STOP already fired the local stop hooks a few lines above, so the pipeline is being
-            // cut regardless. Still surface partial when we know hooks cut a running driver, since the exchange-side
-            // signal is unknown.
+            // cut regardless.
             logger.debug(() -> "Async stop for task [" + asyncIdStr + "] failed during finishSessionEarly", e);
-            if (stopHookCutSomething && esqlExecutionInfo != null) {
-                esqlExecutionInfo.markPartial();
-            }
             awaitAndGet.run();
         }));
     }

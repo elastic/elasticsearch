@@ -474,7 +474,7 @@ final class ListExpander implements Releasable {
             output[length++] = i;
             given = true;
         }
-        // Only the batch's last row can go on, and only if it is kept is it the last one here.
+        // Only the batch's last row can go on, and then only if it was kept.
         if (given == false && (rowMayContinue && lastRowKept) == false) {
             output[length++] = count - 1;
             given = true;

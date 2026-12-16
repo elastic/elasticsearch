@@ -257,7 +257,7 @@ public class PutIndexTemplateRequest extends MasterNodeRequest<PutIndexTemplateR
             mappings = Strings.toString(builder);
             return this;
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the mapping", e);
         }
     }
 
@@ -376,7 +376,7 @@ public class PutIndexTemplateRequest extends MasterNodeRequest<PutIndexTemplateR
             builder.map(source);
             return aliases(BytesReference.bytes(builder));
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the aliases", e);
         }
     }
 

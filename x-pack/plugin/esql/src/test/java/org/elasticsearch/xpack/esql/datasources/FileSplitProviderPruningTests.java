@@ -77,7 +77,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
     }
 
     private static ReferenceAttribute refAttr(String name, DataType type) {
-        return Analyzer.datasetFieldAsAttribute(SRC, new DatasetField(name, type, true, Map.of()));
+        return Analyzer.datasetFieldAsAttribute(SRC, DatasetField.value(name, type, true));
     }
 
     private static FieldAttribute fieldAttr(String name, DataType type, NameId id, Nullability nullability) {
@@ -414,7 +414,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
         List<Expression> filePruningHints
     ) {
         return new SplitDiscoveryContext(
-            new SimpleSourceMetadata(List.of(new DatasetField("year", DataType.INTEGER, true, Map.of())), "csv", CSV_PATTERN),
+            new SimpleSourceMetadata(List.of(DatasetField.value("year", DataType.INTEGER, true)), "csv", CSV_PATTERN),
             fileList,
             Map.of(),
             config,

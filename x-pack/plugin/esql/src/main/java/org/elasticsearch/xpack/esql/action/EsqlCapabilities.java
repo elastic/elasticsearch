@@ -1259,6 +1259,13 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY_SHORT_FORMS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name after the
+         * join that neither side outputs is nullified or loaded on the left side only, a name inside the subquery follows the mode
+         * there, and under {@code LOAD_ALL} the {@code _unmapped_fields} column comes from the left side only.
+         */
+        JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -5466,6 +5473,16 @@ public class EsqlCapabilities {
          * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
          */
         FIX_SCORE_AND_OR_NULL_SIDE,
+
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
+
+        /**
+         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
+         */
+        USAGE_DIRECT_CLIENTS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

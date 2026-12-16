@@ -57,6 +57,9 @@ import static org.elasticsearch.xpack.core.security.authz.AuthorizationServiceFi
 
 public final class AuthorizationUtils {
 
+    /** StoreUsageAction.METERING_ORIGIN of the on-prem usage store plugin, which this plugin can't depend on. */
+    static final String METERING_ORIGIN = "metering";
+
     private static final Predicate<String> INTERNAL_PREDICATE = Automatons.predicate("internal:*");
 
     private AuthorizationUtils() {}
@@ -183,6 +186,7 @@ public final class AuthorizationUtils {
             case INFERENCE_ORIGIN:
             case ESQL_ORIGIN:
             case DATA_RECOVERY_ORIGIN:
+            case METERING_ORIGIN:
             case TASKS_ORIGIN:   // TODO use a more limited user for tasks
                 securityContext.executeAsInternalUser(InternalUsers.XPACK_USER, version, consumer);
                 break;

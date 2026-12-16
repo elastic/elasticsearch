@@ -61,7 +61,7 @@ public final class ReindexSettings {
         ByteSizeValue.ofBytes(Long.MAX_VALUE),
         ByteSizeValue.ofBytes(1),
         ByteSizeValue.ofBytes(Long.MAX_VALUE),
-        Property.OperatorDynamic,
+        Property.Dynamic,
         Property.NodeScope
     );
 

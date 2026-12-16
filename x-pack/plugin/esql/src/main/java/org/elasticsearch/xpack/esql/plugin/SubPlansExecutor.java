@@ -82,7 +82,8 @@ import static org.elasticsearch.xpack.esql.plugin.ComputeService.LOCAL_CLUSTER;
  *     start by.
  * </pre>
  * If the query is stopped or the parent exchange is already finished ({@code LIMIT} satisfied), the visit completes the node without
- * {@code runCompute} / {@code executePlan}; a stopped skip marks the response partial. Failure cancels the root task; remaining nodes observe that and fail without starting new work.
+ * {@code runCompute} / {@code executePlan}; a stopped skip marks the response partial. Failure cancels the root task; remaining nodes
+ * observe that and fail without starting new work.
  */
 final class SubPlansExecutor {
     private final ComputeService computeService;

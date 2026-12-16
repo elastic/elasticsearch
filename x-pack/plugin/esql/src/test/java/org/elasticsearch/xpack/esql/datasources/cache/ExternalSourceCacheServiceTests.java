@@ -483,6 +483,31 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
+    public void testGetListingIfPresentReturnsCompletedWithoutBlockingOrIncrementingHits() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "unbounded");
+            assertNull(service.getListingIfPresent(key));
+
+            AtomicReference<ActionListener<FileList>> leader = new AtomicReference<>();
+            PlainActionFuture<FileList> waiter = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(key, leader::set, waiter);
+            assertNull("pending entry must return null immediately", service.getListingIfPresent(key));
+            leader.get().onResponse(testCompactFileList());
+            FileList completed = waiter.get();
+
+            long hitsBefore = (Long) service.usageStats().get("listing_cache.hits");
+            long missesBefore = (Long) service.usageStats().get("listing_cache.misses");
+            assertSame(completed, service.getListingIfPresent(key));
+            assertNull(
+                service.getListingIfPresent(ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "other", "", Map.of(), "unbounded"))
+            );
+            assertEquals("getListingIfPresent must not increment hits", hitsBefore, service.usageStats().get("listing_cache.hits"));
+            assertEquals("getListingIfPresent must not increment misses", missesBefore, service.usageStats().get("listing_cache.misses"));
+            service.setEnabled(false);
+            assertNull("disabled cache must return null", service.getListingIfPresent(key));
+        }
+    }
+
     public void testPublishListingIfAbsentIsNoopWhenTheCacheIsDisabled() {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             service.setEnabled(false);

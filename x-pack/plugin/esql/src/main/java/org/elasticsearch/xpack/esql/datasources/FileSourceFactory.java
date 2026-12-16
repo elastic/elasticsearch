@@ -817,9 +817,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     restorable,
                     cont.planningIo(),
                     ActionListener.wrap(listed -> {
+                        Releasable listingReservation = listed.listingReservation();
                         try {
                             ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
-                                Releasables.close(listed.listingReservation());
+                                Releasables.close(listingReservation);
                                 listener.onFailure(e);
                             });
                             runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
@@ -827,7 +828,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                                 ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
                             });
                         } catch (Exception e) {
-                            Releasables.close(listed.listingReservation());
+                            Releasables.close(listingReservation);
                             listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
                         }
                     }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))

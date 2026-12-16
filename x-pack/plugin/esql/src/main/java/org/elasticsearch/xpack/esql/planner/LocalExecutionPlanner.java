@@ -2959,7 +2959,12 @@ public class LocalExecutionPlanner {
         if (search == null) {
             return planFilter(filter, plan(filter.child(), context), context);
         }
-        ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
+        ReferenceAttribute childDocs = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            Attribute.rawTemporaryName("child_doc"),
+            DataType.DOC_DATA_TYPE
+        );
         context.childDocsByExpansion().put(search.expand(), childDocs);
         PhysicalOperation source = plan(filter.child(), context);
         FilterExec childSearch = new FilterExec(filter.source(), filter.child(), search.wrap(filter.condition(), childDocs));

@@ -202,7 +202,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         }
     }
 
-    public void testNamedCollectionIsTheOwnerWhenItHoldsTheField() {
+    public void testNamedCollectionMustBeTheOwnerOfTheField() {
         DatasetField a = DatasetField.list(
             "a",
             true,
@@ -218,9 +218,11 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
         );
         for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
-            NestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)"));
-            assertThat(predicate.path(), equalTo("a"));
-            assertThat(predicate.relativePaths(), contains("b.ttl"));
+            error(
+                datasetAnalyzer(columns),
+                "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)",
+                containsString("NESTED_ANY requires one nested path")
+            );
         }
     }
 
@@ -333,6 +335,25 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             "FROM dns | WHERE NESTED_ANY(lists, lists._element.ttl < 60)",
             containsString("Unknown column [lists._element.ttl]")
         );
+    }
+
+    public void testAFieldBelowAListInsideTheElementIsUnknownNotANestingLevelError() {
+        DatasetField inner = DatasetField.list(
+            "tags",
+            true,
+            DatasetField.struct("t", true, Map.of("x", DatasetField.value("x", KEYWORD, true)))
+        );
+        List<DatasetField> columns = List.of(
+            DatasetField.value("question", KEYWORD, true),
+            DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of("tags", inner)))
+        );
+        for (String query : List.of(
+            "FROM dns | WHERE NESTED_ANY(answers.tags.x == \"x\")",
+            "FROM dns | WHERE NESTED_ANY(answers, answers.tags.x == \"x\")"
+        )) {
+            String message = error(datasetAnalyzer(columns), query, containsString("Unknown column [answers.tags.x]"));
+            assertThat(message, not(containsString("nesting level")));
+        }
     }
 
     public void testListOfValuesIsNotACollection() {
@@ -750,6 +771,10 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
 
     private static String error(String query, Matcher<String> messageMatcher) {
         return error(datasetAnalyzer(), query, messageMatcher);
+    }
+
+    private static TestAnalyzer datasetAnalyzer(List<DatasetField> columns) {
+        return analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns).minimumTransportVersion(NestedPredicate.VERSION);
     }
 
     private static LogicalPlan bind(List<DatasetField> columns, String query) {

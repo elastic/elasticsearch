@@ -59,7 +59,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Reads a list of structs from a Parquet file as rows. The {@code flat} layout is a file that already holds those rows, so it
  * also repeats the other columns. Every file gives about the same number of rows, however many elements a list has.
- * The repeated string column has no dictionary, which is the case where its strings were copied.
+ * The repeated string column has no dictionary.
  * <p>
  * The file is in memory, so this shows nothing of what a read from a remote store costs. Compare reads or rows per second:
  * the files are padded, so bytes per second mean nothing.

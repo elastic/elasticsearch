@@ -1,4 +1,5 @@
 import unittest
+import io
 import urllib.error
 from adaptive_retrieval import adaptive_search
 
@@ -91,6 +92,47 @@ class AdaptiveRetrievalTests(unittest.TestCase):
         result = adaptive_search(lambda *a, **k: response(1), "docs", {}, {}, max_stages=1)
         self.assertEqual("budget_exhausted", result["status"])
         self.assertEqual(1, result["budget_used"]["stages"])
+
+
+    def test_wrapped_and_server_timeouts_can_fall_back(self):
+        for failure in (urllib.error.URLError(TimeoutError("connect")),
+                        urllib.error.HTTPError("http://localhost", 429, "timeout", {},
+                                               io.BytesIO(b'{"error":{"type":"search_timeout_exception"}}'))):
+            with self.subTest(failure=failure):
+                replies = iter([failure, response(5)])
+                def call(*args, **kwargs):
+                    value = next(replies)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+                result = adaptive_search(call, "docs", {}, {}, recoverable=lambda _: True)
+                self.assertEqual(5, len(result["search"]["hits"]["hits"]))
+
+    def test_non_timeout_429_propagates(self):
+        def call(*args, **kwargs):
+            raise urllib.error.HTTPError("http://localhost", 429, "busy", {},
+                                         io.BytesIO(b'{"error":{"type":"es_rejected_execution_exception"}}'))
+        with self.assertRaises(urllib.error.HTTPError):
+            adaptive_search(call, "docs", {}, {}, recoverable=lambda _: True)
+
+    def test_fallback_timeout_obeys_budget_policy(self):
+        for policy in ("return_available", "fail"):
+            with self.subTest(policy=policy):
+                now = [0.0]
+                calls = []
+                def call(*args, **kwargs):
+                    calls.append(1)
+                    if len(calls) == 1:
+                        return response(1)
+                    now[0] = 1.0
+                    raise TimeoutError("deadline")
+                if policy == "fail":
+                    with self.assertRaises(TimeoutError):
+                        adaptive_search(call, "docs", {}, {}, on_budget=policy, clock=lambda: now[0])
+                else:
+                    result = adaptive_search(call, "docs", {}, {}, on_budget=policy, clock=lambda: now[0])
+                    self.assertEqual("budget_exhausted", result["status"])
+                    self.assertEqual(1, len(result["search"]["hits"]["hits"]))
 
 
 if __name__ == "__main__":

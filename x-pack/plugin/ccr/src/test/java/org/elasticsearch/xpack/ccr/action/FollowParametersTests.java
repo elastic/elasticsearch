@@ -41,8 +41,6 @@ public class FollowParametersTests extends AbstractXContentSerializingTestCase<F
 
     @Override
     protected FollowParameters mutateInstance(FollowParameters instance) {
-        // FollowParameters has a copy constructor and setters, not a single all-args constructor.
-        // Each branch still returns its own copy and changes one equals field.
         return switch (between(0, 9)) {
             case 0 -> copyWith(
                 instance,

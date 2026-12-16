@@ -31,7 +31,6 @@ public class GpuVectorIndexingFeatureSetUsageTests extends AbstractWireSerializi
 
     @Override
     protected GpuVectorIndexingFeatureSetUsage mutateInstance(GpuVectorIndexingFeatureSetUsage instance) {
-        // indexBuildCount, nodesWithGpu, and nodes have no getters. Read them once, then return a new instance.
         UsageFields fields = readFields(instance);
         return switch (between(0, 4)) {
             case 0 -> new GpuVectorIndexingFeatureSetUsage(

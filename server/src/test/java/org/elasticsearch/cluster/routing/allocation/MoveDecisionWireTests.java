@@ -108,7 +108,7 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                     instance.getCurrentNodeRanking(),
                     instance.getNodeDecisions()
                 );
-                default -> MoveDecision.rebalance(
+                case 5 -> MoveDecision.rebalance(
                     instance.getCanRemainDecision(),
                     instance.getClusterRebalanceDecision(),
                     instance.getAllocationDecision(),
@@ -116,6 +116,7 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                     instance.getCurrentNodeRanking(),
                     randomValueOtherThan(instance.getNodeDecisions(), () -> randomBoolean() ? null : List.of())
                 );
+                default -> throw new AssertionError();
             };
         }
         // move() asserts allocationDecision/targetNode consistency — only mutate fields that stay valid alone.
@@ -124,7 +125,6 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                 instance.getCanRemainDecision(),
                 instance.getAllocationDecision(),
                 instance.getTargetNode(),
-                // Flip null <-> empty list so we never hang when the instance already has List.of().
                 randomValueOtherThan(instance.getNodeDecisions(), () -> instance.getNodeDecisions() == null ? List.of() : null),
                 instance.getCanAllocateDecision()
             );
@@ -140,8 +140,7 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                         : null
                 )
             );
-            default -> {
-                // Change only canMoveDecision, staying consistent with the existing targetNode/canRemain.
+            case 2 -> {
                 DiscoveryNode target = instance.getTargetNode();
                 Decision.Type remainType = instance.getCanRemainDecision().type();
                 List<AllocationDecision> candidates = new java.util.ArrayList<>();
@@ -157,7 +156,6 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                     candidates.add(AllocationDecision.THROTTLED);
                 }
                 candidates.removeIf(d -> d.equals(instance.getAllocationDecision()));
-                // null nodeDecisions + NO returns a cached singleton — skip that candidate.
                 if (instance.getNodeDecisions() == null) {
                     candidates.removeIf(d -> d == AllocationDecision.NO);
                 }
@@ -178,6 +176,7 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                     instance.getCanAllocateDecision()
                 );
             }
+            default -> throw new AssertionError();
         };
     }
 

@@ -80,7 +80,8 @@ public class ProjectIdTests extends AbstractWireSerializingTestCase<ProjectId> {
             case 1 -> randomUniqueProjectId().id();
             case 2 -> randomAlphaOfLengthBetween(1, 30);
             case 3 -> Long.toString(randomLongBetween(1, Long.MAX_VALUE));
-            default -> Long.toString(randomLongBetween(1, Long.MAX_VALUE), Character.MAX_RADIX);
+            case 4 -> Long.toString(randomLongBetween(1, Long.MAX_VALUE), Character.MAX_RADIX);
+            default -> throw new AssertionError();
         };
     }
 

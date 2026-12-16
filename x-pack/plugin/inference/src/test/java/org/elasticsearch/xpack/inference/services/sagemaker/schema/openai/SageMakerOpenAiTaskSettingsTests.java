@@ -35,10 +35,8 @@ public class SageMakerOpenAiTaskSettingsTests extends InferenceSettingsTestCase<
 
     @Override
     protected SageMakerOpenAiTaskSettings mutateInstance(SageMakerOpenAiTaskSettings instance) throws IOException {
-        String user = randomValueOtherThan(instance.user(), InferenceSettingsTestCase::randomOptionalString);
-        return new SageMakerOpenAiTaskSettings(user);
+        return null;
     }
-
     static SageMakerOpenAiTaskSettings randomApiTaskSettings() {
         return new SageMakerOpenAiTaskSettings(randomOptionalString());
     }

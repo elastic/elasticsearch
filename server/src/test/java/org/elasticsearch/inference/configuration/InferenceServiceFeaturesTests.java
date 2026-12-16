@@ -116,14 +116,10 @@ public class InferenceServiceFeaturesTests extends AbstractBWCSerializationTestC
                 yield builder.build();
             }
             default -> {
-                if (features.containsKey(NonStreamingChatFeature.NAME)) {
-                    features.put(
-                        NonStreamingChatFeature.NAME,
-                        randomValueOtherThan(features.get(NonStreamingChatFeature.NAME), NonStreamingChatFeatureTests::randomInstance)
-                    );
-                } else {
-                    features.put(NonStreamingChatFeature.NAME, NonStreamingChatFeatureTests.randomInstance());
-                }
+                features.put(
+                    NonStreamingChatFeature.NAME,
+                    randomValueOtherThan(features.get(NonStreamingChatFeature.NAME), NonStreamingChatFeatureTests::randomInstance)
+                );
                 features.values().forEach(builder::add);
                 yield builder.build();
             }

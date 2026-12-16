@@ -8,15 +8,13 @@
  */
 package org.elasticsearch.bootstrap;
 
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 
 /**
- * Context that is passed to every bootstrap check to make decisions on.
+ * Context that is passed to every bootstrap check on which the check can make decisions.
  */
-public record BootstrapContext(Environment environment, Metadata metadata) {
-
+public record BootstrapContext(Environment environment) {
     public Settings settings() {
         return environment.settings();
     }

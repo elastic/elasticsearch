@@ -347,6 +347,31 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
+    public void testPredicateOverAnIndexNextToAJoinSubqueryOfADatasetIsNotRefused() {
+        for (String query : List.of(
+            "FROM ne | LEFT OUTER JOIN (FROM dns | EVAL id = question | KEEP id) ON id | WHERE NESTED_ANY(items.sku == \"a\")",
+            "FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LEFT OUTER JOIN (FROM dns | EVAL id = question | KEEP id) ON id"
+        )) {
+            assertThat(predicate(analyze(datasetAndIndexAnalyzer(), query)).path(), equalTo("items"));
+        }
+    }
+
+    public void testPredicateOverAnIndexInAJoinSubqueryOfADatasetIsNotRefused() {
+        LogicalPlan plan = analyze(
+            datasetAndIndexAnalyzer(),
+            "FROM dns | EVAL id = question | LEFT OUTER JOIN (FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id) ON id"
+        );
+        assertThat(predicate(plan).path(), equalTo("items"));
+    }
+
+    public void testPredicateOverADatasetInAJoinSubqueryOfAnIndexIsRefused() {
+        error(
+            datasetAndIndexAnalyzer(),
+            "FROM ne | LEFT OUTER JOIN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | EVAL id = question | KEEP id) ON id",
+            containsString(REFUSAL)
+        );
+    }
+
     public void testRefusalIsTheOnlyCheckOfABoundPredicate() {
         String message = error("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
         assertThat(message, startsWith("Found 1 problem"));

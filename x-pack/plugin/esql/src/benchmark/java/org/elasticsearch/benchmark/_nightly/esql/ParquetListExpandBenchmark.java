@@ -196,7 +196,8 @@ public class ParquetListExpandBenchmark {
                 throw new AssertionError(cell + " read " + actual + " rows, expected " + expected);
             }
             // A child that the reader cannot resolve reads as null, with the right number of rows.
-            // And the repeated column, which a row count does not show: each output row has the name of its file row.
+            // And the repeated column, which a row count does not show: where every row is read, each output row has the name of its
+            // file row. With a filter or a limit only the row count is checked.
             int row = 0;
             BytesRef scratch = new BytesRef();
             try (CloseableIterator<Page> pages = bench.pages()) {

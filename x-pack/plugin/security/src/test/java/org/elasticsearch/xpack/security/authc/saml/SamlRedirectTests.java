@@ -163,6 +163,8 @@ public class SamlRedirectTests extends SamlTestCase {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to decompress input: " + compressedBase64, e);
+        } finally {
+            inflater.end();
         }
     }
 

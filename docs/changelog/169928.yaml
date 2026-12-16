@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 169669
+pr: 169928
+summary: Fix posting list offsets when reading centroids from sliced DiskBBQ and DiskASH segments
+type: bug

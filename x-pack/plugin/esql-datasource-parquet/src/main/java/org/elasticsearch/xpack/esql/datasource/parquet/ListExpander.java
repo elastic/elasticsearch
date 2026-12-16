@@ -1,0 +1,425 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.parquet;
+
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.page.PageReader;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
+import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
+
+import java.util.Arrays;
+import java.util.function.Consumer;
+import java.util.function.Function;
+
+/**
+ * Reads the children of an expanded list in one row group: one output row per element, and one for a row whose list has none.
+ * <p>
+ * Each child has one entry per element in its own column, plus one for a null or empty list, so a child is decoded like a
+ * flat column whose positions are entries. The leaf that drives the batches, {@link ExpansionPlan#reference}, says how many entries
+ * the next batch has and how many file rows they cover. The other children must start their rows at the same entries, or the
+ * values of different elements would be paired; a file where they do not fails the read.
+ * <p>
+ * Use: {@link #nextBatch}, then read {@link #rows} rows of the columns outside the list, then {@link #read}.
+ */
+final class ListExpander implements Releasable {
+
+    static final String NULL_ELEMENTS_SUMMARY = "Expanded lists hold null elements; dropping them";
+
+    /**
+     * The output rows of one batch.
+     *
+     * @param children      one block per field of the plan, each with one position per output row
+     * @param rows          for each output row, its position among the rows that start in the batch, or 0 when the batch continues a row
+     * @param lastRowGoesOn whether the last row may go on in the next batch, so that its other columns are needed again
+     */
+    record Expanded(Block[] children, int[] rows, boolean lastRowGoesOn) implements Releasable {
+        @Override
+        public void close() {
+            Releasables.close(children);
+        }
+    }
+
+    /** One leaf of the element in this row group: its pages with the levels taken out, and the decoder that reads them. */
+    private final class Child implements Releasable {
+        private final String name;
+        private final ChildPageReader pages;
+        /** {@code null} when only the levels are read. */
+        @Nullable
+        private final PageColumnReader values;
+
+        /** A child whose values are read. */
+        Child(
+            Field field,
+            PageReader leafPages,
+            boolean isReference,
+            CircuitBreaker breaker,
+            SkipWarnings coercion,
+            Consumer<String> sink
+        ) {
+            ColumnInfo info = field.info();
+            this.name = plan.column() + "." + field.name();
+            this.pages = new ChildPageReader(leafPages, info.descriptor(), name, fileLocation, breaker, isReference ? plan : null);
+            // No row ranges: they are file rows, and the positions of a child are entries.
+            this.values = new PageColumnReader(pages, info.descriptor(), info, name, null, coercion, sink);
+        }
+
+        /** The reference when no child is read. */
+        Child(PageReader leafPages, CircuitBreaker breaker) {
+            this.name = plan.column();
+            this.pages = new ChildPageReader(leafPages, plan.reference().descriptor(), name, fileLocation, breaker, plan);
+            this.values = null;
+        }
+
+        /** How many entries there are before the next page is needed; 0 after the last. Reads on over pages without any. */
+        int entriesLeftInPage() {
+            EntryBits starts = pages.rowStarts();
+            try {
+                while (starts.size() == 0) {
+                    boolean more = values == null ? pages.readPage() != null : values.positionsLeftInPage() > 0;
+                    if (more == false) {
+                        return 0;
+                    }
+                }
+            } catch (RuntimeException e) {
+                throw readFailure(e);
+            }
+            return starts.size();
+        }
+
+        Block read(BlockFactory blockFactory) {
+            try {
+                return values.readBatch(entries, blockFactory);
+            } catch (RuntimeException e) {
+                throw readFailure(e);
+            }
+        }
+
+        private RuntimeException readFailure(RuntimeException e) {
+            return ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(values, pages);
+        }
+    }
+
+    private final ExpansionPlan plan;
+    private final String fileLocation;
+    private final long rowsInGroup;
+    private final long rowsBeforeGroup;
+    private final SkipWarnings nullElementWarnings;
+
+    /** One per field of the plan, {@code null} for a field that is not read. */
+    private final Child[] children;
+    /** The child that drives the batches: one of {@link #children}, or a leaf that is only read for its levels. */
+    private final Child reference;
+
+    private long rowsRead;
+
+    /** The current batch. */
+    private int entries;
+    private int rows;
+    private boolean continuesRow;
+    private boolean rowMayContinue;
+
+    /** Whether the last row read has given an output row yet. */
+    private boolean lastRowGiven = true;
+
+    /**
+     * @param pages           the pages of a leaf in this row group
+     * @param rowsInGroup     how many rows the file says the row group has
+     * @param rowsBeforeGroup how many rows the file has before it, to name a row in a failure
+     */
+    ListExpander(
+        ExpansionPlan plan,
+        Function<ColumnDescriptor, PageReader> pages,
+        long rowsInGroup,
+        long rowsBeforeGroup,
+        String fileLocation,
+        CircuitBreaker breaker,
+        @Nullable SkipWarnings coercionWarnings,
+        SkipWarnings nullElementWarnings,
+        @Nullable Consumer<String> informationalWarningSink
+    ) {
+        this.plan = plan;
+        this.fileLocation = fileLocation;
+        this.rowsInGroup = rowsInGroup;
+        this.rowsBeforeGroup = rowsBeforeGroup;
+        this.nullElementWarnings = nullElementWarnings;
+        this.children = new Child[plan.fields().size()];
+        Child reference = null;
+        for (int slot = 0; slot < children.length; slot++) {
+            Field field = plan.fields().get(slot);
+            ColumnInfo info = field.info();
+            if (info != null) {
+                boolean isReference = info == plan.reference();
+                PageReader leafPages = pages.apply(info.descriptor());
+                children[slot] = new Child(field, leafPages, isReference, breaker, coercionWarnings, informationalWarningSink);
+                reference = isReference ? children[slot] : reference;
+            }
+        }
+        this.reference = reference != null ? reference : new Child(pages.apply(plan.reference().descriptor()), breaker);
+        long expected = this.reference.pages.getTotalValueCount();
+        for (Child child : children) {
+            if (child != null && child.pages.getTotalValueCount() != expected) {
+                throw malformed(
+                    "[%s] has [%d] entries in the row group after row [%d] where [%s] has [%d]",
+                    child.name,
+                    child.pages.getTotalValueCount(),
+                    rowsBeforeGroup,
+                    this.reference.name,
+                    expected
+                );
+            }
+        }
+    }
+
+    /**
+     * Moves to the next batch, of at most {@code maxEntries} entries; {@code false} after the last. A row is split over
+     * batches only when it has more entries than that, or when it goes on in the next page.
+     */
+    boolean nextBatch(int maxEntries) {
+        assert maxEntries > 0;
+        int left = reference.entriesLeftInPage();
+        EntryBits starts = reference.pages.rowStarts();
+        boolean startsRow = left == 0 || starts.get(0);
+        if (rowsRead == 0 && startsRow == false) {
+            throw startsInsideRow(reference.name);
+        }
+        if (startsRow && lastRowOwesARow()) {
+            entries = 0;
+            rows = 0;
+            continuesRow = true;
+            rowMayContinue = false;
+            return true;
+        }
+        if (left == 0) {
+            if (rowsRead != rowsInGroup) {
+                throw malformed(
+                    "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
+                    reference.name,
+                    rowsRead,
+                    rowsBeforeGroup,
+                    rowsInGroup
+                );
+            }
+            return false;
+        }
+        continuesRow = startsRow == false;
+        int count = Math.min(maxEntries, left);
+        if (continuesRow) {
+            count = starts.nextSet(0, count);
+        } else if (count < left && starts.get(count) == false) {
+            int lastStart = starts.lastSetBefore(count);
+            if (lastStart > 0) {
+                count = lastStart;
+            }
+        }
+        entries = count;
+        rows = starts.cardinality(count);
+        if (rowsRead + rows > rowsInGroup) {
+            throw malformed(
+                "[%s] has more than the [%d] rows of the row group after row [%d]",
+                reference.name,
+                rowsInGroup,
+                rowsBeforeGroup
+            );
+        }
+        rowMayContinue = count < left ? starts.get(count) == false : reference.pages.allPagesRead() == false;
+        return true;
+    }
+
+    /** Whether there is another batch. Reads on to the next page with entries, as the last pages can have none. */
+    boolean hasMore() {
+        return reference.entriesLeftInPage() > 0 || lastRowOwesARow();
+    }
+
+    /** Whether the last row, if it has ended, had nothing but null elements: it still gives one row. */
+    private boolean lastRowOwesARow() {
+        return rowMayContinue && lastRowGiven == false;
+    }
+
+    /** How many file rows start in this batch: what to read of the columns outside the list. 0 when it continues a row. */
+    int rows() {
+        return rows;
+    }
+
+    /** Whether this batch holds more of the last batch's last row, and no other row. */
+    boolean continuesRow() {
+        return continuesRow;
+    }
+
+    /** Reads the children of the batch. */
+    Expanded read(BlockFactory blockFactory) {
+        if (entries == 0) {
+            lastRowGiven = true;
+            return new Expanded(nullRow(blockFactory), new int[1], false);
+        }
+        int[] rowOf = new int[entries];
+        if (continuesRow == false) {
+            reference.pages.rowStarts().rowOfEach(rowOf, entries);
+            lastRowGiven = false;
+        }
+        Block[] blocks = new Block[children.length];
+        boolean success = false;
+        try {
+            for (int slot = 0; slot < children.length; slot++) {
+                if (children[slot] != null) {
+                    blocks[slot] = children[slot].read(blockFactory);
+                    checkRowStarts(children[slot]);
+                }
+            }
+            int length = dropNullElements(blocks, rowOf, blockFactory);
+            for (int slot = 0; slot < blocks.length; slot++) {
+                if (blocks[slot] == null) {
+                    blocks[slot] = blockFactory.newConstantNullBlock(length);
+                }
+            }
+            rowsRead += rows;
+            for (Child child : children) {
+                if (child != null && child != reference) {
+                    child.pages.drop(entries);
+                }
+            }
+            reference.pages.drop(entries);
+            success = true;
+            return new Expanded(blocks, length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length), rowMayContinue);
+        } finally {
+            if (success == false) {
+                Releasables.close(blocks);
+            }
+        }
+    }
+
+    private Block[] nullRow(BlockFactory blockFactory) {
+        Block[] blocks = new Block[children.length];
+        boolean success = false;
+        try {
+            Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(1));
+            success = true;
+            return blocks;
+        } finally {
+            if (success == false) {
+                Releasables.close(blocks);
+            }
+        }
+    }
+
+    private void checkRowStarts(Child child) {
+        if (child == reference) {
+            return;
+        }
+        EntryBits expected = reference.pages.rowStarts();
+        EntryBits starts = child.pages.rowStarts();
+        if (rowsRead == 0 && starts.size() > 0 && starts.get(0) == false) {
+            throw startsInsideRow(child.name);
+        }
+        int same = starts.firstDifference(expected, Math.min(entries, starts.size()));
+        if (same < entries) {
+            throw malformed(
+                "[%s] and [%s] have different numbers of elements in row [%d]",
+                child.name,
+                reference.name,
+                rowsBeforeGroup + rowsRead + expected.cardinality(same)
+            );
+        }
+    }
+
+    /**
+     * Takes the null elements out of the output, except one for a row that has nothing else. They are rare, so the children are
+     * first read with them, which also shows whether a child has a value where the reference has no element. A child without a
+     * value where the reference has an element reads as null.
+     *
+     * @return the number of output rows
+     */
+    private int dropNullElements(Block[] blocks, int[] rowOf, BlockFactory blockFactory) {
+        checkNoValues(blocks);
+        EntryBits nullElement = reference.pages.nullElement();
+        if (nullElement == null || nullElement.nextSet(0, entries) == entries) {
+            lastRowGiven = true;
+            return entries;
+        }
+        int[] output = new int[entries];
+        int length = 0;
+        boolean given = continuesRow && lastRowGiven;
+        for (int entry = 0; entry < entries; entry++) {
+            if (entry > 0 && rowOf[entry] != rowOf[entry - 1]) {
+                if (given == false) {
+                    output[length++] = entry - 1;
+                }
+                given = false;
+            }
+            if (nullElement.get(entry) == false) {
+                output[length++] = entry;
+                given = true;
+            }
+        }
+        // Only the batch's last row can go on.
+        if (given == false && rowMayContinue == false) {
+            output[length++] = entries - 1;
+            given = true;
+        }
+        lastRowGiven = given;
+        nullElementWarnings.addOnce(ParquetColumnDecoding.nullListElementsMessage(plan.column()));
+        if (length < entries) {
+            for (int slot = 0; slot < blocks.length; slot++) {
+                if (blocks[slot] != null) {
+                    Block all = blocks[slot];
+                    blocks[slot] = null;
+                    blocks[slot] = PageColumnReader.filterAndRelease(all, output, length, blockFactory);
+                }
+            }
+            for (int i = 0; i < length; i++) {
+                rowOf[i] = rowOf[output[i]];
+            }
+        }
+        return length;
+    }
+
+    private void checkNoValues(Block[] blocks) {
+        EntryBits noElement = reference.pages.noElement();
+        for (int entry = noElement.nextSet(0, entries); entry < entries; entry = noElement.nextSet(entry + 1, entries)) {
+            for (int slot = 0; slot < blocks.length; slot++) {
+                if (blocks[slot] != null && blocks[slot].isNull(entry) == false) {
+                    throw malformed(
+                        "[%s] has a value in row [%d] where [%s] has no element",
+                        children[slot].name,
+                        rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1),
+                        reference.name
+                    );
+                }
+            }
+        }
+    }
+
+    private IllegalArgumentException startsInsideRow(String name) {
+        return malformed("[%s] starts the row group after row [%d] inside a row", name, rowsBeforeGroup);
+    }
+
+    private IllegalArgumentException malformed(String what, Object... args) {
+        return new IllegalArgumentException(
+            Strings.format("Malformed Parquet LIST column [%s] in file [%s]: ", plan.column(), fileLocation) + Strings.format(what, args)
+        );
+    }
+
+    @Override
+    public void close() {
+        Releasables.close(children);
+        if (reference.values == null) {
+            reference.close();
+        }
+    }
+}

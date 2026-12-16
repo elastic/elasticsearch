@@ -1,0 +1,535 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.parquet;
+
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.Encoding;
+import org.apache.parquet.column.ParquetProperties.WriterVersion;
+import org.apache.parquet.column.page.DataPage;
+import org.apache.parquet.column.page.DataPageV1;
+import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.datasource.parquet.ListExpander.Expanded;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
+
+public class ListExpanderTests extends ListReadTestCase {
+
+    private static final String NULL_ELEMENTS = "column [items]: lists with null elements";
+
+    /** Where values that cannot be converted are reported, as null; {@code null} fails the read instead. */
+    private SkipWarnings coercionWarnings;
+
+    /** Two elements, an empty list, a null list, an element without a field, and a null element beside a real one. */
+    public void testWorkedExample() throws IOException {
+        File file = file(
+            "optional binary sku (STRING); optional int64 qty;",
+            List.of(Map.of("sku", "a", "qty", 1L), Map.of("sku", "b", "qty", 2L)),
+            List.of(),
+            null,
+            List.of(Map.of("sku", "c")),
+            Arrays.asList(null, Map.of("sku", "d", "qty", 4L))
+        );
+        DatasetField[] read = { value("sku", DataType.KEYWORD), value("qty", DataType.LONG), value("absent", DataType.LONG) };
+        // Children come in path order: absent, qty, sku.
+        assertEquals(
+            List.of(
+                "0: [null, 1, a]",
+                "0: [null, 2, b]",
+                "1: [null, null, null]",
+                "2: [null, null, null]",
+                "3: [null, null, c]",
+                "4: [null, 4, d]"
+            ),
+            expand(file, between(1, 10), read)
+        );
+    }
+
+    /** Random lists, pages and batch sizes give what expanding the same rows in memory gives. */
+    public void testMatchesExpandingInMemory() throws IOException {
+        String fields = "optional binary sku (STRING); optional int64 qty; optional boolean ok; optional double price;";
+        String standard = items(fields);
+        assertMatchesExpandingInMemory(standard, randomFrom(0, 2, 5));
+        assertMatchesExpandingInMemory(standard.replace("optional group element", "required group element"), 0);
+        // Two levels: the repeated group is the element.
+        assertMatchesExpandingInMemory("message m { optional group items (LIST) { repeated group entry { " + fields + " } } }", 0);
+    }
+
+    private void assertMatchesExpandingInMemory(String schema, int nullElements) throws IOException {
+        warnings.clear();
+        Object[] rows = new Object[between(1, 400)];
+        for (int r = 0; r < rows.length; r++) {
+            rows[r] = randomRow(rarely() ? 300 : 6, nullElements);
+        }
+        File file = file(MessageTypeParser.parseMessageType(schema), rows);
+        List<DatasetField> all = List.of(
+            value("ok", DataType.BOOLEAN),
+            value("price", DataType.DOUBLE),
+            value("qty", DataType.LONG),
+            value("sku", DataType.KEYWORD)
+        );
+        List<DatasetField> read = randomSubsetOf(all);
+        read.sort((a, b) -> a.name().compareTo(b.name()));
+        List<String> expected = new ArrayList<>();
+        boolean droppedElement = false;
+        for (int r = 0; r < rows.length; r++) {
+            List<?> elements = rows[r] == null ? List.of() : (List<?>) rows[r];
+            int given = 0;
+            for (Object element : elements) {
+                if (element == null) {
+                    droppedElement = true;
+                    continue;
+                }
+                given++;
+                expected.add(r + ": " + read.stream().map(f -> ((Map<?, ?>) element).get(f.name())).toList());
+            }
+            if (given == 0) {
+                expected.add(r + ": " + read.stream().map(f -> null).toList());
+            }
+        }
+        List<String> actual = expand(file, randomFrom(1, 7, 64, 100, 5000), read.toArray(DatasetField[]::new));
+        assertEquals(schema, expected, actual);
+        assertEquals(droppedElement, warnings.contains(NULL_ELEMENTS));
+        assertEquals("one summary and one detail", droppedElement ? 2 : 0, warnings.size());
+    }
+
+    private Object randomRow(int maxElements, int nullElementIn10) {
+        if (between(0, 9) == 0) {
+            return null;
+        }
+        List<Object> row = new ArrayList<>();
+        for (int e = between(0, maxElements); e > 0; e--) {
+            if (between(0, 9) < nullElementIn10) {
+                row.add(null);
+                continue;
+            }
+            Map<String, Object> element = new HashMap<>();
+            if (randomBoolean()) {
+                element.put("sku", randomBoolean() ? "s" + between(0, 5) : randomAlphaOfLength(12));
+            }
+            if (between(0, 9) > 0) {
+                element.put("qty", randomLong());
+            }
+            if (randomBoolean()) {
+                element.put("ok", randomBoolean());
+            }
+            element.put("price", randomDouble());
+            row.add(element);
+        }
+        return row;
+    }
+
+    /** A dictionary-encoded child stays a block of ordinals. */
+    public void testDictionaryStringsStayOrdinals() throws IOException {
+        Object[] rows = new Object[500];
+        for (int r = 0; r < rows.length; r++) {
+            rows[r] = List.of(Map.of("sku", "a" + r % 3), Map.of("sku", "b"));
+        }
+        String fields = "optional binary sku (STRING);";
+        MessageType schema = MessageTypeParser.parseMessageType(items(fields));
+        File file = new File(schema, write(schema, WriterVersion.PARQUET_1_0, true, 1 << 20, 1 << 20, groups(schema, rows)));
+        onRowGroup(file, blockFactory, List.of(value("sku", DataType.KEYWORD)), expander -> {
+            assertTrue(expander.nextBatch(1000));
+            try (Expanded expanded = expander.read(blockFactory)) {
+                assertEquals(1000, expanded.rows().length);
+                assertNotNull(((BytesRefBlock) expanded.children()[0]).asOrdinals());
+                assertEquals(List.of("a0", "b", "a1", "b", "a2", "b", "a0"), values(expanded.children()[0]).subList(0, 7));
+            }
+            return null;
+        });
+    }
+
+    /** A column that outgrows its dictionary is plain from some page on, which can be reached inside a batch. */
+    public void testDictionaryFallsBackToPlain() throws IOException {
+        Object[] rows = new Object[300];
+        List<String> expected = new ArrayList<>();
+        for (int r = 0; r < rows.length; r++) {
+            List<Object> row = new ArrayList<>();
+            for (int e = 0; e < 5; e++) {
+                row.add(Map.of("sku", "sku-" + r + "-" + e, "qty", (long) e));
+                expected.add(r + ": [" + e + ", sku-" + r + "-" + e + "]");
+            }
+            rows[r] = row;
+        }
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional binary sku (STRING); optional int64 qty;"));
+        for (WriterVersion version : WriterVersion.values()) {
+            File file = new File(schema, write(schema, version, true, 512, 2048, groups(schema, rows)));
+            assertEquals(expected, expand(file, 333, value("sku", DataType.KEYWORD), value("qty", DataType.LONG)));
+        }
+    }
+
+    /** A row goes on in the next page, at a different place in each child. Only V1 pages may start inside a row. */
+    public void testRowContinuesOnTheNextPage() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(v1(reps(0, 1, 1), defs(4, 4, 4), 1), v1(reps(1, 0, 1), defs(4, 4, 4), 4)),
+            "y",
+            pages(v1(reps(0, 1, 1, 1, 0), defs(4, 4, 4, 4, 4), 10), v1(reps(1), defs(4), 15))
+        );
+        List<String> rows = expandFake(pages, 2, 1000);
+        assertEquals(List.of("0: [1, 10]", "0: [2, 11]", "0: [3, 12]", "0: [4, 13]", "1: [5, 14]", "1: [6, 15]"), rows);
+    }
+
+    /** A list longer than a batch is spread over several, and the others are not cut. */
+    public void testBatchesEndOnRowStarts() throws IOException {
+        Object[] rows = new Object[4];
+        int[] lengths = { 3, 25, 4, 4 };
+        for (int r = 0; r < rows.length; r++) {
+            List<Object> row = new ArrayList<>();
+            for (long e = 0; e < lengths[r]; e++) {
+                row.add(Map.of("qty", e));
+            }
+            rows[r] = row;
+        }
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 qty;"));
+        File file = new File(schema, write(schema, WriterVersion.PARQUET_1_0, false, 1 << 20, 1 << 20, groups(schema, rows)));
+        List<String> batches = new ArrayList<>();
+        onRowGroup(file, blockFactory, List.of(value("qty", DataType.LONG)), expander -> {
+            while (expander.nextBatch(10)) {
+                try (Expanded expanded = expander.read(blockFactory)) {
+                    batches.add(expander.rows() + " rows, " + expanded.rows().length + " out, again " + expanded.lastRowGoesOn());
+                }
+            }
+            return null;
+        });
+        assertEquals(
+            List.of(
+                "1 rows, 3 out, again false",
+                "1 rows, 10 out, again true",
+                "0 rows, 10 out, again true",
+                "0 rows, 5 out, again false",
+                "2 rows, 8 out, again false"
+            ),
+            batches
+        );
+    }
+
+    public void testChildrenDisagreeingOnRowStartsFail() {
+        // The second row of x starts at its third entry, that of y at its second.
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 1, 0), defs(4, 4, 4), 1)),
+            "y",
+            pages(page(reps(0, 0, 1), defs(4, 4, 4), 1))
+        );
+        assertMalformed("[items.y] and [items.x] have different numbers of elements in row [101]", pages, 2);
+        // As above, but only after rows that agree, and in another batch.
+        int agreed = between(1, 200);
+        int[] x = new int[agreed + 3];
+        int[] y = new int[agreed + 3];
+        x[agreed + 1] = 1;
+        y[agreed + 2] = 1;
+        int[] defs = new int[agreed + 3];
+        Arrays.fill(defs, VALUE);
+        pages = Map.of("x", pages(page(x, defs, 1)), "y", pages(page(y, defs, 1)));
+        assertMalformed("different numbers of elements in row [" + (101 + agreed) + "]", pages, agreed + 2);
+    }
+
+    public void testChildrenDisagreeingOnEntryCountsFail() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 1, 1), defs(4, 4, 4), 1)),
+            "y",
+            pages(page(reps(0, 1), defs(4, 4), 1))
+        );
+        assertMalformed("[items.y] has [2] entries in the row group after row [100] where [items.x] has [3]", pages, 1);
+    }
+
+    public void testValueWhereTheReferenceHasNoElementFails() {
+        for (int def : new int[] { NULL_LIST, EMPTY_LIST, NULL_ELEMENT }) {
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                pages(page(reps(0, 0), defs(VALUE, def), 1)),
+                "y",
+                pages(page(reps(0, 0), defs(VALUE, VALUE), 1))
+            );
+            assertMalformed("[items.y] has a value in row [102] where [items.x] has no element", pages, 2);
+        }
+    }
+
+    public void testRowGroupStartingInsideARowFails() {
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps(1, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
+        assertMalformed("[items.x] starts the row group after row [100] inside a row", pages, 2);
+        pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(1, 0), defs(4, 4), 1)));
+        assertMalformed("[items.y] starts the row group after row [100] inside a row", pages, 2);
+    }
+
+    public void testRowCountDifferentFromMetadataFails() {
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
+        assertMalformed("[items.x] has [2] rows in the row group after row [100], which has [3]", pages, 3);
+    }
+
+    public void testMoreRowsThanTheMetadataSaysFails() {
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
+        assertMalformed("[items.x] has more than the [1] rows of the row group after row [100]", pages, 1);
+    }
+
+    public void testNullElementsAreDroppedWithOneWarning() {
+        int[] reps = reps(0, 1, 1, 0, 1, 0);
+        int[] defs = defs(NULL_ELEMENT, VALUE, NULL_ELEMENT, VALUE, NULL_FIELD, NULL_ELEMENT);
+        // The last row has only a null element, and still gives a row.
+        List<String> expected = List.of("0: [1, 10]", "1: [2, 11]", "1: [null, null]", "2: [null, null]");
+        for (int batch = 1; batch < 8; batch++) {
+            warnings.clear();
+            Map<String, PageReader> pages = Map.of("x", pages(page(reps, defs, 1)), "y", pages(page(reps, defs, 10)));
+            assertEquals("batch " + batch, expected, expandFake(pages, 3, batch));
+            assertEquals(List.of(ListExpander.NULL_ELEMENTS_SUMMARY, NULL_ELEMENTS), warnings);
+        }
+    }
+
+    /** Whether a row of null elements gives a row of its own is only known once the next page shows where it ends. */
+    public void testNullElementAtAPageEnd() {
+        for (int batch = 1; batch < 6; batch++) {
+            PageReader x = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1), v1(reps(1, 1), defs(2, 4), 2), v1(reps(0), defs(4), 3));
+            PageReader y = pages(v1(reps(0, 0, 1, 1, 1, 0), defs(4, 2, 2, 2, 4, 4), 1));
+            List<String> rows = expandFake(Map.of("x", x, "y", y), 3, batch);
+            assertEquals("the row has an element after all", List.of("0: [1, 1]", "1: [2, 2]", "2: [3, 3]"), rows);
+            x = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1), v1(reps(1), defs(2), 2), v1(reps(0), defs(4), 2));
+            y = pages(v1(reps(0, 0, 1, 1, 0), defs(4, 2, 2, 2, 4), 1));
+            rows = expandFake(Map.of("x", x, "y", y), 3, batch);
+            assertEquals("the row has none", List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), rows);
+            // A page without entries after it, as the row's end.
+            x = pages(v1(reps(0, 0), defs(4, 2), 1), v1(reps(1), defs(2), 2), v1(reps(), defs(), 2));
+            y = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1));
+            rows = expandFake(Map.of("x", x, "y", y), 2, batch);
+            assertEquals("the last row has none", List.of("0: [1, 1]", "1: [null, null]"), rows);
+        }
+    }
+
+    /** With no child to read, only levels are: the values are not even valid. */
+    public void testCountWithoutChildren() {
+        ExpansionPlan plan = ExpansionPlan.resolve(
+            MessageTypeParser.parseMessageType(items("optional binary sku (STRING);")),
+            request(),
+            FILE
+        ).plan();
+        assertEquals(List.of(), plan.fields());
+        PageReader sku = pages(page(reps(0, 1, 0, 0, 0, 1), defs(4, 3, 0, 1, 2, 4), 1));
+        assertEquals(List.of("0: []", "0: []", "1: []", "2: []", "3: []"), expand(plan, name -> sku, 4, 0, 3, blockFactory));
+    }
+
+    /** An element of nothing but lists is counted from a leaf in one of them, whose further entries are no elements. */
+    public void testCountWhenAnElementHoldsOnlyLists() throws IOException {
+        File file = file(
+            TAGS,
+            List.of(Map.of("tags", List.of("a", "b")), Map.of(), Map.of("tags", List.of())),
+            List.of(Map.of("tags", List.of("x", "y", "z"))),
+            Arrays.asList((Object) null),
+            null
+        );
+        assertEquals(List.of("0: []", "0: []", "0: []", "1: []", "2: []", "3: []"), expand(file, between(1, 8)));
+    }
+
+    /** The last page can hold only more of an inner list, so it is no batch though pages were left. */
+    public void testLastPageWithoutEntries() {
+        MessageType schema = MessageTypeParser.parseMessageType(items(TAGS));
+        ExpansionPlan count = ExpansionPlan.resolve(schema, request(), FILE).plan();
+        int def = count.reference().maxDefLevel();
+        PageReader pages = pages(v1(reps(0, 1), 2, defs(def, def), 1), v1(reps(2, 2), 2, defs(def, def), 1));
+        assertEquals(List.of("0: []", "0: []"), expand(count, x -> pages, 1, 0, 64, blockFactory));
+    }
+
+    /** The limit climbs from far too small until the read succeeds; every limit below that trips and leaves nothing charged. */
+    public void testBreakerTripReleasesEverything() throws IOException {
+        Object[] rows = new Object[2000];
+        for (int r = 0; r < rows.length; r++) {
+            rows[r] = Arrays.asList(Map.of("sku", "sku-" + r, "qty", 1L), null, Map.of("sku", "b"));
+        }
+        File file = file("optional binary sku (STRING); optional int64 qty;", rows);
+        int tripped = 0;
+        for (long limit = 64; true; limit += limit / 4) {
+            assertTrue("the read must succeed under 64mb", limit < ByteSizeValue.ofMb(64).getBytes());
+            CircuitBreaker limited = new LimitedBreaker("limited", ByteSizeValue.ofBytes(limit));
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build();
+            boolean succeeded = false;
+            try {
+                List<DatasetField> read = List.of(value("sku", DataType.KEYWORD), value("qty", DataType.LONG));
+                assertEquals(4000, onRowGroup(file, factory, read, e -> drain(e, 500, factory)).size());
+                succeeded = true;
+            } catch (CircuitBreakingException e) {
+                tripped++;
+            }
+            assertEquals("limit " + limit, 0, limited.getUsed());
+            if (succeeded) {
+                break;
+            }
+        }
+        assertTrue("several limits must trip, tripped " + tripped, tripped >= 5);
+    }
+
+    /** A row of only null elements at a page end is given by a batch without entries; every charge of the read trips once. */
+    public void testBreakerTripInABatchWithoutEntries() {
+        int trips = 0;
+        for (boolean tripped = true; tripped; trips += tripped ? 1 : 0) {
+            AtomicInteger untilTrip = new AtomicInteger(trips);
+            CircuitBreaker breaker = new LimitedBreaker("nth", ByteSizeValue.ofMb(64)) {
+                @Override
+                public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                    boolean trip = untilTrip.getAndDecrement() == 0;
+                    super.addEstimateBytesAndMaybeBreak(trip ? ByteSizeValue.ofGb(1).getBytes() : bytes, label);
+                }
+            };
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            PageReader x = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1), v1(reps(1), defs(2), 2), v1(reps(0), defs(4), 2));
+            PageReader y = pages(v1(reps(0, 0, 1, 1, 0), defs(4, 2, 2, 2, 4), 1));
+            try {
+                List<String> rows = expand(plan(), Map.of("x", x, "y", y)::get, 3, 0, 64, factory);
+                assertEquals(List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), rows);
+                tripped = false;
+            } catch (CircuitBreakingException e) {
+                tripped = true;
+            }
+            assertEquals("trip " + trips, 0, breaker.getUsed());
+        }
+        assertTrue("several charges must trip, tripped " + trips, trips >= 5);
+    }
+
+    public void testValuesThatCannotBeConverted() throws IOException {
+        File file = file(
+            "optional int64 qty; optional int64 ts (TIMESTAMP(MICROS,true));",
+            List.of(Map.of("qty", -1L, "ts", 1L), Map.of("qty", 5L, "ts", Long.MAX_VALUE)),
+            List.of(Map.of("qty", -2L, "ts", 2L)),
+            List.of(Map.of("qty", 6L, "ts", 3L))
+        );
+        DatasetField[] read = { value("qty", DataType.UNSIGNED_LONG), value("ts", DataType.DATE_NANOS) };
+        Exception e = expectThrows(Exception.class, () -> expand(file, 64, read));
+        assertThat(e.getMessage(), containsString("column [items.qty]: cannot read [long] as [unsigned_long]"));
+
+        long five = NumericUtils.asLongUnsigned(5);
+        long six = NumericUtils.asLongUnsigned(6);
+        coercionWarnings = new SkipWarnings("conversion", warnings::add);
+        assertEquals(
+            List.of("0: [null, 1000]", "0: [" + five + ", null]", "1: [null, 2000]", "2: [" + six + ", 3000]"),
+            expand(file, 64, read)
+        );
+        assertThat(warnings, hasItem(containsString("column [items.qty]: cannot read [long] as [unsigned_long]")));
+        assertThat(warnings, hasItem(containsString("column [items.ts]: timestamps outside the [date_nanos] range")));
+    }
+
+    public void testReadFailureNamesTheChildAndTheFile() {
+        DataPageV1 page = v1(reps(0), defs(4), 1);
+        int size = page.getUncompressedSize();
+        DataPage unreadable = new DataPageV1(page.getBytes(), 1, size, statistics(), Encoding.BIT_PACKED, Encoding.RLE, Encoding.PLAIN);
+        for (String bad : List.of("x", "y")) {
+            PageReader good = pages(page(reps(0), defs(4), 1));
+            Map<String, PageReader> pages = Map.of(bad, pages(unreadable), bad.equals("x") ? "y" : "x", good);
+            Exception e = expectThrows(Exception.class, () -> expandFake(pages, 1, 64));
+            assertThat(e.getMessage(), containsString("Failed to read Parquet column [items." + bad + "] in file [" + FILE + "]"));
+        }
+        // A count reads no child, so the failure names the list.
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x;"));
+        ExpansionPlan count = ExpansionPlan.resolve(schema, request(), FILE).plan();
+        Exception e = expectThrows(Exception.class, () -> expand(count, x -> pages(unreadable), 1, 0, 64, blockFactory));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items] in file [" + FILE + "]"));
+    }
+
+    // ---- Reading, as the iterator does ----
+
+    /** Reads every batch, following the columns outside the list by their file row: {@code "row: [children]"}. */
+    private static List<String> drain(ListExpander expander, int maxEntries, BlockFactory factory) {
+        List<String> out = new ArrayList<>();
+        int nextRow = 0;
+        while (true) {
+            boolean hasMore = expander.hasMore();
+            if (expander.nextBatch(maxEntries) == false) {
+                assertFalse("there was another batch", hasMore);
+                return out;
+            }
+            assertTrue(hasMore);
+            try (Expanded expanded = expander.read(factory)) {
+                assertTrue(expanded.rows().length <= maxEntries);
+                for (int i = 0; i < expanded.rows().length; i++) {
+                    int row = expander.continuesRow() ? nextRow - 1 : nextRow + expanded.rows()[i];
+                    List<Object> children = new ArrayList<>();
+                    for (Block child : expanded.children()) {
+                        assertEquals(expanded.rows().length, child.getPositionCount());
+                        children.add(value(child, i));
+                    }
+                    out.add(row + ": " + children);
+                }
+            }
+            nextRow += expander.rows();
+        }
+    }
+
+    private <T> T onRowGroup(File file, BlockFactory factory, List<DatasetField> read, CheckedFunction<ListExpander, T, IOException> use)
+        throws IOException {
+        ExpansionPlan plan = ExpansionPlan.resolve(file.schema(), request(read.toArray(DatasetField[]::new)), FILE).plan();
+        return onRowGroup(file.data(), rowGroup -> {
+            try (ListExpander expander = expander(plan, rowGroup::getPageReader, rowGroup.getRowCount(), 0, factory)) {
+                return use.apply(expander);
+            }
+        });
+    }
+
+    private List<String> expand(File file, int maxEntries, DatasetField... read) throws IOException {
+        return onRowGroup(file, blockFactory, List.of(read), expander -> drain(expander, maxEntries, blockFactory));
+    }
+
+    private ListExpander expander(
+        ExpansionPlan plan,
+        Function<ColumnDescriptor, PageReader> pages,
+        long rows,
+        long rowsBefore,
+        BlockFactory factory
+    ) {
+        SkipWarnings nullElements = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warnings::add);
+        return new ListExpander(plan, pages, rows, rowsBefore, FILE, factory.breaker(), coercionWarnings, nullElements, warnings::add);
+    }
+
+    private List<String> expand(
+        ExpansionPlan plan,
+        Function<String, PageReader> pages,
+        long rows,
+        long rowsBefore,
+        int maxEntries,
+        BlockFactory factory
+    ) {
+        Function<ColumnDescriptor, PageReader> byName = leaf -> pages.apply(leaf.getPath()[leaf.getPath().length - 1]);
+        try (ListExpander expander = expander(plan, byName, rows, rowsBefore, factory)) {
+            return drain(expander, maxEntries, factory);
+        }
+    }
+
+    private List<String> expandFake(Map<String, PageReader> pages, int rows, int maxEntries) {
+        return expand(plan(), pages::get, rows, 0, maxEntries, blockFactory);
+    }
+
+    private void assertMalformed(String expected, Map<String, PageReader> pages, int rows) {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan(), pages::get, rows, 100, 64, blockFactory)
+        );
+        assertThat(e.getMessage(), containsString("Malformed Parquet LIST column [items] in file [" + FILE + "]: "));
+        assertThat(e.getMessage(), containsString(expected));
+    }
+}

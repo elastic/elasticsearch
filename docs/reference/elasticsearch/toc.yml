@@ -66,6 +66,7 @@ toc:
         - file: index-settings/merge.md
         - file: index-settings/similarity.md
         - file: index-settings/slice-indices.md
+        - file: index-settings/slice-indices-limitations.md
         - file: index-settings/slow-log.md
         - file: index-settings/sorting.md
           children:

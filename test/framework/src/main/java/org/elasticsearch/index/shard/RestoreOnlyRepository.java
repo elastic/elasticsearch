@@ -30,6 +30,7 @@ import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.ShardSnapshotResult;
 import org.elasticsearch.repositories.SnapshotShardContext;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.snapshots.SnapshotInfo;
 import org.elasticsearch.telemetry.metric.LongWithAttributes;
@@ -121,6 +122,7 @@ public abstract class RestoreOnlyRepository extends AbstractLifecycleComponent i
         Set<SnapshotId> snapshotIds,
         long repositoryDataGeneration,
         IndexVersion minimumNodeVersion,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<RepositoryData> repositoryDataUpdateListener,
         Runnable onCompletion
     ) {

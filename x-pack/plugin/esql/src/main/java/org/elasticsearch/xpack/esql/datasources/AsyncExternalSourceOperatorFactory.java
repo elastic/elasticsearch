@@ -1073,6 +1073,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             String scheme = path.scheme();
             String formatName = formatReader.formatName();
             if (sliceQueue != null) {
+                // Defer prefetch until driver ownership exists so pre-driver planning failures never
+                // leave an unclosed factory with an in-flight LIST or charged reservation.
+                sliceQueue.kickPrefetch();
                 startSliceQueueRead(buffer, driverContext, producerMemory, operatorReader, formatCounters);
             } else if (fileList != null && fileList.isResolved()) {
                 List<String> projectedColumns = dataProjectedColumns();
@@ -3453,7 +3456,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
                     mapping = info.mapping();
-                    perFileReadSchema = info.fileSchema().attributes();
+                    perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
             List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
@@ -3920,6 +3923,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         });
         if (prev >= 0 && prev <= 1) {
             if (sliceQueue != null) {
+                // An Error escaping sliceQueue.close() skips closeDynamicThreshold()/onClose below;
+                // RuntimeException from abort hooks is absorbed by closeAbortBestEffort.
                 sliceQueue.close();
             }
             closeDynamicThreshold();

@@ -374,6 +374,19 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected, read(reader, storage(file), context(List.of("outer.items.x", "tags", "outer.n"), between(2, 30))));
     }
 
+    /** A row group whose statistics rule a condition out is not read, and rows are counted after expanding. */
+    public void testSkipsRowGroups() throws IOException {
+        List<List<Elem>> rows = randomRows(300, true);
+        byte[] file = write("standard", rows, 3, 100, i -> "c" + i);
+        List<String> columns = List.of("id", "items.x", "items.s", "code");
+        ParquetReaderCounters counters = new ParquetReaderCounters();
+        FormatReader reader = reader(X, S).withPruningConditions(List.of(equalsId(130)));
+        List<String> expected = expected(rows, columns, i -> i >= 100 && i < 200);
+        assertEquals(expected, read(reader, storage(file), contextBuilder(columns, 8).readCounters(counters).build()));
+        assertEquals(1, counters.snapshot().rowGroupsKept());
+        assertEquals(expected.size(), counters.snapshot().rowsEmitted());
+    }
+
     /**
      * Pages are skipped by file row and a child's positions are elements, so an expanding read skips whole row groups only,
      * whether the pages come from a Parquet filter or from a sort's threshold.

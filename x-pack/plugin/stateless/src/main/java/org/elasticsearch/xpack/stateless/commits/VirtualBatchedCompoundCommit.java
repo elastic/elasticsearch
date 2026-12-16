@@ -65,6 +65,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -113,7 +114,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     private final Map<String, BlobLocation> internalLocations = new ConcurrentHashMap<>();
     // The internal data (pending compound commits' headers, files, padding) by their offset in the virtual batched compound commit, and its
     // current length
-    private final BlobSlices slices = new BlobSlices(this::withUploadStreamHook);
+    private final BlobSlices slices;
     private final AtomicLong logicalSize = new AtomicLong();
     // Size fields technically don't need to be atomic since they are written under a lock.
     // But having them volatile produces a warning in the IDE, and there is pretty much no logical difference between the two anyway.
@@ -198,6 +199,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         }
         this.estimatedMaxHeaderSizeInBytes = estimatedMaxHeaderSizeInBytes;
         this.uploadStreamHook = uploadStreamHook;
+        this.slices = new BlobSlices(uploadStreamHook == UploadStreamHook.NOOP ? UnaryOperator.identity() : this::withUploadStreamHook);
     }
 
     /**

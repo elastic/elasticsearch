@@ -1481,6 +1481,7 @@ public class MetadataCreateIndexService {
         validateSoftDeleteSettings(indexSettings);
         validateTranslogRetentionSettings(indexSettings);
         validateStoreTypeSetting(indexSettings);
+        validateSliceRoutingPartitionSize(indexSettings, sourceMetadata == null ? null : sourceMetadata.getSettings());
         return indexSettings;
     }
 
@@ -2173,6 +2174,37 @@ public class MetadataCreateIndexService {
                     + "effectively ignored. They will be removed in a future version."
             );
         }
+    }
+
+    /**
+     * Rejects {@code index.slice.enabled} together with an {@code index.routing_partition_size} above 1: a partitioned index spreads
+     * one routing value over several shards, but a slice must live on a single shard.
+     * <p>
+     * This runs where the settings of a new index or a template are chosen, not in the setting's validator, because that validator
+     * also runs on every read of the setting and when existing index metadata is loaded. Indices created before this check may have
+     * both settings; an index created from such an index (resize, restore) keeps them, so they are not rejected when
+     * {@code existingIndexSettings} has them too.
+     *
+     * @param indexSettings         the settings of the new index or of the template
+     * @param existingIndexSettings the settings of the index the new one is created from (resize source or snapshot), or
+     *                              {@code null} if there is none
+     */
+    public static void validateSliceRoutingPartitionSize(Settings indexSettings, @Nullable Settings existingIndexSettings) {
+        if (hasSliceRoutingPartition(indexSettings)
+            && (existingIndexSettings == null || hasSliceRoutingPartition(existingIndexSettings) == false)) {
+            throw new IllegalArgumentException(
+                Strings.format(
+                    "The setting [%s] is not supported together with [%s=%d].",
+                    IndexSettings.SLICE_ENABLED.getKey(),
+                    IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(),
+                    IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(indexSettings)
+                )
+            );
+        }
+    }
+
+    private static boolean hasSliceRoutingPartition(Settings settings) {
+        return IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(settings) > 1 && IndexSettings.SLICE_ENABLED.get(settings);
     }
 
     public static void validateStoreTypeSetting(Settings indexSettings) {

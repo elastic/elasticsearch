@@ -496,8 +496,9 @@ public class DataStreamSliceIT extends ESIntegTestCase {
 
     /**
      * A partitioned routing index spreads one slice over several shards, so slice indices do not support it; the
-     * combination is rejected when the template is put. The version gate for existing indices and the rollover of a stream whose
-     * stored template still has both settings are covered by {@code IndexSettingsTests}, {@code DataStreamTests} and
+     * combination is rejected when the template is put. Other templates, index creation, resize and restore, and the rollover of a
+     * stream whose stored template still has both settings, are covered by {@code MetadataIndexTemplateServiceTests},
+     * {@code MetadataCreateIndexServiceTests}, {@code RestoreServiceTests}, {@code DataStreamTests} and
      * {@code MetadataRolloverServiceTests}.
      */
     public void testSliceEnabledRoutingPartitionSizeTemplateIsRejected() {

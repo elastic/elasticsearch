@@ -833,31 +833,7 @@ public final class IndexSettings {
                         )
                     );
                 }
-                int routingPartitionSize = (int) settings.get(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING);
-                var indexVersion = (IndexVersion) settings.get(SETTING_INDEX_VERSION_CREATED);
-                // Indices created before the rejection keep loading unchanged: failing here would archive their slice setting.
-                // Template and request settings are validated without a creation version, which reads as ZERO, so ZERO is rejected
-                // too: those settings are for a new index.
-                boolean newIndex = indexVersion.equals(IndexVersions.ZERO)
-                    || indexVersion.onOrAfter(IndexVersions.SLICE_REJECTS_ROUTING_PARTITION_SIZE);
-                if (routingPartitionSize > 1 && newIndex) {
-                    // A partitioned index spreads one slice over several shards, but a slice must live on a single shard.
-                    throw new IllegalArgumentException(
-                        String.format(
-                            Locale.ROOT,
-                            "The setting [%s] is not supported together with [%s=%d].",
-                            SLICE_ENABLED.getKey(),
-                            IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(),
-                            routingPartitionSize
-                        )
-                    );
-                }
             }
-        }
-
-        @Override
-        public Iterator<Setting<?>> settings() {
-            return List.<Setting<?>>of(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING, SETTING_INDEX_VERSION_CREATED).iterator();
         }
     }, Property.IndexScope, Property.Final, Property.ServerlessPublic);
 

@@ -820,6 +820,56 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
     }
 
     /**
+     * Slices together with a routing partition size above 1 are rejected in legacy and composable templates, including data stream
+     * templates and composable templates that get the partition size from a component template.
+     */
+    public void testRejectSliceWithRoutingPartitionSize() throws Exception {
+        String expected = "[index.slice.enabled] is not supported together with [index.routing_partition_size=2]";
+        Settings partitioned = builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+            .put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)
+            .build();
+        Settings sliceWithPartition = builder().put(partitioned).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+
+        PutRequest legacy = new PutRequest("test", "legacy").patterns(List.of("legacy-*")).settings(sliceWithPartition);
+        List<Throwable> errors = putTemplate(xContentRegistry(), legacy);
+        assertEquals(1, errors.size());
+        assertThat(errors.get(0), instanceOf(InvalidIndexTemplateException.class));
+        assertThat(errors.get(0).getMessage(), containsString(expected));
+
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        ComposableIndexTemplate dataStreamTemplate = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("logs-*"))
+            .template(Template.builder().settings(sliceWithPartition))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(false, true))
+            .build();
+        ProjectMetadata finalProject = project;
+        Exception e = expectThrows(
+            InvalidIndexTemplateException.class,
+            () -> service.addIndexTemplateV2(finalProject, true, "data-stream", dataStreamTemplate)
+        );
+        assertThat(e.getMessage(), containsString(expected));
+
+        project = service.addComponentTemplate(
+            project,
+            true,
+            "partitioned",
+            new ComponentTemplate(new Template(partitioned, null, null), null, null)
+        );
+        ComposableIndexTemplate composed = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("sliced-*"))
+            .template(Template.builder().settings(builder().put(IndexSettings.SLICE_ENABLED.getKey(), true)))
+            .componentTemplates(List.of("partitioned"))
+            .build();
+        ProjectMetadata projectWithComponent = project;
+        e = expectThrows(
+            InvalidIndexTemplateException.class,
+            () -> service.addIndexTemplateV2(projectWithComponent, true, "composed", composed)
+        );
+        assertThat(e.getMessage(), containsString(expected));
+    }
+
+    /**
      * Test that if we have a pre-existing v2 template and put a "*" v1 template, we generate a warning
      */
     public void testPuttingV1StarTemplateGeneratesWarning() throws Exception {

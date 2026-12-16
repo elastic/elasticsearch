@@ -11,10 +11,8 @@ package org.elasticsearch.cluster.metadata;
 import org.elasticsearch.Build;
 import org.elasticsearch.Version;
 import org.elasticsearch.common.UUIDs;
-import org.elasticsearch.common.settings.AbstractScopedSettings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperMetrics;
@@ -57,32 +55,6 @@ public class IndexMetadataVerifierTests extends ESTestCase {
         src = newIndexMeta("foo", indexMetadata.getSettings()); // double archive?
         indexMetadata = service.archiveOrDeleteBrokenIndexSettings(src);
         assertSame(indexMetadata, src);
-    }
-
-    /**
-     * A slice index with a routing partition size above 1 that was created before slice indices rejected that combination keeps
-     * loading unchanged: its slice setting must not be archived.
-     */
-    public void testSliceEnabledWithRoutingPartitionSizeOnOlderIndexIsNotArchived() {
-        IndexMetadataVerifier service = getIndexMetadataVerifier();
-        IndexVersion indexVersion = randomVersionBetween(
-            IndexVersions.MINIMUM_COMPATIBLE,
-            getPreviousVersion(IndexVersions.SLICE_REJECTS_ROUTING_PARTITION_SIZE)
-        );
-        IndexMetadata src = newIndexMeta("foo", sliceWithRoutingPartitionSettings(indexVersion));
-        IndexMetadata indexMetadata = service.archiveOrDeleteBrokenIndexSettings(src);
-        assertSame(src, indexMetadata);
-        assertEquals("true", indexMetadata.getSettings().get(IndexSettings.SLICE_ENABLED.getKey()));
-        assertTrue(indexMetadata.getSettings().getByPrefix(AbstractScopedSettings.ARCHIVED_SETTINGS_PREFIX).isEmpty());
-    }
-
-    private static Settings sliceWithRoutingPartitionSettings(IndexVersion indexVersion) {
-        return Settings.builder()
-            .put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion)
-            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
-            .put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)
-            .put(IndexSettings.SLICE_ENABLED.getKey(), true)
-            .build();
     }
 
     public void testDeleteBrokenSystemIndexSettings() {

@@ -2108,6 +2108,106 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         );
     }
 
+    public void testValidateSliceRoutingPartitionSize() {
+        int partitionSize = randomIntBetween(2, 4);
+        Settings sliceWithPartition = sliceSettings(true, partitionSize);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceWithPartition, null)
+        );
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "The setting [index.slice.enabled] is not supported together with [index.routing_partition_size=" + partitionSize + "]."
+            )
+        );
+        // the existing index the new one is created from does not have the combination, so the new index introduces it
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceWithPartition, sliceSettings(false, partitionSize))
+        );
+
+        // a routing partition size of 1 is no partition, and without slices any partition size is allowed
+        MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceSettings(true, 1), null);
+        MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceSettings(false, partitionSize), null);
+        // an index created before the check may have both settings, and an index created from it keeps them
+        MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceWithPartition, sliceSettings(true, 2));
+    }
+
+    /**
+     * The check runs on the settings the new index gets, so it sees slices and a routing partition size that come from different
+     * sources, here a template and the request.
+     */
+    public void testRejectSliceWithRoutingPartitionSizeOnCreate() {
+        request = new CreateIndexClusterStateUpdateRequest("create index", projectId, "test", "test");
+        request.settings(
+            Settings.builder().put(SETTING_NUMBER_OF_SHARDS, 3).put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2).build()
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> aggregateIndexSettings(
+                ClusterState.builder(ClusterState.EMPTY_STATE).putProjectMetadata(ProjectMetadata.builder(projectId).build()).build(),
+                request,
+                Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build(),
+                null,
+                null,
+                Settings.EMPTY,
+                IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+                randomShardLimitService(),
+                Collections.emptySet()
+            )
+        );
+        assertThat(e.getMessage(), containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=2]"));
+    }
+
+    /**
+     * A resize keeps the routing partition size of its source, so turning on slices for the target of a partitioned index is rejected.
+     * A source created before the check may already combine the two, and its target keeps them rather than strand the source.
+     */
+    public void testResizeSliceWithRoutingPartitionSize() {
+        // the source has no slices, and the resize request turns them on
+        ClusterState state = createClusterState("source", 3, 0, resizeSourceSettings(false));
+        request.resizeType(ResizeType.CLONE);
+        request.recoverFrom(state.metadata().getProject(projectId).index("source").getIndex());
+        request.settings(Settings.builder().put(SETTING_NUMBER_OF_SHARDS, 3).put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> aggregateResizeSettings(state, request, "source"));
+        assertThat(e.getMessage(), containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=2]"));
+
+        // the source has both settings, and the target copies them
+        ClusterState oldIndexState = createClusterState("source", 3, 0, resizeSourceSettings(true));
+        request.settings(Settings.builder().put(SETTING_NUMBER_OF_SHARDS, 3).build());
+        request.copySettings(true);
+        Settings target = aggregateResizeSettings(oldIndexState, request, "source");
+        assertThat(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(target), equalTo(2));
+        assertThat(IndexSettings.SLICE_ENABLED.get(target), is(true));
+    }
+
+    private Settings aggregateResizeSettings(ClusterState state, CreateIndexClusterStateUpdateRequest request, String source) {
+        return aggregateIndexSettings(
+            state,
+            request,
+            Settings.EMPTY,
+            null,
+            state.metadata().getProject(projectId).index(source),
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            Collections.emptySet()
+        );
+    }
+
+    private static Settings resizeSourceSettings(boolean sliceEnabled) {
+        return Settings.builder().put(sliceSettings(sliceEnabled, 2)).put("index.blocks.write", true).build();
+    }
+
+    private static Settings sliceSettings(boolean sliceEnabled, int routingPartitionSize) {
+        return Settings.builder()
+            .put(SETTING_NUMBER_OF_SHARDS, 5)
+            .put(IndexSettings.SLICE_ENABLED.getKey(), sliceEnabled)
+            .put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), routingPartitionSize)
+            .build();
+    }
+
     public void testRejectTranslogRetentionSettings() {
         request = new CreateIndexClusterStateUpdateRequest("create index", projectId, "test", "test");
         final Settings.Builder settings = Settings.builder();

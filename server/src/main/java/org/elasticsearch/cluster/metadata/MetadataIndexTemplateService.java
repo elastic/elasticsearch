@@ -2207,6 +2207,11 @@ public class MetadataIndexTemplateService {
                     validationErrors.add(t.getMessage());
                 }
             }
+            try {
+                MetadataCreateIndexService.validateSliceRoutingPartitionSize(settings, null);
+            } catch (IllegalArgumentException iae) {
+                validationErrors.add(iae.getMessage());
+            }
             List<String> indexSettingsValidation = metadataCreateIndexService.getIndexSettingsValidationErrors(
                 settings,
                 systemProvided,

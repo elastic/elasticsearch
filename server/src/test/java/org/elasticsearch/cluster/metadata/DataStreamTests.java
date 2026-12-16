@@ -3310,7 +3310,6 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
                 Settings resolved = MetadataIndexTemplateService.resolveSettings(next, nextBackingIndexComponentTemplates());
                 String reason = "template slice [" + templateSliceEnabled + "], component [" + partitionInComponentTemplate + "]";
                 assertThat(reason, IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(resolved), equalTo(1));
-                // read with the setting's validator, which rejects slices together with a routing partition size above 1
                 assertThat(reason, IndexSettings.SLICE_ENABLED.get(resolved), is(true));
                 assertThat(reason, next.getDataStreamTemplate().isAllowCustomRouting(), is(true));
             }

@@ -630,7 +630,7 @@ public class MetadataRolloverServiceTests extends ESTestCase {
      * @return {@code index.slice.enabled} of the new backing index
      */
     private boolean rolledOverSliceEnabled(boolean writeIndexSliceEnabled, Boolean templateSliceEnabled) throws Exception {
-        return rollOverSliceDataStream(writeIndexSliceEnabled, templateSliceEnabled, Settings.EMPTY).getSettings()
+        return rollOverSliceDataStream(writeIndexSliceEnabled, Settings.EMPTY, templateSliceEnabled, Settings.EMPTY).getSettings()
             .getAsBoolean(IndexSettings.SLICE_ENABLED.getKey(), false);
     }
 
@@ -639,27 +639,40 @@ public class MetadataRolloverServiceTests extends ESTestCase {
      * stream whose write index has slices must not fail on it: the new backing index uses a routing partition size of 1.
      */
     public void testRolloverSliceDataStreamIgnoresRoutingPartitionSizeOfTemplate() throws Exception {
-        final IndexMetadata rolledOver = rollOverSliceDataStream(
-            true,
-            true,
-            Settings.builder()
-                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
-                .put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)
-                .build()
-        );
+        final IndexMetadata rolledOver = rollOverSliceDataStream(true, Settings.EMPTY, true, partitionedSettings());
         assertThat(rolledOver.getRoutingPartitionSize(), equalTo(1));
         assertTrue(IndexSettings.SLICE_ENABLED.get(rolledOver.getSettings()));
     }
 
     /**
+     * A slice index created before slice indices rejected a routing partition size above 1 may have one itself. Rolling over a data
+     * stream with such a write index under a template that also combines the two must not fail: the new backing index keeps slices
+     * and uses a routing partition size of 1.
+     */
+    public void testRolloverSliceDataStreamWithPartitionedSliceWriteIndex() throws Exception {
+        final IndexMetadata rolledOver = rollOverSliceDataStream(true, partitionedSettings(), true, partitionedSettings());
+        assertThat(rolledOver.getRoutingPartitionSize(), equalTo(1));
+        assertTrue(IndexSettings.SLICE_ENABLED.get(rolledOver.getSettings()));
+    }
+
+    private static Settings partitionedSettings() {
+        return Settings.builder()
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+            .put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)
+            .build();
+    }
+
+    /**
      * Rolls over a data stream whose write index has the given {@code index.slice.enabled} under a template with the given value.
      *
+     * @param extraWriteIndexSettings further settings of the write index
      * @param templateSliceEnabled value of {@code index.slice.enabled} in the template, or {@code null} to leave it out
      * @param extraTemplateSettings further settings of the template
      * @return the new backing index
      */
     private IndexMetadata rollOverSliceDataStream(
         boolean writeIndexSliceEnabled,
+        Settings extraWriteIndexSettings,
         Boolean templateSliceEnabled,
         Settings extraTemplateSettings
     ) throws Exception {
@@ -681,7 +694,12 @@ public class MetadataRolloverServiceTests extends ESTestCase {
             if (index.equals(dataStream.getWriteIndex())) {
                 // a builder cannot be reused after build(), so read the default settings from a separate one
                 final Settings defaults = DataStreamTestHelper.getIndexMetadataBuilderForIndex(index).build().getSettings();
-                indexMetadata.settings(Settings.builder().put(defaults).put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled));
+                indexMetadata.settings(
+                    Settings.builder()
+                        .put(defaults)
+                        .put(extraWriteIndexSettings)
+                        .put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled)
+                );
             }
             builder.put(indexMetadata);
         }

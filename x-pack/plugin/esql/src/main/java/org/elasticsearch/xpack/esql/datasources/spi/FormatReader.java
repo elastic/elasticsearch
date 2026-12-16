@@ -346,11 +346,13 @@ public interface FormatReader extends Closeable {
      * <p>
      * Batch sizes, row limits and the error mode apply to the rows after expanding, so {@code skip_row} drops only the element
      * that holds a bad value. A bad value in another column is treated as without an expansion. Where that drops the file row,
-     * the row counts as one error for each element, null ones included. A pushed filter is on the other columns only.
+     * the row counts as one error for each element, null ones included, or as one when its list has none. A pushed filter is on
+     * the other columns only.
      *
      * @param column the list, with only the children to read and named by its full path. A child
      *               has the dataset's type, or the file's own where that does not widen to it, and then the caller converts.
      * @throws UnsupportedOperationException when this reader cannot expand {@code column}
+     * @throws IllegalArgumentException when two children have the same path
      */
     default FormatReader withExpansion(DatasetField column) {
         throw new UnsupportedOperationException("format [" + formatName() + "] cannot expand [" + column.name() + "]");

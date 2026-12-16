@@ -131,6 +131,9 @@ public class ExpansionPlanTests extends ESTestCase {
                 assertEquals(DatasetField.value(chainName, DataType.UNSUPPORTED, true), only);
             }
             assertFindsDescribedChildren(schema, "items");
+            if (structs > cap - 3) {
+                assertUnsupported(schema, chainName + ".x");
+            }
         }
     }
 
@@ -176,6 +179,24 @@ public class ExpansionPlanTests extends ESTestCase {
                 assertNullReasons(resolved, "column [" + name + "]: [unsupported] in the file, [long] in the query");
             }
         }
+    }
+
+    /** Another file can have a value where this one has something that inference does not describe as a value. */
+    public void testChildThatInferenceDoesNotDescribe() {
+        String repeated = collection("standard", "repeated group g { optional int32 c0; } optional int64 z;", false);
+        assertUnsupported(MessageTypeParser.parseMessageType(repeated), "g.c0");
+        // Two fields of the struct have one name, but this is another one.
+        String twice = "optional group twice { optional int64 x; optional int64 x; optional int64 y; }";
+        Resolved resolved = resolveItems(collection("standard", twice, false), value("twice.y", DataType.LONG));
+        assertEquals(List.of("twice.y"), readChildren(resolved.plan()));
+        assertNullReasons(resolved);
+    }
+
+    private static void assertUnsupported(MessageType schema, String child) {
+        Resolved resolved = ExpansionPlan.resolve(schema, request("items", value(child, DataType.LONG)), FILE);
+        assertEquals(List.of(), readChildren(resolved.plan()));
+        assertEquals(Set.of("items." + child), resolved.childrenInFile());
+        assertNullReasons(resolved, "column [items." + child + "]: [unsupported] in the file, [long] in the query");
     }
 
     /** Another file may have structs of the names that a list or a map uses inside. */
@@ -358,6 +379,26 @@ public class ExpansionPlanTests extends ESTestCase {
         assertEquals(List.of("x"), readChildren(resolved.plan()));
         assertNullReasons(resolved);
         assertEquals(Set.of("items.x"), resolved.childrenInFile());
+    }
+
+    /** {@code a.b} is the name of a struct, and also the path of a value or of a list. */
+    public void testValueOrListIsFoundBesideAStructOfItsName() {
+        String fields = "optional group a { optional int64 b; } optional group a.b { optional int64 x; }";
+        for (String text : List.of(fields, "optional group a.b { optional int64 x; } optional group a { optional int64 b; }")) {
+            Resolved resolved = resolveItems(
+                collection("standard", text, false),
+                value("a.b", DataType.LONG),
+                value("a.b.x", DataType.LONG)
+            );
+            assertEquals(List.of("a.b", "a.b.x"), readChildren(resolved.plan()));
+            assertArrayEquals(new String[] { "items", "list", "element", "a", "b" }, child(resolved.plan(), "a.b").descriptor().getPath());
+            assertNullReasons(resolved);
+        }
+        String list = collection("standard", "optional int64 x;", true).replace(
+            "message m {",
+            "message m { optional group s.items { optional int64 y; }"
+        );
+        assertEquals(Set.of("s.items.list.element.x"), resolve(list, "s.items", value("x", DataType.LONG)).leafPaths());
     }
 
     /** A field with a dot in its name is no struct, so there is nothing to say about a request for the part before the dot. */

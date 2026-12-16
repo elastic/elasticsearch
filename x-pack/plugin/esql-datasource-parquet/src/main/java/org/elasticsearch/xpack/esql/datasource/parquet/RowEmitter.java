@@ -87,7 +87,7 @@ interface RowEmitter extends Releasable {
     Page emit(Block[] blocks, @Nullable int[] keptRows, int keptCount);
 
     /**
-     * Counts the last batch towards the error budget of the read.
+     * Counts towards the error budget of the read the batch that {@link #emit} or {@link #restOfLastRow} gave last.
      *
      * @param droppedRows how many of {@code rowsRead} were dropped for a value that could not be converted
      * @param filtered    whether rows were not kept because a filter rejected them, which is no error

@@ -488,6 +488,26 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** Where the element holds only lists, the footer counts their values. That is at least one for each element. */
+    public void testDroppedFileWhoseElementsHoldOnlyListsExceedsTheBudget() throws IOException {
+        String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional group element { "
+            + "optional group tags (LIST) { repeated group list { optional binary element (STRING); } } } } } }";
+        byte[] file = writeSchema(schema, 10, 10, (g, i) -> {
+            g.add("id", i);
+            Group items = g.addGroup("items");
+            for (int e = 0; e < 10; e++) {
+                Group tags = items.addGroup("list").addGroup("element").addGroup("tags");
+                tags.addGroup("list").add("element", "a");
+                tags.addGroup("list").add("element", "b");
+            }
+        });
+        ParquetFormatReader reader = (ParquetFormatReader) reader().withDeclaredTypeColumns(Set.of("id"));
+        List<DatasetField> query = List.of(DatasetField.value("id", DataType.IP, true));
+        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(99, false), warnings::add);
+        Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows"));
+    }
+
     /** A row group that a condition rules out is never read, so its rows are no errors. */
     public void testErrorBudgetOfADroppedFileSkipsPrunedRowGroups() throws IOException {
         String schema = "message m { optional int32 id; optional int32 flag; optional group items (LIST) { repeated group list { "
@@ -599,6 +619,8 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> expected = Collections.nCopies(expected(rows, List.of(), i -> true).size(), "");
         assertEquals(expected, read(reader(), storage(file), context(List.of(), 9)));
         assertSame(AggregatePushdownSupport.UNSUPPORTED, reader().aggregatePushdownSupport());
+        AggregatePushdownSupport whole = new ParquetFormatReader(blockFactory).aggregatePushdownSupport();
+        assertNotSame(AggregatePushdownSupport.UNSUPPORTED, whole);
         assertEquals(expected, read(reader(X, S), storage(file), context(List.of(), 9)));
     }
 
@@ -659,6 +681,17 @@ public class ParquetListExpandTests extends ESTestCase {
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("have different numbers of elements in row [78]"));
             }
         }
+    }
+
+    /** A list with other rows than the row group fails when the batch is cut, and says where. */
+    public void testListWithMoreRowsThanTheRowGroupFails() throws IOException {
+        Elem elem = new Elem(1L, "a");
+        byte[] twoRows = write("standard", List.of(List.of(elem, elem), List.of(elem)), 20_000, 10, i -> "c");
+        byte[] threeRows = write("standard", List.of(List.of(elem), List.of(elem), List.of(elem)), 20_000, 10, i -> "c");
+        byte[] file = spliceLeaf(twoRows, threeRows, "x");
+        Exception e = expectThrows(Exception.class, () -> read(reader(X), storage(file), context(List.of("items.x"), 16)));
+        assertThat(e.getMessage(), containsString("Failed to expand [items] at row group [1] in file ["));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x] has more than the [2] rows"));
     }
 
     /** A breaker trip at each charge an expanding read makes surfaces as itself and leaves nothing charged, also while a row is split. */

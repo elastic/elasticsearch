@@ -58,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.elasticsearch.xpack.remotecluster.AbstractRemoteClusterSecurityTestCase.PASS;
 import static org.elasticsearch.xpack.remotecluster.AbstractRemoteClusterSecurityTestCase.USER;
@@ -235,7 +236,7 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
                 Exception.class,
                 () -> executeRemote(remoteClusterClient(service), SHARD_GET, new GetRequest("index", "1"))
             );
-            assertNotAuthenticationFailure(e);
+            assertAuthorizationFailure(e);
         }
     }
 
@@ -278,7 +279,7 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
                 Exception.class,
                 () -> executeRemote(remoteClusterClient(service), SHARD_GET, new GetRequest("index", "1"))
             );
-            assertNotAuthenticationFailure(e);
+            assertAuthorizationFailure(e);
         }
 
         final CheckedConsumer<ThreadContext, IOException> oversizedSignedHeaders = threadContext -> new CrossClusterAccessHeaders(
@@ -320,6 +321,17 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
         assertThat(e, instanceOf(ElasticsearchSecurityException.class));
         assertThat(((ElasticsearchSecurityException) e).status(), equalTo(RestStatus.UNAUTHORIZED));
         assertThat(e.getMessage(), containsString(message));
+    }
+
+    /**
+     * The request was authenticated and reached authorization, which denies it because the subject's role from
+     * {@link #subjectInfoWithIndexNameOfLength} only covers a randomly named index.
+     */
+    private static void assertAuthorizationFailure(Exception e) {
+        assertThat(e, instanceOf(ElasticsearchSecurityException.class));
+        assertThat(((ElasticsearchSecurityException) e).status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(e.getMessage(), containsString("action [" + SHARD_GET_ACTION + "]"));
+        assertThat(e.getMessage(), containsString("is unauthorized"));
     }
 
     private static void assertNotAuthenticationFailure(Exception e) {
@@ -442,6 +454,9 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
                 throw cause;
             }
             throw new AssertionError(e);
+        } catch (TimeoutException e) {
+            // tests expect exceptions, so a stalled request must fail rather than surface as one
+            throw new AssertionError("no response to [" + action.name() + "] within 30s", e);
         }
     }
 

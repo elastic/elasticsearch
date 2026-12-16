@@ -120,7 +120,6 @@ public class RandomSamplerIT extends ESIntegTestCase {
         double[] sampleMonotonicValue = new double[1];
         double[] sampleNumericValue = new double[1];
         long[] sampledDocCount = new long[1];
-        // Partial-reduce grouping across shards can shift double averages by a few ULPs.
         double relativeTolerance = 1e-12;
         // initialize the values
         assertResponse(

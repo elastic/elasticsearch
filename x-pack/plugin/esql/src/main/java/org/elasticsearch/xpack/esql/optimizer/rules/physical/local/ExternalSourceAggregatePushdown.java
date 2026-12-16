@@ -264,6 +264,9 @@ public final class ExternalSourceAggregatePushdown {
             if (pathDerivedColumns.contains(ref.name())) {
                 return null;
             }
+            if (readsAsNull(ref)) {
+                return 0L;
+            }
             // For text formats under partial harvest an unobserved column means "not harvested," not
             // "all-null": serving rowCount - rowCount = 0 would be wrong. Safe-miss so the engine re-scans.
             if (columnStatUnservable(stats, ref.name(), implicitNullsForAbsentColumn)) {
@@ -279,6 +282,14 @@ public final class ExternalSourceAggregatePushdown {
             }
         }
         return null;
+    }
+
+    /**
+     * Whether every row has null for {@code column}, whatever a file's statistics say. Files that disagree on what a column is
+     * make it unsupported ({@code SchemaReconciliation}), and one of them can still have statistics for it as a typed value.
+     */
+    static boolean readsAsNull(Expression column) {
+        return column.dataType() == DataType.UNSUPPORTED;
     }
 
     private static Object resolveMin(

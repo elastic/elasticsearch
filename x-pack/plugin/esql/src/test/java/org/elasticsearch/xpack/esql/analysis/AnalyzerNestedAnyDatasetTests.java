@@ -378,6 +378,37 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
+    public void testStructChildIsNotAValue() {
+        error(
+            "FROM dns | WHERE NESTED_ANY(answers, answers.meta IS NOT NULL)",
+            containsString("NESTED_ANY requires a predicate over nested fields, not [answers.meta]")
+        );
+    }
+
+    public void testElementFieldsWithOnePathAreRefused() {
+        DatasetField element = DatasetField.struct(
+            "e",
+            true,
+            Map.of(
+                "a",
+                DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", LONG, true))),
+                "a.b",
+                DatasetField.value("a.b", LONG, true)
+            )
+        );
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
+            project(),
+            S3_PATH,
+            List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("answers", true, element))
+        ).minimumTransportVersion(NestedPredicate.VERSION);
+
+        error(
+            analyzer,
+            "FROM dns | WHERE NESTED_ANY(answers.a.b < 60)",
+            containsString("NESTED_ANY cannot read [answers]: more than one field has the path [a.b]")
+        );
+    }
+
     public void testListOfValuesHasNoScope() {
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
             project(),

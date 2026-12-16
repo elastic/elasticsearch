@@ -46,6 +46,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
 
 /**
  * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
@@ -420,14 +421,19 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         List<Attribute> output,
         Set<String> assigned
     ) {
-        DatasetField field = datasetField(column, attribute.name());
-        if (field == null) {
+        String relative = attribute.name().substring(column.name().length() + 1);
+        SortedMap<String, DatasetField> leaves = datasetLeaves(column, attribute);
+        DatasetField field = leaves.get(relative);
+        if (field == null && leaves.keySet().stream().noneMatch(path -> path.startsWith(relative + "."))) {
             return null;
         }
         if (assigned.contains(column.name())
             || assigned.contains(attribute.name())
             || output.stream().anyMatch(other -> other.synthetic() == false && other.name().equals(attribute.name()))) {
             throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
+        }
+        if (field == null) {
+            return new ReferenceAttribute(attribute.source(), null, attribute.name(), DataType.OBJECT, Nullability.TRUE, null, true);
         }
         String unsupported = switch (field.kind()) {
             case VALUE -> field.dataType() == DataType.UNSUPPORTED ? "unsupported" : null;
@@ -446,16 +452,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return new ReferenceAttribute(attribute.source(), null, attribute.name(), field.dataType(), nullability, null, true);
     }
 
-    /** The field {@code name} reads below the elements of {@code column}, or {@code null} when the elements have no such field. */
-    private static DatasetField datasetField(DatasetFieldAttribute column, String name) {
-        DatasetField field = column.field().element();
-        for (String segment : name.substring(column.name().length() + 1).split("\\.")) {
-            field = field.kind() == DatasetField.Kind.STRUCT ? field.children().get(segment) : null;
-            if (field == null) {
-                return null;
-            }
+    /** The values, lists and maps below the elements of {@code column}, by their path below an element. */
+    private static SortedMap<String, DatasetField> datasetLeaves(DatasetFieldAttribute column, Expression reader) {
+        try {
+            return column.field().element().leaves();
+        } catch (IllegalArgumentException e) {
+            throw error(reader, "NESTED_ANY cannot read [" + column.name() + "]: " + e.getMessage());
         }
-        return field;
     }
 
     /** The list column of {@code input} that a child read below a dataset's list names, or {@code null} for another attribute. */
@@ -505,7 +508,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 throw error(nested, "NESTED_ANY requires one nested path");
             }
             column = owner;
-            if (datasetField(owner, attribute.name()).kind() != DatasetField.Kind.VALUE) {
+            DatasetField read = datasetLeaves(owner, nested).get(attribute.name().substring(owner.name().length() + 1));
+            if (read == null || read.kind() != DatasetField.Kind.VALUE) {
                 throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + attribute.name() + "]");
             }
             channels.add(attribute);

@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -114,6 +116,32 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     @Nullable
     public DatasetField value() {
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
+    }
+
+    /**
+     * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
+     * value inside the struct {@code price}.
+     *
+     * @throws IllegalArgumentException when two of them have the same path, as {@code a.b} and {@code b} inside {@code a} do
+     */
+    public SortedMap<String, DatasetField> leaves() {
+        SortedMap<String, DatasetField> leaves = new TreeMap<>();
+        collectLeaves("", leaves);
+        return leaves;
+    }
+
+    private void collectLeaves(String prefix, SortedMap<String, DatasetField> leaves) {
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                child.collectLeaves(path + ".", leaves);
+            } else {
+                DatasetField samePath = leaves.put(path, child);
+                if (samePath != null) {
+                    throw new IllegalArgumentException("more than one field has the path [" + path + "]");
+                }
+            }
+        }
     }
 
     /** This field under another name, with the same type, nullability and children. */

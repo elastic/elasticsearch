@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
@@ -238,5 +239,40 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(DatasetField.list("l", false, LONG_VALUE), list.withNullability(false));
         DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), LONG_VALUE);
         assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
+    }
+
+    /** A child is named by its path below the field, through structs; a value keeps its own name. */
+    public void testLeaves() {
+        DatasetField code = DatasetField.value("code", DataType.KEYWORD, true);
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code));
+        DatasetField element = DatasetField.struct("e", true, Map.of("sku", LONG_VALUE.withName("sku"), "meta", meta));
+        DatasetField items = DatasetField.list("items", true, element);
+        assertThat(items.leaves(), equalTo(Map.of("_element.meta.code", code, "_element.sku", LONG_VALUE.withName("sku"))));
+        assertThat(items.leaves().keySet(), contains("_element.meta.code", "_element.sku"));
+        assertThat(element.leaves().keySet(), contains("meta.code", "sku"));
+
+        DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), meta);
+        assertThat(attrs.leaves().keySet(), contains("_key", "_value.code"));
+        assertThat(DatasetField.list("tags", true, LONG_VALUE).leaves().keySet(), contains("_element"));
+        assertTrue(LONG_VALUE.leaves().isEmpty());
+    }
+
+    public void testLeavesWithOnePathAreRefused() {
+        DatasetField a = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
+        DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
+        Exception e = expectThrows(IllegalArgumentException.class, element::leaves);
+        assertThat(e.getMessage(), equalTo("more than one field has the path [a.b]"));
+    }
+
+    public void testLeavesStopAtAnInnerList() {
+        DatasetField tags = DatasetField.list("tags", true, DatasetField.struct("t", true, Map.of("x", LONG_VALUE.withName("x"))));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("tags", tags)));
+        assertThat(items.leaves(), equalTo(Map.of("_element.tags", tags)));
+    }
+
+    public void testLeavesStopAtAnInnerMap() {
+        DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
+        assertThat(items.leaves(), equalTo(Map.of("_element.attrs", attrs)));
     }
 }

@@ -136,8 +136,8 @@ public final class ExemplarsRewriter {
      * resolved exemplar data streams. The metrics query has been verified with {@link #verifyMetricsQuery} before analysis. Without a
      * configured {@link ExemplarsSettings#limit() limit}, the analyzer applies the default limit of a regular query, unless
      * {@code unlimitedResults} is set ({@code _query/stream} with {@code store} {@code none}). Then no limit applies, so the exemplars
-     * are not sorted: a SORT without a LIMIT would be rejected as unbounded (see {@code Verifier}), and every matching exemplar is
-     * returned anyway. This mirrors the implicit {@code @timestamp} sort of the analyzer.
+     * are not sorted: every matching exemplar is returned anyway, so a SORT would only add a full blocking sort that nothing bounds.
+     * This mirrors the implicit {@code @timestamp} sort of the analyzer.
      * <p>
      * Analysis has translated the {@code TS ... | STATS} command to a time series aggregation of per-time-series aggregate functions,
      * which carry the filter of the {@code STATS} aggregate they belong to. A {@code PROMQL} command has been translated to one time
@@ -182,8 +182,8 @@ public final class ExemplarsRewriter {
         exemplars = new Filter(source, exemplars, filter);
         exemplars = new Keep(source, exemplars, exemplarProjections(source, timeseries));
         if (settings.limit() == null && unlimitedResults) {
-            // A SORT without a LIMIT is rejected as unbounded when results are unlimited. With no limit every matching exemplar is
-            // returned, so there is nothing for the order to decide.
+            // With no limit every matching exemplar is returned, so there is nothing for the order to decide, and a SORT would only
+            // add a full blocking sort that nothing bounds when results are unlimited.
             return exemplars;
         }
         Order mostRecentFirst = new Order(

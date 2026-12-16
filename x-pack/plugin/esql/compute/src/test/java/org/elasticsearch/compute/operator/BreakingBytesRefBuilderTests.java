@@ -159,6 +159,28 @@ public class BreakingBytesRefBuilderTests extends ESTestCase {
         });
     }
 
+    /**
+     * {@link BreakingBytesRefBuilder#grow} validates its argument: negative capacities
+     * (e.g. due to integer overflow) and capacities above
+     * {@link ArrayUtil#MAX_ARRAY_LENGTH} are rejected rather than treated as
+     * "already big enough".
+     */
+    public void testGrowRejectsInvalidCapacity() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofBytes(1024));
+        try (BreakingBytesRefBuilder builder = new BreakingBytesRefBuilder(breaker, "test")) {
+            String expected = "Requested capacity for byte buffer [test] is outside the supported range [0, "
+                + ArrayUtil.MAX_ARRAY_LENGTH
+                + "] bytes";
+            int negative = randomIntBetween(Integer.MIN_VALUE, -1);
+            int tooBig = randomIntBetween(ArrayUtil.MAX_ARRAY_LENGTH + 1, Integer.MAX_VALUE);
+            for (int capacity : new int[] { negative, tooBig }) {
+                Exception e = expectThrows(IllegalArgumentException.class, () -> builder.grow(capacity));
+                assertThat(e.getMessage(), equalTo(expected));
+            }
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     public void testStream() {
         testAgainstOracle(() -> switch (between(0, 3)) {
             case 0 -> new XContentTestIteration() {

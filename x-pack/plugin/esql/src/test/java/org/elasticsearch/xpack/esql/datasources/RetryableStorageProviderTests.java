@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -403,6 +404,23 @@ public class RetryableStorageProviderTests extends ESTestCase {
         } finally {
             terminate(sdkThread);
         }
+    }
+
+    public void testListObjectsPageDoesNotRetryInvalidContinuationToken() {
+        AtomicInteger calls = new AtomicInteger();
+        StorageProvider delegate = new StubStorageProvider() {
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token) throws IOException {
+                calls.incrementAndGet();
+                throw new InvalidListingContinuationException("rejected token", new IOException("cause"));
+            }
+        };
+        RetryableStorageProvider provider = new RetryableStorageProvider(delegate, new RetryPolicy(3, 1, 10));
+        expectThrows(
+            InvalidListingContinuationException.class,
+            () -> provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "", true, "tok-1")
+        );
+        assertEquals("InvalidListingContinuationException must not be retried", 1, calls.get());
     }
 
     public void testCloseClosesDelegate() throws IOException {

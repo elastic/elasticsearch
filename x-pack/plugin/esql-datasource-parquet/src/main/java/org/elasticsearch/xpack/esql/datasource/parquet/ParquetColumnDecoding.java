@@ -46,6 +46,7 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -1363,12 +1364,84 @@ final class ParquetColumnDecoding {
         @Nullable Consumer<String> informationalWarningSink,
         SkipWarnings lossWarnings
     ) {
+        return readListColumnInternal(
+            input,
+            info,
+            rows,
+            blockFactory,
+            columnName,
+            warnings,
+            failedPositionSink,
+            informationalWarningSink,
+            lossWarnings,
+            null,
+            rows
+        );
+    }
+
+    /**
+     * Reads only the surviving rows of a LIST column at {@code survivorPositions[0..survivorCount-1]}
+     * (strictly ascending indices within {@code [0, rows)}), skipping rejected rows in the underlying
+     * {@link ListColumnReader} without decoding, coercing, or reporting element-loss warnings for them.
+     * Ensures {@link DeclaredTypeCoercions#castBlock} never sees malformed values from rejected rows.
+     */
+    static Block readListColumnSurvivors(
+        ListColumnReader input,
+        ColumnInfo info,
+        int rows,
+        BlockFactory blockFactory,
+        String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink,
+        @Nullable Consumer<String> informationalWarningSink,
+        SkipWarnings lossWarnings,
+        int[] survivorPositions,
+        int survivorCount
+    ) {
+        return readListColumnInternal(
+            input,
+            info,
+            rows,
+            blockFactory,
+            columnName,
+            warnings,
+            failedPositionSink,
+            informationalWarningSink,
+            lossWarnings,
+            Objects.requireNonNull(survivorPositions, "survivorPositions"),
+            survivorCount
+        );
+    }
+
+    private static Block readListColumnInternal(
+        ListColumnReader input,
+        ColumnInfo info,
+        int rows,
+        BlockFactory blockFactory,
+        String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink,
+        @Nullable Consumer<String> informationalWarningSink,
+        SkipWarnings lossWarnings,
+        @Nullable int[] survivorPositions,
+        int survivorCount
+    ) {
+        if (survivorPositions != null) {
+            assert survivorCount >= 0 && survivorCount <= rows
+                : "survivorCount [" + survivorCount + "] out of range for [" + rows + "] rows";
+            assert survivorPositions.length >= survivorCount
+                : "survivorPositions length [" + survivorPositions.length + "] < survivorCount [" + survivorCount + "]";
+            if (survivorCount == 0) {
+                skipListValues(input, rows);
+                return blockFactory.newConstantNullBlock(0);
+            }
+        }
         DataType declared = info.esqlType();
         DataType fileElementType = info.fileEsqlType();
         if (DeclaredTypeCoercions.needsBlockCast(fileElementType, declared, info.dateFormatter() != null)) {
             // The recursion decodes at the file's own element type and owns the drop notice for this read; this
             // frame deliberately keeps no tally of its own, since it never reaches the row loops below.
-            Block physical = readListColumn(
+            Block physical = readListColumnInternal(
                 input,
                 info.fileTyped(),
                 rows,
@@ -1377,7 +1450,9 @@ final class ParquetColumnDecoding {
                 null,
                 null,
                 informationalWarningSink,
-                lossWarnings
+                lossWarnings,
+                survivorPositions,
+                survivorCount
             );
             try {
                 return DeclaredTypeCoercions.castBlock(
@@ -1396,26 +1471,56 @@ final class ParquetColumnDecoding {
         }
         DataType elementType = info.esqlType();
         int maxDef = info.maxDefLevel();
+        int outRows = survivorPositions != null ? survivorCount : rows;
         NullElementTally tally = new NullElementTally(info);
         Block block = switch (elementType) {
-            case INTEGER -> readListIntColumn(input, maxDef, rows, blockFactory, tally);
+            case INTEGER -> readListIntColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
             case LONG -> {
                 if (info.parquetType() == PrimitiveType.PrimitiveTypeName.INT32) {
                     // uint32 is the one INT32 annotation that renders ESQL long, and its values above 2^31 must
                     // widen UNSIGNED. The scalar arms take that distinction as a parameter, so this one does too.
-                    yield readListInt32AsLongColumn(input, maxDef, rows, blockFactory, tally, info.logicalType());
+                    yield readListInt32AsLongColumn(
+                        input,
+                        maxDef,
+                        rows,
+                        blockFactory,
+                        tally,
+                        info.logicalType(),
+                        survivorPositions,
+                        survivorCount
+                    );
                 }
-                yield readListLongColumn(input, maxDef, rows, blockFactory, tally);
+                yield readListLongColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
             }
-            case UNSIGNED_LONG -> readListUnsignedLongColumn(input, maxDef, rows, blockFactory, tally);
-            case DOUBLE -> readListDoubleColumn(input, maxDef, rows, blockFactory, tally);
-            case BOOLEAN -> readListBooleanColumn(input, maxDef, rows, blockFactory, tally);
-            case KEYWORD, TEXT -> readListBytesRefColumn(input, info, rows, blockFactory, tally);
-            case DATETIME -> readListDatetimeColumn(input, info, rows, blockFactory, columnName, warnings, failedPositionSink, tally);
-            case DATE_NANOS -> readListDateNanosColumn(input, info, rows, blockFactory, tally, informationalWarningSink);
+            case UNSIGNED_LONG -> readListUnsignedLongColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
+            case DOUBLE -> readListDoubleColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
+            case BOOLEAN -> readListBooleanColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
+            case KEYWORD, TEXT -> readListBytesRefColumn(input, info, rows, blockFactory, tally, survivorPositions, survivorCount);
+            case DATETIME -> readListDatetimeColumn(
+                input,
+                info,
+                rows,
+                blockFactory,
+                columnName,
+                warnings,
+                failedPositionSink,
+                tally,
+                survivorPositions,
+                survivorCount
+            );
+            case DATE_NANOS -> readListDateNanosColumn(
+                input,
+                info,
+                rows,
+                blockFactory,
+                tally,
+                informationalWarningSink,
+                survivorPositions,
+                survivorCount
+            );
             default -> {
                 skipListValues(input, rows);
-                yield blockFactory.newConstantNullBlock(rows);
+                yield blockFactory.newConstantNullBlock(outRows);
             }
         };
         // Only after the block is built: a read that threw produced no answer, so it has nothing to caveat.
@@ -1423,6 +1528,35 @@ final class ParquetColumnDecoding {
             lossWarnings.addOnce(nullListElementsMessage(columnName));
         }
         return block;
+    }
+
+    private static void readListRows(
+        ListColumnReader input,
+        int maxDef,
+        int rows,
+        Block.Builder builder,
+        Runnable appender,
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
+    ) {
+        if (survivorPositions == null) {
+            for (int row = 0; row < rows; row++) {
+                readListRow(input, maxDef, builder, appender, tally);
+            }
+            return;
+        }
+        int survivorIdx = 0;
+        for (int row = 0; row < rows; row++) {
+            if (survivorIdx < survivorCount && row == survivorPositions[survivorIdx]) {
+                readListRow(input, maxDef, builder, appender, tally);
+                survivorIdx++;
+            } else {
+                skipListValues(input, 1);
+            }
+        }
+        assert survivorIdx == survivorCount
+            : "expected [" + survivorCount + "] survivors within [" + rows + "] rows, got [" + survivorIdx + "]";
     }
 
     /**
@@ -1489,13 +1623,14 @@ final class ParquetColumnDecoding {
         int maxDef,
         int rows,
         BlockFactory blockFactory,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
-        try (var builder = blockFactory.newIntBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newIntBlockBuilder(outRows)) {
             Runnable appender = () -> builder.appendInt(input.reader().getInteger());
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1505,13 +1640,14 @@ final class ParquetColumnDecoding {
         int maxDef,
         int rows,
         BlockFactory blockFactory,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
-        try (var builder = blockFactory.newLongBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newLongBlockBuilder(outRows)) {
             Runnable appender = () -> builder.appendLong(input.reader().getLong());
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1527,16 +1663,17 @@ final class ParquetColumnDecoding {
         int rows,
         BlockFactory blockFactory,
         NullElementTally tally,
-        @Nullable LogicalTypeAnnotation logical
+        @Nullable LogicalTypeAnnotation logical,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
         boolean unsigned = isUnsignedInt32(logical);
-        try (var builder = blockFactory.newLongBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newLongBlockBuilder(outRows)) {
             Runnable appender = unsigned
                 ? () -> builder.appendLong(Integer.toUnsignedLong(input.reader().getInteger()))
                 : () -> builder.appendLong(input.reader().getInteger());
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1551,13 +1688,14 @@ final class ParquetColumnDecoding {
         int maxDef,
         int rows,
         BlockFactory blockFactory,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
-        try (var builder = blockFactory.newLongBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newLongBlockBuilder(outRows)) {
             Runnable appender = () -> builder.appendLong(encodeUnsignedLong(input.reader().getLong()));
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1567,13 +1705,14 @@ final class ParquetColumnDecoding {
         int maxDef,
         int rows,
         BlockFactory blockFactory,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
-        try (var builder = blockFactory.newDoubleBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newDoubleBlockBuilder(outRows)) {
             Runnable appender = () -> builder.appendDouble(input.reader().getDouble());
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1583,13 +1722,14 @@ final class ParquetColumnDecoding {
         int maxDef,
         int rows,
         BlockFactory blockFactory,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
-        try (var builder = blockFactory.newBooleanBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newBooleanBlockBuilder(outRows)) {
             Runnable appender = () -> builder.appendBoolean(input.reader().getBoolean());
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1599,20 +1739,21 @@ final class ParquetColumnDecoding {
         ColumnInfo info,
         int rows,
         BlockFactory blockFactory,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
         int maxDef = info.maxDefLevel();
         // UUID-annotated bytes are raw 16-byte payloads: format them as hex (matching the scalar path)
         // rather than sanitizing, which would mangle valid UUID bytes into replacement characters.
         boolean isUuid = info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
-        try (var builder = blockFactory.newBytesRefBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newBytesRefBlockBuilder(outRows)) {
             Runnable appender = isUuid ? () -> {
                 byte[] bytes = input.reader().getBinary().getBytes();
                 builder.appendBytesRef(new BytesRef(uuidText(bytes, 0, bytes.length)));
             } : () -> builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(input.reader().getBinary().getBytes())));
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1625,7 +1766,9 @@ final class ParquetColumnDecoding {
         @Nullable String columnName,
         @Nullable SkipWarnings warnings,
         @Nullable IntConsumer failedPositionSink,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
         // The element's decode is classified exactly as a flat column's (see DatetimeDecode), so a LIST and a
         // scalar of the same physical shape read the same way. Keying it on the physical name alone handed every
@@ -1637,9 +1780,21 @@ final class ParquetColumnDecoding {
             // scalar with the column's declared format (ISO default), mirroring the flat decode paths. A parse
             // failure follows castBlock's multi-value rule (the element is removed, or the failure propagates when
             // strict).
-            return readListStringDatetimeColumn(input, info, rows, blockFactory, columnName, warnings, failedPositionSink, tally);
+            return readListStringDatetimeColumn(
+                input,
+                info,
+                rows,
+                blockFactory,
+                columnName,
+                warnings,
+                failedPositionSink,
+                tally,
+                survivorPositions,
+                survivorCount
+            );
         }
-        try (var builder = blockFactory.newLongBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newLongBlockBuilder(outRows)) {
             int maxDef = info.maxDefLevel();
             LogicalTypeAnnotation logical = info.logicalType();
             Runnable appender = switch (decode) {
@@ -1652,9 +1807,7 @@ final class ParquetColumnDecoding {
                 };
                 case STRING_PARSE -> throw new AssertionError("handled before the loop: " + decode);
             };
-            for (int row = 0; row < rows; row++) {
-                readListRow(input, maxDef, builder, appender, tally);
-            }
+            readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }
     }
@@ -1679,13 +1832,22 @@ final class ParquetColumnDecoding {
         @Nullable String columnName,
         @Nullable SkipWarnings warnings,
         @Nullable IntConsumer failedPositionSink,
-        NullElementTally tally
+        NullElementTally tally,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
         int maxDef = info.maxDefLevel();
         DateFormatter dateFormatter = info.dateFormatter();
         boolean skipRow = failedPositionSink != null;
-        try (var builder = blockFactory.newLongBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (var builder = blockFactory.newLongBlockBuilder(outRows)) {
+            int survivorIdx = 0;
             for (int row = 0; row < rows; row++) {
+                if (survivorPositions != null && (survivorIdx >= survivorCount || row != survivorPositions[survivorIdx])) {
+                    skipListValues(input, 1);
+                    continue;
+                }
+                int outPos = survivorPositions != null ? survivorIdx++ : row;
                 input.ensureRowStart();
                 boolean open = false;
                 boolean rowDropped = false;
@@ -1713,7 +1875,7 @@ final class ParquetColumnDecoding {
                             } catch (IllegalArgumentException | DateTimeException e) {
                                 if (skipRow) {
                                     DeclaredTypeCoercions.onCoercionFailure(columnName, DataType.KEYWORD, DataType.DATETIME, e, warnings);
-                                    failedPositionSink.accept(row);
+                                    failedPositionSink.accept(outPos);
                                     rowDropped = true;
                                 } else {
                                     DeclaredTypeCoercions.onCoercionFailure(
@@ -1740,6 +1902,8 @@ final class ParquetColumnDecoding {
                     builder.appendNull();
                 }
             }
+            assert survivorPositions == null || survivorIdx == survivorCount
+                : "expected [" + survivorCount + "] survivors within [" + rows + "] rows, got [" + survivorIdx + "]";
             return builder.build();
         }
     }
@@ -1762,16 +1926,27 @@ final class ParquetColumnDecoding {
         int rows,
         BlockFactory blockFactory,
         NullElementTally tally,
-        @Nullable Consumer<String> informationalWarningSink
+        @Nullable Consumer<String> informationalWarningSink,
+        @Nullable int[] survivorPositions,
+        int survivorCount
     ) {
         int maxDef = info.maxDefLevel();
         LogicalTypeAnnotation logical = info.logicalType();
         boolean micros = isMicrosTemporal(logical);
         boolean[] anyOverflow = { false };
-        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(rows)) {
+        int outRows = survivorPositions != null ? survivorCount : rows;
+        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(outRows)) {
+            int survivorIdx = 0;
             for (int row = 0; row < rows; row++) {
-                readDateNanosListRow(input, maxDef, micros, logical, builder, anyOverflow, tally);
+                if (survivorPositions == null || (survivorIdx < survivorCount && row == survivorPositions[survivorIdx])) {
+                    readDateNanosListRow(input, maxDef, micros, logical, builder, anyOverflow, tally);
+                    survivorIdx++;
+                } else {
+                    skipListValues(input, 1);
+                }
             }
+            assert survivorPositions == null || survivorIdx == survivorCount
+                : "expected [" + survivorCount + "] survivors within [" + rows + "] rows, got [" + survivorIdx + "]";
             if (anyOverflow[0]) {
                 warnTimestampOutOfRange(info, informationalWarningSink);
             }

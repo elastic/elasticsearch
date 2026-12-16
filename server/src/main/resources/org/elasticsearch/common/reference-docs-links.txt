@@ -55,3 +55,4 @@ MACHINE_LEARNING_SETTINGS                                       reference/elasti
 SEARCH_TASK_WATCHDOG                                            reference/elasticsearch/configuration-reference/search-settings#search-task-watchdog-settings
 ESQL_HISTOGRAM_FIELDS_HISTORICAL_DATA                           reference/query-languages/esql/esql-histogram-fields#query-historical-data-alongside-new-data
 CLUSTER_STATE_ENCRYPTION                                        reference/elasticsearch/cluster-state-encryption-key
+REDACT_PROCESSOR_WATCHDOG                                       reference/ingest-processor/redact-processor#grok-watchdog-redact

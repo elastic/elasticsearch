@@ -86,7 +86,7 @@ final class AshProjectionRegistry implements Accountable {
      * pending sum, see {@link #takePendingSum}, and once any W is shared, the accumulator is discarded. An accumulator that
      * discards its sum, which has no variance, stays registered, so the field's flushes train as before, until a W is
      * shared by a merge or a large flush, which removes it, or the shard restarts. A new accumulator reserves its memory on
-     * {@code breaker}. A registry that isn't the shard's, whose directory isn't wrapped, starts none: no other flush would add
+     * {@code breaker}; one the breaker refused is replaced by a new one. A registry that isn't the shard's, whose directory isn't wrapped, starts none: no other flush would add
      * to it, and no merge would learn from its sum.
      */
     Optional<SecondMomentAccumulator> accumulator(
@@ -101,11 +101,12 @@ final class AshProjectionRegistry implements Accountable {
         }
         // a W is shared, or a sum pending, before its field's accumulator is removed, so none is created after that
         return Optional.ofNullable(
-            accumulators.computeIfAbsent(
+            accumulators.compute(
                 field,
-                f -> shared(f, originalDim, nDims).isPresent() || pendingSums.containsKey(f)
-                    ? null
+                (f, current) -> current != null && current.refused() == false ? current
+                    : shared(f, originalDim, nDims).isPresent() || pendingSums.containsKey(f) ? null
                     : new SecondMomentAccumulator(
+                        f,
                         originalDim,
                         requiredSampleSize,
                         sum -> completed(f, new PendingSum(sum, originalDim, nDims)),
@@ -117,7 +118,7 @@ final class AshProjectionRegistry implements Accountable {
 
     /** Returns the field's {@link SecondMomentAccumulator} if one was started ({@link #accumulator}) and is still registered. */
     Optional<SecondMomentAccumulator> startedAccumulator(String field) {
-        return Optional.ofNullable(accumulators.get(field));
+        return Optional.ofNullable(accumulators.get(field)).filter(accumulator -> accumulator.refused() == false);
     }
 
     /** Makes a completed sum the field's pending sum, and removes its accumulator, unless a W was shared meanwhile. */

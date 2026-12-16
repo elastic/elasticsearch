@@ -53,7 +53,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     private static final long BUFFER_BYTES = RamUsageEstimator.sizeOf(new float[BUFFER_ROWS * DIM]);
 
     private static SecondMomentAccumulator accumulator(int required, List<Completed> completed) {
-        return new SecondMomentAccumulator(DIM, required, completed::add, NoopCircuitBreaker.INSTANCE);
+        return new SecondMomentAccumulator("f", DIM, required, completed::add, NoopCircuitBreaker.INSTANCE);
     }
 
     /** Projects to half the dimensions, without Procrustes iterations; flushes of up to {@code 10 x dims} deposit all vectors. */
@@ -190,6 +190,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         AsymmetricHashingQuantizer quantizer = quantizer();
         int required = randomIntBetween(2 * quantizer.nDims(DIM), 2 * MAX_FLUSH_ROWS);
         SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            "f",
             DIM,
             required,
             sum -> fail("handed off"),
@@ -210,6 +211,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         AsymmetricHashingQuantizer quantizer = quantizer();
         int required = randomIntBetween(2 * quantizer.nDims(DIM), MAX_FLUSH_ROWS);
         SecondMomentAccumulator untouched = new SecondMomentAccumulator(
+            "f",
             DIM,
             required,
             sum -> fail("handed off"),
@@ -503,7 +505,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(1024L * 1024 * 1024);
         List<Completed> completed = new ArrayList<>();
         int required = randomIntBetween(BATCH_ROWS, 4 * BUFFER_ROWS);
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(DIM, required, completed::add, breaker);
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, required, completed::add, breaker);
         boolean discard = randomBoolean();
         int steps = randomIntBetween(1, 20);
         while (completed.isEmpty() && (discard == false || steps-- > 0)) {
@@ -541,7 +543,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS))
         );
         List<Completed> completed = new ArrayList<>();
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(DIM, 4 * BUFFER_ROWS, completed::add, breaker);
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, 4 * BUFFER_ROWS, completed::add, breaker);
         boolean refused = false;
         while (refused == false) {
             Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
@@ -561,5 +563,49 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
         Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).addTo(accumulator, quantizer);
         assertThat("discarded", breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A flush whose contribution the breaker refuses learns the W {@link AsymmetricHashingQuantizer#train} learns, and the
+     * accumulator, discarded, holds nothing on the breaker that its training shares.
+     */
+    public void testFlushWhoseContributionIsRefusedTrainsAsUsual() throws IOException {
+        AsymmetricHashingQuantizer unrestricted = quantizer();
+        int nDims = unrestricted.nDims(DIM);
+        float[] planted = VectorTestUtils.plantedSubspace(random(), DIM, nDims);
+        // too small to learn W from, so it deposits rows, or large enough to, so it adds its matrix
+        boolean learns = randomBoolean();
+        Flush flush = Flush.planted(planted, learns ? randomIntBetween(2 * nDims, MAX_FLUSH_ROWS) : randomIntBetween(1, 2 * nDims - 1));
+        // room for the flush's own training, if any, but not for the accumulator's sum or buffer
+        long training = learns
+            ? AsymmetricHashingQuantizer.trainingBytes(flush.size(), DIM, nDims, unrestricted.trainingSize(flush.size(), DIM), 0)
+            : 0;
+        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(training + 1);
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            0.5f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            null,
+            breaker
+        );
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, MAX_FLUSH_ROWS + 1, sum -> fail("handed off"), breaker);
+
+        AsymmetricHashingQuantizer.TrainedProjection trained = flush.trainIn(accumulator, quantizer, ord -> flush.vectors()[ord]);
+        AsymmetricHashingQuantizer.TrainedProjection expected = unrestricted.train(
+            ord -> flush.vectors()[ord],
+            flush.size(),
+            DIM,
+            ord -> flush.centroid()
+        );
+        assertThat(trained.wT(), equalTo(expected.wT()));
+        assertThat(trained.learned(), equalTo(learns));
+        assertThat(accumulator.refused(), is(true));
+        assertThat(breaker.getTrippedCount(), equalTo(1L));
+        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+        assertThat(breaker.getUsed(), equalTo(0L));
     }
 }

@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -461,7 +462,8 @@ public final class AsymmetricHashingQuantizer {
      * Trains W as {@link #train} does, contributing the flush's training sample to the shard's {@code accumulator} too: a
      * flush that learns its own W adds the second-moment matrix it learns W from, built once, see
      * {@link SecondMomentAccumulator#addSecondMoment}; any other deposits its sampled rows, see
-     * {@link SecondMomentAccumulator#add}.
+     * {@link SecondMomentAccumulator#add}. If the accumulator's breaker refuses the contribution, the accumulator discards
+     * itself and the flush trains all the same.
      */
     TrainedProjection trainAccumulating(
         SecondMomentAccumulator accumulator,
@@ -471,7 +473,11 @@ public final class AsymmetricHashingQuantizer {
         CheckedIntFunction<float[], IOException> centroids
     ) throws IOException {
         if (learns(count, originalDim) == false) {
-            accumulator.add(this, vectors, count, centroids);
+            try {
+                accumulator.add(this, vectors, count, centroids);
+            } catch (CircuitBreakingException e) {
+                // the accumulator logged and discarded itself
+            }
             return train(vectors, count, originalDim, centroids);
         }
         int nDims = nDims(originalDim);
@@ -479,7 +485,11 @@ public final class AsymmetricHashingQuantizer {
         try (Releasable ignored = reserve(trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations), "ash_train")) {
             TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
             if (AshUtils.trace(sample.secondMoment(), originalDim) > 0) {
-                accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());
+                try {
+                    accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());
+                } catch (CircuitBreakingException e) {
+                    // the accumulator logged and discarded itself
+                }
             }
             return learnedOrSeeded(sample, vectors, count, centroids, originalDim);
         }

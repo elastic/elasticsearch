@@ -66,6 +66,7 @@ public final class SecondMomentAccumulator implements Accountable {
     /** Two batches' worth, so that a flush of up to {@link #BATCH_ROWS} rows always fits when no batch is building. */
     static final int BUFFER_ROWS = 2 * BATCH_ROWS;
 
+    private final String field;
     private final int originalDim;
     private final int requiredSampleSize;
     private final Consumer<Completed> onComplete;
@@ -83,9 +84,11 @@ public final class SecondMomentAccumulator implements Accountable {
     private long reservedBytes;
     // written under mutex
     private volatile boolean done;
+    private volatile boolean refused;
     private volatile long ramBytesUsed = SHALLOW_RAM_BYTES_USED;
 
     /**
+     * @param field              the field whose flushes' samples are summed
      * @param originalDim        the field's vector dimensions
      * @param requiredSampleSize the rows to sum before the sum is handed off
      * @param onComplete         called once, by the flush that completed it, with the completed sum, which it must close
@@ -93,7 +96,14 @@ public final class SecondMomentAccumulator implements Accountable {
      *                           allocated; if it refuses, the accumulator discards itself and the call adding to it throws
      *                           {@link CircuitBreakingException}
      */
-    public SecondMomentAccumulator(int originalDim, int requiredSampleSize, Consumer<Completed> onComplete, CircuitBreaker breaker) {
+    public SecondMomentAccumulator(
+        String field,
+        int originalDim,
+        int requiredSampleSize,
+        Consumer<Completed> onComplete,
+        CircuitBreaker breaker
+    ) {
+        this.field = field;
         this.originalDim = originalDim;
         this.requiredSampleSize = requiredSampleSize;
         this.onComplete = onComplete;
@@ -323,6 +333,8 @@ public final class SecondMomentAccumulator implements Accountable {
         try {
             breaker.addEstimateBytesAndMaybeBreak(bytes, "ash_accumulator");
         } catch (CircuitBreakingException e) {
+            logger.warn("ASH flush sample sum for field [{}] refused by circuit breaker [{}], discarding it", field, breaker.getName());
+            refused = true;
             discardHoldingLock();
             throw e;
         }
@@ -361,6 +373,11 @@ public final class SecondMomentAccumulator implements Accountable {
         buffer = null;
         buffered = 0;
         updateRamBytesUsed();
+    }
+
+    /** Whether the breaker refused a reservation, discarding the accumulator; a new one may take its place. */
+    public boolean refused() {
+        return refused;
     }
 
     /** The accumulator, its sum, its buffered rows, and a batch building. */

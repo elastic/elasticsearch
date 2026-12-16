@@ -658,27 +658,9 @@ public final class AsymmetricHashingQuantizer {
      * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - retainedEnergyTolerance} of the
      * fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) on the segment's training
      * sample, or if there is nothing to check it on: too few vectors, or no variance in them; otherwise a new W learned from
-     * the sample, as {@link #train} learns it.
-     * <p>
-     * With dimensionality reduction, a merge keeps the W of one of its inputs this way, with its id, if W was learned from a
-     * full sample ({@code trainingFactor x dims} vectors) and fits the merged vectors: on the merged training sample,
-     * centered by cluster, the subspace it spans must retain at least {@code 1 - retainedEnergyTolerance} (5%, experimental)
-     * of its recorded retained energy. A rotation within the subspace doesn't change the energy, and the comparison is of
-     * fractions of each sample's energy, so it doesn't depend on the vectors' scale. Of several such inputs, the W used by the
-     * most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts, is not
-     * refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from
-     * scratch does (#160522). A shift between embedding models brings the fraction down (the flush check measured 0.51 of
-     * the recorded value), and so does a shift to directions orthogonal to W's subspace, which a refinement of W would not
-     * follow, as W's subspace is then nearly invariant under the merged second-moment matrix.
-     * <p>
-     * W is not compared with the subspace refined from it on the merged sample. That subspace is fitted to the sample it is
-     * compared on, so it retains more of it than any W learned from other vectors of the same distribution: by more than 2%
-     * on merges of a few thousand vectors, and on msmarco (1024 to 512 dimensions) even on full samples. Such a comparison
-     * rejected W on merges of vectors W fit, each of which then learned its own, leaving a shard with many distinct W.
-     * <p>
-     * Otherwise a merge warm-starts from the learned input W with the most live vectors, see {@link #trainWarmStart}, or
-     * trains. Without dimensionality reduction it always does: every rotation of the whole space retains all the energy, so
-     * the check cannot judge it.
+     * the sample, as {@link #train} learns it. The fractions depend neither on the vectors' scale nor on a rotation within
+     * the subspace. A W that doesn't fit is not refined, as a short refinement stays anchored to it. Without dimensionality
+     * reduction every rotation retains all the energy, so the check cannot judge a W.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,

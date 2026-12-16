@@ -26,41 +26,21 @@ import java.util.Optional;
 import java.util.function.BiConsumer;
 
 /**
- * The training samples of a shard's flushes of one field, summed into the second-moment matrix from which the W the
- * shard's segments share is learned, once they cover a full training sample. How the shard shares W, and when it starts
- * and drops an accumulator, is described in {@code AshProjectionRegistry}.
+ * Sums the training samples of a shard's flushes of one field into the second-moment matrix the shared W is learned from,
+ * until they cover the required sample; see {@code AshProjectionRegistry} for when one starts and is dropped.
  * <p>
- * A flush contributes in one of two ways. A flush too small to learn W from deposits the rows of its training sample, its
- * sampled vectors centered by cluster and normalized, in a buffer, and once the buffered rows make a batch, of at least
- * {@link #BATCH_ROWS} rows or fewer if they complete the sample, and no batch is building, takes them as a batch: it builds
- * the batch's second-moment matrix and adds it to the sum, and if that completes the sample, hands the sum off. Depositing
- * is cheap, O(rows x dims), and done under one lock, which also guards the sum and whether a batch is building; building a
- * batch, O(rows x dims^2), is expensive and done outside it, one at a time. So flushes, which arrive in bursts, all deposit
- * rather than skip while one builds. A flush that adds its batch to the sum also takes the rows deposited meanwhile if they
- * complete the sample, and sums them in turn, so that the last rows don't wait for a later flush, which might never come;
- * rows that make a batch but don't complete the sample are left for the next flush that deposits. A flush that learns its
- * own W already builds the second-moment matrix of its training sample, so it {@link #addSecondMoment adds} that matrix to
- * the sum under the lock instead, O(dims^2), and is never limited by the buffer; if that completes the sample, a batch
- * building meanwhile is dropped when its build ends. Either way a flush, and a refresh waiting on it, spends at most its own
- * batch and one completing batch in the accumulator; it never learns the shared W, and trains as without the accumulator.
+ * A flush too small to learn W from deposits its sampled rows, centered by cluster and normalized, in a buffer of up to
+ * {@link #BUFFER_ROWS} rows, dropping those that don't fit. Once the buffered rows make a batch, of {@link #BATCH_ROWS} rows
+ * or fewer that complete the sample, the flush builds the batch's matrix outside the lock, adds it to the sum, and then takes
+ * the rows deposited meanwhile if they complete the sample. A flush that learns its own W {@link #addSecondMoment adds} its
+ * matrix instead. One lock guards the sum, the buffer and whether a batch builds; at most one batch builds at a time, and one
+ * that ends after the sum completed or was discarded is dropped. The flush that completes the sum hands it off, unless it
+ * has no variance.
  * <p>
- * The buffer holds up to {@link #BUFFER_ROWS} rows. A flush deposits as many rows of its sample as fit, a smaller random sample,
- * and none once the buffer is full while a batch builds: only a sample is needed, and there are many flushes, so dropping
- * rows only delays the sum. If the completed sum has no variance, every summed vector being its centroid, it is discarded
- * rather than handed off. {@link #discard} doesn't wait for a batch building: the batch is dropped when its build ends.
- * <p>
- * The memory used, all counted in {@link #ramBytesUsed}, from the first deposit until the sum is handed off or the
- * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768), from
- * the first batch taken or matrix added, before any is built, so that a refusal comes before any work; the buffer, which
- * grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims} floats (12.6 MB at 3072 dimensions);
- * and while a batch builds, its rows, their transpose and their {@code dims x dims} matrix. All of it is reserved on the
- * breaker before it is allocated, and released as it is dropped; a completed sum keeps its matrix's reservation until it
- * is closed. The accumulator reserves nothing that would take the breaker's used bytes beyond {@link #MAX_BREAKER_SHARE}
- * of its limit: the sum is optional, while the training of flushes and merges, which shares the breaker, is not, so it
- * keeps at least half the breaker. If the breaker refuses, or the reservation would go beyond that share, the accumulator
- * discards itself, and the flush trains as without it. A field whose flushes never complete the sample, as in a small
- * shard, holds its sum and buffer until the shard goes inactive or closes, which discards the accumulator. A matrix a
- * flush adds is the flush's own, as in training.
+ * The sum, from the first batch taken or matrix added, the buffer and a batch building are reserved on the breaker before
+ * they are allocated. A handed-off sum keeps its reservation until closed; {@link #discard} releases the rest, a batch
+ * building when its build ends. A reservation that would take the breaker beyond {@link #MAX_BREAKER_SHARE} of its limit,
+ * or that the breaker refuses, discards the accumulator, which stays {@link #refused}; the flush trains as without it.
  */
 public final class SecondMomentAccumulator implements Accountable {
 
@@ -71,7 +51,7 @@ public final class SecondMomentAccumulator implements Accountable {
     static final int BATCH_ROWS = 512;
     /** Two batches' worth, so that a flush of up to {@link #BATCH_ROWS} rows always fits when no batch is building. */
     static final int BUFFER_ROWS = 2 * BATCH_ROWS;
-    /** The share of the breaker's limit beyond which the accumulator reserves nothing, see the class Javadoc. */
+    /** The share of the breaker's limit beyond which the accumulator reserves nothing, see {@link #reserve}. */
     static final double MAX_BREAKER_SHARE = 0.5;
 
     private final String field;

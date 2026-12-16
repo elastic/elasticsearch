@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
@@ -75,6 +76,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -3906,6 +3908,175 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         });
     }
 
+    public void testMultiPagePrefixReleasesPagerAfterFinalCachedSliceSoLiveTailFits() throws Exception {
+        int prefixCount = FileSplitProvider.SYNTHETIC_PAGE_SIZE + 200;
+        int liveCount = 900;
+        List<StorageEntry> files = csvFiles(prefixCount + liveCount);
+        files.sort(Comparator.comparing(e -> e.path().toString()));
+        ListingWalkHarness harness = new ListingWalkHarness(files, liveCount);
+        Settings largeCacheSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "32mb")
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(largeCacheSettings);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            FileSourceFactory factory = wiredFactory(reg, cache, largeCacheSettings);
+            FileSplitProvider fsp = (FileSplitProvider) factory.splitProvider();
+            ListingCacheKey key = defaultPrefixKey();
+            long gen = cache.captureListingGeneration(key);
+            assertTrue(
+                cache.publishPrefixListingIfLonger(key, files.subList(0, prefixCount), Integer.toString(prefixCount), prefixCount, gen) > 0
+            );
+            long snapshotBytes = cache.getPrefixListingIfPresent(key).estimatedBytes();
+            long liveListingBytes = (long) liveCount * FileList.LISTING_BYTES_PER_ENTRY;
+            long livePhase2Bytes = (long) liveCount * Phase2Reservation.SHELL_BYTES;
+            long livePageBytes = liveListingBytes + livePhase2Bytes;
+            long capBytes = snapshotBytes + 100L * (FileList.LISTING_BYTES_PER_ENTRY + Phase2Reservation.SHELL_BYTES);
+            assertTrue("cap must fit a live tail page alone", livePageBytes <= capBytes);
+            assertTrue("cap must reject live tail page while snapshot stays pinned", snapshotBytes + livePageBytes > capBytes);
+
+            // Arm 1: deterministic refill-only check — drain cached slices, verify breaker drops to 0 before live tail,
+            // then refill the live page and verify usage is only the live page's share.
+            AtomicLong held = new AtomicLong();
+            AtomicInteger trips = new AtomicInteger();
+            SplitDiscoveryContext ctx = pagedContext().withLive(() -> false, cappedPageMemory(() -> capBytes, held, trips));
+            SplitDiscoveryResult p1 = fsp.discoverSplits(ctx);
+            assertEquals(0, harness.listObjectPages());
+            assertNotNull(p1.resume());
+            assertNotNull(p1.resume().fanOut());
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                p1.splits(),
+                new ListingContinuation(ctx, p1.resume(), null, p1.planningReservation())
+            );
+            queue.setRefill(
+                (cont, cancelled, listener) -> fsp.listListingPageAsync(
+                    cont.refillContext(cancelled, cont.seed().listingMemory()),
+                    FileSplitProvider.CUMULATIVE_DISCOVERED_CAP,
+                    io,
+                    null,
+                    null,
+                    ActionListener.wrap(listed -> io.execute(() -> {
+                        try {
+                            listener.onResponse(fsp.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), listed));
+                        } catch (Exception e) {
+                            Releasables.close(listed.listingReservation());
+                            listener.onFailure(e);
+                        }
+                    }), listener::onFailure)
+                )
+            );
+            List<String> paths = new ArrayList<>();
+            try {
+                int cachedDrained = 0;
+                while (cachedDrained < prefixCount) {
+                    ExternalSplit split = queue.nextSplit();
+                    if (split == null) {
+                        PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                        queue.refill(() -> false).addListener(refill);
+                        refill.actionGet(10, TimeUnit.SECONDS);
+                        split = queue.nextSplit();
+                    }
+                    assertNotNull(split);
+                    paths.add(((FileSplit) split).path().toString());
+                    cachedDrained++;
+                }
+                assertEquals("all cached slices must finish with 0 live LISTs", 0, harness.listObjectPages());
+                assertEquals("breaker usage must drop to 0 after draining the cached prefix", 0L, held.get());
+
+                PlainActionFuture<Void> liveRefill = new PlainActionFuture<>();
+                queue.refill(() -> false).addListener(liveRefill);
+                liveRefill.actionGet(10, TimeUnit.SECONDS);
+                assertEquals("live tail must issue 1 LIST", 1, harness.listObjectPages());
+                assertEquals("breaker usage must drop to only the live page's share", livePhase2Bytes, held.get());
+                ExternalSplit liveSplit;
+                while ((liveSplit = queue.nextSplit()) != null) {
+                    paths.add(((FileSplit) liveSplit).path().toString());
+                }
+                assertFalse(queue.needsRefill());
+            } finally {
+                queue.close();
+            }
+            assertEquals(0L, held.get());
+            assertEquals(files.stream().map(e -> e.path().toString()).toList(), paths);
+
+            // Arm 2: wired LIMIT path (lowWater = 0, prefetch active); live tail prefetch + plan must fit after final cached slice.
+            AtomicLong wiredHeld = new AtomicLong();
+            SplitDiscoveryContext wiredCtx = pagedContext().withLive(
+                () -> false,
+                cappedPageMemory(() -> capBytes, wiredHeld, new AtomicInteger())
+            );
+            SplitDiscoveryResult w1 = fsp.discoverSplits(wiredCtx);
+            assertNotNull(w1.resume());
+            ExternalSliceQueue wiredQueue = new ExternalSliceQueue(
+                w1.splits(),
+                new ListingContinuation(wiredCtx, w1.resume(), null, w1.planningReservation())
+            );
+            List<String> wiredPaths = new ArrayList<>();
+            try {
+                factory.operatorFactory().create(wiredOpCtx(io, wiredQueue));
+                while (true) {
+                    ExternalSplit s = wiredQueue.nextSplit();
+                    if (s != null) {
+                        wiredPaths.add(((FileSplit) s).path().toString());
+                        continue;
+                    }
+                    if (wiredQueue.needsRefill() == false) {
+                        break;
+                    }
+                    PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                    wiredQueue.refill(() -> false).addListener(refill);
+                    refill.actionGet(10, TimeUnit.SECONDS);
+                }
+            } finally {
+                wiredQueue.close();
+            }
+            assertEquals(0L, wiredHeld.get());
+            assertEquals(files.stream().map(e -> e.path().toString()).toList(), wiredPaths);
+
+            // Arm 3: wired reducing path (lowWater = 1) with prefetch + planPage; live tail prefetch and plan must both fit.
+            AtomicLong reducingHeld = new AtomicLong();
+            SplitDiscoveryContext reducingCtx = reducingPagedContext(PATTERN).withLive(
+                () -> false,
+                cappedPageMemory(() -> capBytes, reducingHeld, new AtomicInteger())
+            );
+            SplitDiscoveryResult r1 = fsp.discoverSplits(reducingCtx);
+            assertNotNull(r1.resume());
+            ExternalSliceQueue reducingQueue = new ExternalSliceQueue(
+                r1.splits(),
+                new ListingContinuation(reducingCtx, r1.resume(), null, r1.planningReservation()),
+                1,
+                0
+            );
+            List<String> reducingPaths = new ArrayList<>();
+            try {
+                factory.operatorFactory().create(wiredOpCtx(io, reducingQueue));
+                while (true) {
+                    ExternalSplit s = reducingQueue.nextSplit();
+                    if (s != null) {
+                        reducingPaths.add(((FileSplit) s).path().toString());
+                        continue;
+                    }
+                    if (reducingQueue.needsRefill() == false) {
+                        break;
+                    }
+                    PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                    reducingQueue.refill(() -> false).addListener(refill);
+                    refill.actionGet(10, TimeUnit.SECONDS);
+                }
+            } finally {
+                reducingQueue.close();
+            }
+            assertEquals(0L, reducingHeld.get());
+            assertEquals(files.stream().map(e -> e.path().toString()).toList(), reducingPaths);
+        } finally {
+            terminate(io);
+        }
+    }
+
     public void testFastConsumerJoinsInFlightPrefetchAfterPrefixWithoutSecondList() throws Exception {
         ListingWalkHarness harness = new ListingWalkHarness(csvFiles(6), 2);
         withCachedEnv(Settings.EMPTY, harness, (cache, reg, fsp) -> {
@@ -4095,12 +4266,16 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
     }
 
     private static FileSourceFactory wiredFactory(StorageProviderRegistry reg, ExternalSourceCacheService cache) {
-        DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+        return wiredFactory(reg, cache, CACHE_SETTINGS);
+    }
+
+    private static FileSourceFactory wiredFactory(StorageProviderRegistry reg, ExternalSourceCacheService cache, Settings settings) {
+        DatasetListingService ls = new DatasetListingService(settings, cache, null, null, null);
         return new FileSourceFactory(
             reg,
             csvFormats(),
             new DecompressionCodecRegistry(),
-            CACHE_SETTINGS,
+            settings,
             null,
             LocalFileAccess.UNRESTRICTED,
             ExternalSourceMetrics.NOOP,

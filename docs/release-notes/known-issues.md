@@ -8,6 +8,12 @@ mapped_pages:
 
 Known issues are significant defects or limitations that may impact your implementation. These issues are actively being worked on and will be addressed in a future release. Review the Elasticsearch known issues to help you make informed decisions, such as upgrading to a new version.
 
+## Redact processor timeout in earlier 9.x versions [redact-watchdog-known-issue]
+
+In {{es}} 9.0.0 through 9.5.8 and in 9.6.0, the [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) does not enforce `ingest.grok.watchdog.max_execution_time`, despite the documented behavior. Expensive patterns can run without the configured execution-time limit and occupy a write thread pool (`write` in 9.0.x, `write_coordination` in 9.1 or later). Increasing or decreasing the watchdog timeout does not limit Redact pattern matching in these versions.
+
+The fix in [#162786](https://github.com/elastic/elasticsearch/pull/162786) enforces the timeout starting with 9.5.9, 9.6.1, and 9.7.0. Before upgrading, review the [impact and mitigation for your deployment type](/release-notes/breaking-changes/redact-watchdog.md), because slow patterns that completed in earlier versions can time out. Refer to [#162787](https://github.com/elastic/elasticsearch/issues/162787) for further details.
+
 ## 9.5.2 [elasticsearch-9.5.2-known-issues]
 
 * A bulk indexing operation which is being processed on the node holding the primary shard exactly when this node crosses the [indexing pressure limit](/reference/elasticsearch/configuration-reference/indexing-pressure-settings.md) can process some of the bulk items on the primary shard without replicating them, causing the contents of any replicas to diverge from those of the primary. The processed items can be intermittently returned by searches while the divergence persists, but these items were not acknowledged writes and may eventually be discarded. The divergence blocks shards from trimming their [translog](/reference/elasticsearch/index-settings/translog.md), consuming excessive disk space, and can also cause very long-running [recoveries](/reference/elasticsearch/configuration-reference/index-recovery-settings.md) that attempt to replay all operations starting from the ones that were not replicated.
@@ -208,11 +214,11 @@ This issue will be fixed in a future patch release (see [PR #126990](https://git
   MGLRU was introduced in Linux kernel 6.1 and is enabled by default in some Linux distributions, including Ubuntu 24.04.
   An interaction between MGLRU and Lucene's read advice behavior can result in excessive major page faults and I/O activity during vector operations.
   To determine whether MGLRU is enabled, run:
-  
+
   ```bash
   cat /sys/kernel/mm/lru_gen/enabled
   ```
-  
+
   A value of `0x0007` indicates that MGLRU and all its currently supported features are enabled.
   This issue is fixed in {{es}} 8.17.5 and later, 8.18.1 and later, and 9.0.2 and later.
   It does not affect {{es}} 8.19.

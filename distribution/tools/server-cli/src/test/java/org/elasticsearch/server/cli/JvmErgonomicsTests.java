@@ -99,6 +99,13 @@ public class JvmErgonomicsTests extends ESTestCase {
         );
     }
 
+    public void testFinalOptionsFoundWhenVmOutputIsSentToStderr() throws Exception {
+        // the final flags are printed by the JVM, which -XX:+DisplayVMOutputToStderr would move from stdout to stderr
+        var options = JvmOption.findFinalOptions(Arrays.asList("-Xmx1g", "-XX:+DisplayVMOutputToStderr"));
+        assertThat(JvmOption.extractMaxHeapSize(options), equalTo(1L << 30));
+        assertThat(JvmOption.extractMaxDirectMemorySize(options), equalTo(0L));
+    }
+
     public void testExtractSystemProperties() {
         Map<String, String> expectedSystemProperties = new HashMap<>();
         expectedSystemProperties.put("file.encoding", "UTF-8");

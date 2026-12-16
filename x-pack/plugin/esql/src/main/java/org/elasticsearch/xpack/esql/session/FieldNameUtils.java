@@ -116,8 +116,9 @@ public class FieldNameUtils {
     }
 
     /**
-     * The names a {@code QSTR} with a literal query searches, or none when it is not one. {@code NESTED_ANY} reports a query it
-     * cannot read once the plan is analyzed.
+     * The names a {@code QSTR} with a literal query searches, or none when it is not one. A query that is not a literal, even one
+     * that folds, is not resolved yet, so a key of a {@code flattened} field it searches is not asked for and {@code NESTED_ANY}
+     * refuses it as outside the nested scope. {@code NESTED_ANY} reports a query it cannot read once the plan is analyzed.
      */
     private static Set<String> namesInQueryString(UnresolvedFunction function) {
         List<Expression> arguments = function.children();

@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.inference.services.jinaai.JinaAIServiceSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.common.parser.StatefulValue.applyUpdate;
@@ -61,6 +62,19 @@ public class JinaAITextEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServ
         boolean dimensionsSetByUser,
         @Nullable RateLimitSettings rateLimitSettings
     ) {
+        this(modelId, similarity, dimensions, maxInputTokens, embeddingType, dimensionsSetByUser, null, rateLimitSettings);
+    }
+
+    public JinaAITextEmbeddingServiceSettings(
+        String modelId,
+        @Nullable SimilarityMeasure similarity,
+        @Nullable Integer dimensions,
+        @Nullable Integer maxInputTokens,
+        @Nullable JinaAIEmbeddingType embeddingType,
+        boolean dimensionsSetByUser,
+        @Nullable URI url,
+        @Nullable RateLimitSettings rateLimitSettings
+    ) {
         super(
             modelId,
             similarity,
@@ -69,6 +83,7 @@ public class JinaAITextEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServ
             embeddingType,
             dimensionsSetByUser,
             DEFAULT_MULTIMODAL_MODEL,
+            url,
             rateLimitSettings
         );
     }
@@ -86,6 +101,7 @@ public class JinaAITextEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServ
             maxInputTokens(),
             getEmbeddingType(),
             dimensionsSetByUser(),
+            url(),
             rateLimitSettings()
         );
     }
@@ -126,6 +142,7 @@ public class JinaAITextEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServ
             Integer maxInputTokens,
             JinaAIEmbeddingType embeddingType,
             boolean dimensionsSetByUser,
+            URI url,
             RateLimitSettings rateLimitSettings
         ) {
             return new JinaAITextEmbeddingServiceSettings(
@@ -135,6 +152,7 @@ public class JinaAITextEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServ
                 maxInputTokens,
                 embeddingType,
                 dimensionsSetByUser,
+                url,
                 rateLimitSettings
             );
         }
@@ -156,6 +174,7 @@ public class JinaAITextEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServ
                 applyUpdate(maxInputTokens, existing.maxInputTokens()),
                 existing.getEmbeddingType(),
                 existing.dimensionsSetByUser(),
+                existing.url(),
                 mergedRateLimitSettings(existing)
             );
         }

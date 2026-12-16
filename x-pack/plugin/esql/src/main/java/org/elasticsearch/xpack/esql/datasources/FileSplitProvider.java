@@ -1202,7 +1202,7 @@ public class FileSplitProvider implements SplitProvider {
      */
     private SplitDiscoveryResult discoverPagedSplits(SplitDiscoveryContext handedContext) {
         boolean refill = handedContext.resume() != null;
-        if (refill == false && listingShapeAllowsPaging(handedContext) == false) {
+        if (refill == false && (listingShapeAllowsPaging(handedContext) == false || shouldFallbackToCachedEager(handedContext))) {
             return discoverSplitsOnce(handedContext.withPagedListing(false), false);
         }
         try {
@@ -1229,8 +1229,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. Hive, template, and globstar-with-literal-prefix layouts page; listing hints, a closed
-     * folder range, partition walks, and brace fan-out stay eager. A DEBUG line names the rule that declined.
+     * class. Hive, template, globstar-with-literal-prefix, and pure {@code _file.*} hints on text globs
+     * page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks/fan-out stay eager.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1266,8 +1266,9 @@ public class FileSplitProvider implements SplitProvider {
             context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
             PartitionSpec.fromConfig(config)
         );
-        if (hints.isEmpty() == false) {
-            LOGGER.debug("paged listing declined: listing hints");
+        if (GlobExpander.partitionPruningHints(hints).isEmpty() == false
+            || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
+            LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
             return false;
         }
         FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
@@ -1279,18 +1280,86 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
-        String formatName = FormatNameResolver.resolve(config, pattern);
-        String extension = FormatNameResolver.extractCleanExtension(pattern);
-        String sourceType = context.metadata() == null ? null : context.metadata().sourceType();
-        if (isRangeAwareFormat(formatName) || isRangeAwareFormat(extension) || isRangeAwareFormat(sourceType)) {
-            LOGGER.debug("paged listing declined: range-aware format [{}/{}/{}]", formatName, extension, sourceType);
+        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(glob)) {
+            LOGGER.debug("paged listing declined: hinted recursive glob");
             return false;
         }
-        if (rangeAwareReader(context) instanceof RangeAwareFormatReader) {
-            LOGGER.debug("paged listing declined: range-aware reader");
+        if (hints.isEmpty() == false && hasCompleteListing(context, "hinted")) {
             return false;
+        }
+        if (isRangeAwareShape(context)) {
+            if (hints.isEmpty() == false || context.reducingScan() || context.filteredLimit() == false) {
+                LOGGER.debug("paged listing declined: range-aware format with hints, reducing scan, or without filtered LIMIT");
+                return false;
+            }
+            if (hasCompleteListing(context, "range-aware")) {
+                return false;
+            }
         }
         return true;
+    }
+
+    private boolean hasCompleteListing(SplitDiscoveryContext context, String reason) {
+        FileList files = context.fileList();
+        if (files != null && files.isResolved() && DatasetDiscovery.shared(files).schemaListingIsComplete()) {
+            LOGGER.debug("paged listing declined: {} listing already complete", reason);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isRangeAwareShape(SplitDiscoveryContext context) {
+        Map<String, Object> config = context.config();
+        String pattern = context.metadata() == null ? null : context.metadata().location();
+        if (pattern == null) {
+            return false;
+        }
+        String formatName = FormatNameResolver.resolve(config, pattern);
+        String extension = FormatNameResolver.extractCleanExtension(pattern);
+        String sourceType = context.metadata().sourceType();
+        return isRangeAwareFormat(formatName)
+            || isRangeAwareFormat(extension)
+            || isRangeAwareFormat(sourceType)
+            || rangeAwareReader(context) instanceof RangeAwareFormatReader;
+    }
+
+    private boolean hasListingHints(SplitDiscoveryContext context) {
+        return listingHintsForQuery(
+            context.filterHints(),
+            context.metadataColumnNames(),
+            context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(context.config())
+        ).isEmpty() == false;
+    }
+
+    private boolean shouldFallbackToCachedEager(SplitDiscoveryContext context) {
+        if ((isRangeAwareShape(context) || hasListingHints(context)) && hasCachedUnboundedListing(context)) {
+            LOGGER.debug("paged listing declined: unbounded listing cached");
+            return true;
+        }
+        return false;
+    }
+
+    boolean hasCachedUnboundedListing(SplitDiscoveryContext context) {
+        ExternalSourceCacheService cache = listingService.cacheService();
+        if (storageRegistry == null || cache == null || cache.isEnabled() == false) {
+            return false;
+        }
+        QueryListing l = openQueryListing(context, ListingExtents.UNBOUNDED);
+        try {
+            return listingService.hasCachedUnboundedListing(
+                l.pattern,
+                l.storagePath,
+                l.provider,
+                l.storageIdentity,
+                l.secretIdentity,
+                l.narrowing,
+                l.config,
+                l.folderRange
+            );
+        } finally {
+            StorageProviderCache.closeLease(l.provider);
+        }
     }
 
     /**
@@ -1715,10 +1784,14 @@ public class FileSplitProvider implements SplitProvider {
                 ? null
                 : new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), ListingResume.NO_SLOT, null, chainId);
             boolean eligibleRoute = (resume == null && startGen >= 0) || (resume != null && token != null && chainId > 0);
+            boolean eofNarrowingAllowed = listing.narrowing() == null
+                || (recursive == false
+                    && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty()
+                    && GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig).equals(pattern));
             ExternalSliceQueue.EofPromotion eof = filtered.nextToken() == null
                 && prefixKey != null
                 && eligibleRoute
-                && listing.narrowing() == null
+                && eofNarrowingAllowed
                 && listing.folderRange() == null
                 && FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT)
                     ? new ExternalSliceQueue.EofPromotion(prefixKey, filtered.listed(), startGen, token, chainId)
@@ -2867,6 +2940,11 @@ public class FileSplitProvider implements SplitProvider {
                 return;
             }
             requestedExecutor.execute(ActionRunnable.wrap(listener, l -> {
+                if (handedResume == null && shouldFallbackToCachedEager(handedContext)) {
+                    SplitDiscoveryContext eager = handedContext.withPagedListing(false);
+                    discoverSplitsAsyncOnce(eager, requestedExecutor, false, relistAwareListener(eager, requestedExecutor, l));
+                    return;
+                }
                 SplitDiscoveryResult result;
                 try {
                     result = listAndPlanOnePage(handedContext);
@@ -2892,7 +2970,15 @@ public class FileSplitProvider implements SplitProvider {
             return;
         }
         SplitDiscoveryContext eager = handedContext.withPagedListing(false);
-        discoverSplitsAsyncOnce(eager, requestedExecutor, false, ActionListener.wrap(listener::onResponse, e -> {
+        discoverSplitsAsyncOnce(eager, requestedExecutor, false, relistAwareListener(eager, requestedExecutor, listener));
+    }
+
+    private ActionListener<SplitDiscoveryResult> relistAwareListener(
+        SplitDiscoveryContext eager,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        return ActionListener.wrap(listener::onResponse, e -> {
             if (shouldRelistStaleObject(eager, e) == false) {
                 listener.onFailure(e);
                 return;
@@ -2905,7 +2991,7 @@ public class FileSplitProvider implements SplitProvider {
             );
             invalidateListingsFor(eager);
             discoverSplitsAsyncOnce(eager, requestedExecutor, true, listener);
-        }));
+        });
     }
 
     static boolean isReducingPagedScan(SplitDiscoveryContext context) {
@@ -3360,6 +3446,9 @@ public class FileSplitProvider implements SplitProvider {
         long probedFileBytes,
         SplitDiscoveryContext context,
         Map<String, DataType> reconciledTypes,
+        // Columns the query has as unsupported, and each file schema with them so, shared by the files that have it.
+        Set<String> unsupportedColumns,
+        Map<ExternalSchema, ExternalSchema> readSchemas,
         Map<ColumnMapping, ColumnMapping> mappingCache,
         boolean anchorPinnedFirstFileWins,
         ExternalSchema fileBackedQuerySchema,
@@ -3558,6 +3647,8 @@ public class FileSplitProvider implements SplitProvider {
             probedFileBytes,
             context,
             reconciledTypes,
+            unifiedSchema == null ? Set.of() : unifiedSchema.unsupportedNames(),
+            new ConcurrentHashMap<>(),
             mappingCache,
             anchorPinnedFirstFileWins,
             fileBackedQuerySchema,
@@ -3825,7 +3916,12 @@ public class FileSplitProvider implements SplitProvider {
             if (mapping != null && mapping.isIdentity() == false) {
                 columnMapping = batch.mappingCache().computeIfAbsent(mapping, k -> k);
             }
-            readSchema = fileSchemaInfo.fileSchema().attributes();
+            ExternalSchema fileSchema = fileSchemaInfo.fileSchema();
+            if (batch.unsupportedColumns().isEmpty() == false) {
+                // An older node fails on a type it cannot cast to unsupported, so the split does not mention one.
+                fileSchema = batch.readSchemas().computeIfAbsent(fileSchema, s -> s.withUnsupported(batch.unsupportedColumns()));
+            }
+            readSchema = fileSchema.attributes();
         }
         boolean unknownNativeTypes = ExternalSourceResolver.nativeTypesUnknown(fileSchemaInfo, batch.anchorPinnedFirstFileWins());
         return new ResolvedFile(
@@ -5993,6 +6089,7 @@ public class FileSplitProvider implements SplitProvider {
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
+        stats = withoutUnsupportedCounts(stats, reconciledTypes);
         // Type authority for the raw footer values. Prefer inferredFileTypes when set (pre-pin / pre-overlay):
         // a text UNION_BY_NAME pin stores the reconciled type on readSchema, which would make
         // file == reconciled and skip the LONG->DOUBLE convert. Fall back to readSchema when nothing
@@ -6081,6 +6178,22 @@ public class FileSplitProvider implements SplitProvider {
             declaredReadSpec.declaredTypeColumns()
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+    }
+
+    /**
+     * {@code stats} without the columns the query has as unsupported. Their counts are of values every row reads as null.
+     * Returns {@code stats} itself when it counts no such column, so the caller can keep what it built from it.
+     */
+    private static Map<String, Object> withoutUnsupportedCounts(Map<String, Object> stats, Map<String, DataType> reconciledTypes) {
+        Set<String> counted = new HashSet<>();
+        for (Map.Entry<String, DataType> column : reconciledTypes.entrySet()) {
+            if (column.getValue() == DataType.UNSUPPORTED
+                && (stats.containsKey(SourceStatisticsSerializer.columnNullCountKey(column.getKey()))
+                    || stats.containsKey(SourceStatisticsSerializer.columnValueCountKey(column.getKey())))) {
+                counted.add(column.getKey());
+            }
+        }
+        return SourceStatisticsSerializer.removeColumnStatFamilies(stats, counted, false);
     }
 
     /**

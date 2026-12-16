@@ -12,7 +12,9 @@ package org.elasticsearch.escf;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.UnicodeUtil;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceBatch;
@@ -44,8 +46,12 @@ public final class EscfBatch implements SourceBatch {
     private final long ramBytesUsed;
     /** The batch that owns the memory this batch reads: this batch, unless it is a slice. */
     private final EscfBatch root;
+    /** The references to the memory of {@link #root}, shared by its slices. The last release closes {@link #releasable}. */
+    private final RefCounted refs;
     // read only by assertions; volatile, so that they see a close made on another thread
     private volatile boolean closed;
+    // set on the root once its memory is released; read only by assertions
+    private volatile boolean released;
 
     /** In-memory construction path used by {@link EscfEncoder#buildPartition(int)}. */
     EscfBatch(SourceSchema schema, int docCount, EscfColumnData[] columnData, Releasable releasable) {
@@ -62,6 +68,7 @@ public final class EscfBatch implements SourceBatch {
         this.serialized = serialized;
         this.ramBytesUsed = serialized != null ? serialized.length() + BASE_RAM_BYTES_USED : columnsRamBytes(columnData);
         this.root = this;
+        this.refs = AbstractRefCounted.of(this::release);
     }
 
     /** Slice construction — shares backing data with the parent via adjusted column bases. */
@@ -74,6 +81,7 @@ public final class EscfBatch implements SourceBatch {
         this.serialized = serialized;
         this.ramBytesUsed = BASE_RAM_BYTES_USED;
         this.root = root;
+        this.refs = root.refs;
     }
 
     private static EscfColumn[] buildColumns(EscfColumnData[] data) {
@@ -190,19 +198,51 @@ public final class EscfBatch implements SourceBatch {
         return new EscfBatch(schema, newDocCount, slicedColumns, slicedSerialized, root);
     }
 
+    /** Closing a slice releases nothing. */
     @Override
     public void close() {
         assert closed == false : "batch already closed";
         closed = true;
+        if (root == this) {
+            refs.decRef();
+        }
+    }
+
+    private void release() {
+        released = true;
         releasable.close();
     }
 
+    @Override
+    public void incRef() {
+        refs.incRef();
+    }
+
+    @Override
+    public boolean tryIncRef() {
+        return refs.tryIncRef();
+    }
+
+    @Override
+    public boolean decRef() {
+        return refs.decRef();
+    }
+
+    @Override
+    public boolean hasReferences() {
+        return refs.hasReferences();
+    }
+
     /**
-     * Asserts that this batch, and the batch that owns its memory, are open. Does not check columns taken before the close.
+     * Asserts that this batch is open and its memory is not released. Does not check columns taken before the release.
      */
     private void assertOpen() {
-        assert closed == false : "batch already closed";
-        assert root.closed == false : "slice read after its batch closed";
+        if (root == this) {
+            assert released == false : "batch already closed";
+        } else {
+            assert closed == false : "batch already closed";
+            assert root.released == false : "slice read after its batch closed";
+        }
     }
 
     /**

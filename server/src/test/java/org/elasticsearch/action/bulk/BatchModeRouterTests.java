@@ -496,6 +496,25 @@ public class BatchModeRouterTests extends ESTestCase {
      * to make it obvious if anything other than the {@code instanceof} check ever touches it.
      */
     private static class NotAnEscfBatch implements SourceBatch {
+
+        @Override
+        public void incRef() {}
+
+        @Override
+        public boolean tryIncRef() {
+            return true;
+        }
+
+        @Override
+        public boolean decRef() {
+            return false;
+        }
+
+        @Override
+        public boolean hasReferences() {
+            return true;
+        }
+
         @Override
         public int docCount() {
             throw new UnsupportedOperationException();

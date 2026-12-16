@@ -462,9 +462,9 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     }
 
     /**
-     * Sends one shard request per entry of {@code requestsByShard}. Takes ownership of {@code shardBatches}: each batch is released
+     * Sends one shard request per entry of {@code requestsByShard}. Takes ownership of {@code shardBatches}: each batch is closed
      * when its shard request completes, or before returning if it is never dispatched. Each batch counts as coordinating bytes until
-     * it is released.
+     * it is closed. A primary on this node holds its own reference and can keep the batch's memory longer.
      */
     private void executeBulkRequestsByShard(
         Map<ShardId, List<BulkItemRequest>> requestsByShard,

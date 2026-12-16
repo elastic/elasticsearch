@@ -42,6 +42,18 @@ public class BulkShardBatchWireSerializingTests extends AbstractWireSerializingT
         return randomBulkShardBatch(newDocCount);
     }
 
+    /** A primary or a send can still write a batch whose owner closed it, as long as it holds a reference. */
+    public void testWriteToNeedsAReference() throws IOException {
+        BulkShardBatch bulkShardBatch = randomBulkShardBatch(randomIntBetween(1, 16));
+        SourceBatch batch = bulkShardBatch.getBatch();
+        assertTrue(batch.tryIncRef());
+        batch.close();
+        copyInstance(bulkShardBatch);
+        assertTrue("the write did not release its own reference", batch.decRef());
+
+        expectThrows(IllegalStateException.class, () -> copyInstance(bulkShardBatch));
+    }
+
     static BulkShardBatch randomBulkShardBatch(int docCount) {
         List<BytesReference> sources = new ArrayList<>(docCount);
         for (int i = 0; i < docCount; i++) {

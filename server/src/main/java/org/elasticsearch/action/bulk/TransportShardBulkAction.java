@@ -44,6 +44,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
@@ -71,6 +73,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
@@ -301,6 +304,31 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             var indexMetadata = clusterState.metadata().lookupProject(index).map(p -> p.index(index)).orElse(null);
             return indexMetadata == null || (indexMetadata.mapping() != null && indexMetadata.getMappingVersion() != initialMappingVersion);
         }), listener, executor(primary), postWriteRefresh, documentParsingProvider, batchContext, startBatchTime);
+    }
+
+    /**
+     * Also holds a reference to the request's batch until the primary phase completes, replicas included. A primary on the
+     * coordinating node reads the batch that the coordinator built, and the coordinator can release it first, as when the node stops.
+     *
+     * @throws IllegalStateException if the coordinator already released the batch
+     */
+    @Override
+    protected Releasable checkPrimaryLimits(BulkShardRequest request, boolean rerouteWasLocal, boolean localRerouteInitiatedByNodeClient) {
+        final BulkShardBatch bulkShardBatch = request.getBulkShardBatch();
+        if (bulkShardBatch == null) {
+            return super.checkPrimaryLimits(request, rerouteWasLocal, localRerouteInitiatedByNodeClient);
+        }
+        final SourceBatch batch = bulkShardBatch.getBatch();
+        if (batch.tryIncRef() == false) {
+            throw new IllegalStateException("shard batch of " + request.shardId() + " already released");
+        }
+        final Releasable batchRef = Releasables.releaseOnce(batch::decRef);
+        try {
+            return Releasables.wrap(super.checkPrimaryLimits(request, rerouteWasLocal, localRerouteInitiatedByNodeClient), batchRef);
+        } catch (Exception e) {
+            batchRef.close();
+            throw e;
+        }
     }
 
     @Override

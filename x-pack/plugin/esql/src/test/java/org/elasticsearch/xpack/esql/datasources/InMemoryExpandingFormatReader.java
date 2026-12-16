@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Element;
+import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.ItemsShape;
 import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Row;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
@@ -58,14 +59,19 @@ import java.util.NoSuchElementException;
 final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
 
     /**
-     * A file of this format: one line per row, its values separated by tabs and {@code \N} for a null. {@code items} is
-     * {@code []} when empty, else its elements separated by {@code |}, each {@code \N} or {@code <qty>,<sku>}.
+     * A file of this format: a first line naming the {@link ItemsShape} of {@code items}, then one line per row, its values
+     * separated by tabs and {@code \N} for a null. A list {@code items} is {@code []} when empty, else its elements separated
+     * by {@code |}, each {@code \N} or {@code <qty>,<sku>}; a keyword {@code items} is {@code x}; an absent one is not written.
      */
     static final class RowsObject extends AbstractTestStorageObject {
         private final byte[] bytes;
 
         RowsObject(List<Row> rows) {
-            this.bytes = encode(rows).getBytes(StandardCharsets.UTF_8);
+            this(rows, ItemsShape.LIST_OF_STRUCTS);
+        }
+
+        RowsObject(List<Row> rows, ItemsShape shape) {
+            this.bytes = encode(rows, shape).getBytes(StandardCharsets.UTF_8);
         }
 
         @Override
@@ -101,11 +107,18 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
 
     private static final String NULL = "\\N";
 
-    static String encode(List<Row> rows) {
-        StringBuilder out = new StringBuilder();
+    static String encode(List<Row> rows, ItemsShape shape) {
+        StringBuilder out = new StringBuilder(shape.name()).append('\n');
         for (Row row : rows) {
-            out.append(row.id()).append('\t').append(text(row.name())).append('\t');
-            if (row.items() == null) {
+            out.append(row.id()).append('\t').append(text(row.name()));
+            if (shape == ItemsShape.ABSENT) {
+                out.append('\n');
+                continue;
+            }
+            out.append('\t');
+            if (shape == ItemsShape.KEYWORD) {
+                out.append(row.items() == null ? NULL : "x");
+            } else if (row.items() == null) {
                 out.append(NULL);
             } else if (row.items().isEmpty()) {
                 out.append("[]");
@@ -130,16 +143,19 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         try (InputStream in = object.newStream()) {
             text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
+        String[] lines = text.split("\n");
+        boolean hasList = ItemsShape.valueOf(lines[0]) == ItemsShape.LIST_OF_STRUCTS;
         List<Row> rows = new ArrayList<>();
-        for (String line : text.split("\n")) {
+        for (String line : Arrays.asList(lines).subList(1, lines.length)) {
             if (line.isEmpty()) {
                 continue;
             }
             String[] values = line.split("\t", -1);
+            // A file without the list, or with another shape there, has no elements: every row reads as a null list.
             List<Element> items = null;
-            if (values[2].equals("[]")) {
+            if (hasList && values[2].equals("[]")) {
                 items = List.of();
-            } else if (values[2].equals(NULL) == false) {
+            } else if (hasList && values[2].equals(NULL) == false) {
                 items = new ArrayList<>();
                 for (String element : values[2].split("\\|", -1)) {
                     if (element.equals(NULL)) {

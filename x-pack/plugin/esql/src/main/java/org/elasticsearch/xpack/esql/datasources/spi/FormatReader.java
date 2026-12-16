@@ -274,11 +274,14 @@ public interface FormatReader extends Closeable {
     /**
      * Returns a reader that expands each of {@code columns}, a column holding a list of structs, into one row per element,
      * repeating the other columns. A list that is null or empty gives one row with null children, and so does a null
-     * element. The projection names a child {@code <column>.<path>}, with the path from {@link DatasetField#leaves()}, and
-     * never the column itself. Batch sizes, row limits and the error mode apply to the rows after expanding: a value that
-     * cannot be converted follows the error mode for the row of its element, and a bad value in another column is treated as
-     * without an expansion. A file whose list is damaged fails the read in every error mode. A pushed filter is on the other
-     * columns only. A child converts as a top-level column of the same types does; the reader converts.
+     * element. A file without the column, or with another shape there, gives one row per file row with null children. The
+     * projection names a child {@code <column>.<path>}, with the path from {@link DatasetField#leaves()}, and never the
+     * column itself: a read whose projection names the column is refused with an {@link IllegalStateException}. Batch
+     * sizes, row limits and the error mode apply to the rows after expanding: a value that cannot be converted follows the
+     * error mode for the row of its element, and a bad value in another column is treated as without an expansion. A file
+     * whose list is damaged fails the read in every error mode. A pushed filter is on the other columns only. A child's type
+     * comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may list the child or not. A child
+     * converts as a top-level column of the same types does; the reader converts.
      * <p>
      * An empty {@code columns} means no expansion, and returns {@code this}. A format that expands refuses more than one
      * column with an {@link IllegalArgumentException}: the first version expands one. A later call replaces an earlier one.

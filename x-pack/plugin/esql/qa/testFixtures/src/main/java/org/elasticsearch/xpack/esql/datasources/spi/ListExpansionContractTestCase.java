@@ -39,7 +39,8 @@ import java.util.Map;
  * the contract.
  * <p>
  * Every file has the columns of {@link #FILE_SCHEMA}: {@code id} and {@code name}, and {@code items}, a list of structs whose
- * elements have the children {@code qty} and {@code sku}.
+ * elements have the children {@code qty} and {@code sku}, unless a test asks for a file where {@code items} has another
+ * {@link ItemsShape}.
  */
 public abstract class ListExpansionContractTestCase extends ESTestCase {
 
@@ -74,12 +75,36 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
     /** A reader of this format, as the registry would hand it out; each test closes it. */
     protected abstract FormatReader newReader() throws IOException;
 
-    /** Writes {@code rows} as a file of this format with the columns of {@link #FILE_SCHEMA}. */
-    protected abstract StorageObject writeFile(List<Row> rows) throws IOException;
+    /** What a file has under the name {@code items}. */
+    public enum ItemsShape {
+        /** The list of structs of {@link #FILE_SCHEMA}. */
+        LIST_OF_STRUCTS,
+        /** No column {@code items}: the file has {@code id} and {@code name} only. */
+        ABSENT,
+        /** A keyword column {@code items}: {@code "x"} for a row whose {@link Row#items()} is not null, else null. */
+        KEYWORD
+    }
 
-    /** The context of a read; a format that needs more than the projection and the row limit adds it here. */
-    protected FormatReadContext readContext(List<String> projection, int rowLimit) {
-        return FormatReadContext.builder().projectedColumns(projection).batchSize(randomIntBetween(1, 3)).rowLimit(rowLimit).build();
+    /** Writes {@code rows} as a file of this format with {@code id}, {@code name} and {@code items} as {@code shape} says. */
+    protected abstract StorageObject writeFile(List<Row> rows, ItemsShape shape) throws IOException;
+
+    /** Writes {@code rows} as a file of this format with the columns of {@link #FILE_SCHEMA}. */
+    protected final StorageObject writeFile(List<Row> rows) throws IOException {
+        return writeFile(rows, ItemsShape.LIST_OF_STRUCTS);
+    }
+
+    /**
+     * The context of a read; a format that needs more than the projection, the row limit and the read schema adds it here.
+     *
+     * @param readSchema {@code null} unless a test passes one
+     */
+    protected FormatReadContext readContext(List<String> projection, int rowLimit, @Nullable List<DatasetField> readSchema) {
+        return FormatReadContext.builder()
+            .projectedColumns(projection)
+            .batchSize(randomIntBetween(1, 3))
+            .rowLimit(rowLimit)
+            .readSchema(readSchema)
+            .build();
     }
 
     /** A block factory for formats that need one, which charges no breaker. */
@@ -190,8 +215,11 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * A filter the format says it applies itself ({@link FilterPushdownSupport.Pushability#YES}) drops whole file rows, and
-     * so every element of them. A format that applies no filter of this shape itself has nothing to check here.
+     * A pushed filter on another column never splits a file row from its elements. A format that applies the filter itself
+     * ({@link FilterPushdownSupport.Pushability#YES}) returns exactly the elements of the rows that match. One that only uses
+     * it to skip data ({@link FilterPushdownSupport.Pushability#RECHECK}) may return more, and the engine applies the filter
+     * again above the read: the case applies it the same way, and then the rows that match must have all their elements, and
+     * those of the other rows none. Only a format that takes no such filter at all is skipped.
      */
     public void testPushedFilterOnAnotherColumnRemovesARowWithItsElements() throws IOException {
         StorageObject file = writeFile(
@@ -207,23 +235,50 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
             new EsField("id", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
         );
         Expression idIsTwo = new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 2L, DataType.LONG));
+        List<List<Object>> expected = List.of(List.of(2L, 3L), List.of(2L, 4L));
         try (FormatReader reader = newReader()) {
             FilterPushdownSupport support = reader.filterPushdownSupport();
-            assumeTrue(
-                "the format applies no such filter itself",
-                support != null && support.canPush(idIsTwo) == FilterPushdownSupport.Pushability.YES
-            );
+            FilterPushdownSupport.Pushability pushability = support == null
+                ? FilterPushdownSupport.Pushability.NO
+                : support.canPush(idIsTwo);
+            assumeTrue("the format takes no filter of this shape", pushability != FilterPushdownSupport.Pushability.NO);
             Object pushed = support.pushFilters(List.of(idIsTwo)).pushedFilter();
             assertNotNull(pushed);
             try (
                 FormatReader filtered = reader.withPushedFilter(pushed);
                 FormatReader expanding = filtered.withExpansion(List.of(items("qty")))
             ) {
-                assertEquals(
-                    List.of(List.of(2L, 3L), List.of(2L, 4L)),
-                    read(expanding, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
-                );
+                List<List<Object>> rows = read(expanding, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT);
+                List<List<Object>> rechecked = rows.stream().filter(r -> Long.valueOf(2L).equals(r.get(0))).toList();
+                assertEquals(expected, rechecked);
+                if (pushability == FilterPushdownSupport.Pushability.YES) {
+                    assertEquals(expected, rows);
+                }
             }
+        }
+    }
+
+    public void testAFileWithoutTheColumnGivesOneRowPerFileRowWithNullChildren() throws IOException {
+        List<Row> rows = List.of(new Row(1, "a", elements(element(1L, "p"), element(2L, "q"))), new Row(2, "b", null));
+        for (ItemsShape shape : List.of(ItemsShape.ABSENT, ItemsShape.KEYWORD)) {
+            StorageObject file = writeFile(rows, shape);
+            assertEquals(
+                shape.toString(),
+                List.of(row(1L, "a", null), row(2L, "b", null)),
+                readExpanded(file, items("qty"), List.of("id", "name", "items.qty"), FormatReader.NO_LIMIT)
+            );
+        }
+    }
+
+    /** A read schema that lists a child under another type is tolerated, and the child keeps the description's type. */
+    public void testAChildHasTheTypeOfTheDescriptionNotOfTheReadSchema() throws IOException {
+        StorageObject file = writeFile(List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y")))));
+        List<DatasetField> readSchema = List.of(FILE_SCHEMA.get(0), DatasetField.value("items.qty", DataType.KEYWORD, true));
+        try (FormatReader reader = newReader(); FormatReader expanding = reader.withExpansion(List.of(items("qty")))) {
+            assertEquals(
+                List.of(List.of(1L, 10L), List.of(1L, 20L)),
+                read(expanding, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT, readSchema)
+            );
         }
     }
 
@@ -277,8 +332,19 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
     /** Every row {@code reader} returns, one value per projected column; a keyword is a {@link String}. */
     protected final List<List<Object>> read(FormatReader reader, StorageObject file, List<String> projection, int rowLimit)
         throws IOException {
+        return read(reader, file, projection, rowLimit, null);
+    }
+
+    /** As {@link #read(FormatReader, StorageObject, List, int)}, with a read schema in the read's context. */
+    protected final List<List<Object>> read(
+        FormatReader reader,
+        StorageObject file,
+        List<String> projection,
+        int rowLimit,
+        @Nullable List<DatasetField> readSchema
+    ) throws IOException {
         List<List<Object>> rows = new ArrayList<>();
-        try (CloseableIterator<Page> pages = reader.read(file, readContext(projection, rowLimit))) {
+        try (CloseableIterator<Page> pages = reader.read(file, readContext(projection, rowLimit, readSchema))) {
             while (pages.hasNext()) {
                 Page page = pages.next();
                 try {

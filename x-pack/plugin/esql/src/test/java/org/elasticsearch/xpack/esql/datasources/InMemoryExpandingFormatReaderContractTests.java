@@ -22,7 +22,7 @@ public class InMemoryExpandingFormatReaderContractTests extends ListExpansionCon
     }
 
     @Override
-    protected StorageObject writeFile(List<Row> rows) {
-        return new InMemoryExpandingFormatReader.RowsObject(rows);
+    protected StorageObject writeFile(List<Row> rows, ItemsShape shape) {
+        return new InMemoryExpandingFormatReader.RowsObject(rows, shape);
     }
 }

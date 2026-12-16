@@ -4901,7 +4901,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
             return counted(emitter.emit(blocks, keptRows, producedRows));
-        } catch (CircuitBreakingException e) {
+        } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
         } catch (Exception e) {

@@ -851,6 +851,25 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** The name of a column outside the list can begin as the names of its children do. */
+    public void testFilterOnAColumnNamedLikeAChild() throws IOException {
+        String schema = "message m { optional group items.meta { optional int32 flag; } optional group items (LIST) { "
+            + "repeated group list { optional group element { optional int64 x; } } } }";
+        byte[] file = writeSchema(schema, 10, 10, (g, i) -> {
+            g.addGroup("items.meta").add("flag", i);
+            g.addGroup("items").addGroup("list").addGroup("element").add("x", (long) i);
+        });
+        Expression condition = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "items.meta.flag", DataType.INTEGER),
+            new Literal(Source.EMPTY, 3, DataType.INTEGER),
+            null
+        );
+        FormatReader reader = reader(X).withPushedFilter(new ParquetPushedExpressions(List.of(condition)));
+        List<String> expected = List.of("0,0", "1,1", "2,2");
+        assertEquals(expected, read(reader, storage(file), context(List.of("items.x", "items.meta.flag"), 4)));
+    }
+
     /** A condition on a child must not be decided by the statistics of a top-level column that has the child's name. */
     public void testPruningConditionOnAChildIsDeclined() throws IOException {
         String schema = "message m { optional int64 items.x; optional group items (LIST) { repeated group list { "

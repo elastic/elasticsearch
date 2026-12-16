@@ -151,7 +151,7 @@ public class ExpansionPlanTests extends ESTestCase {
             }
             MessageType schema = new MessageType("m", field);
             String column = IntStream.range(0, listDepth - 1).mapToObj(i -> "s" + i + ".").collect(Collectors.joining()) + "items";
-            assertEquals(listDepth, ExpansionPlan.find(schema, column).length);
+            assertEquals(listDepth, ExpansionPlan.find(schema, column, ExpansionPlan::isListOfStructs).length);
             if (listDepth == cap) {
                 assertEquals(DataType.UNSUPPORTED, inferred(schema, column).element().dataType());
                 assertNull(ExpansionPlan.resolve(schema, request(column, value("x", DataType.LONG)), FILE).plan());
@@ -211,9 +211,12 @@ public class ExpansionPlanTests extends ESTestCase {
                 + items
                 + " } } }"
         );
-        assertNull(ExpansionPlan.find(schema, "tags.key_value.items"));
-        assertNull(ExpansionPlan.find(schema, "outer.list.element.items"));
-        assertArrayEquals(new String[] { "plain", "key_value", "items" }, ExpansionPlan.find(schema, "plain.key_value.items"));
+        assertNull(ExpansionPlan.find(schema, "tags.key_value.items", ExpansionPlan::isListOfStructs));
+        assertNull(ExpansionPlan.find(schema, "outer.list.element.items", ExpansionPlan::isListOfStructs));
+        assertArrayEquals(
+            new String[] { "plain", "key_value", "items" },
+            ExpansionPlan.find(schema, "plain.key_value.items", ExpansionPlan::isListOfStructs)
+        );
     }
 
     public void testLevelsForEachEncoding() {
@@ -294,7 +297,7 @@ public class ExpansionPlanTests extends ESTestCase {
         MessageType schema = new MessageType("m", variant);
         Resolved resolved = ExpansionPlan.resolve(schema, request("v", value("x", DataType.LONG)), FILE);
         assertNoPlan(resolved, "column [v]: [a variant] in the file, [a list of structs] in the query");
-        assertNull(ExpansionPlan.find(schema, "v.items"));
+        assertNull(ExpansionPlan.find(schema, "v.items", ExpansionPlan::isListOfStructs));
     }
 
     /** A top-level column can have a child's whole path as its name, and the reader finds both by that path. */
@@ -381,32 +384,50 @@ public class ExpansionPlanTests extends ESTestCase {
         assertEquals(Set.of("items.x"), resolved.childrenInFile());
     }
 
-    /** {@code a.b} is the name of a struct, and also the path of a value or of a list. */
-    public void testValueOrListIsFoundBesideAStructOfItsName() {
-        String fields = "optional group a { optional int64 b; } optional group a.b { optional int64 x; }";
-        for (String text : List.of(fields, "optional group a.b { optional int64 x; } optional group a { optional int64 b; }")) {
-            Resolved resolved = resolveItems(
-                collection("standard", text, false),
-                value("a.b", DataType.LONG),
-                value("a.b.x", DataType.LONG)
-            );
-            assertEquals(List.of("a.b", "a.b.x"), readChildren(resolved.plan()));
-            assertArrayEquals(new String[] { "items", "list", "element", "a", "b" }, child(resolved.plan(), "a.b").descriptor().getPath());
+    /** Something else has the name of the child, or of the list, that is asked for. */
+    public void testFindsWhatIsAskedForBesideOthersOfItsName() {
+        String value = "optional group a { optional int64 b; }";
+        for (String other : List.of(
+            "optional group a.b { optional int64 x; }",
+            MAP.replace("%s", "a.b"),
+            TAGS.replace("%s", "a.b"),
+            VARIANT.replace("%s", "a.b")
+        )) {
+            assertFindsChild("a.b", List.of("a", "b"), value, other);
+        }
+        // Further down, in another field that the name starts with.
+        String deeper = "optional group a.b { optional int64 c; }";
+        assertFindsChild("a.b.c", List.of("a.b", "c"), deeper, "optional group a { optional group b.c { optional int64 z; } }");
+        assertFindsChild("a.b.c", List.of("a.b", "c"), deeper, "optional group a { " + MAP.replace("%s", "b.c") + " }");
+        assertFindsChild(
+            "a.b.c",
+            List.of("a.b", "c"),
+            deeper,
+            "optional group a { optional group b { optional group c { " + "optional int64 z; } } }"
+        );
+
+        String list = "optional group s { optional group items (LIST) { repeated group list { optional group element { "
+            + "optional int64 x; } } } }";
+        for (String other : List.of(
+            "optional group s.items { optional int64 y; }",
+            "optional int64 s.items;",
+            TAGS.replace("%s", "s.items")
+        )) {
+            for (String fields : List.of(list + other, other + list)) {
+                ExpansionPlan plan = resolve("message m { " + fields + " }", "s.items", value("x", DataType.LONG));
+                assertEquals(fields, Set.of("s.items.list.element.x"), plan.leafPaths());
+            }
+        }
+    }
+
+    private static void assertFindsChild(String name, List<String> path, String field, String other) {
+        for (String fields : List.of(field + " " + other, other + " " + field)) {
+            Resolved resolved = resolveItems(collection("standard", fields, false), value(name, DataType.LONG));
+            assertEquals(fields, List.of(name), readChildren(resolved.plan()));
+            List<String> found = List.of(child(resolved.plan(), name).descriptor().getPath());
+            assertEquals(fields, path, found.subList(3, found.size()));
             assertNullReasons(resolved);
         }
-        String list = collection("standard", "optional int64 x;", true).replace(
-            "message m {",
-            "message m { optional group s.items { optional int64 y; }"
-        );
-        assertEquals(Set.of("s.items.list.element.x"), resolve(list, "s.items", value("x", DataType.LONG)).leafPaths());
-
-        // The struct is further down, in another field that the name starts with.
-        String deeper = "optional group a { optional group b.c { optional int64 z; } } optional group a.b { optional int64 c; }";
-        Resolved resolved = resolveItems(collection("standard", deeper, false), value("a.b.c", DataType.LONG));
-        assertEquals(List.of("a.b.c"), readChildren(resolved.plan()));
-        String column = "message m { optional group a { optional group b.items { optional int64 z; } } optional group a.b { "
-            + "optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } } } }";
-        assertEquals(Set.of("a.b.items.list.element.x"), resolve(column, "a.b.items", value("x", DataType.LONG)).leafPaths());
     }
 
     /** A field with a dot in its name is no struct, so there is nothing to say about a request for the part before the dot. */

@@ -31,6 +31,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.network.CIDRUtils;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
@@ -65,6 +66,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -82,6 +84,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
@@ -874,6 +877,104 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         }
     }
 
+    /**
+     * Differential oracle test for {@code CIDR_MATCH} on string-backed declared {@link DataType#IP}
+     * columns across footer-verified {@code DICT}/{@code PLAIN} layouts and {@code STRICT}/{@code PERMISSIVE}
+     * error policies. Reuses PR1's {@link #buildDeclaredIpDataset}, {@link #readDeclaredIp}, and
+     * {@link #evalIpPureJava}, checking raw reader survivors (including {@code 10.0.0.0/29} boundary
+     * rows) without {@code FilterExec} recheck on deterministic exact cases.
+     */
+    public void testCidrMatchDifferential() throws IOException {
+        String[] datasetLabels = { "clean-web-alpha", "clean-api-beta", "web-alpha", "api-beta", "db-gamma", "cache-delta" };
+        List<Expression> deterministicFilters = List.of(
+            cidrMatch(SRC_IP, "0.0.0.0/0"),
+            cidrMatch(SRC_IP, "::/0"),
+            cidrMatch(SRC_IP, "10.0.0.0/32"),
+            cidrMatch(SRC_IP, "10.0.0.0/29"),
+            cidrMatch(SRC_IP, "::1/128"),
+            cidrMatch(SRC_IP, "10.0.0.1"),
+            new CIDRMatch(Source.EMPTY, SRC_IP, List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/16"), DataType.TEXT))),
+            not(cidrMatch(SRC_IP, "::/0")),
+            not(cidrMatch(SRC_IP, "10.0.0.0/16", "2001:db8::/32"))
+        );
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        for (boolean dictionary : List.of(true, false)) {
+            String layoutTag = dictionary ? "DICT_CIDR" : "PLAIN_CIDR";
+            for (ErrorPolicy errorPolicy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+                IpDataset dataset = buildDeclaredIpDataset(dictionary, errorPolicy == ErrorPolicy.STRICT);
+                List<Expression> allFilters = new ArrayList<>(deterministicFilters);
+                int randomCases = scaledRandomIntBetween(10, 20);
+                for (int iter = 0; iter < randomCases; iter++) {
+                    allFilters.add(randomCidrExpression(SRC_IP, IP_LABEL, datasetLabels));
+                }
+
+                for (int f = 0; f < allFilters.size(); f++) {
+                    Expression filter = allFilters.get(f);
+                    assertTrue("CIDR_MATCH filter must push: " + describe(filter), support.pushFilters(List.of(filter)).hasPushedFilter());
+
+                    List<Long> pushedIds = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, true);
+                    List<Long> unpushedIds = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, false);
+                    List<Long> pureJavaIds = evalIpPureJava(dataset.rows(), filter, false);
+
+                    String caseTag = layoutTag + ",case=" + f;
+                    if (f < deterministicFilters.size()) {
+                        List<Long> rawSurvivors = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, true, false);
+                        checkIp(caseTag, errorPolicy, filter, "cidr-raw-vs-pureJava", rawSurvivors, pureJavaIds);
+                    }
+                    checkIp(caseTag, errorPolicy, filter, "cidr-unpushed-vs-pureJava", unpushedIds, pureJavaIds);
+                    checkIp(caseTag, errorPolicy, filter, "cidr-pushed-vs-pureJava", pushedIds, pureJavaIds);
+                    checkIp(caseTag, errorPolicy, filter, "cidr-pushed-vs-unpushed", pushedIds, unpushedIds);
+                }
+            }
+        }
+    }
+
+    private Expression randomCidrExpression(ReferenceAttribute ipAttr, ReferenceAttribute labelAttr, String[] labels) {
+        Expression leaf = randomCidrLeaf(ipAttr);
+        return switch (randomIntBetween(0, 4)) {
+            case 0 -> leaf;
+            case 1 -> not(leaf);
+            case 2 -> and(leaf, eq(labelAttr, randomFrom(labels), DataType.KEYWORD));
+            case 3 -> or(
+                and(leaf, eq(labelAttr, randomFrom(labels), DataType.KEYWORD)),
+                eq(labelAttr, randomFrom(labels), DataType.KEYWORD)
+            );
+            default -> or(
+                and(not(leaf), eq(labelAttr, randomFrom(labels), DataType.KEYWORD)),
+                eq(labelAttr, randomFrom(labels), DataType.KEYWORD)
+            );
+        };
+    }
+
+    private Expression randomCidrLeaf(ReferenceAttribute ipAttr) {
+        int argCount = randomIntBetween(1, 3);
+        List<Expression> args = new ArrayList<>(argCount);
+        for (int i = 0; i < argCount; i++) {
+            String spec = switch (randomIntBetween(0, 4)) {
+                case 0 -> randomIntBetween(0, 255) + "." + randomIntBetween(0, 255) + ".0.0/" + randomIntBetween(0, 32);
+                case 1 -> "2001:db8:"
+                    + Integer.toHexString(randomIntBetween(0, 3))
+                    + "::/"
+                    + randomFrom(new Integer[] { 0, 32, 48, 64, 96, 128 });
+                case 2 -> "::/" + (randomBoolean() ? 0 : 128);
+                case 3 -> "10.0." + randomIntBetween(0, 3) + "." + randomIntBetween(0, 10);
+                default -> "2001:db8::" + Integer.toHexString(randomIntBetween(1, 10));
+            };
+            DataType litType = randomBoolean() ? DataType.KEYWORD : DataType.TEXT;
+            args.add(new Literal(Source.EMPTY, new BytesRef(spec), litType));
+        }
+        return new CIDRMatch(Source.EMPTY, ipAttr, args);
+    }
+
+    private static Expression cidrMatch(ReferenceAttribute ipAttr, String... specs) {
+        List<Expression> args = new ArrayList<>(specs.length);
+        for (String spec : specs) {
+            args.add(lit(spec, DataType.KEYWORD));
+        }
+        return new CIDRMatch(Source.EMPTY, ipAttr, args);
+    }
+
     // ---------------------------------------------------------------------------------------
     // Differential harness
     // ---------------------------------------------------------------------------------------
@@ -1052,6 +1153,9 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             String name = ((ReferenceAttribute) wl.field()).name();
             String op = wl.caseInsensitive() ? " LIKE/i " : " LIKE ";
             return name + op + "'" + wl.pattern().asLuceneWildcard() + "'";
+        }
+        if (expr instanceof CIDRMatch cm) {
+            return "CIDR_MATCH(" + ((ReferenceAttribute) cm.ipField()).name() + ", " + cm.matches() + ")";
         }
         return expr.toString();
     }
@@ -1292,6 +1396,31 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 return Boolean.FALSE;
             }
             return cmpOrdered(row, mvLess.field(), mvLess.bound(), -1, false);
+        }
+        if (expr instanceof CIDRMatch cm) {
+            String name = ((ReferenceAttribute) cm.ipField()).name();
+            Object v = row.get(name);
+            if (v == null) {
+                return null;
+            }
+            byte[] ipBytes;
+            if (v instanceof BytesRef br) {
+                ipBytes = Arrays.copyOfRange(br.bytes, br.offset, br.offset + br.length);
+            } else {
+                BytesRef parsed = StringUtils.parseIP((String) v);
+                ipBytes = Arrays.copyOfRange(parsed.bytes, parsed.offset, parsed.offset + parsed.length);
+            }
+            for (Expression m : cm.matches()) {
+                Object litVal = ((Literal) m).value();
+                if (litVal == null) {
+                    return null;
+                }
+                String cidr = litVal instanceof BytesRef br ? br.utf8ToString() : String.valueOf(litVal);
+                if (CIDRUtils.isInRange(ipBytes, cidr)) {
+                    return true;
+                }
+            }
+            return false;
         }
         throw new AssertionError("oracle does not handle expression: " + expr.getClass());
     }
@@ -2503,7 +2632,21 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     }
 
     private IpDataset buildDeclaredIpDataset(boolean dictionary, boolean cleanOnly) throws IOException {
-        String[] cleanIps = { "10.0.0.1", "192.168.1.1", "2001:db8::1", "::1", "::ffff:10.0.0.1", "0:0::1", "2001:DB8::1", null };
+        String[] cleanIps = {
+            "10.0.0.1",
+            "192.168.1.1",
+            "2001:db8::1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "0:0::1",
+            "2001:DB8::1",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "0.0.0.0",
+            "255.255.255.255",
+            null };
         String[] fullIps = {
             "10.0.0.1",
             "192.168.1.1",
@@ -2512,6 +2655,12 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             "::ffff:10.0.0.1",
             "0:0::1",
             "2001:DB8::1",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "0.0.0.0",
+            "255.255.255.255",
             "010.0.0.1",
             "",
             "AWS Internal",
@@ -2708,6 +2857,17 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         ErrorPolicy policy,
         boolean pushdown
     ) throws IOException {
+        return readDeclaredIp(parquetBytes, filter, readSchema, policy, pushdown, true);
+    }
+
+    private List<Long> readDeclaredIp(
+        byte[] parquetBytes,
+        Expression filter,
+        List<Attribute> readSchema,
+        ErrorPolicy policy,
+        boolean pushdown,
+        boolean applyRemainder
+    ) throws IOException {
         ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
             Set.of("src_ip")
         );
@@ -2720,6 +2880,9 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 reader = reader.withPushedFilter(result.pushedFilter());
             }
             remainder = result.remainder();
+        }
+        if (applyRemainder == false) {
+            remainder = List.of();
         }
         FormatReadContext ctx = FormatReadContext.builder()
             .readSchema(ExternalSchema.fieldsOf(readSchema))
@@ -2816,4 +2979,246 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         return out.toByteArray();
     }
 
+    /**
+     * Custom-schema differential test for the numeric vector fast paths: one constant-run column
+     * (length >= {@link #READ_BATCH_SIZE} to trigger {@code Constant*Vector} batches) and one
+     * nullable column per numeric type ({@code int}, {@code long}, {@code double} including
+     * {@code -0.0}/{@code 0.0}/{@code NaN}), across all 6 operators and {@code NOT}.
+     */
+    public void testNumericConstantRunAndNullableDifferential() throws IOException {
+        MessageType numericSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("c_int")
+            .optional(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("n_int")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("c_long")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("n_long")
+            .required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .named("c_double")
+            .optional(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .named("n_double")
+            .named("numeric_vector_differential_schema");
+
+        ReferenceAttribute cIntAttr = attr("c_int", DataType.INTEGER);
+        ReferenceAttribute nIntAttr = attr("n_int", DataType.INTEGER);
+        ReferenceAttribute cLongAttr = attr("c_long", DataType.LONG);
+        ReferenceAttribute nLongAttr = attr("n_long", DataType.LONG);
+        ReferenceAttribute cDoubleAttr = attr("c_double", DataType.DOUBLE);
+        ReferenceAttribute nDoubleAttr = attr("n_double", DataType.DOUBLE);
+        List<Attribute> readSchema = List.of(attr("id", DataType.LONG), cIntAttr, nIntAttr, cLongAttr, nLongAttr, cDoubleAttr, nDoubleAttr);
+
+        int constantRun = READ_BATCH_SIZE + 128;
+        int totalRows = constantRun + 256;
+        int[] intMixed = { Integer.MIN_VALUE, -1, 0, 42, Integer.MAX_VALUE };
+        long[] longMixed = { Long.MIN_VALUE, -1L, 0L, 1_000_000_000_000L, Long.MAX_VALUE };
+        double[] doubleMixed = { -0.0, 0.0, -1.0, 1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY };
+
+        List<Map<String, Object>> rows = new ArrayList<>(totalRows);
+        for (int i = 0; i < totalRows; i++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", (long) i);
+            row.put("c_int", i < constantRun ? 42 : intMixed[(i - constantRun) % intMixed.length]);
+            row.put("n_int", i % 5 == 0 ? null : intMixed[i % intMixed.length]);
+            row.put("c_long", i < constantRun ? 1_000_000_000_000L : longMixed[(i - constantRun) % longMixed.length]);
+            row.put("n_long", i % 5 == 1 ? null : longMixed[i % longMixed.length]);
+            row.put("c_double", i < constantRun ? -0.0 : doubleMixed[(i - constantRun) % doubleMixed.length]);
+            row.put("n_double", i % 5 == 2 ? null : doubleMixed[i % doubleMixed.length]);
+            rows.add(row);
+        }
+
+        boolean dictionary = randomBoolean();
+        byte[] parquetBytes = writeIpParquet(numericSchema, dictionary, 32 * 1024L, 1024, totalRows, (i, g) -> {
+            Map<String, Object> r = rows.get(i);
+            g.add("c_int", (Integer) r.get("c_int"));
+            if (r.get("n_int") != null) {
+                g.add("n_int", (Integer) r.get("n_int"));
+            }
+            g.add("c_long", (Long) r.get("c_long"));
+            if (r.get("n_long") != null) {
+                g.add("n_long", (Long) r.get("n_long"));
+            }
+            g.add("c_double", (Double) r.get("c_double"));
+            if (r.get("n_double") != null) {
+                g.add("n_double", (Double) r.get("n_double"));
+            }
+        });
+
+        List<Expression> baseComparisons = new ArrayList<>();
+        for (Attribute col : List.of(cIntAttr, nIntAttr)) {
+            Literal lit = new Literal(Source.EMPTY, 42, DataType.INTEGER);
+            addAllSixComparisons(baseComparisons, col, lit);
+        }
+        for (Attribute col : List.of(cLongAttr, nLongAttr)) {
+            Literal lit = new Literal(Source.EMPTY, 1_000_000_000_000L, DataType.LONG);
+            addAllSixComparisons(baseComparisons, col, lit);
+        }
+        for (Attribute col : List.of(cDoubleAttr, nDoubleAttr)) {
+            for (double bound : new double[] { 0.0, Double.NaN }) {
+                Literal lit = new Literal(Source.EMPTY, bound, DataType.DOUBLE);
+                addAllSixComparisons(baseComparisons, col, lit);
+            }
+        }
+
+        ParquetFilterPushdownSupport pushdownSupport = new ParquetFilterPushdownSupport();
+        boolean checkedDeclinedDoublePreRecheck = false;
+        for (Expression cmp : baseComparisons) {
+            for (Expression filter : List.of(cmp, new Not(Source.EMPTY, cmp))) {
+                Set<Long> pureJava = new TreeSet<>();
+                for (Map<String, Object> r : rows) {
+                    if (Boolean.TRUE.equals(evalExactNumeric(filter, r))) {
+                        pureJava.add((Long) r.get("id"));
+                    }
+                }
+
+                Set<Long> unpushed = readNumericIds(parquetBytes, readSchema, filter, false, true, pushdownSupport);
+                Set<Long> pushed = readNumericIds(parquetBytes, readSchema, filter, true, true, pushdownSupport);
+                assertEquals("unpushed vs pureJava for " + filter + " (dict=" + dictionary + ")", pureJava, unpushed);
+                assertEquals("pushed vs pureJava for " + filter + " (dict=" + dictionary + ")", pureJava, pushed);
+
+                if (new ParquetPushedExpressions(List.of(filter)).toTranslatedFilter(numericSchema, Map.of(), Set.of())
+                    .predicate() == null) {
+                    Set<Long> preRecheck = readNumericIds(parquetBytes, readSchema, filter, true, false, pushdownSupport);
+                    assertEquals("pre-recheck pushed vs pureJava for " + filter + " (dict=" + dictionary + ")", pureJava, preRecheck);
+                    if (filter instanceof NotEquals ne
+                        && ne.left().equals(cDoubleAttr)
+                        && ne.right() instanceof Literal lit
+                        && Double.valueOf(0.0).equals(lit.value())) {
+                        checkedDeclinedDoublePreRecheck = true;
+                    }
+                }
+            }
+        }
+        assertTrue("expected c_double != 0.0 footer translation to be declined and checked pre-recheck", checkedDeclinedDoublePreRecheck);
+    }
+
+    private static void addAllSixComparisons(List<Expression> out, Attribute col, Literal lit) {
+        out.add(new Equals(Source.EMPTY, col, lit, null));
+        out.add(new NotEquals(Source.EMPTY, col, lit, null));
+        out.add(new LessThan(Source.EMPTY, col, lit, null));
+        out.add(new LessThanOrEqual(Source.EMPTY, col, lit, null));
+        out.add(new GreaterThan(Source.EMPTY, col, lit, null));
+        out.add(new GreaterThanOrEqual(Source.EMPTY, col, lit, null));
+    }
+
+    private Set<Long> readNumericIds(
+        byte[] parquetBytes,
+        List<Attribute> readSchema,
+        Expression filter,
+        boolean pushdown,
+        boolean applyRemainder,
+        ParquetFilterPushdownSupport pushdownSupport
+    ) throws IOException {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true);
+        boolean checkRemainder = applyRemainder;
+        if (pushdown) {
+            reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+            if (applyRemainder) {
+                checkRemainder = pushdownSupport.canPush(filter) != FilterPushdownSupport.Pushability.YES;
+            }
+        }
+        FormatReadContext ctx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        Set<Long> ids = new TreeSet<>();
+        try (CloseableIterator<Page> iter = reader.read(inMemoryStorageObject(parquetBytes), ctx)) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        Map<String, Object> row = numericPageRowToMap(page, readSchema, i);
+                        if (checkRemainder == false || Boolean.TRUE.equals(evalExactNumeric(filter, row))) {
+                            ids.add((Long) row.get("id"));
+                        }
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return ids;
+    }
+
+    private static Map<String, Object> numericPageRowToMap(Page page, List<Attribute> readSchema, int rowIndex) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        for (int colIdx = 0; colIdx < readSchema.size(); colIdx++) {
+            Attribute attr = readSchema.get(colIdx);
+            Block block = page.getBlock(colIdx);
+            if (block.isNull(rowIndex)) {
+                row.put(attr.name(), null);
+            } else if (attr.dataType() == DataType.INTEGER) {
+                row.put(attr.name(), ((IntBlock) block).getInt(rowIndex));
+            } else if (attr.dataType() == DataType.LONG) {
+                row.put(attr.name(), ((LongBlock) block).getLong(rowIndex));
+            } else if (attr.dataType() == DataType.DOUBLE) {
+                row.put(attr.name(), ((DoubleBlock) block).getDouble(rowIndex));
+            } else {
+                throw new AssertionError("Unsupported attribute type: " + attr.dataType());
+            }
+        }
+        return row;
+    }
+
+    @Nullable
+    private static Boolean evalExactNumeric(Expression expr, Map<String, Object> row) {
+        if (expr instanceof Not not) {
+            Boolean inner = evalExactNumeric(not.field(), row);
+            return inner == null ? null : (inner ? Boolean.FALSE : Boolean.TRUE);
+        }
+        if (expr instanceof EsqlBinaryComparison bc) {
+            String name = ((ReferenceAttribute) bc.left()).name();
+            Object v = row.get(name);
+            if (v == null) {
+                return null;
+            }
+            Object litVal = ((Literal) bc.right()).value();
+            if (v instanceof Integer iv && litVal instanceof Integer lv) {
+                return evalPrimitiveComparison(iv.intValue(), lv.intValue(), bc);
+            }
+            if (v instanceof Long lv && litVal instanceof Long llv) {
+                return evalPrimitiveComparison(lv.longValue(), llv.longValue(), bc);
+            }
+            if (v instanceof Double dv && litVal instanceof Double dlv) {
+                return evalIeeeComparison(dv.doubleValue(), dlv.doubleValue(), bc);
+            }
+            throw new AssertionError("Unexpected value/literal types: " + v.getClass() + " vs " + litVal.getClass());
+        }
+        throw new AssertionError("Unexpected expression: " + expr);
+    }
+
+    private static boolean evalPrimitiveComparison(int v, int lit, EsqlBinaryComparison bc) {
+        if (bc instanceof Equals) return v == lit;
+        if (bc instanceof NotEquals) return v != lit;
+        if (bc instanceof LessThan) return v < lit;
+        if (bc instanceof LessThanOrEqual) return v <= lit;
+        if (bc instanceof GreaterThan) return v > lit;
+        if (bc instanceof GreaterThanOrEqual) return v >= lit;
+        throw new AssertionError("Unexpected comparison: " + bc);
+    }
+
+    private static boolean evalPrimitiveComparison(long v, long lit, EsqlBinaryComparison bc) {
+        if (bc instanceof Equals) return v == lit;
+        if (bc instanceof NotEquals) return v != lit;
+        if (bc instanceof LessThan) return v < lit;
+        if (bc instanceof LessThanOrEqual) return v <= lit;
+        if (bc instanceof GreaterThan) return v > lit;
+        if (bc instanceof GreaterThanOrEqual) return v >= lit;
+        throw new AssertionError("Unexpected comparison: " + bc);
+    }
+
+    private static boolean evalIeeeComparison(double v, double lit, EsqlBinaryComparison bc) {
+        if (bc instanceof Equals) return v == lit;
+        if (bc instanceof NotEquals) return v != lit;
+        if (bc instanceof LessThan) return v < lit;
+        if (bc instanceof LessThanOrEqual) return v <= lit;
+        if (bc instanceof GreaterThan) return v > lit;
+        if (bc instanceof GreaterThanOrEqual) return v >= lit;
+        throw new AssertionError("Unexpected comparison: " + bc);
+    }
 }

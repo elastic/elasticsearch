@@ -45,6 +45,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -75,7 +77,7 @@ public class IndicesQueryCache implements QueryCache, Closeable {
     private final ElasticsearchLRUQueryCache cache;
     private final ShardCoreKeyMap shardKeyMap = new ShardCoreKeyMap();
     private final Map<ShardId, Stats> shardStats = new ConcurrentHashMap<>();
-    private volatile long sharedRamBytesUsed;
+    private final AtomicLong sharedRamBytesUsed = new AtomicLong();
 
     /**
      * Calculates a map of {@link ShardId} to {@link Long} which contains the calculated share of the {@link IndicesQueryCache} shared ram
@@ -105,11 +107,11 @@ public class IndicesQueryCache implements QueryCache, Closeable {
 
     public long getCacheSizeForShard(ShardId shardId) {
         Stats stats = shardStats.get(shardId);
-        return stats != null ? stats.cacheSize : 0L;
+        return stats != null ? stats.cacheSize.get() : 0L;
     }
 
     public long getSharedRamBytesUsed() {
-        return sharedRamBytesUsed;
+        return sharedRamBytesUsed.get();
     }
 
     // This is a hack for the fact that the close listener for the
@@ -127,7 +129,6 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         } else {
             cache = new ElasticsearchLRUQueryCache(count, size.getBytes());
         }
-        sharedRamBytesUsed = 0;
     }
 
     // Visible for testing:
@@ -337,18 +338,19 @@ public class IndicesQueryCache implements QueryCache, Closeable {
     private static class Stats implements Cloneable {
 
         final ShardId shardId;
-        volatile long ramBytesUsed;
-        volatile long hitCount;
-        volatile long missCount;
-        volatile long cacheCount;
-        volatile long cacheSize;
+        // Updated by callbacks on many threads. The sizes use AtomicLong, since a LongAdder sum of a value that goes down can be negative.
+        final AtomicLong ramBytesUsed = new AtomicLong();
+        final AtomicLong cacheSize = new AtomicLong();
+        final LongAdder hitCount = new LongAdder();
+        final LongAdder missCount = new LongAdder();
+        final LongAdder cacheCount = new LongAdder();
 
         Stats(ShardId shardId) {
             this.shardId = shardId;
         }
 
         QueryCacheStats toQueryCacheStats() {
-            return new QueryCacheStats(ramBytesUsed, hitCount, missCount, cacheCount, cacheSize);
+            return new QueryCacheStats(ramBytesUsed.get(), hitCount.sum(), missCount.sum(), cacheCount.sum(), cacheSize.get());
         }
 
         @Override
@@ -370,7 +372,8 @@ public class IndicesQueryCache implements QueryCache, Closeable {
     }
 
     private static class StatsAndCount {
-        volatile int count;
+        // Only changed inside the compute calls on stats2, so that a count and its removal at zero are atomic
+        int count;
         final Stats stats;
 
         StatsAndCount(Stats stats) {
@@ -423,19 +426,21 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             return shardStats.computeIfAbsent(shardId, Stats::new);
         }
 
+        // LRUQueryCache calls the cache and eviction callbacks under the write lock of one partition, and onHit and onMiss under its
+        // read lock, so callbacks run at the same time and the state they update must be thread-safe.
         // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523):
         // these hooks now fire per (segment, query); shard QueryCacheStats and sharedRam
         // can over/undercount.
         @Override
         protected void onQueryCache(Query filter, long ramBytesUsed) {
             super.onQueryCache(filter, ramBytesUsed);
-            sharedRamBytesUsed += ramBytesUsed;
+            sharedRamBytesUsed.addAndGet(ramBytesUsed);
         }
 
         @Override
         protected void onQueryEviction(Query filter, long ramBytesUsed) {
             super.onQueryEviction(filter, ramBytesUsed);
-            sharedRamBytesUsed -= ramBytesUsed;
+            sharedRamBytesUsed.addAndGet(-ramBytesUsed);
         }
 
         @Override
@@ -445,12 +450,17 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             if (shardStats == null) {
                 return;
             }
-            shardStats.cacheSize += 1;
-            shardStats.cacheCount += 1;
-            shardStats.ramBytesUsed += ramBytesUsed;
+            shardStats.cacheSize.incrementAndGet();
+            shardStats.cacheCount.increment();
+            shardStats.ramBytesUsed.addAndGet(ramBytesUsed);
 
-            StatsAndCount statsAndCount = stats2.computeIfAbsent(readerCoreKey, ignored -> new StatsAndCount(shardStats));
-            statsAndCount.count += 1;
+            stats2.compute(readerCoreKey, (key, statsAndCount) -> {
+                if (statsAndCount == null) {
+                    statsAndCount = new StatsAndCount(shardStats);
+                }
+                statsAndCount.count += 1;
+                return statsAndCount;
+            });
         }
 
         @Override
@@ -465,17 +475,13 @@ public class IndicesQueryCache implements QueryCache, Closeable {
                 // triggers this eviction. So instead we use stats2 that
                 // we only evict when nothing is cached anymore on the segment
                 // instead of relying on close listeners
-                final StatsAndCount statsAndCount = stats2.get(readerCoreKey);
-                if (statsAndCount == null) {
-                    return;
-                }
-                final Stats shardStats = statsAndCount.stats;
-                shardStats.cacheSize -= numEntries;
-                shardStats.ramBytesUsed -= sumRamBytesUsed;
-                statsAndCount.count -= numEntries;
-                if (statsAndCount.count == 0) {
-                    stats2.remove(readerCoreKey);
-                }
+                stats2.computeIfPresent(readerCoreKey, (key, statsAndCount) -> {
+                    final Stats shardStats = statsAndCount.stats;
+                    shardStats.cacheSize.addAndGet(-numEntries);
+                    shardStats.ramBytesUsed.addAndGet(-sumRamBytesUsed);
+                    statsAndCount.count -= numEntries;
+                    return statsAndCount.count == 0 ? null : statsAndCount;
+                });
             }
         }
 
@@ -484,7 +490,7 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             super.onHit(readerCoreKey, filter);
             final Stats shardStats = getStats(readerCoreKey);
             if (shardStats != null) {
-                shardStats.hitCount += 1;
+                shardStats.hitCount.increment();
             }
         }
 
@@ -493,7 +499,7 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             super.onMiss(readerCoreKey, filter);
             final Stats shardStats = getOrCreateStats(readerCoreKey);
             if (shardStats != null) {
-                shardStats.missCount += 1;
+                shardStats.missCount.increment();
             }
         }
 

@@ -575,8 +575,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         LocalExecutionPlanner planner = planner(
             new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
         );
-        UnsupportedOperationException e = expectThrows(
-            UnsupportedOperationException.class,
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
             () -> planner.plan(
                 "test",
                 FoldContext.small(),
@@ -588,11 +588,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         assertEquals("source type [file] cannot expand [items]", e.getMessage());
         assertThat(captured.get(), nullValue());
+
+        planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            scanThatExpandsItems().withExpandedList(null),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        assertThat("with nothing to expand it reads as before", captured.get(), notNullValue());
     }
 
     /**
-     * Captures the context the planner builds, before the registry dispatches it: the file factory, the only one that
-     * expands, is not reachable from this package.
+     * Captures the context the planner builds, before the registry dispatches it, and answers as the file factory would: the
+     * file factory, the only one that expands, is not reachable from this package.
      */
     private static OperatorFactoryRegistry capturingRegistry(AtomicReference<SourceOperatorContext> captured) {
         SourceOperatorFactoryProvider provider = capturingProvider(captured);
@@ -600,6 +610,11 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             @Override
             public SourceOperator.SourceOperatorFactory factory(SourceOperatorContext context) {
                 return provider.create(context);
+            }
+
+            @Override
+            public boolean isFileSourceFactory(String sourceType) {
+                return true;
             }
         };
     }

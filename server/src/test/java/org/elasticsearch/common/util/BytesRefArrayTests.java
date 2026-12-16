@@ -850,8 +850,8 @@ public class BytesRefArrayTests extends ESTestCase {
     }
 
     public void testFirstPageGrowsOnceForUniformValues() {
-        int count = between(80, 120);
-        BytesRef value = new BytesRef(randomByteArrayOfLength(between(16, 32)));
+        int count = 32;
+        BytesRef value = new BytesRef(randomByteArrayOfLength(between(20, 24)));
         try (BytesRefArray array = new BytesRefArray(count, mockBigArrays())) {
             long bytes = array.ramBytesUsed();
             int grows = 0;
@@ -868,6 +868,17 @@ public class BytesRefArrayTests extends ESTestCase {
         }
     }
 
+    public void testLargeFirstValueDoesNotInflatePageEstimate() {
+        try (BytesRefArray array = new BytesRefArray(64, mockBigArrays())) {
+            array.append(new BytesRef(randomByteArrayOfLength(between(190, 192))));
+            BytesRef small = new BytesRef("a");
+            for (int i = 1; i < 64; i++) {
+                array.append(small);
+            }
+            assertThat(array.get(0, new BytesRef()).bytes.length, lessThan(2 * Math.toIntExact(array.totalBytes())));
+        }
+    }
+
     public void testFirstPageEstimateDoesNotPromoteEarly() {
         BytesRef value = new BytesRef(randomByteArrayOfLength(32));
         try (BytesRefArray array = new BytesRefArray(500, mockBigArrays())) {
@@ -881,7 +892,10 @@ public class BytesRefArrayTests extends ESTestCase {
 
     public void testLargeAppendKeepsNormalGrowthHeadroom() {
         try (BytesRefArray array = new BytesRefArray(100, mockBigArrays())) {
-            array.append(new BytesRef("a"));
+            BytesRef small = new BytesRef("a");
+            for (int i = 0; i < 4; i++) {
+                array.append(small);
+            }
             array.append(new BytesRef(randomByteArrayOfLength(between(400, 1000))));
             int payload = Math.toIntExact(array.totalBytes());
             int capacity = array.get(0, new BytesRef()).bytes.length;

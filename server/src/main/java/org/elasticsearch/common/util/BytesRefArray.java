@@ -34,6 +34,8 @@ import java.util.Arrays;
 public final class BytesRefArray extends AbstractRefCounted implements Accountable, Releasable, Writeable {
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(BytesRefArray.class);
     private static final int HALF_PAGE_SIZE = PageCacheRecycler.PAGE_SIZE_IN_BYTES / 2;
+    // Avoid extrapolating from a single outlier. A 32-entry block of 23-byte values outgrows its initial 96 bytes on the fifth append.
+    private static final int MIN_ENTRIES_FOR_SIZE_ESTIMATE = 4;
     static long MAX_INT_OFFSET = Integer.MAX_VALUE - 1024; // package level for testing
 
     private final BigArrays bigArrays;
@@ -181,7 +183,10 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
     private long prepareAppend(int length) {
         final long newOffset = lastOffset + length;
-        if (newOffset < HALF_PAGE_SIZE && newOffset > bytes.currentPage.length && size > 0 && size < initialCapacity) {
+        if (newOffset < HALF_PAGE_SIZE
+            && newOffset > bytes.currentPage.length
+            && size >= MIN_ENTRIES_FOR_SIZE_ESTIMATE
+            && size < initialCapacity) {
             // Project from complete entries only: the value that triggered growth may be unusually large or split across chunks.
             int estimatedBytes = (int) Math.ceil((double) lastOffset * initialCapacity / size);
             bytes.growFirstPage(newOffset, estimatedBytes);

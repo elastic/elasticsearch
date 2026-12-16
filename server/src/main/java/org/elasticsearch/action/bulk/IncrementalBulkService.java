@@ -212,13 +212,13 @@ public class IncrementalBulkService {
      *     is, once the REST layer has written it out</li>
      * </ul>
      */
-    private static final class Responses extends AbstractRefCounted {
+    private static final class BulkResponseBuilder extends AbstractRefCounted {
 
-        private final List<BulkResponse> responses = new ArrayList<>(2);
+        private final List<BulkResponse> accumulatedResponses = new ArrayList<>(2);
         private final IndexingPressure.RetainedCoordinatingResponse reservation;
 
-        Responses(IndexingPressure indexingPressure) {
-            this.reservation = indexingPressure.trackCoordinatingResponseRetained();
+        BulkResponseBuilder(IndexingPressure.RetainedCoordinatingResponse reservation) {
+            this.reservation = reservation;
         }
 
         /**
@@ -231,7 +231,7 @@ public class IncrementalBulkService {
                 return;
             }
             try {
-                responses.add(response.hasFailures() ? withSerializedCauses(response) : response);
+                accumulatedResponses.add(response.hasFailures() ? withSerializedCauses(response) : response);
             } finally {
                 decRef();
             }
@@ -305,8 +305,8 @@ public class IncrementalBulkService {
          */
         synchronized BulkResponse build() {
             assert hasReferences() : "already released";
-            final BulkResponse response = new RefCountedBulkResponse(BulkResponse.combine(responses), this::decRef);
-            responses.clear();
+            final BulkResponse response = new RefCountedBulkResponse(BulkResponse.combine(accumulatedResponses), this::decRef);
+            accumulatedResponses.clear();
             return response;
         }
 
@@ -315,7 +315,7 @@ public class IncrementalBulkService {
          */
         @Override
         protected synchronized void closeInternal() {
-            responses.clear();
+            accumulatedResponses.clear();
             reservation.close();
         }
     }
@@ -408,7 +408,7 @@ public class IncrementalBulkService {
         // The responses to the sub-requests so far, with the causes of their failed items serialized and accounted for in the indexing
         // pressure. This handler holds a reference until it is closed, and so does the completion of the request once the last items
         // have been received, since that outlives this handler, which is closed as soon as the request body has been fully read.
-        private final Responses responses;
+        private final BulkResponseBuilder bulkResponseBuilder;
         private final IndexingPressure.Incremental incrementalOperation;
         private final Releasable requestContextReservation;
         // Ideally this should be in RestBulkAction, but it's harder to inject the metric registry there
@@ -444,7 +444,7 @@ public class IncrementalBulkService {
             this.refreshPolicy = refreshPolicy;
             this.paramsUsed = paramsUsed;
             this.chunkWaitTimeMillisHistogram = chunkWaitTimeMillisHistogram;
-            this.responses = new Responses(indexingPressure);
+            this.bulkResponseBuilder = new BulkResponseBuilder(indexingPressure.trackCoordinatingResponseRetained());
             // The REST request's context (headers and transient security metadata) is retained until this handler closes, which
             // outlives the coordinating operations that are split off per sub-request. Reserve it once for the handler's lifetime.
             this.requestContextReservation = indexingPressure.markCoordinatingOperationStarted(
@@ -592,7 +592,7 @@ public class IncrementalBulkService {
         public void lastItems(List<DocWriteRequest<?>> items, Releasable releasable, ActionListener<BulkResponse> listener) {
             assert bulkInProgress == false;
             // released by completing the listener, see errorResponse and combinedResponse
-            responses.incRef();
+            bulkResponseBuilder.incRef();
             ActionListener<BulkResponse> finalListener = ActionListener.runBefore(listener, () -> {
                 cancelTimeout();
                 taskManager.unregister(bulkSessionTask);
@@ -645,7 +645,7 @@ public class IncrementalBulkService {
                 requestContextReservation.close();
                 releasables.forEach(Releasable::close);
                 releasables.clear();
-                responses.decRef();
+                bulkResponseBuilder.decRef();
                 if (taskManager.getCancellableTask(bulkSessionTask.getId()) != null) {
                     cancel("handler closed", () -> taskManager.unregister(bulkSessionTask));
                 }
@@ -664,7 +664,7 @@ public class IncrementalBulkService {
 
         private void errorResponse(ActionListener<BulkResponse> listener) {
             if (globalFailure) {
-                responses.decRef();
+                bulkResponseBuilder.decRef();
                 listener.onFailure(bulkActionLevelFailure);
             } else {
                 combinedResponse(listener);
@@ -678,11 +678,11 @@ public class IncrementalBulkService {
          * this call, such as one that writes it to a REST channel, must acquire its own reference.
          */
         private void combinedResponse(ActionListener<BulkResponse> listener) {
-            ActionListener.respondAndRelease(listener, responses.build());
+            ActionListener.respondAndRelease(listener, bulkResponseBuilder.build());
         }
 
         private void handleBulkSuccess(BulkResponse bulkResponse) {
-            responses.add(bulkResponse);
+            bulkResponseBuilder.add(bulkResponse);
             bulkRequest = null;
         }
 
@@ -707,7 +707,7 @@ public class IncrementalBulkService {
                 bulkItemResponses[idx++] = BulkItemResponse.failure(idx, item.opType(), failure);
             }
 
-            responses.add(new BulkResponse(bulkItemResponses, 0, 0));
+            bulkResponseBuilder.add(new BulkResponse(bulkItemResponses, 0, 0));
         }
 
         private boolean internalAddItems(List<DocWriteRequest<?>> items, Releasable releasable) {

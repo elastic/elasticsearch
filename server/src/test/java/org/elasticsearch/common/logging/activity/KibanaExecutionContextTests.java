@@ -36,9 +36,7 @@ public class KibanaExecutionContextTests extends ESTestCase {
         for (int i = 0; i < 1000; i++) {
             String opaqueId = randomBoolean() ? randomUnicodeOfLengthBetween(0, 50) : randomKibanaLikeOpaqueId();
             KibanaExecutionContext.parse(opaqueId).ifPresent(kibana -> {
-                assertNotNull(kibana.screen());
-                kibana.screenName();
-                kibana.widgetName();
+                assertNotNull(kibana.root());
                 if (kibana.object() != null) {
                     assertNotNull(kibana.object().id());
                 }
@@ -60,42 +58,37 @@ public class KibanaExecutionContextTests extends ESTestCase {
             "2d9b3f2c-1d6e-4b8a-9d58-3b6f0c1a7e21;kibana:application:dashboards:7adfa750-4c81-11e8-b3d7-01146121b73d;"
                 + "dashboard::7adfa750-4c81-11e8-b3d7-01146121b73d;lens:lnsXY:a1b2c3"
         );
-        assertThat(kibana.screen(), equalTo(new Context("application", "dashboards", "7adfa750-4c81-11e8-b3d7-01146121b73d")));
-        assertThat(kibana.screenName(), equalTo("dashboards"));
-        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "a1b2c3")));
-        assertThat(kibana.widgetName(), equalTo("lens:lnsXY"));
+        assertThat(kibana.root(), equalTo(new Context("application", "dashboards", "7adfa750-4c81-11e8-b3d7-01146121b73d")));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "lnsXY", "a1b2c3")));
     }
 
     public void testDashboardPanelFromTheBrowser() {
         // The browser merges the panel's parent, the dashboard, over the app context: its type replaces "application".
         KibanaExecutionContext kibana = parse("req;kibana:dashboard:dashboards:d;lens:lnsXY:p");
-        assertThat(kibana.screen(), equalTo(new Context("dashboard", "dashboards", "d")));
-        assertThat(kibana.screenName(), equalTo("dashboards"));
-        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "p")));
+        assertThat(kibana.root(), equalTo(new Context("dashboard", "dashboards", "d")));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "lnsXY", "p")));
     }
 
     public void testControl() {
         // Any type Kibana adds is read the same way, such as a control nested under its dashboard.
         KibanaExecutionContext kibana = parse("req;kibana:dashboard:dashboards:d;control:optionsList:c");
-        assertThat(kibana.screenName(), equalTo("dashboards"));
-        assertThat(kibana.widgetName(), equalTo("control:optionsList"));
-        assertThat(kibana.widget().id(), equalTo("c"));
+        assertThat(kibana.root(), equalTo(new Context("dashboard", "dashboards", "d")));
+        assertThat(kibana.leaf(), equalTo(new Context("control", "optionsList", "c")));
     }
 
-    public void testScreenOnly() {
+    public void testRootOnly() {
         KibanaExecutionContext kibana = parse("req;kibana:application:discover:");
-        assertThat(kibana.screen(), equalTo(new Context("application", "discover", null)));
-        assertThat(kibana.widget(), nullValue());
-        assertThat(kibana.widgetName(), nullValue());
+        assertThat(kibana.root(), equalTo(new Context("application", "discover", null)));
+        assertThat(kibana.leaf(), nullValue());
     }
 
-    public void testRepeatedScreen() {
+    public void testRepeatedRoot() {
         // Kibana's search route nests the context it received under itself.
         KibanaExecutionContext kibana = parse("req;kibana:application:discover:;application:discover:");
-        assertThat(kibana.screen(), equalTo(new Context("application", "discover", null)));
-        assertThat(kibana.widget(), nullValue());
+        assertThat(kibana.root(), equalTo(new Context("application", "discover", null)));
+        assertThat(kibana.leaf(), nullValue());
         kibana = parse("req;kibana:dashboard:dashboards:d;dashboard:dashboards:d;lens:lnsXY:p");
-        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "p")));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "lnsXY", "p")));
     }
 
     public void testObject() {
@@ -115,7 +108,7 @@ public class KibanaExecutionContextTests extends ESTestCase {
         assertThat(parse("req;kibana:application:dashboards:d;::p").object(), nullValue());
     }
 
-    public void testObjectBetweenScreenAndWidget() {
+    public void testObjectBetweenRootAndLeaf() {
         KibanaExecutionContext kibana = parse("req;kibana:application:dashboards:d;dashboard::d;lens:lnsXY:p");
         assertThat(kibana.object(), equalTo(new Context("dashboard", null, "d")));
         // The innermost object wins.
@@ -124,80 +117,73 @@ public class KibanaExecutionContextTests extends ESTestCase {
     }
 
     public void testBackgroundTask() {
-        // Background work, such as an alerting rule, is its own screen.
+        // Background work, such as an alerting rule, is its own root.
         KibanaExecutionContext kibana = parse("unknownId;kibana:alert:execute%20.es-query:r1");
-        assertThat(kibana.screen(), equalTo(new Context("alert", "execute .es-query", "r1")));
-        assertThat(kibana.widget(), nullValue());
-    }
-
-    public void testNames() {
-        assertThat(parse("req;kibana:application::d").screenName(), equalTo("application"));
-        assertThat(parse("req;kibana:a:b:c;dashboard::d").widgetName(), equalTo("dashboard"));
-        assertThat(parse("req;kibana:a:b:c;:lnsXY:d").widgetName(), equalTo("lnsXY"));
-        assertThat(parse("req;kibana:a:b:c;::d").widgetName(), nullValue());
+        assertThat(kibana.root(), equalTo(new Context("alert", "execute .es-query", "r1")));
+        assertThat(kibana.leaf(), nullValue());
     }
 
     public void testLenient() {
-        assertThat(parse("req;kibana:application").screen(), equalTo(new Context("application", null, null)));
-        assertThat(parse("req;kibana:application:dashboards").screen(), equalTo(new Context("application", "dashboards", null)));
-        assertThat(parse("req;kibana:::").screen(), equalTo(new Context(null, null, null)));
+        assertThat(parse("req;kibana:application").root(), equalTo(new Context("application", null, null)));
+        assertThat(parse("req;kibana:application:dashboards").root(), equalTo(new Context("application", "dashboards", null)));
+        assertThat(parse("req;kibana:::").root(), equalTo(new Context(null, null, null)));
         // An unencoded colon stays in the id.
-        assertThat(parse("req;kibana:lens:lnsXY:a:b").screen(), equalTo(new Context("lens", "lnsXY", "a:b")));
+        assertThat(parse("req;kibana:lens:lnsXY:a:b").root(), equalTo(new Context("lens", "lnsXY", "a:b")));
         // Trailing and empty contexts are skipped.
         KibanaExecutionContext kibana = parse("req;kibana:application:dashboards:d;;lens:lnsXY:p;;");
-        assertThat(kibana.screen(), equalTo(new Context("application", "dashboards", "d")));
-        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "p")));
-        assertThat(parse("req;kibana:application:dashboards:d;").widget(), nullValue());
+        assertThat(kibana.root(), equalTo(new Context("application", "dashboards", "d")));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "lnsXY", "p")));
+        assertThat(parse("req;kibana:application:dashboards:d;").leaf(), nullValue());
     }
 
     public void testDecodesEveryPart() {
         // Kibana 8.2 and later encode the type, the name and the id.
         String id = randomAlphaOfLength(3) + ": ;%+/é" + randomAlphaOfLength(3);
         KibanaExecutionContext kibana = parse("req;kibana:" + encode("my type") + ":" + encode("a:b") + ":" + encode(id));
-        assertThat(kibana.screen(), equalTo(new Context("my type", "a:b", id)));
+        assertThat(kibana.root(), equalTo(new Context("my type", "a:b", id)));
     }
 
     public void testUnencodedTypeAndName() {
         // Kibana before 8.2 only encodes the id.
         KibanaExecutionContext kibana = parse("req;kibana:visualization:TSVB:" + encode("my vis") + ";lens:100%:x");
-        assertThat(kibana.screen(), equalTo(new Context("visualization", "TSVB", "my vis")));
-        assertThat(kibana.widget(), equalTo(new Context("lens", "100%", "x")));
+        assertThat(kibana.root(), equalTo(new Context("visualization", "TSVB", "my vis")));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "100%", "x")));
     }
 
     public void testRequestIdWithSemicolon() {
-        assertThat(parse("my;request;kibana:application:discover:").screen(), equalTo(new Context("application", "discover", null)));
+        assertThat(parse("my;request;kibana:application:discover:").root(), equalTo(new Context("application", "discover", null)));
     }
 
     public void testRequestIdWithContext() {
         // Kibana reuses the opaque id of its caller as its request id, and appends its own context.
         KibanaExecutionContext kibana = parse("caller;kibana:application:other:x;kibana:dashboard:dashboards:d;lens:lnsXY:p");
-        assertThat(kibana.screen(), equalTo(new Context("dashboard", "dashboards", "d")));
-        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", "p")));
+        assertThat(kibana.root(), equalTo(new Context("dashboard", "dashboards", "d")));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "lnsXY", "p")));
     }
 
     public void testTruncated() {
         String root = "application:dashboards:d;";
         String leaf = "lens:lnsXY:" + "x".repeat(MAX_LENGTH);
         KibanaExecutionContext kibana = parse("req;kibana:" + (root + leaf).substring(0, MAX_LENGTH));
-        assertThat(kibana.screen(), equalTo(new Context("application", "dashboards", "d")));
-        assertThat("a cut context leaves the widget unknown", kibana.widget(), nullValue());
+        assertThat(kibana.root(), equalTo(new Context("application", "dashboards", "d")));
+        assertThat("a cut context leaves the leaf unknown", kibana.leaf(), nullValue());
     }
 
-    public void testTruncatedScreen() {
-        // The screen alone reaches the limit, so its id is partial.
+    public void testTruncatedRoot() {
+        // The root alone reaches the limit, so its id is partial.
         KibanaExecutionContext kibana = parse("req;kibana:" + ("dashboard:dashboards:" + "x".repeat(MAX_LENGTH)).substring(0, MAX_LENGTH));
-        assertThat(kibana.screen(), equalTo(new Context("dashboard", "dashboards", null)));
-        assertThat(kibana.widget(), nullValue());
+        assertThat(kibana.root(), equalTo(new Context("dashboard", "dashboards", null)));
+        assertThat(kibana.leaf(), nullValue());
         assertThat(kibana.object(), nullValue());
     }
 
     public void testTruncatedAfterSeparator() {
         // The cut falls right after a ';', so the last context read is complete.
-        String screen = "dashboard:dashboards:" + "d".repeat(MAX_LENGTH - "dashboard:dashboards:".length() - 1);
-        KibanaExecutionContext kibana = parse("req;kibana:" + (screen + ";lens:lnsXY:p").substring(0, MAX_LENGTH));
-        assertThat(kibana.screen().id(), equalTo("d".repeat(MAX_LENGTH - "dashboard:dashboards:".length() - 1)));
-        assertThat(kibana.object(), equalTo(kibana.screen()));
-        assertThat(kibana.widget(), nullValue());
+        String root = "dashboard:dashboards:" + "d".repeat(MAX_LENGTH - "dashboard:dashboards:".length() - 1);
+        KibanaExecutionContext kibana = parse("req;kibana:" + (root + ";lens:lnsXY:p").substring(0, MAX_LENGTH));
+        assertThat(kibana.root().id(), equalTo("d".repeat(MAX_LENGTH - "dashboard:dashboards:".length() - 1)));
+        assertThat(kibana.object(), equalTo(kibana.root()));
+        assertThat(kibana.leaf(), nullValue());
     }
 
     public void testTruncatedObject() {
@@ -210,7 +196,7 @@ public class KibanaExecutionContextTests extends ESTestCase {
     public void testShorterThanTheLimitIsNotTruncated() {
         String id = "x".repeat(MAX_LENGTH - 40);
         KibanaExecutionContext kibana = parse("req;kibana:application:dashboards:d;lens:lnsXY:" + id);
-        assertThat(kibana.widget(), equalTo(new Context("lens", "lnsXY", id)));
+        assertThat(kibana.leaf(), equalTo(new Context("lens", "lnsXY", id)));
     }
 
     private static KibanaExecutionContext parse(String opaqueId) {

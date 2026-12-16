@@ -36,13 +36,15 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     String PARENT_TASK_ID_FIELD = "elasticsearch.parent.task.id";
     String PARENT_NODE_ID_FIELD = "elasticsearch.parent.node.id";
     /**
-     * Where in Kibana the query comes from, see {@link KibanaExecutionContext}: the screen, such as {@code dashboards}, and the
-     * widget, such as {@code lens:lnsXY}.
+     * Where in Kibana the query comes from, see {@link KibanaExecutionContext}: the outermost context, such as
+     * {@code dashboard:dashboards}, and the innermost, the leaf, such as {@code lens:lnsXY}.
      */
-    String KIBANA_SCREEN_NAME_FIELD = "kibana.execution_context.screen.name";
-    String KIBANA_SCREEN_ID_FIELD = "kibana.execution_context.screen.id";
-    String KIBANA_WIDGET_NAME_FIELD = "kibana.execution_context.widget.name";
-    String KIBANA_WIDGET_ID_FIELD = "kibana.execution_context.widget.id";
+    String KIBANA_TYPE_FIELD = "kibana.execution_context.type";
+    String KIBANA_NAME_FIELD = "kibana.execution_context.name";
+    String KIBANA_ID_FIELD = "kibana.execution_context.id";
+    String KIBANA_LEAF_TYPE_FIELD = "kibana.execution_context.leaf.type";
+    String KIBANA_LEAF_NAME_FIELD = "kibana.execution_context.leaf.name";
+    String KIBANA_LEAF_ID_FIELD = "kibana.execution_context.leaf.id";
     /**
      * The dashboard or alerting rule the query comes from, named as in the Kibana user activity logs.
      */

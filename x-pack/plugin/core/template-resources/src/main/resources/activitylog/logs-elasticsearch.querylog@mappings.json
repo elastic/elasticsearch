@@ -78,22 +78,24 @@
             },
             "execution_context": {
               "properties": {
-                "screen": {
-                  "properties": {
-                    "id": {
-                      "type": "keyword"
-                    },
-                    "name": {
-                      "type": "keyword"
-                    }
-                  }
+                "type": {
+                  "type": "keyword"
                 },
-                "widget": {
+                "name": {
+                  "type": "keyword"
+                },
+                "id": {
+                  "type": "keyword"
+                },
+                "leaf": {
                   "properties": {
-                    "id": {
+                    "type": {
                       "type": "keyword"
                     },
                     "name": {
+                      "type": "keyword"
+                    },
+                    "id": {
                       "type": "keyword"
                     }
                   }

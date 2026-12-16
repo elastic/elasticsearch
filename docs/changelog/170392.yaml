@@ -1,5 +1,5 @@
 area: Infra/Logging
 issues: []
 pr: 170392
-summary: Log the Kibana screen and widget of queries
+summary: Log the Kibana execution context of queries
 type: enhancement

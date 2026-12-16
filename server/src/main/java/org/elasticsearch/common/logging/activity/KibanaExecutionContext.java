@@ -21,11 +21,11 @@ import java.util.Optional;
  * outermost context first, each part URI encoded, cut at {@link #MAX_LENGTH} characters. Parsing is lenient, so that contexts
  * Kibana adds later are read too.
  *
- * @param screen the outermost context, such as the app
- * @param widget the innermost context, such as a panel, or {@code null} if there is none or Kibana cut it
+ * @param root the outermost context, such as the app or the task
+ * @param leaf the innermost context, such as a panel, or {@code null} if there is none or Kibana cut it
  * @param object the innermost dashboard or alerting rule with an id, or {@code null}
  */
-public record KibanaExecutionContext(Context screen, @Nullable Context widget, @Nullable Context object) {
+public record KibanaExecutionContext(Context root, @Nullable Context leaf, @Nullable Context object) {
 
     /**
      * One context, such as {@code lens:lnsXY:<id>}. A part Kibana leaves empty is {@code null}.
@@ -37,28 +37,6 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget, @
 
     static final String MARKER = ";kibana:";
     static final int MAX_LENGTH = 1024;
-
-    /**
-     * The app, or the type if the screen has no name.
-     */
-    @Nullable
-    public String screenName() {
-        return screen.name() == null ? screen.type() : screen.name();
-    }
-
-    /**
-     * The type and name of the widget, such as {@code lens:lnsXY}.
-     */
-    @Nullable
-    public String widgetName() {
-        if (widget == null) {
-            return null;
-        }
-        if (widget.type() == null || widget.name() == null) {
-            return widget.type() == null ? widget.name() : widget.type();
-        }
-        return widget.type() + ":" + widget.name();
-    }
 
     /**
      * Parses the context of an {@code X-Opaque-Id}, if Kibana set one.
@@ -77,17 +55,17 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget, @
         if (contexts.length == 0 || contexts[0].isEmpty()) {
             return Optional.empty();
         }
-        // When Kibana cuts the contexts the widget is unknown, and the last context is partial unless the cut fell after a ';'.
+        // When Kibana cuts the contexts the leaf is unknown, and the last context is partial unless the cut fell after a ';'.
         boolean truncated = encoded.length() >= MAX_LENGTH;
         boolean cut = truncated && encoded.endsWith(";") == false;
         int last = contexts.length - 1;
-        Context screen = context(contexts[0], cut && last == 0);
-        Context widget = null;
+        Context root = context(contexts[0], cut && last == 0);
+        Context leaf = null;
         if (last > 0 && truncated == false) {
-            widget = context(contexts[last], false);
-            // Kibana's search route repeats the screen when there is no widget.
-            if (widget.equals(screen)) {
-                widget = null;
+            leaf = context(contexts[last], false);
+            // Kibana's search route repeats the root when there is no other context.
+            if (leaf.equals(root)) {
+                leaf = null;
             }
         }
         Context object = null;
@@ -97,7 +75,7 @@ public record KibanaExecutionContext(Context screen, @Nullable Context widget, @
                 object = context.id() == null ? null : context;
             }
         }
-        return Optional.of(new KibanaExecutionContext(screen, widget, object));
+        return Optional.of(new KibanaExecutionContext(root, leaf, object));
     }
 
     private static boolean isObject(String context) {

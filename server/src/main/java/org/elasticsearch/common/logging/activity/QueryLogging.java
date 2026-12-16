@@ -102,11 +102,15 @@ public interface QueryLogging {
      * Adds where in Kibana a query comes from to its log message.
      */
     static void addKibanaContext(ESLogMessage msg, KibanaExecutionContext kibana) {
-        msg.field(ActivityLogProducer.KIBANA_SCREEN_NAME_FIELD, kibana.screenName());
-        msg.field(ActivityLogProducer.KIBANA_SCREEN_ID_FIELD, kibana.screen().id());
-        if (kibana.widget() != null) {
-            msg.field(ActivityLogProducer.KIBANA_WIDGET_NAME_FIELD, kibana.widgetName());
-            msg.field(ActivityLogProducer.KIBANA_WIDGET_ID_FIELD, kibana.widget().id());
+        KibanaExecutionContext.Context root = kibana.root();
+        msg.field(ActivityLogProducer.KIBANA_TYPE_FIELD, root.type());
+        msg.field(ActivityLogProducer.KIBANA_NAME_FIELD, root.name());
+        msg.field(ActivityLogProducer.KIBANA_ID_FIELD, root.id());
+        KibanaExecutionContext.Context leaf = kibana.leaf();
+        if (leaf != null) {
+            msg.field(ActivityLogProducer.KIBANA_LEAF_TYPE_FIELD, leaf.type());
+            msg.field(ActivityLogProducer.KIBANA_LEAF_NAME_FIELD, leaf.name());
+            msg.field(ActivityLogProducer.KIBANA_LEAF_ID_FIELD, leaf.id());
         }
         KibanaExecutionContext.Context object = kibana.object();
         if (object != null) {

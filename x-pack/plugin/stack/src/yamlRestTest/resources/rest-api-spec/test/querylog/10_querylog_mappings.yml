@@ -91,7 +91,7 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256 } }
 
 ---
-"The Kibana screen, widget and object are mapped as keywords":
+"The Kibana execution context and object are mapped as keywords":
   - do:
       index:
         index: logs-elasticsearch.querylog-default
@@ -99,10 +99,12 @@ teardown:
         refresh: true
         body:
           "@timestamp": "2026-12-15T00:00:00Z"
-          kibana.execution_context.screen.name: "dashboards"
-          kibana.execution_context.screen.id: "d"
-          kibana.execution_context.widget.name: "lens:lnsXY"
-          kibana.execution_context.widget.id: "panel"
+          kibana.execution_context.type: "dashboard"
+          kibana.execution_context.name: "dashboards"
+          kibana.execution_context.id: "d"
+          kibana.execution_context.leaf.type: "lens"
+          kibana.execution_context.leaf.name: "lnsXY"
+          kibana.execution_context.leaf.id: "panel"
           kibana.object.type: "dashboard"
           kibana.object.id: "d"
 
@@ -114,9 +116,11 @@ teardown:
   - do:
       indices.get_mapping:
         index: logs-elasticsearch.querylog-default
-  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.screen.properties.name: { type: keyword } }
-  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.screen.properties.id: { type: keyword } }
-  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.widget.properties.name: { type: keyword } }
-  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.widget.properties.id: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.type: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.name: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.id: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.type: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.name: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.id: { type: keyword } }
   - match: { $body.$idx.mappings.properties.kibana.properties.object.properties.type: { type: keyword } }
   - match: { $body.$idx.mappings.properties.kibana.properties.object.properties.id: { type: keyword } }

@@ -110,7 +110,8 @@ final class ElementLeaves {
      * @param requested   the list column, pruned to the children to read
      * @param nullReasons receives why the list, or a child, that the file has reads as null
      * @return {@code null} when the file does not have the column as a list of structs, so no row has elements
-     * @throws IllegalArgumentException when the request cannot be read from any file
+     * @throws IllegalArgumentException when the request is not for values of a list of structs, or the file has two fields of a
+     *                                  requested child's name, or an element without fields
      */
     @Nullable
     static Plan resolve(MessageType fileSchema, DatasetField requested, String fileLocation, List<String> nullReasons) {
@@ -357,7 +358,7 @@ final class ElementLeaves {
         if (logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
             return "a variant";
         }
-        return "a struct";
+        return type.isRepetition(Type.Repetition.REPEATED) ? "a repeated field" : "a struct";
     }
 
     private static String notAListOfStructs(String column, String inFile) {

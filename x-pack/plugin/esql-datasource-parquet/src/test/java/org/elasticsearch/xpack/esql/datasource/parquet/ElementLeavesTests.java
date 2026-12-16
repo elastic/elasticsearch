@@ -14,6 +14,7 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.schema.GroupType;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType;
@@ -265,6 +266,38 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testScalarHasNoElements() {
         assertNoElements("message m { optional binary items (STRING); }", "[keyword]");
+        assertNoElements("message m { optional binary items (BSON); }", "[an unsupported value]");
+    }
+
+    public void testRepeatedStructWithoutAListHasNoElements() {
+        assertNoElements("message m { repeated group items { optional int64 x; } }", "[a repeated field]");
+    }
+
+    /** A variant stores its value in groups of its own, which are no columns; a list among them is not found either. */
+    public void testVariantHasNoElements() {
+        Type list = MessageTypeParser.parseMessageType(collection("standard", "optional int64 x;", false)).getType("items");
+        Type variant = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.variantType((byte) 1))
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("metadata")
+            .addField(list)
+            .named("v");
+        MessageType schema = new MessageType("m", variant);
+        List<String> nullReasons = new ArrayList<>();
+        assertNull(ElementLeaves.resolve(schema, request("v", value("x", DataType.LONG)), FILE, nullReasons));
+        assertNullReasons(nullReasons, "column [v]: [a variant] in the file, [a list of structs] in the query");
+        assertNull(ElementLeaves.find(schema, "v.items"));
+    }
+
+    public void testElementWithoutFieldsIsRefused() {
+        Type element = new GroupType(Type.Repetition.OPTIONAL, "element", List.of());
+        Type entry = new GroupType(Type.Repetition.REPEATED, "list", element);
+        Type items = Types.optionalGroup().as(LogicalTypeAnnotation.listType()).addField(entry).named("items");
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ElementLeaves.resolve(new MessageType("m", items), request("items"), FILE, new ArrayList<>())
+        );
+        assertEquals("Cannot expand [items] in [" + FILE + "]: its element has no fields", e.getMessage());
     }
 
     public void testListOfListsHasNoElements() {

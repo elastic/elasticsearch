@@ -25,6 +25,25 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class SortProcessorTests extends ESTestCase {
 
+    public void testSortHeterogeneousValues() throws Exception {
+        List<Object> values = List.of("apple", 3, "2", 10);
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), new HashMap<>());
+        document.setFieldValue("values", new ArrayList<>(values));
+        new SortProcessor("tag", null, "values", SortOrder.ASCENDING, "sorted").execute(document);
+        assertEquals(List.of(10, "2", 3, "apple"), document.getFieldValue("sorted", List.class));
+        assertEquals(values, document.getFieldValue("values", List.class));
+        new SortProcessor("tag", null, "values", SortOrder.DESCENDING, "sorted").execute(document);
+        assertEquals(List.of("apple", 3, "2", 10), document.getFieldValue("sorted", List.class));
+    }
+
+    public void testSortMixedNumericTypes() throws Exception {
+        List<Number> values = List.of(9007199254740993L, 2.5, 9007199254740992L, 1);
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), new HashMap<>());
+        document.setFieldValue("values", new ArrayList<>(values));
+        new SortProcessor("tag", null, "values", SortOrder.ASCENDING, "values").execute(document);
+        assertEquals(List.of(1, 2.5, 9007199254740992L, 9007199254740993L), document.getFieldValue("values", List.class));
+    }
+
     public void testSortStrings() throws Exception {
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random());
         int numItems = randomIntBetween(1, 10);

@@ -21,12 +21,12 @@ composed_of:
   - otel-client-session@settings
   - logs@custom
   - logs-otel@custom
-  - otel-client@custom
+  - logs-client.otel@custom
   - ecs@mappings
 ignore_missing_component_templates:
   - logs@custom
   - logs-otel@custom
-  - otel-client@custom
+  - logs-client.otel@custom
 template:
   mappings:
     properties:

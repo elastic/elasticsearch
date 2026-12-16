@@ -569,7 +569,7 @@ setup:
   - match: { .$backing_index.settings.index.sort.field: ["resource.attributes.host.name", "@timestamp"] }
 
 ---
-"Shared OTel client custom sort overrides signal-specific custom sorts":
+"OTel client custom components apply only to their own signal":
   - do:
       cluster.put_component_template:
         name: logs-otel@custom
@@ -588,27 +588,51 @@ setup:
               index.sort.order: ["asc"]
   - do:
       cluster.put_component_template:
-        name: otel-client@custom
+        name: logs-client.otel@custom
         body:
           template:
             settings:
               index.sort.field: ["@timestamp"]
               index.sort.order: ["desc"]
+            mappings:
+              properties:
+                client_log_marker:
+                  type: keyword
+  - do:
+      cluster.put_component_template:
+        name: traces-client.otel@custom
+        body:
+          template:
+            settings:
+              index.sort.field: ["attributes.session.id"]
+              index.sort.order: ["asc"]
+            mappings:
+              properties:
+                client_trace_marker:
+                  type: keyword
   - do:
       indices.simulate_index_template:
         name: logs-browser.otel-production
   - match: { template.settings.index.sort.field: ["@timestamp"] }
   - match: { template.settings.index.sort.order: ["desc"] }
+  - match: { template.mappings.properties.client_log_marker.type: keyword }
+  - is_false: template.mappings.properties.client_trace_marker
   - do:
       indices.simulate_index_template:
         name: traces-ios.otel-production
-  - match: { template.settings.index.sort.field: ["@timestamp"] }
-  - match: { template.settings.index.sort.order: ["desc"] }
+  - match: { template.settings.index.sort.field: ["attributes.session.id"] }
+  - match: { template.settings.index.sort.order: ["asc"] }
+  - match: { template.mappings.properties.client_trace_marker.type: keyword }
+  - is_false: template.mappings.properties.client_log_marker
   - do:
       indices.simulate_index_template:
         name: logs-generic.otel-production
   - match: { template.settings.index.sort.field: ["resource.attributes.service.name"] }
+  - is_false: template.mappings.properties.client_log_marker
+  - is_false: template.mappings.properties.client_trace_marker
   - do:
       indices.simulate_index_template:
         name: traces-generic.otel-production
   - match: { template.settings.index.sort.field: ["resource.attributes.service.name"] }
+  - is_false: template.mappings.properties.client_log_marker
+  - is_false: template.mappings.properties.client_trace_marker

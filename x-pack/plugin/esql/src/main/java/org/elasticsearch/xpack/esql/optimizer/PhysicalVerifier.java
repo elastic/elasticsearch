@@ -18,9 +18,12 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
+import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -97,7 +100,7 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
      */
     private static void checkDocumentsLeaveTheirNodeOnlyForAFetch(PhysicalPlan plan, Failures failures) {
         Set<NameId> fetched = new HashSet<>();
-        plan.forEachDown(FetchExec.class, fetch -> fetched.add(fetch.doc().id()));
+        plan.forEachDown(FetchExec.class, fetch -> fetched.addAll(documentsReadBy(fetch)));
         plan.forEachDown(ExchangeExec.class, exchange -> {
             for (Attribute attribute : exchange.output()) {
                 if (EsQueryExec.isDocAttribute(attribute) && fetched.contains(attribute.id()) == false) {
@@ -115,11 +118,63 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
      */
     private static void checkFetchesReadDocumentsThatLeftTheirNode(PhysicalPlan plan, Failures failures) {
         plan.forEachDown(FetchExec.class, fetch -> {
-            boolean crossed = fetch.child()
-                .anyMatch(node -> node instanceof ExchangeExec exchange && exchange.outputSet().contains(fetch.doc()));
-            if (crossed == false) {
+            if (crossedAnExchange(fetch.child(), Set.of(fetch.doc().id())) == false) {
                 failures.add(fail(fetch, "[{}] must read a [_doc] that crossed an exchange", fetch.nodeString()));
             }
         });
+    }
+
+    /**
+     * Whether the {@code _doc} that {@code plan} outputs as one of {@code documents} crossed an exchange. A merge takes the
+     * {@code _doc} of each branch at the same position, so the {@code _doc} of every branch must have crossed one.
+     */
+    private static boolean crossedAnExchange(PhysicalPlan plan, Set<NameId> documents) {
+        if (plan instanceof ExchangeExec exchange && exchange.output().stream().anyMatch(attribute -> documents.contains(attribute.id()))) {
+            return true;
+        }
+        if (plan instanceof MergeExec merge) {
+            List<Integer> positions = positionsOf(merge, documents);
+            if (positions.isEmpty() == false) {
+                return merge.children().stream().allMatch(branch -> crossedAnExchange(branch, documentsAt(branch, positions)));
+            }
+        }
+        return plan.children().stream().anyMatch(child -> crossedAnExchange(child, documents));
+    }
+
+    /**
+     * The ids of the {@code _doc} columns {@code fetch} reads, below it. A {@code FORK} merges the {@code _doc} of each
+     * branch at the same position, so one fetch can read the {@code _doc} of several exchanges.
+     */
+    private static Set<NameId> documentsReadBy(FetchExec fetch) {
+        Set<NameId> documents = new HashSet<>();
+        documents.add(fetch.doc().id());
+        // parents come first, so the _doc a merge passes on is known before its branches
+        fetch.child().forEachDown(MergeExec.class, merge -> {
+            List<Integer> positions = positionsOf(merge, documents);
+            for (PhysicalPlan branch : merge.children()) {
+                documents.addAll(documentsAt(branch, positions));
+            }
+        });
+        return documents;
+    }
+
+    /** The positions of the merge output that hold one of {@code documents}. */
+    private static List<Integer> positionsOf(MergeExec merge, Set<NameId> documents) {
+        List<Integer> positions = new ArrayList<>();
+        for (int position = 0; position < merge.output().size(); position++) {
+            if (documents.contains(merge.output().get(position).id())) {
+                positions.add(position);
+            }
+        }
+        return positions;
+    }
+
+    /** The ids of the columns {@code branch} sends the merge at {@code positions}. */
+    private static Set<NameId> documentsAt(PhysicalPlan branch, List<Integer> positions) {
+        Set<NameId> documents = new HashSet<>();
+        for (int position : positions) {
+            documents.add(branch.output().get(position).id());
+        }
+        return documents;
     }
 }

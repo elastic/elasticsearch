@@ -132,6 +132,32 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * The fetch after the merge of a {@code FORK} loads the rows of every branch, and a missing context fails the query the
+     * same way, whatever branch found the row.
+     */
+    public void testAMissingContextFailsAFork() {
+        createIndices();
+        freeContextsBeforeTheirFetch(shardId -> shardId.getIndexName().equals(LOST));
+        String fork = "FROM "
+            + KEPT
+            + ","
+            + LOST
+            + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT "
+            + LIMIT
+            + ") (WHERE ts % 2 == 1 | SORT ts DESC | LIMIT "
+            + LIMIT
+            + ") | SORT ts DESC | LIMIT "
+            + LIMIT
+            + " | KEEP ts, payload";
+        for (boolean allowPartialResults : new boolean[] { true, false }) {
+            Exception e = expectThrows(Exception.class, () -> run(request(fork, allowPartialResults)).close());
+            Throwable cause = ExceptionsHelper.unwrapCause(e);
+            assertThat(cause, instanceOf(SearchContextMissingException.class));
+            assertThat(ExceptionsHelper.status(cause), equalTo(RestStatus.NOT_FOUND));
+        }
+    }
+
+    /**
      * A data node that stops between the query phase and the fetch fails the query, also with
      * {@code allow_partial_results}.
      */

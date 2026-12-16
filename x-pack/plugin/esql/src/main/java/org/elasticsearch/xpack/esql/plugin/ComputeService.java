@@ -137,6 +137,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
@@ -1721,6 +1722,12 @@ public class ComputeService {
         if (completeIfStopped(execInfo, physicalPlan, configuration, null, dispatchListener)) {
             return;
         }
+        // the fetch after the merge of a FORK reads the documents of every branch, so the branches share one tracker of the
+        // contexts their data nodes keep. It is created here, on the thread of the query, to free them as its user.
+        FetchContextTracker forkFetchContexts = null;
+        if (executionPlan instanceof SubPlan.Merge fork && fork.plan().anyMatch(FetchExec.class::isInstance)) {
+            forkFetchContexts = new FetchContextTracker(searchTransportService, clusterService);
+        }
         try {
             switch (executionPlan) {
                 case SubPlan.Leaf leaf -> executePlan(
@@ -1738,7 +1745,8 @@ public class ComputeService {
                     planTimeProfile,
                     warnIndexCoordinatorOnce,
                     SiblingPlacement.SINGLE,
-                    maxResultSize
+                    maxResultSize,
+                    null
                 );
                 case SubPlan.Merge merge -> new SubPlansExecutor(
                     this,
@@ -1754,13 +1762,15 @@ public class ComputeService {
                     planTimeProfile,
                     merge,
                     maxResultSize,
-                    dispatchListener
+                    forkFetchContexts,
+                    closingFetchContexts(dispatchListener, forkFetchContexts)
                 ).executePlan();
             }
         } catch (Exception e) {
             // executePlan does planning work outside its own try/catch (breakPlanBetweenCoordinatorAndDataNode, getIndices), so a
             // legitimate planning error lands here. SubPlansExecutor can also settle the listener from a finally and then throw out
             // of that same finally; notifyOnce drops that second completion.
+            Releasables.close(forkFetchContexts);
             dispatchListener.onFailure(e);
         }
     }
@@ -1796,8 +1806,10 @@ public class ComputeService {
      * Runs one producer after split discovery, placing it with {@code placement} so sibling
      * UNION leaves rotate and hop instead of stacking on the coordinator.
      *
-     * @param maxResultSize limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
-     *                      {@code null} for no limit, see {@link BoundedPageCollector}
+     * @param maxResultSize     limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
+     *                          {@code null} for no limit, see {@link BoundedPageCollector}
+     * @param forkFetchContexts the fetch contexts of every branch of a {@code FORK} whose fetch runs after the merge, when this
+     *                          is one of the branches. {@code null} when the execution tracks the contexts it reads itself.
      */
     public void executePlan(
         String sessionId,
@@ -1814,7 +1826,8 @@ public class ComputeService {
         PlanTimeProfile planTimeProfile,
         Runnable warnIndexCoordinatorOnce,
         SiblingPlacement placement,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable ByteSizeValue maxResultSize,
+        @Nullable FetchContextTracker forkFetchContexts
     ) {
         final long splitDiscoveryStart = System.nanoTime();
         ExternalPlanningReservation reservation = execInfo == null ? null : execInfo.externalPlanning();
@@ -1853,7 +1866,8 @@ public class ComputeService {
                     warnIndexCoordinatorOnce,
                     splitDiscoveryStart + waitedNanos,
                     placement,
-                    maxResultSize
+                    maxResultSize,
+                    forkFetchContexts
                 ),
                 ActionListener.wrap(ignored -> {}, e -> {
                     SplitDiscoveryPhase.closeContinuations(collected.plan());
@@ -1999,7 +2013,8 @@ public class ComputeService {
         Runnable warnIndexCoordinatorOnce,
         long splitDiscoveryStart,
         SiblingPlacement placement,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable ByteSizeValue maxResultSize,
+        @Nullable FetchContextTracker forkFetchContexts
     ) {
         final ExternalDistributionResult distributionResult;
         try {
@@ -2133,10 +2148,21 @@ public class ComputeService {
         }
         Map<String, OriginalIndices> clusterToOriginalIndices = getIndices(resolvedPlan, EsRelation::originalIndices);
         // documents that leave the data nodes name the contexts they keep open for the fetch phase, which this execution
-        // frees once it no longer reads them, and at the latest once its computes ended
-        final FetchContextTracker fetchContexts = dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute)
-            ? new FetchContextTracker(searchTransportService, clusterService)
-            : null;
+        // frees once it no longer reads them, and at the latest once its computes ended. A branch of a FORK leaves that to
+        // the fetch after the merge, which reads the documents of every branch.
+        final FetchContextTracker fetchContexts;
+        final FetchContextTracker ownFetchContexts;
+        if (dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute) == false) {
+            fetchContexts = null;
+            ownFetchContexts = null;
+        } else if (forkFetchContexts != null) {
+            assert coordinatorPlan.anyMatch(FetchExec.class::isInstance) == false : "a branch fetches itself: " + coordinatorPlan;
+            fetchContexts = forkFetchContexts;
+            ownFetchContexts = null;
+        } else {
+            fetchContexts = new FetchContextTracker(searchTransportService, clusterService);
+            ownFetchContexts = fetchContexts;
+        }
         var localOriginalIndices = clusterToOriginalIndices.remove(LOCAL_CLUSTER);
         var localConcreteIndices = clusterToConcreteIndices.remove(LOCAL_CLUSTER);
         /*
@@ -2163,7 +2189,7 @@ public class ComputeService {
                 try (
                     var localListener = new ComputeListener(
                         cancelQueryOnFailure,
-                        closingFetchContexts(computeListener.acquireCompute(), fetchContexts).delegateFailure((l, completionInfo) -> {
+                        closingFetchContexts(computeListener.acquireCompute(), ownFetchContexts).delegateFailure((l, completionInfo) -> {
                             boolean mainPlanSearchedLocal = localConcreteIndices != null && localConcreteIndices.indices().length > 0;
                             finalizeLocalClusterAfterDistributedPlan(execInfo, mainPlanSearchedLocal, localClusterWasInterrupted.get());
                             l.onResponse(completionInfo);
@@ -2174,6 +2200,8 @@ public class ComputeService {
                     final FetchOperatorProvider fetchOperators;
                     if (fetchContexts == null) {
                         fetchOperators = FetchOperatorProvider.UNSUPPORTED;
+                    } else if (ownFetchContexts == null) {
+                        fetchOperators = FetchOperatorProvider.DETACHED_DOCUMENTS;
                     } else {
                         // the fetches of the query send their requests as children of its task, and count their drivers as its own
                         fetchOperators = fetchService.operatorProvider(
@@ -3233,6 +3261,14 @@ public class ComputeService {
 
     String profileDescription(String qualifier, String label) {
         return qualifier == null ? label : qualifier + "." + label;
+    }
+
+    /**
+     * The fetch operators of the plan after the merge of a {@code FORK}. {@link SubPlansExecutor} runs that plan, but the
+     * fetch service that builds them belongs to this class.
+     */
+    FetchOperatorProvider forkFetchOperators(QueryFetchScope scope) {
+        return fetchService.operatorProvider(scope);
     }
 
     /**

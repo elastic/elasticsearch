@@ -21,8 +21,8 @@ import java.util.function.Supplier;
  * @param rootTask       the task of the query. Every fetch request is its child, so cancelling the query cancels them.
  * @param completionInfo acquires a listener for the drivers of one fetch request. The query adds them to its own
  *                       counters and profile.
- * @param fetchContexts  the contexts the data nodes keep for the fetch of this execution, which it frees as soon as its cut
- *                       and its fetch no longer read them
+ * @param fetchContexts  the contexts the data nodes keep for the fetch of this execution, or of every branch of a
+ *                       {@code FORK}, which it frees as soon as its cut and its fetch no longer read them
  */
 public record QueryFetchScope(
     CancellableTask rootTask,

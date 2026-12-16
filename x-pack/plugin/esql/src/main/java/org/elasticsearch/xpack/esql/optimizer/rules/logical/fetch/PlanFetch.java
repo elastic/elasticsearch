@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
@@ -88,6 +89,9 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * Both are about correctness only. {@link #paysOff} then decides whether an accepted plan is likely faster with the
  * fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and the rule logs why at debug level.
  * <p>
+ * {@link ForkFetch} plans the fetch phase for the rows of a {@code FORK}. Its cost is not modeled yet, so only
+ * {@link FetchPhaseMode#ALWAYS} plans it.
+ * <p>
  * {@link #mode} turns the rule on and picks its mode. {@link FetchPhaseMode#ALWAYS} skips {@link #paysOff}. The rule
  * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}.
  */
@@ -112,12 +116,17 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return declined(plan, "a node of the cluster can't read fetch requests");
         }
         Shape shape = shape(plan);
-        if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {
-            shape = paysOff(candidate);
+        if (mode == FetchPhaseMode.AUTO) {
+            shape = switch (shape) {
+                case Declined declined -> declined;
+                case Candidate candidate -> paysOff(candidate);
+                case ForkFetch.Candidate ignored -> new Declined("the cost of the fetch phase of a [FORK] is not modeled yet");
+            };
         }
         return switch (shape) {
             case Declined declined -> declined(plan, declined.reason());
             case Candidate candidate -> rewrite(plan, candidate);
+            case ForkFetch.Candidate fork -> ForkFetch.rewrite(plan, fork);
         };
     }
 
@@ -149,9 +158,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     record Demand(List<Attribute> eager, List<Attribute> deferred) {}
 
     /** What {@link #shape} found: a plan the rule can rewrite, or why it stays eager. */
-    sealed interface Shape permits Declined, Candidate {}
+    sealed interface Shape permits Declined, Candidate, ForkFetch.Candidate {}
 
-    record Declined(String reason) implements Shape {}
+    record Declined(String reason) implements Shape, ForkFetch.BranchShape {}
 
     /**
      * A plan the rule can rewrite.
@@ -172,8 +181,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *     <li>at least one column the query only needs after the cut, and that can be fetched.</li>
      * </ol>
      * Nothing between the cut and the relation breaks the pipeline, so the mapper copies the cut to the data nodes and
-     * puts the only exchange of the plan right below the coordinator's copy. A plan that already fetches is left as it
-     * is. Any other plan keeps loading its columns eagerly, which is always correct.
+     * puts the only exchange of the plan right below the coordinator's copy. A chain that ends in a {@code FORK} instead
+     * of a relation goes to {@link ForkFetch}. A plan that already fetches is left as it is. Any other plan keeps loading
+     * its columns eagerly, which is always correct.
      */
     private static Shape shape(LogicalPlan plan) {
         List<UnaryPlan> chain = new ArrayList<>();
@@ -184,6 +194,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
             chain.add(unary);
             leaf = unary.child();
+        }
+        if (leaf instanceof Fork fork) {
+            return namesADocColumn(plan) ? new Declined("the query names a column [_doc]") : ForkFetch.shape(plan, chain, fork);
         }
         if (leaf.children().isEmpty() == false) {
             return new Declined("[" + leaf.nodeName() + "] combines several plans");

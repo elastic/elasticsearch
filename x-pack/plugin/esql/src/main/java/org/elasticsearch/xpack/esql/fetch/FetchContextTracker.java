@@ -34,9 +34,11 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 /**
- * The fetch contexts that the data nodes keep for one execution of a query. A data node keeps the contexts that the
- * origins of a page that left it name, and the coordinator records them from the pages that reach it ({@link #track}). The
- * tracker frees them the way {@code _search} frees the contexts of its query phase:
+ * The fetch contexts that the data nodes keep for one execution of a query. The branches of a {@code FORK} share one
+ * tracker, since the fetch after the merge reads the documents of every branch, and only the cut after the merge ends
+ * ({@link #cutEnded}). A data node keeps the contexts that the origins of a page that left it name, and the coordinator
+ * records them from the pages that reach it ({@link #track}). The tracker frees them the way {@code _search} frees the
+ * contexts of its query phase:
  * <ol>
  *     <li>once the cut ended, the contexts that no row of the cut reads ({@link #cutEnded}),</li>
  *     <li>a node frees a context itself with the last fetch request that reads it, and the tracker forgets it then

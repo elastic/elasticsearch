@@ -570,6 +570,91 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         assertFetchedOnly(run, "_source");
     }
 
+    /**
+     * A document that two branches of a {@code FORK} found stays two rows, and the fetch loads it once for each, from the
+     * context of the branch that found it. The contexts of every branch stay open until the cut after the merge ended.
+     */
+    public void testForkFetchesTheColumnsOfTheRowsOfEveryBranch() {
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, payload, _fork"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "fork2"),
+                    List.of(62L, "payload-62", "fork1"),
+                    List.of(60L, "payload-60", "fork1"),
+                    List.of(60L, "payload-60", "fork2")
+                )
+            )
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "payload");
+    }
+
+    /** {@code _source} is the column the fetch saves the most on, and a {@code FORK} loads it for the final cut only. */
+    public void testForkFetchesTheSourceOfTheRowsOfEveryBranch() {
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _source"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, _source, _fork"
+        );
+        List<Long> expected = List.of(63L, 62L, 60L, 60L);
+        assertThat(run.rows(), hasSize(expected.size()));
+        for (int row = 0; row < expected.size(); row++) {
+            assertThat(run.rows().get(row).getFirst(), equalTo(expected.get(row)));
+            Map<?, ?> source = (Map<?, ?>) run.rows().get(row).get(1);
+            assertThat(source.get("payload"), equalTo("payload-" + expected.get(row)));
+        }
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "_source");
+    }
+
+    /**
+     * With one branch at a time, the first branch ends long before the cut after the merge. Its contexts stay open until
+     * the fetch loaded the rows it found.
+     */
+    public void testTheBranchesOfAForkRunOneAfterTheOther() {
+        Settings oneBranchAtATime = Settings.builder().put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " (WHERE unique_sort % 5 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 5"
+                + " | KEEP unique_sort, payload, _fork",
+            oneBranchAtATime
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "fork2"),
+                    List.of(62L, "payload-62", "fork1"),
+                    List.of(60L, "payload-60", "fork1"),
+                    List.of(60L, "payload-60", "fork2"),
+                    List.of(60L, "payload-60", "fork3")
+                )
+            )
+        );
+        assertFetched(run, 5);
+        assertFetchedOnly(run, "payload");
+    }
+
     public void testFetchesTheSyntheticSource() {
         String index = indexName + "_synthetic";
         assertAcked(
@@ -855,9 +940,16 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
      * the run with the fetch phase.
      */
     protected Run runBoth(String query) {
-        Run eager = runQuery(query, false);
+        return runBoth(query, Settings.EMPTY);
+    }
+
+    /**
+     * @param extraPragmas pragmas both runs add to the ones that keep the plans deterministic
+     */
+    protected Run runBoth(String query, Settings extraPragmas) {
+        Run eager = runQuery(query, false, extraPragmas);
         assertNotFetched(eager);
-        Run fetched = runQuery(query, true);
+        Run fetched = runQuery(query, true, extraPragmas);
         assertThat(fetched.columns(), equalTo(eager.columns()));
         assertThat(fetched.rows(), equalTo(eager.rows()));
         return fetched;
@@ -867,8 +959,13 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
      * @param fetchPhase the {@code fetch_phase} pragma, {@code null} to follow the cluster setting
      */
     protected Run runQuery(String query, @Nullable Boolean fetchPhase) {
+        return runQuery(query, fetchPhase, Settings.EMPTY);
+    }
+
+    private Run runQuery(String query, @Nullable Boolean fetchPhase, Settings extraPragmas) {
         // one driver per shard keeps the shards and the node reduction of the plans deterministic
         Settings.Builder pragmas = Settings.builder()
+            .put(extraPragmas)
             .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
             .put(QueryPragmas.DATA_PARTITIONING.getKey(), "shard")
             .put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), nodeLevelReduction);

@@ -7,8 +7,12 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.Page;
@@ -18,20 +22,25 @@ import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.ExchangeSink;
 import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.fetch.FetchContextTracker;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -56,9 +65,11 @@ import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -340,7 +351,7 @@ public class SubPlansExecutorTests extends ESTestCase {
         var injected = new RuntimeException("injected synchronous executePlan failure");
         stubRunComputeSuccess();
         doThrow(injected).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         var future = new PlainActionFuture<Result>();
         buildAndExecute(oneMergeNLeaves(2), future);
@@ -371,7 +382,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             }
             throw injected;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         var future = new PlainActionFuture<Result>();
         buildAndExecute(oneMergeNLeaves(2), new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build()), future);
@@ -402,7 +413,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             });
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         var future = new PlainActionFuture<Result>();
         buildAndExecute(oneMergeNLeaves(3), new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build()), future);
@@ -510,6 +521,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             any(),
             any(),
             any(),
+            any(),
             any()
         );
         assertBusy(() -> assertTrue("all exchanges must be deregistered after pre-dispatch STOP", exchangeFullyEmpty()));
@@ -557,7 +569,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             }
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         var future = new PlainActionFuture<Result>();
         buildAndExecute(twoMergesThreeLeaves(), new QueryPragmas(Settings.builder().put("branch_parallel_degree", 2).build()), future);
@@ -634,7 +646,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         StartedQuery started = startQuery(
             twoMergesThreeLeaves(),
@@ -691,7 +703,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         StartedQuery started = startQuery(
             threeMergesSixLeaves(),
@@ -808,7 +820,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         var future1 = new PlainActionFuture<Result>();
         buildAndExecute(oneMergeNLeaves(2), future1);
@@ -861,6 +873,78 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         assertThat(segmentProfiles.keySet(), equalTo(Set.of("main.final", "subplan-0.merge", "subplan-1.merge")));
         segmentProfiles.forEach((desc, profile) -> assertNull("segment [" + desc + "] must have null profile", profile));
+    }
+
+    /**
+     * The root merge fetches after the cut of a {@code FORK}. Every leaf tracks the contexts of its data nodes in the
+     * tracker of the query, and only the root merge gets the fetch operators.
+     */
+    public void testTheLeavesShareTheTrackerOfTheFetchAfterTheRootMerge() throws Exception {
+        FetchOperatorProvider rootFetch = (exec, docChannel) -> { throw new AssertionError("runCompute is stubbed and plans nothing"); };
+        when(computeService.forkFetchOperators(any())).thenReturn(rootFetch);
+        Map<String, FetchOperatorProvider> mergeFetches = Collections.synchronizedMap(new HashMap<>());
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            mergeFetches.put(context.description(), context.fetchOperators());
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            listener.onResponse(DriverCompletionInfo.EMPTY);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        List<FetchContextTracker> leafTrackers = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            leafTrackers.add(inv.getArgument(15));
+            Supplier<ExchangeSink> sinkSupplier = inv.getArgument(9);
+            sinkSupplier.get().finish();
+            ActionListener<Result> listener = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        MockTransportService transportService = MockTransportService.createNewService(
+            Settings.EMPTY,
+            VersionInformation.CURRENT,
+            TransportVersion.current(),
+            threadPool
+        );
+        ClusterService clusterService = null;
+        try {
+            transportService.start();
+            clusterService = ClusterServiceUtils.createClusterService(threadPool, transportService.getLocalNode());
+            try (
+                FetchContextTracker tracker = new FetchContextTracker(
+                    new SearchTransportService(transportService, null, null),
+                    clusterService
+                )
+            ) {
+                var future = new PlainActionFuture<Result>();
+                new SubPlansExecutor(
+                    computeService,
+                    exchangeService,
+                    "test-session",
+                    new CancellableTask(1, "esql", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+                    new EsqlFlags(false),
+                    configuration(new QueryPragmas(Settings.EMPTY)),
+                    new FoldContext(Long.MAX_VALUE),
+                    new EsqlExecutionInfo(s -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+                    Map.of(),
+                    () -> {},
+                    null,
+                    oneMergeNLeaves(3),
+                    null,
+                    tracker,
+                    future
+                ).executePlan();
+                future.get();
+
+                assertThat(mergeFetches, equalTo(Map.of("main.final", rootFetch)));
+                assertThat(leafTrackers, hasSize(3));
+                assertThat(leafTrackers, everyItem(sameInstance(tracker)));
+            }
+        } finally {
+            IOUtils.close(clusterService, transportService);
+        }
     }
 
     // helpers
@@ -927,7 +1011,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 
     /**
@@ -948,7 +1032,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             }
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 
     /**
@@ -1039,7 +1123,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             parked.countDown();
             return null;
         }).when(computeService)
-            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 
     private void completeWhenSourceFinished(ExchangeSource source, Runnable onDone) {
@@ -1111,6 +1195,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             planTimeProfile,
             topology,
             null,
+            null,
             future
         ).executePlan();
         return new StartedQuery(future, sessionId, rootTask, execInfo);
@@ -1168,6 +1253,7 @@ public class SubPlansExecutorTests extends ESTestCase {
             () -> {},
             planTimeProfile,
             topology,
+            null,
             null,
             listener
         ).executePlan();

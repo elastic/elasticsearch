@@ -60,6 +60,11 @@ import static org.hamcrest.Matchers.not;
 public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     private static final String INDEX = "fetch_cancellation";
     private static final int DOCS = 400;
+    /** Two branches that each cut their rows, and a fetch after the cut of the merge. */
+    private static final String FORK = "FROM "
+        + INDEX
+        + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 20) (WHERE ts % 3 == 0 | SORT ts DESC | LIMIT 20)"
+        + " | SORT ts DESC | LIMIT 10 | KEEP ts, payload";
 
     private final Set<ShardSearchContextId> opened = ConcurrentHashMap.newKeySet();
     private final Set<ShardSearchContextId> closed = ConcurrentHashMap.newKeySet();
@@ -160,6 +165,34 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * A {@code FORK} cancelled once its branches ended and the coordinator sent its fetch. The contexts of every branch are
+     * freed, though no branch frees its own.
+     */
+    public void testCancelAForkBetweenItsBranchesAndTheFetch() throws Exception {
+        CountDownLatch fetchArrived = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<TransportRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    fetchArrived.countDown();
+                    safeAwait(cancelled);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        ActionFuture<EsqlQueryResponse> query = start(FORK);
+        try {
+            safeAwait(fetchArrived);
+            cancel();
+        } finally {
+            cancelled.countDown();
+        }
+        assertCancelled(query);
+        assertEveryContextClosedOffTransportThreads();
+    }
+
+    /**
      * Cancelled while a node loads the documents of the winners. The coordinator frees the contexts, and the fetch drops
      * its own references once its drivers stop.
      */
@@ -196,7 +229,8 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
         SimplePauseFieldPlugin.release();
         List<String> queriesWithTheFetchPhase = List.of(
             "FROM " + INDEX + " | SORT ts DESC | LIMIT 10 | KEEP ts, payload",
-            "FROM " + INDEX + " | WHERE pause >= 0 | SORT ts DESC | LIMIT 50 | KEEP ts, payload, pause"
+            "FROM " + INDEX + " | WHERE pause >= 0 | SORT ts DESC | LIMIT 50 | KEEP ts, payload, pause",
+            FORK
         );
         // a plain LIMIT loads its columns eagerly and opens no fetch context
         String queryWithoutTheFetchPhase = "FROM " + INDEX + " | KEEP ts, payload";

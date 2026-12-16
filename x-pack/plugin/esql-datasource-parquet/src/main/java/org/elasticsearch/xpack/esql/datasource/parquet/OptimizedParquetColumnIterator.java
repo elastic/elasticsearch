@@ -668,7 +668,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
         this.listColumnPaths = buildListColumnPaths(columnInfos);
         if (expansionPlan != null) {
-            // Not listColumnPaths: the pages of a child are never skipped by row, so they need no offset index.
+            // Not listColumnPaths: a child's pages follow row ranges only for a limit's prefix, which checks every projected column.
             projectedColumnPaths.addAll(expansionPlan.leafPaths());
         }
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
@@ -4606,8 +4606,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int countedRows = rowsToRead;
         if (expander != null) {
             // The adapter above sees only output rows and shares this budget, so rows and drops are both counted in those.
-            countedRows = result.getPositionCount() + expander.removedRows();
-            droppedRows = useLateMaterialization ? 0 : expander.removedRows();
+            countedRows = result.getPositionCount() + expander.removedEntries();
+            droppedRows = useLateMaterialization ? 0 : expander.removedEntries();
         }
         try {
             listCorruptionHandler.completeBatch(countedRows, droppedRows);

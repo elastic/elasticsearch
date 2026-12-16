@@ -26,6 +26,7 @@ import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -259,7 +260,7 @@ public class ParquetListExpandTests extends ESTestCase {
         }
         FormatReadContext strict = contextBuilder(List.of("items.s", "items.x"), 5).errorPolicy(ErrorPolicy.STRICT).build();
         Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
-        assertThat(causes(e), containsString("[items.x]"));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
     }
 
     /**
@@ -370,6 +371,24 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** Page statistics that rule out a whole row group save its reads, also when a child has no page index. */
+    public void testSkipsARowGroupWithoutThePageIndexOfAChild() throws IOException {
+        dictionary = false;
+        codec = CompressionCodecName.UNCOMPRESSED;
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 4000; i++) {
+            rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem((long) e, randomAlphaOfLength(8))).toList());
+        }
+        // The value is between the ids of the first pages and of the others, in each row group.
+        byte[] written = write("standard", rows, 50, 1000, i -> "c", i -> i % 1000 < 500 ? i % 1000 : i % 1000 + 5000);
+        byte[] file = spliceLeaf(written, written, "x", false);
+        FilterCompat.Filter filter = FilterCompat.get(FilterApi.eq(FilterApi.intColumn("id"), 3000));
+        AtomicLong bytes = new AtomicLong();
+        FormatReader reader = reader(X, S).withPushedFilter(filter);
+        assertEquals(List.of(), read(reader, asyncStorage(file, bytes), context(List.of("id", "items.x", "items.s"), 100)));
+        assertThat(bytes.get(), lessThan(file.length / 8L));
+    }
+
     /** {@code skip_row} drops a row whose other column fails its declared type, with its elements, even a whole batch. */
     public void testSkippedRowsDropTheirElements() throws IOException {
         List<List<Elem>> rows = randomRows(120, true);
@@ -390,7 +409,27 @@ public class ParquetListExpandTests extends ESTestCase {
         }
         for (ErrorPolicy tooFew : List.of(new ErrorPolicy(9, false), new ErrorPolicy(Long.MAX_VALUE, 0.09, false))) {
             Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, between(1, 1000), tooFew));
-            assertThat(causes(e), containsString("dropped rows in ["));
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
+        }
+    }
+
+    /** The same when the whole file is dropped, because its {@code id} cannot be read as declared. */
+    public void testErrorBudgetOfADroppedFileCountsOutputRows() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(10, Collections.nCopies(10, new Elem(1L, "s")));
+        byte[] file = write("standard", rows, 20_000, 4, i -> "c");
+        ParquetFormatReader reader = (ParquetFormatReader) reader(X).withDeclaredTypeColumns(Set.of("id"));
+        List<DatasetField> query = List.of(DatasetField.value("id", DataType.IP, true), DatasetField.value("items.x", DataType.LONG, true));
+        for (List<String> columns : List.of(List.of("id", "items.x"), List.of("id"))) {
+            for (int maxErrors : new int[] { 99, 100 }) {
+                ErrorPolicy policy = new ErrorPolicy(maxErrors, false);
+                RangeReadContext ctx = new RangeReadContext(columns, 7, 0, file.length, query, policy, warnings::add);
+                if (maxErrors == 100) {
+                    assertEquals(List.of(), drain(reader.readRange(storage(file), ctx)));
+                } else {
+                    Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
+                    assertThat(ExceptionsHelper.stackTrace(e), containsString("[100]"));
+                }
+            }
         }
     }
 
@@ -512,7 +551,7 @@ public class ParquetListExpandTests extends ESTestCase {
                     warnings::add
                 );
                 Exception e = expectThrows(Exception.class, () -> drain(reader(X, S).readRange(storage(file), ctx)));
-                assertThat(causes(e), containsString("have different numbers of elements in row [78]"));
+                assertThat(ExceptionsHelper.stackTrace(e), containsString("have different numbers of elements in row [78]"));
             }
         }
     }
@@ -879,6 +918,10 @@ public class ParquetListExpandTests extends ESTestCase {
 
     /** {@code base} with the chunks of the element leaf {@code leaf} taken from {@code donor}, which has the same row groups. */
     private static byte[] spliceLeaf(byte[] base, byte[] donor, String leaf) throws IOException {
+        return spliceLeaf(base, donor, leaf, true);
+    }
+
+    private static byte[] spliceLeaf(byte[] base, byte[] donor, String leaf, boolean pageIndex) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ParquetFileReader baseReader = openFile(base); ParquetFileReader donorReader = openFile(donor)) {
             MessageType schema = baseReader.getFooter().getFileMetaData().getSchema();
@@ -906,8 +949,8 @@ public class ParquetListExpandTests extends ESTestCase {
                             donated ? donorIn : baseIn,
                             from,
                             null,
-                            source.readColumnIndex(from),
-                            source.readOffsetIndex(from)
+                            donated && pageIndex == false ? null : source.readColumnIndex(from),
+                            donated && pageIndex == false ? null : source.readOffsetIndex(from)
                         );
                     }
                     writer.endBlock();
@@ -1010,15 +1053,6 @@ public class ParquetListExpandTests extends ESTestCase {
 
     private static Expression equalsId(int value) {
         return new Equals(Source.EMPTY, id(), new Literal(Source.EMPTY, value, DataType.INTEGER), null);
-    }
-
-    /** Every message in the cause chain, so a check does not depend on which layer wrapped the failure. */
-    private static String causes(Throwable t) {
-        StringBuilder out = new StringBuilder();
-        for (Throwable c = t; c != null; c = c.getCause()) {
-            out.append(c.getMessage()).append('\n');
-        }
-        return out.toString();
     }
 
     /** The list column pruned to the given children, each named by its path below the element. */

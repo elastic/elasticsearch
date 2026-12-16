@@ -3674,7 +3674,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 sharedErrorBudget,
                 errorPolicy,
                 fileLocation,
-                rowCount(blocks, pruningSurvivors),
+                expansionPlan == null
+                    ? rowCount(blocks, pruningSurvivors)
+                    : entryCount(blocks, pruningSurvivors, expansionPlan.reference().descriptor()),
                 dropReason
             );
             // Nothing of this file reaches the page, so nothing is decoded: a zero-limit count-only walk yields no
@@ -5487,6 +5489,23 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             rows += rowGroups.get(i).getRowCount();
         }
         return rows;
+    }
+
+    /** What {@link #rowCount} is for a read that expands a list: the error budget counts rows after expanding. */
+    private static long entryCount(List<BlockMetaData> rowGroups, boolean[] rowGroupMask, ColumnDescriptor leaf) {
+        ColumnPath path = ColumnPath.get(leaf.getPath());
+        long entries = 0;
+        for (int i = 0; i < rowGroups.size(); i++) {
+            if (rowGroupMask != null && rowGroupMask[i] == false) {
+                continue;
+            }
+            for (ColumnChunkMetaData chunk : rowGroups.get(i).getColumns()) {
+                if (chunk.getPath().equals(path)) {
+                    entries += chunk.getValueCount();
+                }
+            }
+        }
+        return entries;
     }
 
     /**

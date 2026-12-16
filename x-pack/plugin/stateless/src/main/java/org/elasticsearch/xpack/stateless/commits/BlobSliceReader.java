@@ -12,7 +12,7 @@ import java.io.InputStream;
 
 /// Reads a slice of a blob, such as a file or the header, which the sources of a blob lay out one after the other.
 interface BlobSliceReader {
-    /// The number of bytes of the slice, which is more than 0.
+    /// The number of bytes of the slice. Always more than 0.
     long length();
 
     /// Get the [InputStream] for reading the slice.

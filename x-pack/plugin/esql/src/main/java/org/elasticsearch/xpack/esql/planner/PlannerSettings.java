@@ -209,7 +209,7 @@ public class PlannerSettings {
 
     /**
      * Rows per page for wide rows, while the estimated page size stays below
-     * {@link #VALUES_LOADING_JUMBO_SIZE}. Applies only to Lucene source pages. Set to {@code 0} to disable.
+     * {@link #VALUES_LOADING_JUMBO_SIZE}. Applies only to Lucene source pages. Values of {@code 32} or less disable it.
      */
     public static final Setting<Integer> WIDE_ROW_PAGE_SIZE = Setting.intSetting(
         "esql.wide_row_page_size",

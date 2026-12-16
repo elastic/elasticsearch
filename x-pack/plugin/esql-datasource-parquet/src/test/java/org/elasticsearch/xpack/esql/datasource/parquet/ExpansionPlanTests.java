@@ -27,9 +27,9 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Resolved;
-import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Terminal;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.ByteArrayInputStream;
@@ -39,8 +39,6 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -77,12 +75,12 @@ public class ExpansionPlanTests extends ESTestCase {
         optional group %s (MAP) { repeated group key_value { required binary key (STRING); optional int32 value; } }""";
 
     /**
-     * {@code elementFields} is a second walk of an element beside inference's, so their names and types must agree. The
+     * What inference describes in an element is what a request finds there, by the same names and at the same types. The
      * schemas cover every list encoding {@link #collection} writes, optional and required elements and struct ancestors,
      * and children drawn from {@link #randomElementFields}. Generated names never flatten to one another; that case
      * is pinned separately.
      */
-    public void testChildNamesMatchDescribedChildren() throws IOException {
+    public void testFindsWhatInferenceDescribes() throws IOException {
         List<String> schemas = new ArrayList<>();
         // Every field kind randomElementFields draws and every list encoding at least once, then random mixes.
         String everyKind = "optional int32 a; required group b { optional int64 c0; } "
@@ -103,7 +101,7 @@ public class ExpansionPlanTests extends ESTestCase {
         for (String text : schemas) {
             MessageType schema = MessageTypeParser.parseMessageType(text);
             String column = schema.containsField("s") ? "s.items" : "items";
-            assertEquals(text, elementFieldsAsDescribed(schema, column), describedChildren(schema, column));
+            assertFindsDescribedChildren(schema, column);
         }
     }
 
@@ -112,7 +110,7 @@ public class ExpansionPlanTests extends ESTestCase {
      * list, whose leaf is typed at the limit, untyped one level past it, and whose deepest struct is itself the untyped
      * field one level further.
      */
-    public void testDepthCapMatchesDescribedChildren() throws IOException {
+    public void testDepthCapMatchesInference() throws IOException {
         int cap = DatasetField.MAX_DEPTH;
         // The list is at depth 1, its element at 2 and the element's own fields at 3, so n structs put the leaf at n + 3.
         for (int structs = cap - 3; structs < cap; structs++) {
@@ -121,9 +119,9 @@ public class ExpansionPlanTests extends ESTestCase {
                 chain = Types.optionalGroup().addField(chain).named("g" + i);
             }
             MessageType schema = new MessageType("m", Types.optionalList().optionalGroupElement().addField(chain).named("items"));
-            Map<String, DatasetField> expected = elementFieldsAsDescribed(schema, "items");
-            assertEquals(1, expected.size());
-            DatasetField only = expected.values().iterator().next();
+            Map<String, DatasetField> described = describedChildren(schema, "items");
+            assertEquals(1, described.size());
+            DatasetField only = described.values().iterator().next();
             String chainName = String.join(".", IntStream.range(0, structs).mapToObj(i -> "g" + i).toList());
             if (structs == cap - 3) {
                 assertEquals(DatasetField.value(chainName + ".x", DataType.LONG, true), only);
@@ -132,12 +130,12 @@ public class ExpansionPlanTests extends ESTestCase {
             } else {
                 assertEquals(DatasetField.value(chainName, DataType.UNSUPPORTED, true), only);
             }
-            assertEquals("structs=" + structs, expected, describedChildren(schema, "items"));
+            assertFindsDescribedChildren(schema, "items");
         }
     }
 
     /** A list whose element is at the limit has fields, all untyped; one level further its element is not described. */
-    public void testListDepthCapMatchesDescribedElement() throws IOException {
+    public void testListDepthCapMatchesInference() throws IOException {
         int cap = DatasetField.MAX_DEPTH;
         for (int listDepth = cap - 1; listDepth <= cap; listDepth++) {
             Type field = Types.optionalList()
@@ -150,51 +148,34 @@ public class ExpansionPlanTests extends ESTestCase {
             }
             MessageType schema = new MessageType("m", field);
             String column = IntStream.range(0, listDepth - 1).mapToObj(i -> "s" + i + ".").collect(Collectors.joining()) + "items";
-            String[] colPath = ExpansionPlan.find(schema, column);
-            assertEquals(listDepth, colPath.length);
-            GroupType element = ExpansionPlan.structElement(schema.getType(colPath).asGroupType(), colPath.length);
+            assertEquals(listDepth, ExpansionPlan.find(schema, column).length);
             if (listDepth == cap) {
-                assertNull(element);
                 assertEquals(DataType.UNSUPPORTED, inferred(schema, column).element().dataType());
+                assertNull(ExpansionPlan.resolve(schema, request(column, value("x", DataType.LONG)), FILE).plan());
             } else {
-                Map<String, DatasetField> expected = Map.of("x", DatasetField.value("x", DataType.UNSUPPORTED, true));
-                assertEquals(expected, elementFieldsAsDescribed(schema, column));
-                assertEquals(expected, describedChildren(schema, column));
+                assertEquals(Map.of("x", value("x", DataType.UNSUPPORTED)), describedChildren(schema, column));
+                assertFindsDescribedChildren(schema, column);
             }
         }
     }
 
-    /** Inference leaves a struct with two fields of one name unsupported, whether it is a field of the element or the element. */
-    public void testTwoFieldsOfOneNameMatchDescribedChildren() throws IOException {
-        MessageType inField = MessageTypeParser.parseMessageType(
-            collection("standard", "optional group twice { optional int64 x; optional int64 x; } optional int64 once;", false)
-        );
-        Map<String, DatasetField> expected = Map.of(
-            "twice",
-            DatasetField.value("twice", DataType.UNSUPPORTED, true),
-            "once",
-            DatasetField.value("once", DataType.LONG, true)
-        );
-        assertEquals(expected, elementFieldsAsDescribed(inField, "items"));
-        assertEquals(expected, describedChildren(inField, "items"));
-
-        String inElement = collection("standard", "optional int64 x; optional int64 x;", false);
-        assertEquals(DataType.UNSUPPORTED, inferred(MessageTypeParser.parseMessageType(inElement), "items").element().dataType());
-        assertNoElements(inElement, "[a list whose elements cannot be read as structs]");
-    }
-
-    /** {@code elementFields} for {@code column}'s element, in the form inference describes its children. */
-    private static Map<String, DatasetField> elementFieldsAsDescribed(MessageType schema, String column) {
-        String[] colPath = ExpansionPlan.find(schema, column);
-        GroupType element = ExpansionPlan.structElement(schema.getType(colPath).asGroupType(), colPath.length);
-        assertNotNull(schema.toString(), element);
-        Map<String, DatasetField> out = new LinkedHashMap<>();
-        for (Map.Entry<String, Terminal> e : ExpansionPlan.elementFields(element, colPath.length, new HashSet<>()).entrySet()) {
-            Terminal t = e.getValue();
-            DataType type = t.typed() ? ParquetFormatReader.convertParquetTypeToEsql(t.type()) : DataType.UNSUPPORTED;
-            out.put(e.getKey(), DatasetField.value(e.getKey(), type, true));
+    /** Asks for each child that inference describes in {@code column}'s element, at its type, or as a long where it has none. */
+    private static void assertFindsDescribedChildren(MessageType schema, String column) throws IOException {
+        for (DatasetField described : describedChildren(schema, column).values()) {
+            boolean supported = described.dataType() != DataType.UNSUPPORTED;
+            DatasetField wanted = value(described.name(), supported ? described.dataType() : DataType.LONG);
+            Resolved resolved = ExpansionPlan.resolve(schema, request(column, wanted), FILE);
+            String name = column + "." + described.name();
+            assertEquals(schema.toString(), Set.of(name), resolved.childrenInFile());
+            ColumnInfo info = resolved.plan().fields().get(0).info();
+            if (supported) {
+                assertEquals(schema + " " + name, described.dataType(), info.fileEsqlType());
+                assertNullReasons(resolved);
+            } else {
+                assertNull(schema + " " + name, info);
+                assertNullReasons(resolved, "column [" + name + "]: [unsupported] in the file, [long] in the query");
+            }
         }
-        return out;
     }
 
     /** Another file may have structs of the names that a list or a map uses inside. */
@@ -323,6 +304,9 @@ public class ExpansionPlanTests extends ESTestCase {
             () -> ExpansionPlan.resolve(MessageTypeParser.parseMessageType(twice), request("items"), FILE)
         );
         assertThat(e.getMessage(), containsString("two columns with the path [items.list.element.twice.x]"));
+        String inElement = collection("standard", "optional int64 x; optional int64 x;", false);
+        e = expectThrows(IllegalArgumentException.class, () -> resolveItems(inElement, value("x", DataType.LONG)));
+        assertThat(e.getMessage(), containsString("two columns with the path [items.list.element.x]"));
     }
 
     public void testElementWithoutFieldsIsRefused() {
@@ -373,10 +357,7 @@ public class ExpansionPlanTests extends ESTestCase {
         );
         assertEquals(List.of("x"), readChildren(resolved.plan()));
         assertNullReasons(resolved);
-        assertTrue(resolved.isInFile("items.x"));
-        assertFalse(resolved.isInFile("items.y"));
-        assertFalse(resolved.isInFile("items.addr.city"));
-        assertFalse("a column outside the list", resolved.isInFile("x"));
+        assertEquals(Set.of("items.x"), resolved.childrenInFile());
     }
 
     /** A field with a dot in its name is no struct, so there is nothing to say about a request for the part before the dot. */
@@ -385,8 +366,7 @@ public class ExpansionPlanTests extends ESTestCase {
         Resolved resolved = resolveItems(text, value("addr", DataType.LONG), value("addr.city", DataType.INTEGER));
         assertEquals(List.of("addr.city"), readChildren(resolved.plan()));
         assertNullReasons(resolved);
-        assertFalse(resolved.isInFile("items.addr"));
-        assertTrue(resolved.isInFile("items.addr.city"));
+        assertEquals(Set.of("items.addr.city"), resolved.childrenInFile());
     }
 
     public void testUnsupportedRequestIsNull() {
@@ -422,7 +402,7 @@ public class ExpansionPlanTests extends ESTestCase {
         Resolved resolved = resolveItems(text, value("addr", DataType.LONG), value("address", DataType.LONG));
         assertEquals(List.of("address"), readChildren(resolved.plan()));
         assertNullReasons(resolved, "column [items.addr]: [unsupported] in the file, [long] in the query");
-        assertTrue("the file has it, at another type", resolved.isInFile("items.addr"));
+        assertEquals("the file has both", Set.of("items.addr", "items.address"), resolved.childrenInFile());
     }
 
     public void testListAtARequestedNameIsUnread() {
@@ -445,7 +425,7 @@ public class ExpansionPlanTests extends ESTestCase {
     private static void assertNoPlan(Resolved resolved, String... expected) {
         assertNull(resolved.plan());
         assertNullReasons(resolved, expected);
-        assertEquals(expected.length > 0, resolved.isInFile("items.x"));
+        assertEquals(expected.length > 0, resolved.childrenInFile().isEmpty() == false);
     }
 
     public void testDecimalAndFloat16FieldsAreRead() {
@@ -463,11 +443,15 @@ public class ExpansionPlanTests extends ESTestCase {
     }
 
     private static List<String> readChildren(ExpansionPlan plan) {
-        return plan.fields().stream().filter(field -> field.info() != null).map(ExpansionPlan.Field::name).toList();
+        return plan.fields()
+            .stream()
+            .filter(field -> field.info() != null)
+            .map(field -> field.name().substring(plan.column().length() + 1))
+            .toList();
     }
 
     private static ColumnInfo child(ExpansionPlan plan, String name) {
-        return plan.fields().stream().filter(field -> field.name().equals(name)).findFirst().orElseThrow().info();
+        return plan.fields().stream().filter(field -> field.name().equals(plan.column() + "." + name)).findFirst().orElseThrow().info();
     }
 
     /**
@@ -563,7 +547,10 @@ public class ExpansionPlanTests extends ESTestCase {
             value("missing", DataType.LONG),
             value("addr.city", DataType.KEYWORD)
         );
-        assertEquals(List.of("addr.city", "missing", "qty", "sku"), plan.fields().stream().map(ExpansionPlan.Field::name).toList());
+        assertEquals(
+            List.of("items.addr.city", "items.missing", "items.qty", "items.sku"),
+            plan.fields().stream().map(ExpansionPlan.Field::name).toList()
+        );
         assertEquals("items.list.element.addr.city", String.join(".", plan.fields().get(0).info().descriptor().getPath()));
         assertEquals(
             List.of("items.list.element.addr.city", "items.list.element.qty", "items.list.element.sku"),
@@ -590,7 +577,7 @@ public class ExpansionPlanTests extends ESTestCase {
             IllegalArgumentException.class,
             () -> ExpansionPlan.resolve(schema, request("items", value("a.b", DataType.LONG)), FILE)
         ).getMessage();
-        assertEquals("Cannot expand [items] in [" + FILE + "]: two of its children have the name [a.b]", message);
+        assertEquals("Cannot expand [items] in [" + FILE + "]: the file has two columns with the path [items.list.element.a.b]", message);
     }
 
     /** {@code a} is a prefix of the name too, but the list is in {@code a.b}. */
@@ -631,47 +618,13 @@ public class ExpansionPlanTests extends ESTestCase {
         return ExpansionPlan.resolve(MessageTypeParser.parseMessageType(text), request(column, fields), FILE).plan();
     }
 
-    /** A map, a list of values and a list inside an element are described by the schema but not read here. */
-    public void testRequestThatIsNotAListOfStructsOfValuesIsRefused() {
-        MessageType schema = MessageTypeParser.parseMessageType(collection("standard", "optional int64 x;", false));
-        DatasetField x = value("x", DataType.LONG);
-        DatasetField map = DatasetField.map("items", true, value("k", DataType.KEYWORD), x);
-        DatasetField listOfValues = DatasetField.list("items", true, x);
-        DatasetField listInside = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("tags", DatasetField.list("tags", true, value("e", DataType.KEYWORD))))
-        );
-        String onlyStructs = "Cannot expand [items] in [" + FILE + "]: only a list of structs can be expanded";
-        assertEquals(
-            onlyStructs,
-            expectThrows(IllegalArgumentException.class, () -> ExpansionPlan.resolve(schema, map, FILE)).getMessage()
-        );
-        assertEquals(
-            onlyStructs,
-            expectThrows(IllegalArgumentException.class, () -> ExpansionPlan.resolve(schema, listOfValues, FILE)).getMessage()
-        );
-        assertEquals(
-            "Cannot expand [items] in [" + FILE + "]: its child [tags] is a list or a map",
-            expectThrows(IllegalArgumentException.class, () -> ExpansionPlan.resolve(schema, listInside, FILE)).getMessage()
-        );
-
-        DatasetField a = DatasetField.struct("a", true, Map.of("b", value("b", DataType.LONG)));
-        DatasetField twice = DatasetField.struct("element", true, Map.of("a", a, "a.b", value("a.b", DataType.LONG)));
-        DatasetField ambiguous = DatasetField.list("items", true, twice);
-        assertEquals(
-            "Cannot expand [items] in [" + FILE + "]: more than one field has the path [a.b]",
-            expectThrows(IllegalArgumentException.class, () -> ExpansionPlan.resolve(schema, ambiguous, FILE)).getMessage()
-        );
-    }
-
     /** A list column pruned to the given children, each named by its path below the element. */
-    private static DatasetField request(String column, DatasetField... children) {
+    private static ExpansionRequest request(String column, DatasetField... children) {
         Map<String, DatasetField> byName = new HashMap<>();
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return DatasetField.list(column, true, DatasetField.struct("element", true, byName));
+        return ExpansionRequest.of(DatasetField.list(column, true, DatasetField.struct("element", true, byName)));
     }
 
     private static DatasetField value(String name, DataType type) {

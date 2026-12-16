@@ -53,6 +53,13 @@ final class EntryBits implements Releasable {
         size += count;
     }
 
+    /** Appends only those of the 64 {@code bits} that {@code selected} has set. */
+    void appendSelected(long bits, long selected) {
+        // Nothing to move when the selected ones are the lowest, as they are outside an inner list.
+        boolean lowest = (selected & (selected + 1)) == 0;
+        append(lowest ? bits : Long.compress(bits, selected), Long.bitCount(selected));
+    }
+
     private void makeRoom(int count) {
         int from = head >>> 6;
         int used = wordsFor(head + (long) size) - from;

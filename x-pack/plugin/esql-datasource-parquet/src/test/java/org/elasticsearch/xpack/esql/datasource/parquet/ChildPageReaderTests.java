@@ -315,8 +315,8 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return ExpansionPlan.resolve(file.schema(), request(read), FILE).plan();
     }
 
-    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, ExpansionPlan referenceOf) {
-        return new ChildPageReader(pages, leaf, name, FILE, breaker, referenceOf);
+    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, MissingElements missing) {
+        return new ChildPageReader(pages, leaf, name, FILE, breaker, missing);
     }
 
     /** Every value of one child, decoded by the reader of flat columns. */
@@ -342,8 +342,10 @@ public class ChildPageReaderTests extends ListReadTestCase {
     private List<String> entries(File file, ExpansionPlan plan) throws IOException {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
-            try (ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", plan)) {
-                assertEquals(plan.elementOptional(), pages.nullElement() != null);
+            try (
+                MissingElements missing = new MissingElements(plan, breaker);
+                ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", missing)
+            ) {
                 List<String> out = new ArrayList<>();
                 while (pages.allPagesRead() == false) {
                     pages.readPage();
@@ -353,15 +355,16 @@ public class ChildPageReaderTests extends ListReadTestCase {
                         if (pages.rowStarts().get(i)) {
                             marks.add("row");
                         }
-                        if (pages.noElement().get(i)) {
+                        if (missing.isMissing(i)) {
                             marks.add("none");
                         }
-                        if (pages.nullElement() != null && pages.nullElement().get(i)) {
+                        if (missing.isNullElement(i)) {
                             marks.add("null");
                         }
                         out.add(String.join(" ", marks));
                     }
                     pages.drop(taken);
+                    missing.drop(taken);
                 }
                 return out;
             }

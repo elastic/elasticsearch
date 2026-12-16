@@ -24,6 +24,7 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.http.HttpTransportSettings;
@@ -79,13 +80,6 @@ import static org.elasticsearch.tasks.Task.HEADERS_TO_COPY;
 public final class ThreadContext implements Writeable {
 
     public static final String PREFIX = "request.headers";
-
-    /**
-     * The request header that {@link #writeTo} serializes before all others when present. The fulfilling cluster of a cross-cluster
-     * request reads it from the start of a transport header that exceeds {@code remote_cluster.max_request_header_size}, so it can
-     * authenticate the sender before accepting the rest of the header.
-     */
-    public static final String CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER = "_cross_cluster_access_credentials";
     public static final Setting<Settings> DEFAULT_HEADERS_SETTING = Setting.groupSetting(PREFIX + ".", Property.NodeScope);
 
     public enum HeadersFor {
@@ -362,7 +356,7 @@ public final class ThreadContext implements Writeable {
      */
     public Writeable captureAsWriteable() {
         final ThreadContextStruct context = threadLocal.get();
-        return out -> context.writeTo(out, defaultHeader);
+        return out -> context.writeTo(out, defaultHeader, null);
     }
 
     /**
@@ -539,7 +533,14 @@ public final class ThreadContext implements Writeable {
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        threadLocal.get().writeTo(out, defaultHeader);
+        writeTo(out, null);
+    }
+
+    /**
+     * Writes this context with the named request header first, if present, so a reader can inspect it before reading the remaining headers.
+     */
+    public void writeTo(StreamOutput out, @Nullable String firstRequestHeader) throws IOException {
+        threadLocal.get().writeTo(out, defaultHeader, firstRequestHeader);
     }
 
     /**
@@ -1148,7 +1149,7 @@ public final class ThreadContext implements Writeable {
             return putHeaders(newHeaders);
         }
 
-        private void writeTo(StreamOutput out, Map<String, String> defaultHeaders) throws IOException {
+        private void writeTo(StreamOutput out, Map<String, String> defaultHeaders, @Nullable String firstRequestHeader) throws IOException {
             final Map<String, String> requestHeaders;
             if (defaultHeaders.isEmpty()) {
                 requestHeaders = this.requestHeaders;
@@ -1157,16 +1158,16 @@ public final class ThreadContext implements Writeable {
                 requestHeaders.putAll(this.requestHeaders);
             }
 
-            final String credentials = requestHeaders.get(CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER);
-            if (credentials == null) {
+            final String firstValue = firstRequestHeader == null ? null : requestHeaders.get(firstRequestHeader);
+            if (firstValue == null) {
                 out.writeMap(requestHeaders, StreamOutput::writeString);
             } else {
-                // same wire format as writeMap, with the credentials as the first entry
+                // Same wire format as writeMap, with the selected entry first.
                 out.writeVInt(requestHeaders.size());
-                out.writeString(CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER);
-                out.writeString(credentials);
+                out.writeString(firstRequestHeader);
+                out.writeString(firstValue);
                 for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
-                    if (CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER.equals(entry.getKey()) == false) {
+                    if (entry.getKey().equals(firstRequestHeader) == false) {
                         out.writeString(entry.getKey());
                         out.writeString(entry.getValue());
                     }

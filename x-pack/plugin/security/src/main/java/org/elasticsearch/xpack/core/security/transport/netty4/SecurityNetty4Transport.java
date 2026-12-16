@@ -169,7 +169,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 recycler,
                 RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings),
                 RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE.get(settings),
-                ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER,
+                RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER,
                 SERVER
             );
             return new InboundPipeline(
@@ -223,7 +223,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
                     channel.config().setAutoRead(false);
                     try (ThreadContext.StoredContext ignore = threadPool.getThreadContext().newStoredContext()) {
                         remoteClusterAuthenticationService.authenticateHeaders(
-                            Map.of(ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials),
+                            Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials),
                             ActionListener.wrap(aVoid -> channel.eventLoop().execute(() -> {
                                 logger.debug("Transport CCS credentials authenticated for oversized header on channel [{}]", channel);
                                 decoder.authorizeOversizedHeader();

@@ -42,6 +42,9 @@ import static org.elasticsearch.transport.TransportSettings.TCP_SEND_BUFFER_SIZE
 public class RemoteClusterPortSettings {
 
     public static final String REMOTE_CLUSTER_PROFILE = "_remote_cluster";
+    /** The first request header on the remote cluster wire, so the receiver can authenticate before reading an oversized header. */
+    public static final String CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER = "_cross_cluster_access_credentials";
+
     public static final String REMOTE_CLUSTER_PREFIX = "remote_cluster.";
 
     public static final Setting<Boolean> REMOTE_CLUSTER_SERVER_ENABLED = boolSetting(

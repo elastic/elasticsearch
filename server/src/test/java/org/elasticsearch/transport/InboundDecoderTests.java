@@ -40,6 +40,8 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class InboundDecoderTests extends ESTestCase {
 
+    private static final String LEADING_REQUEST_HEADER = "test-credentials";
+
     private ThreadContext threadContext;
     private MockBytesRefRecycler recycler;
 
@@ -407,7 +409,7 @@ public class InboundDecoderTests extends ESTestCase {
 
     public void testOversizedHeaderWaitsForLeadingCredentialsToBeAuthorized() throws IOException {
         final String credentials = "ApiKey " + randomAlphaOfLength(40);
-        threadContext.putHeader(ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials);
+        threadContext.putHeader(LEADING_REQUEST_HEADER, credentials);
         threadContext.putHeader("_large", randomAlphaOfLength(4096));
         try (RecyclerBytesStreamOutput os = new RecyclerBytesStreamOutput(recycler)) {
             final BytesReference bytes = serializeRequest(os);
@@ -425,7 +427,7 @@ public class InboundDecoderTests extends ESTestCase {
                     decoder.authorizeOversizedHeader();
                     assertEquals(totalHeaderSize, decoder.decode(releasable, fragments::add));
                     final Header header = (Header) fragments.get(0);
-                    assertEquals(credentials, header.getRequestHeaders().get(ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER));
+                    assertEquals(credentials, header.getRequestHeaders().get(LEADING_REQUEST_HEADER));
                     assertEquals("test-request", header.getActionName());
                 }
             }
@@ -434,7 +436,7 @@ public class InboundDecoderTests extends ESTestCase {
 
     public void testOversizedHeaderCredentialsCanArriveInPieces() throws IOException {
         final String credentials = "ApiKey " + randomAlphaOfLength(40);
-        threadContext.putHeader(ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials);
+        threadContext.putHeader(LEADING_REQUEST_HEADER, credentials);
         threadContext.putHeader("_large", randomAlphaOfLength(4096));
         try (RecyclerBytesStreamOutput os = new RecyclerBytesStreamOutput(recycler)) {
             final BytesReference bytes = serializeRequest(os);
@@ -471,7 +473,7 @@ public class InboundDecoderTests extends ESTestCase {
     }
 
     public void testHeaderAboveAuthorizedLimitIsRejected() throws IOException {
-        threadContext.putHeader(ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, "ApiKey " + randomAlphaOfLength(40));
+        threadContext.putHeader(LEADING_REQUEST_HEADER, "ApiKey " + randomAlphaOfLength(40));
         threadContext.putHeader("_large", randomAlphaOfLength(4096));
         try (RecyclerBytesStreamOutput os = new RecyclerBytesStreamOutput(recycler)) {
             final BytesReference bytes = serializeRequest(os);
@@ -489,13 +491,7 @@ public class InboundDecoderTests extends ESTestCase {
     }
 
     private InboundDecoder oversizedHeaderDecoder(ByteSizeValue maxHeaderSize, ByteSizeValue maxAuthorizedHeaderSize) {
-        return new InboundDecoder(
-            recycler,
-            maxHeaderSize,
-            maxAuthorizedHeaderSize,
-            ThreadContext.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER,
-            ChannelType.SERVER
-        );
+        return new InboundDecoder(recycler, maxHeaderSize, maxAuthorizedHeaderSize, LEADING_REQUEST_HEADER, ChannelType.SERVER);
     }
 
     private BytesReference serializeRequest(RecyclerBytesStreamOutput os) throws IOException {
@@ -507,7 +503,7 @@ public class InboundDecoderTests extends ESTestCase {
             TransportVersion.current(),
             null,
             new TestRequest(randomAlphaOfLength(100)),
-            threadContext,
+            out -> threadContext.writeTo(out, LEADING_REQUEST_HEADER),
             os,
             recycler
         );

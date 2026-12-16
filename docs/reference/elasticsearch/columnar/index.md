@@ -351,14 +351,6 @@ Term-level queries (`term`, `terms`, `prefix`, `wildcard` and `regexp`) match a 
 
 Without term statistics, a document scores one point for each query term it matches, and a phrase counts as one term.
 
-## Bloom filters for exact-match lookups [columnar-bloom-filters]
-
-{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview`
-
-`keyword` and `ip` fields can keep a Bloom filter for each chunk of values. `term` and `terms` queries use the filters to skip chunks that can't hold a value, which speeds up needle-in-a-haystack lookups. A filter can report a false positive, but never a false negative, so results stay exact. Filters use disk space: about 10 bits per value by default. The primary field of the index sort has none, because its values are in order and its bounds already let queries skip chunks.
-
-{{es}} writes the filters automatically for `keyword` and `ip` fields with `"index": false`, because nothing else answers their exact-match queries. Fields with an index, such as `text`, write none. Indices created before this feature write no filters either.
-
 ## Limitations [columnar-limitations]
 
 The following features are not supported in columnar index modes:

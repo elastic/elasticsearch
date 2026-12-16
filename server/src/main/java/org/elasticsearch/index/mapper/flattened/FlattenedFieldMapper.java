@@ -1499,27 +1499,30 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
         }
 
         private LeafFieldData loadArrayOrder(LeafReaderContext context) {
+            return new LeafFieldData() {
+                @Override
+                public long ramBytesUsed() {
+                    return 0L;
+                }
+
+                @Override
+                public DocValuesScriptFieldFactory getScriptFieldFactory(String name) {
+                    return toScriptFieldFactory.getScriptFieldFactory(getBytesValues(), name);
+                }
+
+                @Override
+                public SortableBinaryDocValues getBytesValues() {
+                    return openArrayOrderReader(context);
+                }
+            };
+        }
+
+        private SortableBinaryDocValues openArrayOrderReader(LeafReaderContext context) {
             try {
                 var binary = context.reader().getBinaryDocValues(delegate.getFieldName());
                 var counts = context.reader()
                     .getNumericDocValues(delegate.getFieldName() + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX);
-                var dv = KeyFilteredSortingArrayOrderBinaryDocValues.forKey(binary, counts, new BytesRef(key));
-                return new LeafFieldData() {
-                    @Override
-                    public long ramBytesUsed() {
-                        return 0L;
-                    }
-
-                    @Override
-                    public DocValuesScriptFieldFactory getScriptFieldFactory(String name) {
-                        return toScriptFieldFactory.getScriptFieldFactory(dv, name);
-                    }
-
-                    @Override
-                    public SortableBinaryDocValues getBytesValues() {
-                        return dv;
-                    }
-                };
+                return KeyFilteredSortingArrayOrderBinaryDocValues.forKey(binary, counts, new BytesRef(key));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

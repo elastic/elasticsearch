@@ -500,7 +500,7 @@ For more about data processing with {{esql}}, refer to [Data processing with DIS
 ## Change query settings [esql-getting-started-set]
 
 ```{applies_to}
-stack: preview =9.3, ga 9.4+
+stack: ga 9.4+
 serverless: ga
 ```
 

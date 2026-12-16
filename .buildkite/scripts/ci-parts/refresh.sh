@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # Weekly CI part rebalancing: regenerates .ci/test-parts/{check,bwc,bc-upgrade}.json from the last week of pull request
-# part jobs, part counts included (see choosePartCount in plan.ts), brings the pipelines in line with the new counts,
-# checks the result, and opens or updates one pull request from a fixed branch for a person to review and merge.
+# part jobs, part counts included (see choosePartCount in plan.ts), regenerates the pipelines with updateCIBwcVersions
+# so they list the new parts, checks the result, and opens or updates one pull request from a fixed branch for a person
+# to review and merge.
 #
 # CI_STATS_URL / CI_STATS_API_KEY are read from Vault when unset. GH_TOKEN (set by the pre-command hook) is needed
 # unless DRY_RUN=true, which stops after printing the pull request description and the diff.
@@ -17,13 +18,29 @@ PR_BRANCH=ci-parts/auto-rebalance
 BASE_BRANCH="${BUILDKITE_BRANCH:-main}"
 REPO=elastic/elasticsearch
 SUITES=(check bwc bc-upgrade)
-SYNC=.buildkite/scripts/ci-parts/sync-pipelines.ts
 CHANGED_PATHS=(.ci/test-parts .buildkite/pipelines)
 
 if [[ -z "${CI_STATS_URL:-}" || -z "${CI_STATS_API_KEY:-}" ]]; then
   CI_STATS_URL=$(vault read -field=url secret/ci/elastic-elasticsearch/ci-stats)
   CI_STATS_API_KEY=$(vault read -field=api_key secret/ci/elastic-elasticsearch/ci-stats)
   export CI_STATS_URL CI_STATS_API_KEY
+fi
+
+gradle() {
+  if [[ -n "${BUILDKITE:-}" ]]; then
+    .ci/scripts/run-gradle.sh "$@"
+  else
+    # run-gradle.sh replaces ~/.gradle/init.d, which is only fine on a CI agent
+    ./gradlew -q "$@"
+  fi
+}
+
+# updateCIBwcVersions expands the suites' part lists into the generated pipelines only once their templates use the
+# part placeholders; until then a new part count would leave pipelines without the new parts
+if grep -rqF --include='*.template.yml' -e '$CHECK_PARTS' -e '$CHECK_PART_TASKS' .buildkite/pipelines; then
+  GENERATED_PART_LISTS=true
+else
+  GENERATED_PART_LISTS=false
 fi
 
 WORK=build/ci-parts-refresh
@@ -33,18 +50,18 @@ mkdir -p "$WORK"
 for suite in "${SUITES[@]}"; do
   echo "--- Export $suite"
   args=(--suite "$suite" --days "$DAYS" --summary "$WORK/$suite.json")
-  if [[ ! -f "$SYNC" ]]; then
+  if [[ "$GENERATED_PART_LISTS" != "true" ]]; then
     # nothing can bring the pipelines in line with a new part count, so keep the checked-in one
     args+=(--parts "$(node -p "require('./.ci/test-parts/$suite.json').parts")")
   fi
   node .buildkite/scripts/ci-parts/export.ts "${args[@]}"
 done
 
-if [[ -f "$SYNC" ]]; then
-  echo "--- Sync pipelines with the part counts"
-  node "$SYNC"
+if [[ "$GENERATED_PART_LISTS" == "true" ]]; then
+  echo "--- Regenerate pipelines with the part counts"
+  gradle updateCIBwcVersions
 else
-  echo "--- $SYNC not found; part counts stay as checked in"
+  echo "--- Pipeline templates have no part placeholders; part counts stay as checked in"
 fi
 
 summaries=()
@@ -57,12 +74,7 @@ git --no-pager diff --stat -- "${CHANGED_PATHS[@]}"
 
 echo "--- Check"
 (cd .buildkite && pnpm exec vitest run scripts/ci-parts/ scripts/ci-parts.test.ts)
-if [[ -n "${BUILDKITE:-}" ]]; then
-  .ci/scripts/run-gradle.sh checkPart1 --dry-run -DisCI
-else
-  # run-gradle.sh replaces ~/.gradle/init.d, which is only fine on a CI agent
-  ./gradlew checkPart1 --dry-run -DisCI -q
-fi
+gradle checkPart1 --dry-run -DisCI
 
 if [[ -z "$(git status --porcelain -- "${CHANGED_PATHS[@]}")" ]]; then
   echo "Nothing changed."

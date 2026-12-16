@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
 import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresent;
@@ -213,6 +214,31 @@ public class AshProjectionRegistryTests extends ESTestCase {
         registry.offer("f", learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
         complete(registry, pendingSum(breaker));
         assertThat("completed after a W is shared", breaker.getUsed(), equalTo(0L));
+    }
+
+    /** Flushes asking for an accumulator while its sum completes get it or none, never a second one with its own sum. */
+    public void testNoSecondAccumulatorWhileASumCompletes() {
+        CircuitBreaker breaker = ESNextDiskASHSegmentBuildBreakerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        AshProjectionRegistry registry = registry();
+        for (int round = 0; round < 20; round++) {
+            SecondMomentAccumulator first = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, breaker).orElseThrow();
+            AtomicInteger others = new AtomicInteger();
+            runInParallel(randomIntBetween(2, 4), i -> {
+                if (i == 0) {
+                    registry.completed("f", first, pendingSum(breaker));
+                } else {
+                    for (int j = 0; j < 100; j++) {
+                        registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, breaker)
+                            .filter(accumulator -> accumulator != first)
+                            .ifPresent(accumulator -> others.incrementAndGet());
+                    }
+                }
+            });
+            assertThat("second accumulators started", others.get(), equalTo(0));
+            registry.takePendingSum("f", DIMS, N_DIMS).orElseThrow().sum().close();
+            registry.abandonPendingSum("f");
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
     }
 
     /** A registry that isn't a shard's, its directory unwrapped, starts no accumulator. */

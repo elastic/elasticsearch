@@ -175,12 +175,21 @@ final class AshProjectionRegistry implements ShardCodecState {
      * otherwise drops the sum.
      */
     void completed(String field, SecondMomentAccumulator accumulator, PendingSum pending) {
-        if (accumulators.remove(field, accumulator) == false) {
+        boolean[] handedOff = new boolean[1];
+        // the sum is pending before the accumulator is removed, atomically with accumulator(), so no flush starts another
+        accumulators.computeIfPresent(field, (f, current) -> {
+            if (current != accumulator) {
+                return current;
+            }
+            Pending previous = pendingSums.put(f, pending);
+            assert previous == null : "a field's accumulator starts only without a pending sum";
+            handedOff[0] = true;
+            return null;
+        });
+        if (handedOff[0] == false) {
             pending.sum().close();
             return;
         }
-        Pending previous = pendingSums.put(field, pending);
-        assert previous == null : "a field's accumulator starts only without a pending sum";
         // a W shared meanwhile dropped the pending sums before this one was put
         if (shared(field, pending.originalDim(), pending.nDims()).isPresent() && pendingSums.remove(field, pending)) {
             pending.sum().close();

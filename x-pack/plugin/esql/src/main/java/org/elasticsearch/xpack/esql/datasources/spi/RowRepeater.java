@@ -21,7 +21,7 @@ import org.elasticsearch.core.Releasables;
 /**
  * Repeats the rows of a batch once per element of an expanded list, for the columns outside the list. The result equals
  * {@link Block#filter}, without copying strings where that can be avoided. A dictionary made here can hold equal strings twice,
- * and strings that no row has. Grouping handles both.
+ * and strings that no row has. Grouping handles both, as each row of a block with such a dictionary has one value.
  * <p>
  * Serves one batch, so that its string columns can share their ordinals.
  */

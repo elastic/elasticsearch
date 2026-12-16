@@ -60,6 +60,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -248,6 +249,59 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             assertThat(predicate.path(), equalTo("a.b"));
             assertThat(predicate.relativePaths(), contains("ttl"));
         }
+    }
+
+    public void testSeveralListsInOnePredicateAreRefused() {
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("e", true, Map.of("x", DatasetField.value("x", LONG, true))));
+        DatasetField ab = DatasetField.list(
+            "a.b",
+            true,
+            DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
+        );
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, List.of(a, ab))
+            .minimumTransportVersion(NestedPredicate.VERSION);
+        error(analyzer, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60 AND a.x == 1)", containsString("NESTED_ANY requires one nested path"));
+    }
+
+    public void testNamedCollectionThatDoesNotHoldTheFieldIsRefused() {
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("e", true, Map.of("x", DatasetField.value("x", LONG, true))));
+        DatasetField ab = DatasetField.list(
+            "a.b",
+            true,
+            DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
+        );
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, List.of(a, ab))
+            .minimumTransportVersion(NestedPredicate.VERSION);
+        error(analyzer, "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)", containsString("NESTED_ANY requires one nested path"));
+    }
+
+    public void testTwoPredicatesOverDifferentListsBindSeparately() {
+        DatasetField authorities = DatasetField.list(
+            "authorities",
+            true,
+            DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
+        );
+        List<DatasetField> columns = new ArrayList<>(schema());
+        columns.add(authorities);
+        LogicalPlan plan = bind(columns, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60) AND NESTED_ANY(authorities.ttl > 1)");
+        List<String> paths = new ArrayList<>();
+        plan.forEachExpressionDown(NestedPredicate.class, predicate -> paths.add(predicate.path()));
+        assertThat(paths, containsInAnyOrder("answers", "authorities"));
+    }
+
+    public void testPredicateOverAListWithoutReadingAFieldBinds() {
+        NestedPredicate predicate = predicate(bind("FROM dns | WHERE NESTED_ANY(answers, true)"));
+        assertThat(predicate.path(), equalTo("answers"));
+        assertThat(predicate.inputs(), hasSize(0));
+    }
+
+    public void testListOfValuesIsNotACollection() {
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
+            project(),
+            S3_PATH,
+            List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("tags", true, DatasetField.value("e", KEYWORD, true)))
+        ).minimumTransportVersion(NestedPredicate.VERSION);
+        error(analyzer, "FROM dns | WHERE NESTED_ANY(tags, true)", containsString("NESTED_ANY requires a nested collection first"));
     }
 
     public void testRenameCanMakeListColumnsOverlap() {

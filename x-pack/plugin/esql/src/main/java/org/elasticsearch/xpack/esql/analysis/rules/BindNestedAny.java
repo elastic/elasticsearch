@@ -558,11 +558,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 throw error(nested, "NESTED_ANY requires one nested path");
             }
             column = owner;
-            DatasetField read = datasetLeaves(owner, nested).get(attribute.name().substring(owner.name().length() + 1));
+            String relative = attribute.name().substring(owner.name().length() + 1);
+            DatasetField read = datasetLeaves(owner, nested).get(relative);
             if (read == null || read.kind() != DatasetField.Kind.VALUE) {
                 throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + attribute.name() + "]");
             }
-            String relative = attribute.name().substring(owner.name().length() + 1);
             Attribute channel = owner.field().name().equals(owner.name())
                 ? attribute
                 : attribute.withName(owner.field().name() + "." + relative);

@@ -70,6 +70,10 @@ final class BlobSlices {
         frozen = true;
     }
 
+    boolean isFrozen() {
+        return frozen;
+    }
+
     /// A read-only view of the readers of the slices, by increasing offset, which reflects the slices that are appended after it is
     /// returned.
     Collection<BlobSliceReader> readers() {

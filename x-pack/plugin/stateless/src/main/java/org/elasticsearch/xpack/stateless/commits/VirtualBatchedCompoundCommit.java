@@ -124,8 +124,6 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     private final BccBlob bccBlob;
     private final PrimaryTermAndGeneration primaryTermAndGeneration;
     private final long creationTimeInMillis;
-    // VBCC can no longer be appended to once it is frozen
-    private volatile boolean frozen = false;
     // Local file refs acquired at freeze time to keep the underlying Lucene files on disk until the VBCC is closed.
     // This allows getBytesByRange to serve BCC chunk requests from local disk during the search-tier notification window,
     // even after updateCommit has called markAsUploaded on those files. Entries for files that are already freed from disk
@@ -224,12 +222,12 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     }
 
     public void addNotifiedSearchNodeIds(Collection<String> nodeIds) {
-        assert frozen == false : "Unable to add notified search nodes ids after the VBCC is finalized";
+        assert isFrozen() == false : "Unable to add notified search nodes ids after the VBCC is finalized";
         notifiedSearchNodeIds.addAll(nodeIds);
     }
 
     public Set<String> getNotifiedSearchNodeIds() {
-        assert frozen : "Accessing the notified search node id list before the VBCC is finalized";
+        assert isFrozen() : "Accessing the notified search node id list before the VBCC is finalized";
         return Collections.unmodifiableSet(notifiedSearchNodeIds);
     }
 
@@ -247,7 +245,6 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 return false;
             }
             slices.freeze();
-            frozen = true;
             // Acquire local file refs for all FileSliceReader entries. This keeps the underlying Lucene files on disk
             // even after StatelessCommitService calls updateCommit (which calls markAsUploaded), so that getBytesByRange
             // can serve BCC chunk requests directly from local disk during the search-tier notification window.
@@ -292,7 +289,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     }
 
     public boolean isFrozen() {
-        return frozen;
+        return slices.isFrozen();
     }
 
     private boolean doAppendCommit(
@@ -1020,7 +1017,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             + ", creationTimeInMillis="
             + creationTimeInMillis
             + ", frozen="
-            + frozen
+            + isFrozen()
             + '}';
     }
 

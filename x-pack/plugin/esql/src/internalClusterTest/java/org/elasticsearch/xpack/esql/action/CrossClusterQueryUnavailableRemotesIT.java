@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.Transport;
@@ -415,20 +415,16 @@ public class CrossClusterQueryUnavailableRemotesIT extends AbstractCrossClusterT
                 "FROM " + REMOTE_CLUSTER_1 + ":logs-* | " + randomStats() + " sum(v)"
             );
             StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-            EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(
-                client(LOCAL_CLUSTER),
-                source,
-                subscriber
-            );
+            StreamHeader header = StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber);
 
-            assertThat(resultStream.columns(), hasSize(1));
-            assertThat(resultStream.columns().get(0).name(), equalTo("<no-fields>"));
-            assertThat(resultStream.columns().get(0).type(), equalTo(DataType.NULL));
+            assertThat(header.columns(), hasSize(1));
+            assertThat(header.columns().get(0).name(), equalTo("<no-fields>"));
+            assertThat(header.columns().get(0).type(), equalTo(DataType.NULL));
 
             assertThat("no rows expected for empty-result CCS stream", subscriber.rowCount.get(), equalTo(0));
 
-            PageStreamPublisher.StreamFooter footer = resultStream.publisher().footer();
-            assertNotNull("publisher footer must be set after the stream completes", footer);
+            StreamFooter footer = subscriber.footer;
+            assertNotNull("footer must be set after the stream completes", footer);
             assertThat(footer.status(), equalTo(200));
             assertThat("is_partial must be true because the remote was skipped", footer.isPartial(), is(true));
             assertThat("clusters payload must be non-null for a partial CCS stream", footer.clusters(), notNullValue());
@@ -460,12 +456,12 @@ public class CrossClusterQueryUnavailableRemotesIT extends AbstractCrossClusterT
                 "FROM " + REMOTE_CLUSTER_1 + ":logs-* | " + randomStats() + " sum(v)"
             );
             StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-            EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(asOwner, source, subscriber);
+            StreamHeader header = StreamQueryTestUtils.executeStreamRequest(asOwner, source, subscriber);
 
-            assertThat("the query ended with an empty result", resultStream.columns().get(0).name(), equalTo("<no-fields>"));
-            assertThat(resultStream.originHeaders().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
+            assertThat("the query ended with an empty result", header.columns().get(0).name(), equalTo("<no-fields>"));
+            assertThat(header.originHeaders().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
             assertThat(
-                AuthenticationContextSerializer.decode(resultStream.originHeaders().get(AuthenticationField.AUTHENTICATION_KEY)),
+                AuthenticationContextSerializer.decode(header.originHeaders().get(AuthenticationField.AUTHENTICATION_KEY)),
                 equalTo(owner)
             );
         } finally {

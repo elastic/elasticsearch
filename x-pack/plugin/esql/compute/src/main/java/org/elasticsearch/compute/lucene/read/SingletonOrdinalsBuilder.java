@@ -202,6 +202,9 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     }
 
     BytesRefBlock buildRegularBlock() {
+        if (minOrd > maxOrd) {
+            return (BytesRefBlock) blockFactory.newConstantNullBlock(expectedCount);
+        }
         try {
             long breakerSize = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) expectedCount * Integer.BYTES;
             // Increment breaker for sorted ords.
@@ -246,6 +249,8 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                                 builder.appendNull();
                                 continue;
                             }
+                            // A subsequent build needs the original Lucene ordinals.
+                            ords[i] = sortedOrds[o];
                             scratch.offset = offsets[o];
                             scratch.length = offsets[o + 1] - scratch.offset;
                             builder.appendBytesRef(scratch);

@@ -206,7 +206,7 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
         client().prepareIndex("text_left").setId("0").setSource("k", "key_0").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
         indicesAdmin().prepareRefresh("text_lookup").get();
 
-        // Execute on the node holding the lookup shard so LocalExchange passes unserialized pages directly to BoundedPageCollector.
+        // Run on the lookup shard's node so serialization cannot shrink the buffers before the collector measures them.
         ClusterState state = client().admin().cluster().prepareState(DEFAULT_REQUEST_TIMEOUT).get().getState();
         String shardNodeId = state.routingTable().index("text_lookup").shard(0).primaryShard().currentNodeId();
         Client localClient = internalCluster().client(state.nodes().get(shardNodeId).getName());

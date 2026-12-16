@@ -25,6 +25,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ConstantNullBlock;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.index.mapper.BlockLoader;
@@ -43,6 +44,7 @@ import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
 
@@ -153,13 +155,14 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                 )
             ) {
                 builder.appendOrd(2).appendNull().appendOrd(0).appendOrd(2);
-                try (BytesRefBlock block = builder.buildRegularBlock()) {
+                try (BytesRefBlock block = builder.build(); BytesRefBlock rebuilt = builder.build()) {
                     BytesRef scratch = new BytesRef();
                     assertThat(block.getBytesRef(0, scratch), equalTo(longValue));
                     assertThat(scratch.bytes.length, equalTo(2 * longValue.length + shortValue.length));
                     assertTrue(block.isNull(1));
                     assertThat(block.getBytesRef(block.getFirstValueIndex(2), scratch), equalTo(shortValue));
                     assertThat(block.getBytesRef(block.getFirstValueIndex(3), scratch), equalTo(longValue));
+                    assertThat(rebuilt, equalTo(block));
                 }
             }
         }
@@ -185,6 +188,10 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                                 assertThat(docValues.advanceExact(i), equalTo(true));
                                 builder.appendNull();
                             }
+                        }
+                        try (BytesRefBlock block = builder.build()) {
+                            assertThat(block.getPositionCount(), equalTo(ctx.reader().numDocs()));
+                            assertThat(block, instanceOf(ConstantNullBlock.class));
                         }
                         try (BytesRefBlock built = buildOrdinalsBuilder(builder)) {
                             for (int p = 0; p < built.getPositionCount(); p++) {

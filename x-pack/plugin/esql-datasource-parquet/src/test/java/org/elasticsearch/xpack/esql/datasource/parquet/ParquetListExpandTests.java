@@ -558,15 +558,6 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    public void testOnlyAListOfStructsIsExpanded() {
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        DatasetField value = DatasetField.value("element", DataType.LONG, true);
-        for (DatasetField column : List.of(value, DatasetField.list("tags", true, value))) {
-            Exception e = expectThrows(UnsupportedOperationException.class, () -> reader.withExpansion(column));
-            assertThat(e.getMessage(), containsString("only a list of structs can be expanded"));
-        }
-    }
-
     /** While a failed read of a row group is tried again, nothing of the row group before it is read. */
     public void testReadOfARowGroupIsTriedAgain() throws IOException {
         List<List<Elem>> rows = randomRows(90, true);

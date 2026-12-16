@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
@@ -344,7 +345,7 @@ public class ListExpanderTests extends ListReadTestCase {
                 int from = firstRow;
                 int[] kept = IntStream.range(0, expander.rows()).filter(r -> from + r >= 2).toArray();
                 try (Expanded expanded = expander.read(kept, kept.length, blockFactory)) {
-                    batches.add(expanded.rows().length + " out, " + expander.removedEntries() + " removed");
+                    batches.add(expanded.rows().length + " out, " + expanded.removedEntries() + " removed");
                 }
                 firstRow += expander.rows();
             }
@@ -554,7 +555,7 @@ public class ListExpanderTests extends ListReadTestCase {
                     file,
                     blockFactory,
                     List.of(read),
-                    expander -> drain(expander, maxEntries, r -> r != without, blockFactory, () -> failed[0] += expander.failedElements())
+                    expander -> drain(expander, maxEntries, r -> r != without, blockFactory, batch -> failed[0] += batch.failedElements())
                 );
                 assertEquals("batches of " + maxEntries + " without " + without, expected, actual);
                 assertEquals(without == -1 ? 4 : 3, failed[0]);
@@ -584,10 +585,16 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** Reads every batch, following the columns outside the list by their file row: {@code "row: [children]"}. */
     private static List<String> drain(ListExpander expander, int maxEntries, IntPredicate keep, BlockFactory factory) {
-        return drain(expander, maxEntries, keep, factory, () -> {});
+        return drain(expander, maxEntries, keep, factory, batch -> {});
     }
 
-    private static List<String> drain(ListExpander expander, int maxEntries, IntPredicate keep, BlockFactory factory, Runnable afterBatch) {
+    private static List<String> drain(
+        ListExpander expander,
+        int maxEntries,
+        IntPredicate keep,
+        BlockFactory factory,
+        Consumer<Expanded> onBatch
+    ) {
         List<String> out = new ArrayList<>();
         int nextRow = 0;
         int lastRow = -1;
@@ -608,6 +615,7 @@ public class ListExpanderTests extends ListReadTestCase {
             boolean keepsAll = count == expander.rows() && randomBoolean();
             boolean goesOn;
             try (Expanded expanded = expander.read(keepsAll ? null : kept, count, factory)) {
+                onBatch.accept(expanded);
                 goesOn = expanded.lastRowGoesOn();
                 assertTrue(expanded.rows().length <= maxEntries);
                 for (int i = 0; i < expanded.rows().length; i++) {
@@ -620,7 +628,6 @@ public class ListExpanderTests extends ListReadTestCase {
                     out.add(row + ": " + children);
                 }
             }
-            afterBatch.run();
             if (expander.continuesRow() == false) {
                 nextRow += expander.rows();
                 lastRow = count == 0 ? -1 : nextRow - expander.rows() + kept[count - 1];

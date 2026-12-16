@@ -390,11 +390,12 @@ compoundSortWithNonPushableTrailingKeyNotPartiallyPushed
 required_capability: fix_partial_prefix_compound_topn_pushdown
 
 // Regression test for https://github.com/elastic/elasticsearch/pull/155923.
-// 'languages' is pushable but the trailing 'tiebreak' expression is not, so the compound SORT must not be partially
-// pushed to Lucene. Within emp_no <= 10019, 'languages' has ties (four rows =1, five rows =2) that straddle the
+// 'languages' is pushable but the trailing 'tiebreak' expression is not, so Lucene's own top N on 'languages' must not
+// decide the result. Within emp_no <= 10019, 'languages' has ties (four rows =1, five rows =2) that straddle the
 // LIMIT 6 boundary, and the full sort orders those ties by emp_no DESC (tiebreak = 0 - emp_no). Before the fix Lucene
 // truncated to six documents by 'languages' alone, dropping the high-emp_no languages=2 rows (10018, 10017) at the
-// source so they could never be recovered - returning 10008 and 10001 instead.
+// source so they could never be recovered - returning 10008 and 10001 instead. 'languages' is pushed again since
+// https://github.com/elastic/elasticsearch/issues/157181, with the source keeping all the rows that tie with its last one.
 FROM employees
 | WHERE emp_no <= 10019
 | EVAL tiebreak = 0 - emp_no
@@ -410,4 +411,24 @@ emp_no:integer | languages:integer
 10005          | 1
 10018          | 2
 10017          | 2
+;
+
+
+compoundSortWithPushablePrefixKeepsNullTies
+required_capability: fix_partial_prefix_compound_topn_pushdown
+
+// 'gender' is pushable and the trailing 'tiebreak' expression is not. The ten rows without a gender sort first and tie,
+// so the full sort picks the three of them with the highest emp_no (tiebreak = 0 - emp_no), whichever ones Lucene's own
+// top three on 'gender' holds.
+FROM employees
+| EVAL tiebreak = 0 - emp_no
+| SORT gender DESC, tiebreak ASC
+| LIMIT 3
+| KEEP emp_no, gender
+;
+
+emp_no:integer | gender:keyword
+10019          | null
+10018          | null
+10017          | null
 ;

@@ -61,6 +61,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.IntToDoubleFunction;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
@@ -148,6 +150,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         final PerShardCollectorProvider perShardCollectorProvider;
         @Nullable
         private final SharedSortBound sortBound;
+        private final boolean keepSortTies;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -198,6 +201,47 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             QueryWarnings singleValueQueryWarnings,
             @Nullable SharedSortBound sortBound
         ) {
+            this(
+                contexts,
+                queryFunction,
+                dataPartitioning,
+                autoStrategy,
+                taskConcurrency,
+                maxPageSize,
+                limit,
+                sorts,
+                estimatedPerRowSortSize,
+                needsScore,
+                directoryBytesRead,
+                singleValueQueryWarnings,
+                sortBound,
+                false
+            );
+        }
+
+        /**
+         * @param sortBound the bound shared by the operators of the request, used when the first sort key is a field, or {@code null}
+         * @param keepSortTies whether the operators also emit the documents that tie with the last of their top N on all of
+         *                     {@code sorts}, so they emit more than {@code limit} rows. It is for the sorts that are a prefix of
+         *                     the sort keys of a top N that runs after the source: that one needs every document that could
+         *                     make its top N once its other keys order the ties. See {@link TopFieldWithTiesCollector}.
+         */
+        public Factory(
+            IndexedByShardId<? extends ShardContext> contexts,
+            Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
+            DataPartitioning dataPartitioning,
+            DataPartitioning.AutoStrategy autoStrategy,
+            int taskConcurrency,
+            int maxPageSize,
+            int limit,
+            List<SortBuilder<?>> sorts,
+            long estimatedPerRowSortSize,
+            boolean needsScore,
+            LongSupplier directoryBytesRead,
+            QueryWarnings singleValueQueryWarnings,
+            @Nullable SharedSortBound sortBound,
+            boolean keepSortTies
+        ) {
             super(
                 contexts,
                 queryFunction,
@@ -207,7 +251,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 taskConcurrency,
                 limit,
                 needsScore,
-                scoreModeFunction(sorts, needsScore),
+                scoreModeFunction(sorts, needsScore, keepSortTies),
                 directoryBytesRead,
                 LuceneSliceQueue.MIN_DOCS_PER_SLICE,
                 singleValueQueryWarnings
@@ -218,8 +262,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             this.estimatedPerRowSortSize = estimatedPerRowSortSize;
 
             // Create provider once - will be shared across all operators
-            this.perShardCollectorProvider = new PerShardCollectorProvider(limit, needsScore, sorts);
+            this.perShardCollectorProvider = new PerShardCollectorProvider(limit, needsScore, sorts, keepSortTies);
             this.sortBound = sortBound;
+            this.keepSortTies = keepSortTies;
         }
 
         @Override
@@ -257,7 +302,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 + needsScore
                 + ", sorts = ["
                 + notPrettySorts
-                + "]]";
+                + "]"
+                + (keepSortTies ? ", keepSortTies = true" : "")
+                + "]";
         }
     }
 
@@ -416,6 +463,15 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             if (scorer.tags().isEmpty() == false) {
                 throw new UnsupportedOperationException("tags not supported by " + getClass());
             }
+            if (perShardCollector != null && perShardCollector.tieCount() >= maxPageSize) {
+                /*
+                 * Send a page of ties on now so we never hold more than a page of them plus what one scored range adds. The
+                 * scorer still belongs to the shard of the collector here: when the shard changes we emit everything
+                 * that was collected before we come back.
+                 */
+                assert perShardCollector.shardContext.index() == scorer.shardContext().index();
+                return emitTies();
+            }
 
             try {
                 if (perShardCollector == null || perShardCollector.shardContext.index() != scorer.shardContext().index()) {
@@ -508,6 +564,31 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             return null;
         }
         int size = Math.min(maxPageSize, topDocs.length - offset);
+        int start = offset;
+        offset += size;
+        Page page = buildPage(size, i -> topDocs[start + i].doc, needsScore ? i -> getScore(topDocs[start + i]) : null);
+        // Null the top docs so they can be GCed early, just in case.
+        Arrays.fill(topDocs, start, offset, null);
+        return page;
+    }
+
+    /**
+     * Emits the documents that tie with the last of the top N collected so far. They aren't kept until the shard is done
+     * because there can be as many as the shard has documents.
+     */
+    private Page emitTies() {
+        assert needsScore == false : "ties aren't kept with scores";
+        int[] ties = perShardCollector.drainTies(maxPageSize);
+        return buildPage(ties.length, i -> ties[i], null);
+    }
+
+    /**
+     * Builds a page of documents of the shard of the {@link #perShardCollector}.
+     *
+     * @param doc the doc id in the shard of each position
+     * @param score the score of each position, or {@code null} if the page has no scores
+     */
+    private Page buildPage(int size, IntUnaryOperator doc, @Nullable IntToDoubleFunction score) {
         IntVector shard = null;
         IntVector segments = null;
         IntVector docs = null;
@@ -517,23 +598,18 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         try (
             IntVector.Builder currentSegmentBuilder = blockFactory.newIntVectorFixedBuilder(size);
             IntVector.Builder currentDocsBuilder = blockFactory.newIntVectorFixedBuilder(size);
-            DoubleVector.Builder currentScoresBuilder = scoreVectorOrNull(size);
+            DoubleVector.Builder currentScoresBuilder = score == null ? null : blockFactory.newDoubleVectorFixedBuilder(size);
         ) {
-            int start = offset;
-            offset += size;
             ShardContext shardContext = perShardCollector.shardContext;
             List<LeafReaderContext> leafContexts = shardContext.searcher().getLeafContexts();
-            for (int i = start; i < offset; i++) {
-                int doc = topDocs[i].doc;
-                int segment = ReaderUtil.subIndex(doc, leafContexts);
+            for (int i = 0; i < size; i++) {
+                int shardDoc = doc.applyAsInt(i);
+                int segment = ReaderUtil.subIndex(shardDoc, leafContexts);
                 currentSegmentBuilder.appendInt(segment);
-                currentDocsBuilder.appendInt(doc - leafContexts.get(segment).docBase); // the offset inside the segment
+                currentDocsBuilder.appendInt(shardDoc - leafContexts.get(segment).docBase); // the offset inside the segment
                 if (currentScoresBuilder != null) {
-                    float score = getScore(topDocs[i]);
-                    currentScoresBuilder.appendDouble(score);
+                    currentScoresBuilder.appendDouble(score.applyAsDouble(i));
                 }
-                // Null the top doc so it can be GCed early, just in case.
-                topDocs[i] = null;
             }
 
             int shardId = shardContext.index();
@@ -575,20 +651,15 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         }
     }
 
-    private DoubleVector.Builder scoreVectorOrNull(int size) {
-        if (needsScore) {
-            return blockFactory.newDoubleVectorFixedBuilder(size);
-        } else {
-            return null;
-        }
-    }
-
     @Override
     protected void describe(StringBuilder sb) {
         sb.append(", limit = ").append(limit);
         sb.append(", needsScore = ").append(needsScore);
         String notPrettySorts = sorts.stream().map(Strings::toString).collect(Collectors.joining(","));
         sb.append(", sorts = [").append(notPrettySorts).append("]");
+        if (perShardCollectorProvider.keepTies) {
+            sb.append(", keepSortTies = true");
+        }
     }
 
     @Override
@@ -693,7 +764,13 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
     private long reserveSize() {
         long perRowSize = FIELD_DOC_SIZE + estimatedPerRowSortSize;
-        return limit * perRowSize;
+        long size = limit * perRowSize;
+        if (perShardCollectorProvider.keepTies) {
+            // The buffer of ties is drained once it holds a page, and one scored range can add NUM_DOCS_INTERVAL to it. A
+            // tie is its doc id while it is buffered, and a FieldDoc if it is still there when the top N is emitted.
+            size += (long) (maxPageSize + NUM_DOCS_INTERVAL) * (Integer.BYTES + FIELD_DOC_SIZE);
+        }
+        return size;
     }
 
     private int skipBlocks(LuceneScorer scorer, @Nullable Long bound) throws IOException {
@@ -795,6 +872,21 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             this.collector = collector;
             this.sharedScoreBound = sharedScoreBound;
             this.bottomTracker = bottomTracker;
+        }
+
+        /**
+         * The number of documents the collector buffers because they tie with the last of its top N. Always {@code 0}
+         * for a collector that doesn't keep ties.
+         */
+        int tieCount() {
+            return collector instanceof TopFieldWithTiesCollector withTies ? withTies.tieCount() : 0;
+        }
+
+        /**
+         * Removes up to {@code max} of the buffered ties and returns their doc ids in the shard.
+         */
+        int[] drainTies(int max) {
+            return ((TopFieldWithTiesCollector) collector).drainTies(max);
         }
 
         /**
@@ -906,11 +998,15 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         }
     }
 
-    private static Function<ShardContext, ScoreMode> scoreModeFunction(List<SortBuilder<?>> sorts, boolean needsScore) {
+    private static Function<ShardContext, ScoreMode> scoreModeFunction(
+        List<SortBuilder<?>> sorts,
+        boolean needsScore,
+        boolean keepSortTies
+    ) {
         return ctx -> {
             try {
                 // we create a collector with a limit of 1 to determine the appropriate score mode to use.
-                PerShardCollectorProvider tempProvider = new PerShardCollectorProvider(1, needsScore, sorts);
+                PerShardCollectorProvider tempProvider = new PerShardCollectorProvider(1, needsScore, sorts, keepSortTies);
                 return tempProvider.newPerShardCollector(ctx).collector.scoreMode();
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -944,15 +1040,31 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         private final int limit;
         private final boolean needsScore;
         private final List<SortBuilder<?>> sorts;
+        /**
+         * Whether the collectors also keep the documents that tie with the last of their top N.
+         */
+        final boolean keepTies;
         final SharedScoreBound sharedScoreBound = new SharedScoreBound();
 
         PerShardCollectorProvider(int limit, boolean needsScore, List<SortBuilder<?>> sorts) {
+            this(limit, needsScore, sorts, false);
+        }
+
+        PerShardCollectorProvider(int limit, boolean needsScore, List<SortBuilder<?>> sorts, boolean keepTies) {
+            if (keepTies && needsScore) {
+                // The score would have to be a sort key to be collected, and no two documents tie on a sort with the doc id
+                throw new IllegalArgumentException("can't keep the ties of a top N that needs scores");
+            }
             this.limit = limit;
             this.needsScore = needsScore;
             this.sorts = sorts;
+            this.keepTies = keepTies;
         }
 
         private TopDocsCollector<?> newTopDocsCollector(Sort sort) {
+            if (keepTies) {
+                return new TopFieldWithTiesCollector(sort, limit);
+            }
             if (needsScore) {
                 if (Sort.RELEVANCE.equals(sort)) {
                     // SORT _score DESC, use top score collector

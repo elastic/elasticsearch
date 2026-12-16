@@ -1193,7 +1193,7 @@ public final class SplitDiscoveryPhase {
         }
         Map<NameId, Attribute> attrsById = HashMap.newHashMap(output.size());
         for (Attribute attr : output) {
-            if (attr.getClass() == ReferenceAttribute.class || attr.getClass() == FieldAttribute.class) {
+            if (attr instanceof ReferenceAttribute || attr.getClass() == FieldAttribute.class) {
                 attrsById.put(attr.id(), attr);
             }
         }

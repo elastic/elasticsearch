@@ -3737,7 +3737,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(RestStatus.BAD_REQUEST, e.status());
     }
 
-    /** The cap counts leaves after flattening, so a few nested groups cannot slip past a cap on the footer's root fields. */
+    /** A schema of structs counts its leaves after flattening, so a few groups cannot slip past a cap on the footer's root fields. */
     public void testNestedSchemaIsCountedAfterFlatteningAgainstCap() throws Exception {
         MessageType schema = MessageTypeParser.parseMessageType("""
             message nested {
@@ -6385,7 +6385,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    /** A struct inside an element is a child that carries its own fields, to any depth. */
+    /** A struct inside an element is a child that carries its own fields, down to {@link DatasetField#MAX_DEPTH}. */
     public void testStructInsideElementCarriesItsOwnChildren() throws Exception {
         List<DatasetField> schema = schemaOf("""
             message test_schema {
@@ -6580,6 +6580,44 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """), factory -> List.of(factory.newGroup()));
         assertEquals(List.of(2, 2, 0), elementFieldCounts(twoLists, 9));
         assertWidthRefused(twoLists, 8);
+    }
+
+    /** A map column counts as three fields, itself, its key and its value; an unsupported column counts as one. */
+    public void testMapCountsAsThreeFieldsAndUnsupportedAsOne() throws Exception {
+        byte[] map = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional int64 id;
+              optional group m (MAP) {
+                repeated group key_value {
+                  required binary key (STRING);
+                  optional int64 value;
+                }
+              }
+            }
+            """), factory -> List.of(factory.newGroup()));
+        assertEquals(
+            List.of(
+                DatasetField.value("id", DataType.LONG, true),
+                DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), DatasetField.value("v", DataType.LONG, true))
+            ),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(map)).schema()
+        );
+        assertWidthRefused(map, 3);
+
+        byte[] variant = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional int64 id;
+              optional group var (VARIANT(1)) {
+                required binary metadata;
+                optional binary value;
+              }
+            }
+            """), factory -> List.of(factory.newGroup()));
+        assertEquals(
+            List.of(DatasetField.value("id", DataType.LONG, true), DatasetField.value("var", DataType.UNSUPPORTED, true)),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(variant)).schema()
+        );
+        assertWidthRefused(variant, 1);
     }
 
     private List<Integer> elementFieldCounts(byte[] data, int cap) throws Exception {

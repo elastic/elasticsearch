@@ -9,13 +9,8 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.junit.AssumptionViolatedException;
 
@@ -82,11 +77,8 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
         );
     }
 
-    /**
-     * In a strict columnar index the ranges come back in source order, duplicates included. An exclusive bound comes back inclusive,
-     * as it is stored.
-     */
-    public void testColumnarKeepsArrayOrder() throws IOException {
+    /** In a strict columnar index an exclusive bound comes back inclusive, as it is stored, but in its place in the array. */
+    public void testColumnarKeepsArrayOrderWithExclusiveBounds() throws IOException {
         MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping));
         assertThat(
             syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
@@ -98,43 +90,10 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
         );
     }
 
-    /** A range field inside a nested object keeps its order too, although nested mapper contexts don't carry the index mode. */
-    public void testColumnarKeepsArrayOrderInNested() throws IOException {
-        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, mapping(b -> {
-            b.startObject("nested").field("type", "nested").startObject("properties").startObject("field");
-            minimalMapping(b);
-            b.endObject().endObject().endObject();
-        }));
-        assertThat(
-            syntheticSource(
-                mapperService.documentMapper(),
-                b -> b.startArray("nested").startObject().array("field", COLUMNAR_RANGES).endObject().endArray()
-            ),
-            equalTo("{\"nested\":{\"field\":[{\"gte\":10,\"lte\":20},{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}}")
-        );
-    }
-
-    /** An index created before {@link IndexVersions#COLUMNAR_RANGE_ARRAY_ORDER} keeps returning the ranges sorted and deduplicated. */
-    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        MapperService mapperService = columnarMapperService(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER),
-            fieldMapping(this::minimalMapping)
-        );
-        assertThat(
-            syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
-            equalTo("{\"field\":[{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}")
-        );
-    }
-
     private static final Object[] COLUMNAR_RANGES = new Object[] {
         Map.of("gte", 10, "lte", 20),
         Map.of("gt", 1, "lt", 5),
         Map.of("gte", 10, "lte", 20) };
-
-    private MapperService columnarMapperService(IndexVersion version, XContentBuilder mapping) throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(version, settings, mapping);
-    }
 
     @Override
     protected RangeType rangeType() {

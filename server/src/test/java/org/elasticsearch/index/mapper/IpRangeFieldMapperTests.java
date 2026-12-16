@@ -13,11 +13,8 @@ import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -247,14 +244,9 @@ public class IpRangeFieldMapperTests extends RangeFieldMapperTests {
         assertThat(FieldTypeTestCase.fetchSourceValue(mapperService.fieldType("field"), "10.0.0.0/8"), equalTo(List.of("10.0.0.0/8")));
     }
 
-    /** In a strict columnar index the doc values keep the ranges in source order, duplicates included. */
-    public void testColumnarKeepsArrayOrder() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService mapperService = createMapperService(
-            IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER,
-            settings,
-            fieldMapping(this::minimalMapping)
-        );
+    /** In a strict columnar index the doc values keep CIDR ranges in source order too, duplicates included. */
+    public void testColumnarKeepsArrayOrderWithCidr() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping));
         List<Object> ranges = List.of(
             "192.168.0.0/24",
             Map.of("gte", "10.0.0.1", "lte", "10.0.0.5"),

@@ -161,10 +161,10 @@ public final class NestedChildSearch {
      * A full-text function that searches the child document each row holds in {@code childDocs}, with the mapping of the field,
      * rather than the document the row was read from. It exists only while a filter is planned.
      */
-    private static final class ChildDocSearch extends Function implements EvaluatorMapper, ExpressionScoreMapper {
+    public static final class ChildDocSearch extends Function implements EvaluatorMapper, ExpressionScoreMapper {
         private final String path;
 
-        ChildDocSearch(Source source, Expression search, Attribute childDocs, String path) {
+        public ChildDocSearch(Source source, SingleFieldFullTextFunction search, Attribute childDocs, String path) {
             super(source, List.of(search, childDocs));
             this.path = path;
         }
@@ -194,7 +194,7 @@ public final class NestedChildSearch {
 
         @Override
         public ChildDocSearch replaceChildren(List<Expression> newChildren) {
-            return new ChildDocSearch(source(), newChildren.get(0), (Attribute) newChildren.get(1), path);
+            return new ChildDocSearch(source(), (SingleFieldFullTextFunction) newChildren.get(0), (Attribute) newChildren.get(1), path);
         }
 
         @Override

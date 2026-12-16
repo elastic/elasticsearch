@@ -28,8 +28,9 @@ import static org.elasticsearch.common.io.Streams.limitStream;
 /// one ends.
 ///
 /// The slices are appended while the blob is built, and the blob is frozen once it is complete. A frozen blob does not change, which the
-/// streams of a range need. Appends must not run concurrently with each other, while the reads can run alongside an append:
-/// [#writeRange] can write a range that is within the slices appended so far.
+/// streams of a range need. [#append] and [#freeze] are synchronized, so they do not run concurrently, while the reads can run alongside
+/// them. [#openStream] and [#writeRange] do not need the blob to be frozen: [#writeRange] can write a range that is within the slices
+/// appended so far. [#openRange] needs it frozen.
 final class BlobSlices {
 
     private final NavigableMap<Long, BlobSliceReader> readersByOffset = new ConcurrentSkipListMap<>();
@@ -48,8 +49,12 @@ final class BlobSlices {
     }
 
     /// Appends a slice at the end of the blob, which is as long as its slices.
-    void append(BlobSliceReader reader) {
-        assert frozen == false : "the blob is frozen";
+    ///
+    /// @throws IllegalStateException if the blob is frozen
+    synchronized void append(BlobSliceReader reader) {
+        if (frozen) {
+            throw new IllegalStateException("the blob is frozen");
+        }
         assert reader.length() > 0 : "empty slice";
         final long offset = length.get();
         readersByOffset.put(offset, reader);
@@ -61,7 +66,7 @@ final class BlobSlices {
     }
 
     /// Completes the blob: no slice is appended from now on.
-    void freeze() {
+    synchronized void freeze() {
         frozen = true;
     }
 
@@ -86,8 +91,12 @@ final class BlobSlices {
     /// A stream of the bytes of a range of the frozen blob. If the range starts inside a slice and contains the end of that slice, the
     /// slice is opened from its start with [BlobSliceReader#getInputStream()] and the bytes before the range are skipped, so that a slice
     /// that verifies itself when it is read to its end is verified. Otherwise it is opened at the offset of the range.
+    ///
+    /// @throws IllegalStateException if the blob is not frozen
     InputStream openRange(long offset, long length) {
-        assert frozen : "the blob is not frozen";
+        if (frozen == false) {
+            throw new IllegalStateException("the blob is not frozen");
+        }
         final long blobLength = this.length.get();
         final var rangeSlices = List.copyOf(slicesOf(offset, length).entrySet());
         return limitStream(new SlicedInputStream(rangeSlices.size()) {

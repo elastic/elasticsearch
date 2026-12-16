@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 /// Tests the reads of a blob that is made of slices against a flat array of the bytes of the blob, with slices that are fakes that record
 /// what is done with them. The reads of the real readers are tested with the sources that use them.
@@ -306,14 +307,38 @@ public class BlobSlicesTests extends ESTestCase {
     public void testBlobThatIsNotFrozenCannotOpenARange() {
         final var blob = randomBlob(false);
 
-        expectThrows(AssertionError.class, () -> blob.slices().openRange(0, blob.length()));
+        expectThrows(IllegalStateException.class, () -> blob.slices().openRange(0, blob.length()));
     }
 
     public void testFrozenBlobDoesNotChange() {
         final var blob = randomBlob(true);
 
-        expectThrows(AssertionError.class, () -> blob.slices().append(new FakeSlice(randomByteArrayOfLength(1))));
+        expectThrows(IllegalStateException.class, () -> blob.slices().append(new FakeSlice(randomByteArrayOfLength(1))));
         assertThat(blob.slices().length(), equalTo((long) blob.length()));
+    }
+
+    public void testNoSliceIsAppendedOnceTheFreezeReturns() throws Exception {
+        final var slices = new BlobSlices();
+        final var appended = new AtomicInteger();
+        final var thread = new Thread(() -> {
+            try {
+                while (true) {
+                    slices.append(new FakeSlice(new byte[1]));
+                    appended.incrementAndGet();
+                }
+            } catch (IllegalStateException e) {
+                // the blob is frozen
+            }
+        });
+        thread.start();
+        assertBusy(() -> assertThat(appended.get(), greaterThan(0)));
+
+        slices.freeze();
+        final long frozenLength = slices.length();
+        thread.join();
+
+        assertThat(slices.length(), equalTo(frozenLength));
+        assertThat(appended.get(), equalTo(Math.toIntExact(frozenLength)));
     }
 
     public void testSliceCannotBeEmpty() {

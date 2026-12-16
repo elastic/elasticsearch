@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170678
+summary: Fix valid queries rarely failing to parse right after node start
+type: bug

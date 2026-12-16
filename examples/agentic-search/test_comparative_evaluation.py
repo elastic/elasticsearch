@@ -84,5 +84,20 @@ class ComparativeEvaluationTests(unittest.TestCase):
         self.assertIn("if_seq_no=9", calls[-1][1])
         self.assertEqual(previous, calls[-1][2]["active"])
 
+    def test_repeated_promotion_retains_previous_policy(self):
+        active, previous = payload("new"), payload()
+        calls = []
+        replies = iter([{"_source": {"active": active, "previous": previous},
+                         "_seq_no": 9, "_primary_term": 3}, response(.8), response(.8)])
+        def call(method, path, body):
+            calls.append(method)
+            return next(replies)
+        result = evaluate_and_promote(call, "products", "policies", "active",
+                                      active, approve=True)
+        self.assertTrue(result["accepted"])
+        self.assertFalse(result["promoted"])
+        self.assertEqual(["GET", "POST", "POST"], calls)
+
+
 if __name__ == "__main__":
     unittest.main()

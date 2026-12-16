@@ -1540,6 +1540,15 @@ final class ParquetPushedExpressions {
         return resolved == null ? null : resolved.path();
     }
 
+    @Nullable
+    static String[] resolveUnambiguousFlatPath(MessageType schema, String dottedName) {
+        ResolvedLeaf resolved = resolveLeaf(schema, dottedName, true);
+        if (resolved == null || isAmbiguousDottedLeaf(schema, dottedName, resolved.path())) {
+            return null;
+        }
+        return schema.getColumnDescription(resolved.path()).getMaxRepetitionLevel() == 0 ? resolved.path() : null;
+    }
+
     private record ResolvedLeaf(PrimitiveType type, String[] path) {}
 
     @Nullable

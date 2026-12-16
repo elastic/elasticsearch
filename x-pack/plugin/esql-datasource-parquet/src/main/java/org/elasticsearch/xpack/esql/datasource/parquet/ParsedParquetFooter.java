@@ -31,15 +31,17 @@ final class ParsedParquetFooter {
 
     private final ParquetMetadata metadata;
     private final BoundExactness exactness;
+    private final long footerStart;
 
-    ParsedParquetFooter(ParquetMetadata metadata, BoundExactness exactness) {
+    ParsedParquetFooter(ParquetMetadata metadata, BoundExactness exactness, long footerStart) {
         this.metadata = metadata;
         this.exactness = exactness == null ? BoundExactness.NONE : exactness;
+        this.footerStart = footerStart;
     }
 
     /** A footer seeded by tests, or any footer whose flags were not captured. Every bound stays servable. */
     static ParsedParquetFooter withoutExactness(ParquetMetadata metadata) {
-        return new ParsedParquetFooter(metadata, BoundExactness.NONE);
+        return new ParsedParquetFooter(metadata, BoundExactness.NONE, -1L);
     }
 
     ParquetMetadata metadata() {
@@ -48,6 +50,11 @@ final class ParsedParquetFooter {
 
     BoundExactness exactness() {
         return exactness;
+    }
+
+    /** File byte offset where the Thrift footer begins, or {@code -1L} when unknown. */
+    long footerStart() {
+        return footerStart;
     }
 
     /**

@@ -1004,6 +1004,10 @@ final class CoalescedRangeReader {
         return new FooterCacheHit(cached, Math.toIntExact(fileAbsOffset - cacheStart), (int) mr.length());
     }
 
+    static boolean isCoveredByFooterCache(StorageObject s, long off, int len, @Nullable FooterByteCache cache) {
+        return lookupFooterCacheHit(s, new MergedRange(off, len, List.of()), cache) != null;
+    }
+
     /**
      * Copies cached bytes into a breaker-accounted buffer. Never aliases the LRU {@code byte[]}.
      */

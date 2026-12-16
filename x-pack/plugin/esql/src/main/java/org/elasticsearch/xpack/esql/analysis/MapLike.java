@@ -22,7 +22,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  *     <li>Otherwise it is an expression on the most specific map-like column in scope whose name is a prefix of it: a read of the
  *     child from the value of that column, a
  *     {@link org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead} that
- *     {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads} puts there. A row whose map is {@code null} or
+ *     {@link Analyzer.ResolveRefs} puts there. A row whose map is {@code null} or
  *     does not hold the child has a {@code null} child. Where that column is a field of an index, reading the child from the
  *     index is an optimization of this, and not another meaning.</li>
  *     <li>Otherwise the name is under no map, and {@code unmapped_fields} decides as it does for any other name.</li>

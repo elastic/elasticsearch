@@ -57,7 +57,7 @@ import static org.hamcrest.Matchers.not;
  * The indices: {@code flat} maps {@code attrs} as {@code flattened}, {@code plain} has no {@code attrs}, and the lookup index
  * {@code lk} maps {@code attrs} as {@code flattened}.
  */
-public class ResolveMapValueReadsTests extends ESTestCase {
+public class ChildReadsTests extends ESTestCase {
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
     @Override
@@ -358,30 +358,39 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
     }
 
-    public void testAChildIsNotAColumnUnderNullifyOrLoad() {
+    /**
+     * A name in the place of a column is no child, so {@code unmapped_fields} decides, as for any other name that no column has.
+     */
+    public void testANameInThePlaceOfAColumnIsUnmapped() {
         for (String mode : List.of("nullify", "load")) {
-            flat().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM flat | KEEP attrs.host",
-                containsString("Unknown column [attrs.host]")
-            );
+            LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; FROM flat | KEEP attrs.host");
+            assertThat(mode, reads(plan), empty());
+            assertThat(mode, Expressions.names(plan.output()), contains("attrs.host"));
         }
     }
 
     /**
-     * A join does not take a child in its {@code ON}. A name there that could be the child of a map of either side stays an unknown
-     * column in every mode of {@code unmapped_fields}: it is not nullified, and not loaded from {@code _source}.
+     * A join does not take a child in its {@code ON}. A name there that could be the child of a map of either side is no column
+     * and no child, so {@code unmapped_fields} decides.
      */
-    public void testAJoinDoesNotTakeAChildInAnyMode() {
-        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
-            for (String query : List.of(
-                // the map is on the left
-                "FROM flat | LOOKUP JOIN lk_host ON attrs.host",
-                "FROM flat | LOOKUP JOIN lk_name ON attrs.host == lname",
-                // the map is on the right
-                "FROM plain | LOOKUP JOIN lk_map ON id == lid AND attrs.host == \"x\"",
-                "FROM plain | LOOKUP JOIN lk_map ON name == attrs.host"
-            )) {
-                flat().statementError(set + query, containsString("Unknown column [attrs.host]"));
+    public void testAJoinDoesNotTakeAChild() {
+        for (String query : List.of(
+            // the map is on the left
+            "FROM flat | LOOKUP JOIN lk_host ON attrs.host",
+            "FROM flat | LOOKUP JOIN lk_name ON attrs.host == lname",
+            // the map is on the right
+            "FROM plain | LOOKUP JOIN lk_map ON id == lid AND attrs.host == \"x\"",
+            "FROM plain | LOOKUP JOIN lk_map ON name == attrs.host"
+        )) {
+            flat().error(query, containsString("Unknown column [attrs.host]"));
+        }
+        for (String mode : List.of("nullify", "load")) {
+            for (String on : List.of("attrs.host", "attrs.host == lname")) {
+                String lookup = on.equals("attrs.host") ? "lk_host" : "lk_name";
+                LogicalPlan plan = flat().statement(
+                    "SET unmapped_fields=\"" + mode + "\"; FROM flat | LOOKUP JOIN " + lookup + " ON " + on
+                );
+                assertThat(mode + ": " + on, reads(plan), empty());
             }
         }
     }

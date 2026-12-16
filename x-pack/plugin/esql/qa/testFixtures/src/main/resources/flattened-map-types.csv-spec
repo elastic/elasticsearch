@@ -1,4 +1,4 @@
-// A flattened field is a map, and the columns of a query form a tree. See ResolveMapValueReads for the contract; each
+// A flattened field is a map, and the columns of a query form a tree. See ChildReads for the contract; each
 // test names the rule it follows from.
 //
 // flattened_paths_mapped:  [attributes] flattened, keys host (a, c) and env; [meta.labels] flattened, key team

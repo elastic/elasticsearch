@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
+import org.elasticsearch.xpack.esql.analysis.ChildReads;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -251,11 +252,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
-            // neither loaded nor nullified. ResolveMapValueReads reads it where the command takes an expression.
-            List<UnresolvedAttribute> unmapped = uas.stream()
-                .filter(ua -> ResolveMapValueReads.isChildOfMapInScope(plan, ua, context) == false)
-                .toList();
+            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> mayBeChild(plan, ua, context) == false).toList();
             if (unmapped.isEmpty() == false) {
                 unresolved.add(unmapped.getFirst());
                 allUnresolved.addAll(unmapped);
@@ -269,6 +266,29 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
         return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
+    }
+
+    /**
+     * Whether {@code name} may still turn out to be the child of a map-like column of the input of {@code plan}, see
+     * {@link ChildReads}: it is under one, and ResolveRefs has not been at {@code plan} since its input resolved. Only a name
+     * that ResolveRefs found no column and no child for is unmapped.
+     * <p>
+     * A name under a column that is map-like in some indices only is an error, see {@link ChildReads#conflictedMapColumn}, and
+     * is not unmapped either.
+     */
+    private static boolean mayBeChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
+        if (ChildReads.enabled(context) == false) {
+            return false;
+        }
+        for (LogicalPlan child : plan.children()) {
+            if (ChildReads.mapColumn(name, child.output()) != null) {
+                return Analyzer.ResolveRefs.resolves(plan, context);
+            }
+            if (ChildReads.conflictedMapColumn(name, child.output()) != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

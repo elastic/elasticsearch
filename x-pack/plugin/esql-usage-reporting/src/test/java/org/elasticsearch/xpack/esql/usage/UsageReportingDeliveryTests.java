@@ -7,11 +7,16 @@
 
 package org.elasticsearch.xpack.esql.usage;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.test.GraalVMThreadsFilter;
+import org.elasticsearch.test.JnaCleanerThreadsFilter;
+import org.elasticsearch.test.NettyGlobalThreadsFilter;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi.Behavior;
@@ -42,6 +47,13 @@ import static org.hamcrest.Matchers.not;
  * Like {@link UsageReportingSmokeTests} it calls the listener by hand and has a period of one second; the tests wait with
  * {@code assertBusy} and never sleep.
  */
+@ThreadLeakFilters(
+    filters = {
+        GraalVMThreadsFilter.class,
+        NettyGlobalThreadsFilter.class,
+        JnaCleanerThreadsFilter.class,
+        HttpUsagePublisherTests.JdkHttpClientThreadFilter.class }
+)
 public class UsageReportingDeliveryTests extends ESSingleNodeTestCase {
 
     private static final TimeValue REQUEST_TIMEOUT = TimeValue.timeValueSeconds(2);

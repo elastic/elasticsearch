@@ -12,6 +12,7 @@ import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorSimilarity;
 import org.elasticsearch.index.mapper.vectors.DenseVectorMappingBuilder;
 import org.elasticsearch.indices.breaker.AllCircuitBreakerStats;
@@ -53,6 +54,11 @@ public class ASHSegmentBuildBreakerIT extends ESIntegTestCase {
     private static final int DOCS = 1200;
 
     private static final String LIMIT_SETTING = "breaker." + DiskBBQPlugin.SEGMENT_BUILD_CIRCUIT_BREAKER_NAME + ".limit";
+
+    @Before
+    public void requireAsh() {
+        assumeTrue("ash requires its feature flag", DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled());
+    }
 
     @Before
     public void resetLicensing() {

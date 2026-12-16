@@ -19,7 +19,6 @@ import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
-import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 
 import java.io.IOException;
@@ -60,7 +59,6 @@ public class StringColumnTempFileTests extends ColumnarStringTestCase {
                     ROOMY,
                     StringColumnOptions.DEFAULT_SUMMARY,
                     randomChunkCodec(),
-                    ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                     new StringColumnOptions.Sizes(
                         randomValidBlockSize(),
                         ChunkBounds.ofBytes(randomTargetChunkBytes()),
@@ -271,7 +269,6 @@ public class StringColumnTempFileTests extends ColumnarStringTestCase {
             FORCED,
             StringColumnOptions.DEFAULT_SUMMARY,
             randomChunkCodec(),
-            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             sizes,
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             skipIndex,

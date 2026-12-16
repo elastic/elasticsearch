@@ -1648,7 +1648,7 @@ public class ArrowResponseTests extends ESTestCase {
     }
 
     public void testTransformedColumnsWithRecycledPages() throws IOException {
-        int positions = PageCacheRecycler.INT_PAGE_SIZE;
+        int positions = (PageCacheRecycler.INT_PAGE_SIZE / 2) / Integer.BYTES;
         List<TestColumn> columns = Stream.of(DataType.IP, DataType.VERSION, DataType.SOURCE, DataType.FLATTENED)
             .map(type -> TestColumn.create("col-" + type.outputType(), type))
             .toList();

@@ -75,8 +75,10 @@ public class TestConfigurationTests extends ESTestCase {
             TestConfiguration config = TestConfiguration.fromXContent(parser);
             assertTrue(KnnIndexTester.usesDimsDerivedAsh(config));
             AshConfigResolver resolver = KnnIndexTester.ashConfigResolver(config);
-            assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null, 4), resolver.resolve(3072));
-            assertThat(KnnIndexTester.formatIndexPath(config, KnnIndexTester.getDirectoryTypeConfig(defaultDir)), containsString("-dims"));
+            assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null), resolver.resolve(3072));
+            String indexPath = KnnIndexTester.formatIndexPath(config, KnnIndexTester.getDirectoryTypeConfig(defaultDir));
+            assertThat(indexPath, containsString("-dims"));
+            assertThat(indexPath, containsString("-codes-v2"));
         }
 
         try (XContentParser parser = createParser(XContentType.JSON.xContent(), Strings.format(base, ", \"quantize_bits\": 2"))) {

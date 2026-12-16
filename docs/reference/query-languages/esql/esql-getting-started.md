@@ -131,6 +131,9 @@ from sample_data
 
 ::::
 
+`FROM` is not the only source command.
+For example, [`TS`](commands/ts.md) queries time series data streams, [`PROMQL`](commands/promql.md) runs a PromQL query, and [`ROW`](commands/row.md) creates a table from values you provide.
+
 
 
 ## Processing commands [esql-getting-started-limit]
@@ -191,10 +194,19 @@ FROM sample_data
 | WHERE message LIKE "Connected*"
 ```
 
+`LIKE` compares the whole value of a column with a pattern.
+To run full-text search on `text` fields and sort results by relevance, use [search functions](functions-operators/search-functions.md) like [`MATCH`](functions-operators/search-functions/match.md).
+For a walkthrough, refer to [Search and filter with {{esql}}](esql-search-tutorial.md).
+
 
 ### More processing commands [esql-getting-started-more-commands]
 
-There are many other processing commands, like [`KEEP`](commands/keep.md) and [`DROP`](commands/drop.md) to keep or drop columns, [`ENRICH`](commands/enrich.md) to enrich a table with data from indices in {{es}}, and [`DISSECT`](commands/dissect.md) and [`GROK`](commands/grok.md) to process data. Refer to [Processing commands](commands/processing-commands.md) for an overview of all processing commands.
+There are many other processing commands, like [`KEEP`](commands/keep.md) and [`DROP`](commands/drop.md) to keep or drop columns, [`ENRICH`](commands/enrich.md) to enrich a table with data from indices in {{es}}, and [`DISSECT`](commands/dissect.md) and [`GROK`](commands/grok.md) to process data.
+
+Other commands cover more advanced tasks.
+[`LOOKUP JOIN`](commands/lookup-join.md) joins your results with a lookup index, [`INLINE STATS`](commands/inlinestats-by.md) adds aggregated values to each row, [`MV_EXPAND`](commands/mv_expand.md) expands multivalued columns into rows, [`CHANGE_POINT`](commands/change-point.md) detects spikes and dips in a series of values, and [`FORK`](commands/fork.md) runs several branches of processing on the same rows.
+
+Refer to [Processing commands](commands/processing-commands.md) for an overview of all processing commands.
 
 
 ## Chain processing commands [esql-getting-started-chaining]
@@ -382,6 +394,70 @@ FROM sample_data
 For more about data enrichment with {{esql}}, refer to [Data enrichment](esql-enrich-data.md).
 
 
+## Join data [esql-getting-started-lookup-join]
+
+```{applies_to}
+stack: preview =9.0, ga 9.1+
+serverless: ga
+```
+
+The [`LOOKUP JOIN`](commands/lookup-join.md) command also adds columns from another index to your results, without an enrich policy.
+It matches each row against a lookup index at query time, so changes to the lookup data show up in the next query.
+
+A lookup index is an index created with the `lookup` [index mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting).
+The following requests create a lookup index called `clientips_lookup` that links an IP address to an environment:
+
+```console
+PUT clientips_lookup
+{
+  "settings": {
+    "index.mode": "lookup"
+  },
+  "mappings": {
+    "properties": {
+      "client_ip": {
+        "type": "ip"
+      },
+      "env": {
+        "type": "keyword"
+      }
+    }
+  }
+}
+
+PUT clientips_lookup/_bulk
+{ "index" : {}}
+{ "client_ip": "172.21.0.5", "env": "Development" }
+{ "index" : {}}
+{ "client_ip": "172.21.2.113", "env": "QA" }
+{ "index" : {}}
+{ "client_ip": "172.21.2.162", "env": "QA" }
+{ "index" : {}}
+{ "client_ip": "172.21.3.15", "env": "Production" }
+{ "index" : {}}
+{ "client_ip": "172.21.3.16", "env": "Production" }
+```
+
+Use `LOOKUP JOIN` to add the `env` column to each row that has a matching `client_ip`:
+
+```esql
+FROM sample_data
+| KEEP @timestamp, client_ip, event_duration
+| LOOKUP JOIN clientips_lookup ON client_ip
+```
+
+Like the column added by `ENRICH`, you can use the `env` column in subsequent commands.
+For example, to calculate the median duration per environment:
+
+```esql
+FROM sample_data
+| LOOKUP JOIN clientips_lookup ON client_ip
+| STATS median_duration = MEDIAN(event_duration) BY env
+```
+
+For more about joins, including when to use `LOOKUP JOIN` instead of `ENRICH`, refer to [Join data from multiple indices with `LOOKUP JOIN`](esql-lookup-join.md).
+
+
 ## Process data [esql-getting-started-process-data]
 
 Your data may contain unstructured strings that you want to [structure](esql-process-data-with-dissect-grok.md) to make it easier to analyze the data. For example, the sample data contains log messages like:
@@ -415,9 +491,53 @@ FROM sample_data
 For more about data processing with {{esql}}, refer to [Data processing with DISSECT and GROK](esql-process-data-with-dissect-grok.md).
 
 
+## Change query settings [esql-getting-started-set]
+
+```{applies_to}
+stack: preview =9.3, ga 9.4+
+serverless: ga
+```
+
+To change how a single query behaves, start it with a [`SET`](directives/set.md) directive, followed by a semicolon.
+For example, {{esql}} uses UTC by default.
+The following query uses the `time_zone` setting to format timestamps in a different time zone:
+
+```esql
+SET time_zone = "America/New_York";
+FROM sample_data
+| EVAL local_time = DATE_FORMAT("yyyy-MM-dd HH:mm", @timestamp)
+| KEEP @timestamp, local_time
+```
+
+Other settings change how a query handles its data.
+For example, the `unmapped_fields` setting lets you [query fields that are not in the index mapping](esql-unmapped-fields.md).
+Refer to [`SET`](directives/set.md) for all settings.
+
+
 ## Learn more [esql-getting-learn-more]
 
-- Explore the zero-setup, live [{{esql}} demo environment](http://esql.demo.elastic.co/).
-- Follow along with our hands-on tutorials:
-  - [Search and filter with {{esql}}](/reference/query-languages/esql/esql-search-tutorial.md): A hands-on tutorial that shows you how to use {{esql}} to search and filter data.
-  - [Threat hunting with {{esql}}](docs-content://solutions/security/esql-for-security/esql-threat-hunting-tutorial.md): A hands-on tutorial that shows you how to use {{esql}} for advanced threat hunting techniques and security analysis.
+Explore the zero-setup, live [{{esql}} demo environment](http://esql.demo.elastic.co/), or continue with these pages.
+
+Follow a hands-on tutorial:
+
+- [Search and filter with {{esql}}](/reference/query-languages/esql/esql-search-tutorial.md): Use {{esql}} for full-text search, semantic search, and filtering.
+- [Threat hunting with {{esql}}](docs-content://solutions/security/esql-for-security/esql-threat-hunting-tutorial.md): Use {{esql}} for advanced threat hunting techniques and security analysis.
+
+Go further with the language:
+
+- [Join data with `LOOKUP JOIN`](esql-lookup-join.md): Combine your results with data from lookup indices.
+- [Combine and reuse queries](esql-combine-reuse-queries.md): Nest queries with subqueries, save them as views, or branch them with `FORK`.
+- [Query multiple sources](esql-multi.md): Query across indices, clusters, and {{serverless-short}} projects.
+- [Unmapped fields](esql-unmapped-fields.md): Query fields that are not in the index mapping, without reindexing.
+- [Types and fields](esql-types-and-fields.md): Work with multivalued fields, `null` values, metadata fields, and type conversion.
+- [Optimize query performance](esql-query-performance.md): Write faster queries, and get approximate results for `STATS` queries on large data sets.
+- [Syntax reference](esql-syntax-reference.md): Look up every command, function, and operator.
+
+Use {{esql}} across Elastic:
+
+- [Use {{esql}} in {{kib}}](docs-content://explore-analyze/query-filter/languages/esql-kibana.md): Write queries in the {{esql}} editor, add variable controls, and manage views.
+- [{{esql}} for search](docs-content://solutions/search/esql-for-search.md): Build keyword, semantic, and hybrid search with {{esql}}.
+- [{{esql}} for security](docs-content://solutions/security/esql-for-security.md): Investigate threats and write detection rules with {{esql}}.
+- [{{esql}} query API](esql-rest.md): Run queries from your application and choose a response format.
+- [{{esql}} Data Federation](esql-data-federation.md): Query data in external storage, like Amazon S3, without ingesting it.
+  {applies_to}`stack: preview 9.6+, experimental =9.5` {applies_to}`serverless: preview`

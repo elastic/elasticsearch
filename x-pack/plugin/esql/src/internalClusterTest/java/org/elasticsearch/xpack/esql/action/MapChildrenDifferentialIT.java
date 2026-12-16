@@ -30,7 +30,6 @@ import java.util.TreeMap;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
-import static org.hamcrest.Matchers.containsString;
 
 /**
  * A differential test for the children of map-like columns, see {@code MapLike}. It runs each query twice and compares.
@@ -101,8 +100,8 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
     /**
      * A join does not take a child of a map in its {@code ON}. Before children existed, {@code unmapped_fields} decided for a name
      * there that no side has as a column: {@code nullify} made the key a {@code null}, so that the join matched nothing, and
-     * {@code load} read it from {@code _source}, so that the join worked. Both queries are an unknown column now, because the name
-     * could be the child of a map of one side of the join. This changes released queries, see {@code MapLike}.
+     * {@code load} read it from {@code _source}, so that the join worked. That is still so: the name is no column and no child in
+     * the {@code ON}, so {@code unmapped_fields} decides.
      */
     public void testAJoinDoesNotTakeAChildInItsOn() {
         assumeTrue("requires keys of flattened fields", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
@@ -120,7 +119,9 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         assertNull(without.error, without.error);
         // [id] is the one of the lookup index after the join, and null for both rows of [flat]: nothing matched
         assertEquals(List.of(Arrays.asList((Object) null), Arrays.asList((Object) null)), without.rows);
-        assertThat(run(nullified, true).error, containsString("Unknown column [attrs.host]"));
+        Result with = run(nullified, true);
+        assertNull(with.error, with.error);
+        assertEquals(without.rows, with.rows);
 
         // The map is on the right, and the left index has the name only in _source: the key was loaded, and the join matched
         String loaded = """
@@ -128,7 +129,9 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         without = run(loaded, false);
         assertNull(without.error, without.error);
         assertEquals(List.of(Arrays.asList(1, "yes"), Arrays.asList(5, null)), without.rows);
-        assertThat(run(loaded, true).error, containsString("Unknown column [attrs.host]"));
+        with = run(loaded, true);
+        assertNull(with.error, with.error);
+        assertEquals(without.rows, with.rows);
     }
 
     /**

@@ -341,6 +341,7 @@ c:long | n:long
 // The groupings of a CHANGE_POINT are expressions. Each of the two hosts is a group of its own, with one row, which is what the
 // warning says.
 changePointByAChild
+skip_flattened_rewrite: bare_attribute_command_on_flattened
 required_capability: flattened_keys
 required_capability: map_value_reads
 required_capability: change_point

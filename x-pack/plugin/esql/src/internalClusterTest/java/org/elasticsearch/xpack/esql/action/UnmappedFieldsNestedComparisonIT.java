@@ -204,13 +204,13 @@ public class UnmappedFieldsNestedComparisonIT extends AbstractEsqlIntegTestCase 
         );
         // Where a name under a flattened field is its key: when the other index maps the name as a field, it is a column, and the
         // flattened index fills it with its key. When no index maps it, the name is an expression on the flattened field and not a
-        // column, so a KEEP that names it is an unknown column, in every mode, and a KEEP * does not see it.
+        // column. A KEEP takes no expression, so the name is unmapped there, and a KEEP * does not see it.
         Presence expected = cell.flattened;
         if (EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()) {
             if (extraMappedOnOther) {
                 expected = LOADED;
             } else if (keepStar == false) {
-                expected = Presence.UNKNOWN_COLUMN;
+                expected = cell.mode.equals("nullify") ? Presence.NULL : LOADED;
             }
         }
         assertThat(

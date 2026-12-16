@@ -6,11 +6,6 @@ tests:
 - class: org.elasticsearch.xpack.apmdata.APMYamlTestSuiteIT
   method: test {yaml=/10_apm/Test template reinstallation}
   issue: https://github.com/elastic/elasticsearch/issues/116445
-- class: org.elasticsearch.xpack.inference.external.http.RequestBasedTaskRunnerTests
-  tasks:
-  - :x-pack:plugin:inference:test
-  method: testLoopOneAtATime
-  issue: https://github.com/elastic/elasticsearch/issues/156103
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerRetriesTests
   tasks:
   - :modules:repository-gcs:test
@@ -82,10 +77,6 @@ tests:
   - :x-pack:plugin:sql:qa:mixed-node:v8.17.10#javaRestTest
   method: testNullsOrderWithMissingOrderSupportQueryingOldNode
   issue: https://github.com/elastic/elasticsearch/issues/165074
-- class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v8.15.5#javaRestTest
-  issue: https://github.com/elastic/elasticsearch/issues/165675
 - class: org.elasticsearch.action.RejectionActionIT
   tasks:
   - :server:internalClusterTest
@@ -101,11 +92,6 @@ tests:
   - :docs:yamlRestTest
   method: test {yaml=reference/search/retriever/line_983}
   issue: https://github.com/elastic/elasticsearch/issues/167204
-- class: org.elasticsearch.xpack.vectortile.feature.FeatureFactoryTests
-  tasks:
-  - :x-pack:plugin:vector-tile:test
-  method: testDegeneratedPolygon
-  issue: https://github.com/elastic/elasticsearch/issues/165844
 - class: org.elasticsearch.nativeaccess.PreallocateTests
   tasks:
   - :libs:native:test
@@ -116,11 +102,6 @@ tests:
   - :libs:native:test
   method: testPreallocateNonExistingFile
   issue: https://github.com/elastic/elasticsearch/issues/167820
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v8.9.2#yamlRestTest
-  method: test {yaml=aggregations/terms/Unmapped doubles}
-  issue: https://github.com/elastic/elasticsearch/issues/167957
 - class: org.elasticsearch.xpack.security.transport.netty4.SimpleSecurityNetty4ServerTransportTests
   tasks:
   - :x-pack:plugin:security:test
@@ -131,11 +112,21 @@ tests:
   - :x-pack:plugin:searchable-snapshots:qa:s3:javaRestTest
   method: testReloadCredentialsFromMetadata
   issue: https://github.com/elastic/elasticsearch/issues/168940
-- class: org.elasticsearch.xpack.security.audit.AuditIT
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityTransformMigrationIT
   tasks:
-  - :x-pack:plugin:security:qa:audit:javaRestTest
-  method: testAuditAuthenticationSuccessForStreamingRequest
-  issue: https://github.com/elastic/elasticsearch/issues/168958
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  method: testTransformMigrationFromRcs1ToRcs2AndBack
+  issue: https://github.com/elastic/elasticsearch/issues/169988
+- class: org.elasticsearch.xpack.sql.qa.mixed_node.SqlCompatIT
+  tasks:
+  - :x-pack:plugin:sql:qa:mixed-node:v8.14.3#javaRestTest
+  method: testNullsOrderWithMissingOrderSupportQueryingNewNode
+  issue: https://github.com/elastic/elasticsearch/issues/170038
+- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
+  tasks:
+  - :test:test-clusters:test
+  method: testRereadsWhenFixedWindowShiftsWhileFilesAreOpened
+  issue: https://github.com/elastic/elasticsearch/issues/169917
 
 # Examples:
 #

@@ -9,7 +9,7 @@ enrich policy.
 
 [source,esql]
 ----
-ENRICH policy [ON match_field] [WITH [new_name1 = ]field1, [new_name2 = ]field2, ...]
+ENRICH [mode:]policy [ON match_field] [WITH [new_name1 = ]field1, [new_name2 = ]field2, ...]
 ----
 
 *Parameters*
@@ -19,7 +19,8 @@ The name of the enrich policy. You need to <<esql-set-up-enrich-policy,create>>
 and <<esql-execute-enrich-policy,execute>> the enrich policy first.
 
 `mode`::
-The mode of the enrich command in cross cluster {esql}.
+The mode of the enrich command in cross cluster {esql}: `_coordinator` or `_remote`.
+Prefix the policy name with the mode and a colon, for example `_coordinator:hosts`.
 See <<ccq-enrich, enrich across clusters>>.
 
 `match_field`::

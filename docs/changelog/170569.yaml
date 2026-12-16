@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170569
+summary: "[Telemetry] Count Kibana queries by feature"
+type: enhancement

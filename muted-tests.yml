@@ -633,11 +633,6 @@ tests:
   - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
   method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
   issue: https://github.com/elastic/elasticsearch/issues/170505
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCancellationOfSplitRightBeforeHandoff
-  issue: https://github.com/elastic/elasticsearch/issues/170524
 - class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
   - :qa:smoke-test-multinode:yamlRestTest

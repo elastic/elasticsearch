@@ -226,7 +226,7 @@ final class ChildPageReader implements PageReader, Releasable {
         public void close() {}
     }
 
-    /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
+    /** A level above the list's depth continues a list inside its element, and is no entry of the list. */
     private static final class EntriesAroundAnInnerList extends Entries {
         private final Levels levels;
         /** A repetition level below this one starts an entry of the list. */

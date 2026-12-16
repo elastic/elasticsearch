@@ -241,6 +241,9 @@ final class ListExpander implements Releasable {
         }
     }
 
+    /** The one list this expands is in no other. */
+    private static final int LIST_DEPTH = 1;
+
     private final ExpansionPlan plan;
     private final String fileLocation;
     private final long rowsInGroup;
@@ -293,7 +296,6 @@ final class ListExpander implements Releasable {
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.missingElements = MissingElements.of(plan, breaker);
         assert plan.steps().size() == 1 : "one mapping, from an entry to its row, cannot expand " + plan.steps();
-        int listDepth = plan.innermost().depth();
         Leaf reference = null;
         for (int slot = 0; slot < plan.fields().size(); slot++) {
             Field field = plan.fields().get(slot);
@@ -305,7 +307,7 @@ final class ListExpander implements Releasable {
                     info.descriptor(),
                     field.name(),
                     fileLocation,
-                    listDepth,
+                    LIST_DEPTH,
                     breaker,
                     isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
@@ -324,7 +326,7 @@ final class ListExpander implements Releasable {
             String name = plan.column();
             reference = new Leaf(
                 name,
-                new ChildPageReader(pages.apply(leaf), leaf, name, fileLocation, listDepth, breaker, missingElements)
+                new ChildPageReader(pages.apply(leaf), leaf, name, fileLocation, LIST_DEPTH, breaker, missingElements)
             );
             leaves.add(reference);
         }

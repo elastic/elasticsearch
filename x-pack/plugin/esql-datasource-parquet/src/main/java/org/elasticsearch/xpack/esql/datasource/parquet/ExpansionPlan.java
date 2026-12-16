@@ -71,11 +71,6 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         return innermost().elementDefLevel();
     }
 
-    /** {@link Step#elementOptional} of the innermost step. */
-    boolean elementOptional() {
-        return innermost().elementOptional();
-    }
-
     /**
      * What a file has of the request.
      *
@@ -124,26 +119,28 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         GroupType scope = fileSchema;
         String[] scopePath = new String[0];
         String scopeName = null;
+        // The depth of that element as inference counts it, which describes fields only up to a depth.
         int describedDepth = 0;
         for (ExpansionRequest list = request; list != null; list = list.inner()) {
             String column = list.column();
+            int listDepth = steps.size() + 1;
             String[] below = find(
                 scope,
                 scopeName == null ? column : column.substring(scopeName.length() + 1),
                 ExpansionPlan::isListOfStructs
             );
-            String[] listPath = below == null ? null : append(scopePath, below);
-            int listDepth = below == null ? 0 : describedDepth + below.length + 1;
-            String otherShape = below == null ? null : otherShape(fileSchema, listPath, listDepth, steps.size() + 1);
-            if (otherShape != null) {
-                nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column, otherShape, "a list of structs"));
-                childrenInFile.addAll(list.allChildren().keySet());
-            }
+            int elementDepth = below == null ? 0 : describedDepth + below.length + 1;
+            String otherShape = below == null ? null : otherShape(fileSchema, append(scopePath, below), elementDepth, listDepth);
             if (below == null || otherShape != null) {
+                if (otherShape != null) {
+                    nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column, otherShape, "a list of structs"));
+                    childrenInFile.addAll(list.allChildren().keySet());
+                }
                 int found = steps.size() - 1;
                 list.allChildren().keySet().forEach(name -> fields.add(new Field(name, found, null)));
                 break;
             }
+            String[] listPath = append(scopePath, below);
             GroupType collection = fileSchema.getType(listPath).asGroupType();
             GroupType element = ParquetFormatReader.listElement(collection).asGroupType();
             Type repeated = collection.getType(0);
@@ -151,13 +148,20 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             // Two-level lists use the repeated group itself as the element.
             String[] elementPath = element == repeated ? repeatedPath : append(repeatedPath, element.getName());
             int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
-            Step step = new Step(column, steps.size() + 1, elementDef, elementDef > fileSchema.getMaxDefinitionLevel(repeatedPath));
+            Step step = new Step(column, listDepth, elementDef, elementDef > fileSchema.getMaxDefinitionLevel(repeatedPath));
             for (DatasetField child : list.children().values()) {
                 String[] childPath = find(element, child.name().substring(column.length() + 1), ExpansionPlan::isValue);
                 ColumnInfo info = null;
                 if (childPath != null) {
                     childrenInFile.add(child.name());
-                    info = resolveField(fileSchema, append(elementPath, childPath), step, listDepth + childPath.length, child, nullReasons);
+                    info = resolveField(
+                        fileSchema,
+                        append(elementPath, childPath),
+                        step,
+                        elementDepth + childPath.length,
+                        child,
+                        nullReasons
+                    );
                 }
                 fields.add(new Field(child.name(), steps.size(), info));
             }
@@ -165,7 +169,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             scope = element;
             scopePath = elementPath;
             scopeName = column;
-            describedDepth = listDepth;
+            describedDepth = elementDepth;
         }
         if (steps.isEmpty()) {
             return nullReasons.isEmpty() ? Resolved.NONE : new Resolved(null, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
@@ -185,20 +189,20 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
     }
 
     /**
-     * What the file holds at {@code listPath} when that is not a list of structs to expand as the list number {@code depth} of
-     * a chain, or {@code null} when it is one.
+     * What the file holds at {@code listPath} when that is not a list of structs to expand as the list number {@code listDepth}
+     * of a chain, or {@code null} when it is one.
      *
-     * @param describedDepth the depth of the list's element as inference counts it
+     * @param elementDepth the depth of the list's element as inference counts it
      */
     @Nullable
-    private static String otherShape(MessageType fileSchema, String[] listPath, int describedDepth, int depth) {
+    private static String otherShape(MessageType fileSchema, String[] listPath, int elementDepth, int listDepth) {
         Type collection = fileSchema.getType(listPath);
         // Inference describes a list's element only up to a depth.
-        if (isListOfStructs(collection) == false || describedDepth > DatasetField.MAX_DEPTH) {
+        if (isListOfStructs(collection) == false || elementDepth > DatasetField.MAX_DEPTH) {
             return describe(collection);
         }
         String[] repeatedPath = append(listPath, collection.asGroupType().getType(0).getName());
-        if (fileSchema.getMaxRepetitionLevel(repeatedPath) != depth) {
+        if (fileSchema.getMaxRepetitionLevel(repeatedPath) != listDepth) {
             return "a repeated list, or a list inside a repeated field";
         }
         return null;

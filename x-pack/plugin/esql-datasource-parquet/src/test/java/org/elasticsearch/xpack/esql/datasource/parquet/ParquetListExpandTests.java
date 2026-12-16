@@ -881,7 +881,7 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(0L, ((OptimizedParquetColumnIterator) it).twoPhaseRowGroupsAllFiltered());
     }
 
-    /** The plan finds such a list; the expander does not expand it yet. */
+    /** A list of structs inside the element, which the request asks to expand too. */
     public void testListInsideTheElementIsRefused() {
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("x", X)));
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", X, "parts", parts)));

@@ -2704,7 +2704,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (expansion != null) {
             // A condition on a child must not bind to a top-level column of the same dotted name, projected or not.
-            expansion.allChildren().keySet().forEach(name -> boundPhysicalPaths.put(name, null));
+            expansion.children().keySet().forEach(name -> boundPhysicalPaths.put(name, null));
         }
         // Mirror validatePlannerTypesAgainstFile: any column whose file type is neither widening-compatible
         // with the planner's type nor a declared supported coercion will be null-filled (or dropped/failed
@@ -4706,7 +4706,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             attributeMap.put(attr.name(), attr);
         }
         if (expansion != null) {
-            attributeMap.putAll(expansion.allChildren());
+            attributeMap.putAll(expansion.children());
         }
         List<DatasetField> result = new ArrayList<>();
         Set<String> included = new HashSet<>(projectedColumns);

@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
+import org.elasticsearch.xpack.esql.analysis.ChildReads;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -101,7 +102,7 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
- * A name under a map-like column in scope is not unmapped, see {@link ResolveChildReads#isChildOfMapInScope}, and is left alone.
+ * A name under a map-like column of the input is not unmapped, see {@link #isUnderMap}, and is left alone.
  * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
  * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
@@ -253,11 +254,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
-            // neither loaded nor nullified. ResolveChildReads reads it where the command takes an expression.
-            List<UnresolvedAttribute> unmapped = uas.stream()
-                .filter(ua -> ResolveChildReads.isChildOfMapInScope(plan, ua, context) == false)
-                .toList();
+            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> isUnderMap(plan, ua, context) == false).toList();
             if (unmapped.isEmpty() == false) {
                 unresolved.add(unmapped.getFirst());
                 allUnresolved.addAll(unmapped);
@@ -271,6 +268,23 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
         return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
+    }
+
+    /**
+     * Whether {@code name} is under a map-like column of the input of {@code plan}, see {@link ChildReads}. Such a name is not
+     * unmapped, so it is neither loaded nor nullified: ResolveRefs reads the child where the command takes an expression, and the
+     * name is an unknown column where it takes a column.
+     */
+    private static boolean isUnderMap(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
+        if (ChildReads.enabled(context) == false) {
+            return false;
+        }
+        for (LogicalPlan child : plan.children()) {
+            if (ChildReads.mapColumn(name, child.output()) != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

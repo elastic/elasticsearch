@@ -46,7 +46,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 /**
- * What a name under a map-like column means, see {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveChildReads}: the
+ * What a name under a map-like column means, see {@link ChildReads}: the
  * column of that name if there is one, else an expression that reads the child from the most specific map-like column in scope,
  * else an unmapped name.
  * <p>
@@ -57,7 +57,7 @@ import static org.hamcrest.Matchers.not;
  * the index of a {@code FROM} a column for each key that the query names, which is what {@code keyed} looks like: there the
  * column comes first, see {@link #testAKeyColumnOfTheIndexComesFirst}.
  */
-public class ResolveChildReadsTests extends ESTestCase {
+public class ChildReadsTests extends ESTestCase {
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
     @Override
@@ -146,18 +146,17 @@ public class ResolveChildReadsTests extends ESTestCase {
     }
 
     /**
-     * The scope of a name in a field of an {@code EVAL} is the input with the fields before it, also for whether the name is
-     * unmapped: after {@code attrs = "x"} the name is under no map, so {@code unmapped_fields} decides.
+     * The scope of a name in a field of an {@code EVAL} is the input with the fields before it: after {@code attrs = "x"} the
+     * name is under no map. It is under a map of the input, though, so it is not unmapped either.
      */
     public void testEvalFieldsShadowTheMapForLaterFields() {
-        flat().error("FROM flat | EVAL attrs = \"x\", h = attrs.host", containsString("Unknown column [attrs.host]"));
-        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL attrs = \"x\", h = attrs.host | KEEP h");
-        assertThat(reads(plan), empty());
-        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
+        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            flat().statementError(set + "FROM flat | EVAL attrs = \"x\", h = attrs.host", containsString("Unknown column [attrs.host]"));
+        }
 
         // A field does not see the fields after it: [m] is not a map yet where [m.host] is written
         flat().error("FROM flat | EVAL h = m.host, m = attrs", containsString("Unknown column [m.host]"));
-        plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL h = m.host, m = attrs | KEEP h");
+        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL h = m.host, m = attrs | KEEP h");
         assertThat(reads(plan), empty());
         assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
 
@@ -170,10 +169,10 @@ public class ResolveChildReadsTests extends ESTestCase {
             "FROM flat | EVAL x = nope, h = attrs.host",
             allOf(containsString("Unknown column [nope]"), not(containsString("Unknown column [attrs.host]")))
         );
-        // But a name under a field that does not resolve is left alone, also when a map of that name is in the input
+        // Nor does a field of the name of the map that does not resolve: it hides nothing, as for a column of the input
         flat().error(
             "FROM flat | EVAL attrs = nope, h = attrs.host",
-            allOf(containsString("Unknown column [nope]"), containsString("Unknown column [attrs.host]"))
+            allOf(containsString("Unknown column [nope]"), not(containsString("Unknown column [attrs.host]")))
         );
     }
 
@@ -268,17 +267,16 @@ public class ResolveChildReadsTests extends ESTestCase {
     }
 
     /**
-     * With the map hidden by a grouping the name is under no map, so {@code unmapped_fields} decides, as for any other name.
+     * With the map hidden by a grouping the name is under no map. It is under a map of the input, though, so it is not unmapped
+     * either.
      */
-    public void testANameUnderAMapThatAGroupingHidesIsUnmapped() {
-        String query = "FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id";
-        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; " + query);
-        assertThat(reads(plan), empty());
-        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.NULL));
-
-        plan = flat().statement("SET unmapped_fields=\"load\"; " + query);
-        assertThat(reads(plan), empty());
-        assertThat(relationFields(plan, "flat"), hasItem("a.host"));
+    public void testANameUnderAMapThatAGroupingHidesIsNotUnmapped() {
+        for (String mode : List.of("nullify", "load")) {
+            flat().statementError(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id",
+                containsString("Unknown column [a.host]")
+            );
+        }
     }
 
     /**

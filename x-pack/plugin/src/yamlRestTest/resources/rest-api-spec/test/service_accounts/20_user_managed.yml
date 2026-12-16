@@ -35,6 +35,7 @@ setup:
 teardown:
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: worker_1
         name: token-1
@@ -42,6 +43,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: worker_1
         name: token-after-recreate
@@ -49,6 +51,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: guard_worker
         name: guard-token
@@ -64,6 +67,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: worker_1
         force: true
@@ -71,6 +75,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: guard_worker
         force: true
@@ -78,11 +83,13 @@ teardown:
 
   - do:
       security.delete_role:
+        refresh: true
         name: "user_managed_monitor"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "user_managed_api_key"
         ignore: 404
 

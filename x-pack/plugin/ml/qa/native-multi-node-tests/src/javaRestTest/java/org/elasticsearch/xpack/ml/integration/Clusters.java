@@ -11,8 +11,9 @@ import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.resource.Resource;
 
 /**
- * The single 3-node cluster shared by every IT class in this project, whether it talks to the cluster over the
+ * The 3-node cluster shared by every IT class in a test JVM fork, whether it talks to the cluster over the
  * transport client (see {@link MlNativeIntegTestCase}) or the REST client ({@code ESRestTestCase} subclasses).
+ * Each fork starts its own copy (see {@code sharedPerFork()}).
  */
 public abstract class Clusters {
 
@@ -59,7 +60,7 @@ public abstract class Clusters {
         .user("x_pack_rest_user", "x-pack-test-password")
         .configFile("testnode.pem", Resource.fromClasspath("testnode.pem"))
         .configFile("testnode.crt", Resource.fromClasspath("testnode.crt"))
-        .shared(true)
+        .sharedPerFork()
         .build();
 
     private Clusters() {}

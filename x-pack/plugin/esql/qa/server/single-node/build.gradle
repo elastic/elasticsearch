@@ -173,8 +173,11 @@ restTests.register('generativeTests') {
 
 def csvSpecTests = restTests.register('csvSpecTests') {
   usesDefaultDistribution("to be triaged")
-  // AbstractEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
-  maxParallelForks = 1
+  // AbstractEsqlSpecIT declares its cluster with sharedPerFork(), so each fork starts its own cluster and loads the
+  // test data once. This is one of the longest check tasks: ~21 min in one fork in CI, ~1200 classes of at most ~1.5 min
+  // over ~40k cases, plus ~1.5 min of cluster start and data load that each fork repeats. Three forks run up to 4 ES
+  // nodes at once (counting PromqlVectorMatchingIT's cluster).
+  maxParallelForks = 3
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
   classpath = sourceSets.csvSpecTest.runtimeClasspath
@@ -188,7 +191,7 @@ tasks.named('check').configure { dependsOn csvSpecTests }
 // system properties. No test classes are modified.
 restTests.register('javaRestTestSecure') {
   usesDefaultDistribution("to be triaged")
-  // Runs the csvSpecTest source set, whose cluster is shared(true)
+  // Runs the csvSpecTest source set, whose cluster is sharedPerFork(). Not part of 'check', so kept to one fork.
   maxParallelForks = 1
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs

@@ -52,6 +52,7 @@ setup:
 teardown:
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: elastic
         service: fleet-server
         name: boundary-elastic-token
@@ -59,6 +60,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: boundary_worker
         name: boundary-token
@@ -66,6 +68,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: disabled_worker
         name: disabled-token
@@ -73,6 +76,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: disabled_worker
         name: disabled-token-while-off
@@ -80,6 +84,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: role_def_worker
         name: role-def-token
@@ -87,6 +92,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: union_worker
         name: union-token
@@ -94,6 +100,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: missing_role_worker
         name: missing-role-token
@@ -101,6 +108,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: boundary_worker
         force: true
@@ -108,6 +116,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: disabled_worker
         force: true
@@ -115,6 +124,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: role_def_worker
         force: true
@@ -122,6 +132,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: union_worker
         force: true
@@ -129,6 +140,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: missing_role_worker
         force: true
@@ -136,26 +148,31 @@ teardown:
 
   - do:
       security.delete_user:
+        refresh: true
         username: "sa_admin"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "service_account_admin"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "user_managed_api_key"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "user_managed_missing_role"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "user_managed_monitor"
         ignore: 404
 

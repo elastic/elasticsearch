@@ -52,19 +52,30 @@ class IsolatedProjectsArchUnitSpec extends AbstractArchUnitSpec {
         "org.elasticsearch.gradle.internal.BaseInternalPluginBuildPlugin",
         "org.elasticsearch.gradle.internal.ElasticsearchBasePlugin",
         "org.elasticsearch.gradle.internal.info.GlobalBuildInfoPlugin",
-        "org.elasticsearch.gradle.internal.precommit.SplitPackagesAuditPrecommitPlugin",
         "org.elasticsearch.gradle.internal.test.rest.RestTestBasePlugin",
     ] as Set
 
     private static final Set<String> KNOWN_GET_ALL_SUB_PROJECTS = [
         "org.elasticsearch.gradle.internal.BaseInternalPluginBuildPlugin",
-        "org.elasticsearch.gradle.internal.precommit.SplitPackagesAuditPrecommitPlugin",
         "org.elasticsearch.gradle.internal.test.rest.RestTestBasePlugin",
     ] as Set
 
     private static final Set<String> KNOWN_ALL_SUB_PROJECTS_CALLBACK = [] as Set
 
     private static final Set<String> KNOWN_EVALUATION_DEPENDS_ON = [] as Set
+
+    private static final Set<String> KNOWN_GET_BUILD_DIR = [
+        "org.elasticsearch.gradle.internal.ElasticsearchJavaPlugin",
+        "org.elasticsearch.gradle.internal.ElasticsearchTestBasePlugin",
+        "org.elasticsearch.gradle.internal.InternalDistributionArchiveCheckPlugin",
+        "org.elasticsearch.gradle.internal.InternalDistributionArchiveSetupPlugin",
+        "org.elasticsearch.gradle.internal.InternalDistributionBwcSetupPlugin",
+        "org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin",
+        "org.elasticsearch.gradle.internal.precommit.ThirdPartyAuditPrecommitPlugin",
+        "org.elasticsearch.gradle.internal.precommit.ValidateRestSpecPlugin",
+        "org.elasticsearch.gradle.internal.release.ReleaseToolsPlugin",
+        "org.elasticsearch.gradle.internal.test.TestWithDependenciesPlugin",
+    ] as Set
 
     private static final Set<String> KNOWN_GET_PARENT = [
         "org.elasticsearch.gradle.internal.InternalDistributionArchiveCheckPlugin",
@@ -99,6 +110,26 @@ class IsolatedProjectsArchUnitSpec extends AbstractArchUnitSpec {
 
         expect:
         rule.check(productionClasses)
+    }
+
+    def "production code does not call Project.getBuildDir()"() {
+        given:
+        ArchRule rule = noClasses()
+            .that(notInBaseline(KNOWN_GET_BUILD_DIR))
+            .should().callMethodWhere(projectMethodNamed("getBuildDir"))
+            .because("Project.getBuildDir() is deprecated and returns an eager File that ignores a relocated build "
+                + "directory being set lazily; use Project.getLayout().getBuildDirectory() and keep it a Provider")
+
+        expect:
+        rule.check(productionClasses)
+    }
+
+    def "the getBuildDir baseline contains no stale entries"() {
+        expect:
+        List<String> stale = staleBaselineEntries(KNOWN_GET_BUILD_DIR, productionClasses) { JavaClass c ->
+            callsProjectMethod(c, "getBuildDir")
+        }
+        assert stale.isEmpty(), "Stale entries (migrated or removed) — delete them:\n  " + stale.join("\n  ")
     }
 
     def "production code does not call Project.getAllprojects() or Project.getSubprojects()"() {

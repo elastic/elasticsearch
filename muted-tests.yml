@@ -475,11 +475,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
-- class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTripFailsQueryWithoutPartialResults
-  issue: https://github.com/elastic/elasticsearch/issues/169008
 - class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
@@ -530,21 +525,6 @@ tests:
 - class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: testWhereLimitPushedAndUnpushedPredicatesPage
-  issue: https://github.com/elastic/elasticsearch/issues/169540
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancelWhileParkedOnStatsRefill
-  issue: https://github.com/elastic/elasticsearch/issues/169561
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testStreamedStatsReturnsPlanningBreakerToBaseline
-  issue: https://github.com/elastic/elasticsearch/issues/169563
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
   method: testHiveWhereRejectKeepLimitTenListsOnePage
   issue: https://github.com/elastic/elasticsearch/issues/169574
 - class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
@@ -557,11 +537,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testRealtimeAfterSparseLookbackShouldSkipEmptyBuckets
   issue: https://github.com/elastic/elasticsearch/issues/169710
-- class: org.elasticsearch.xpack.esql.action.DatasetFolderResourceIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTrailingSlashWithoutFormatIsNotAFolder
-  issue: https://github.com/elastic/elasticsearch/issues/169714
 - class: org.elasticsearch.xpack.esql.action.ExternalWorkerLossIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -661,18 +636,39 @@ tests:
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testRequestFilterOnDatasetAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170367
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testExternalSourceWireCompatibilityInBothDirections
   issue: https://github.com/elastic/elasticsearch/issues/170370
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testDatasetSchemaAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170377
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingDeliveryTests
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/170466
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingClusterIT
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:internalClusterTest
+  issue: https://github.com/elastic/elasticsearch/issues/170468
+- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testStressWithRelocationFailures
+  issue: https://github.com/elastic/elasticsearch/issues/170470
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFanOutPagingHonorsCapChangeBetweenPages
+  issue: https://github.com/elastic/elasticsearch/issues/170474

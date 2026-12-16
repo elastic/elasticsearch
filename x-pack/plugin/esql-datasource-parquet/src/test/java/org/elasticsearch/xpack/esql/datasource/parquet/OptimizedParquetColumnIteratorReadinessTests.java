@@ -318,6 +318,85 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
         }
     }
 
+    /**
+     * The first group of an all-match filtered LIMIT waits on a ticket; once granted, the scan reads exactly the
+     * groups the limit needs, leaves nothing queued and releases every reservation.
+     */
+    public void testAllMatchLimitAfterOpenTicketGrant() throws Exception {
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+        try (CloseableIterator<Page> iter = openAllMatchLimit(watermark, 3)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertEquals(ReadinessPhase.OPEN_PENDING, opci.readinessPhase());
+            opci.setPrefetchDepth(3);
+            releaseOvershoot(watermark, blocker);
+            blocker = null;
+            assertEquals(List.of(0, 1, 2), drainIds(iter, Integer.MAX_VALUE));
+            assertEquals(0, opci.pendingPrefetchCount());
+        } finally {
+            if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * Cancelling the queued all-match groups that covered the limit drops their credit with them: the groups the
+     * limit still needs are fetched again rather than failing the scan.
+     */
+    public void testCancelledAllMatchGroupsAreFetchedAgain() throws Exception {
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        try (CloseableIterator<Page> iter = openAllMatchLimit(watermark, 3)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            opci.setPrefetchDepth(5);
+            opci.refillPrefetchQueue();
+            assertEquals("three all-match groups cover the limit", List.of(0, 1, 2), opci.pendingPrefetchOrdinals());
+            List<Integer> ids = new ArrayList<>(drainIds(iter, 1));
+            opci.revokeOvershootOnPark();
+            assertEquals(0, opci.pendingPrefetchCount());
+            ids.addAll(drainIds(iter, Integer.MAX_VALUE));
+            assertEquals(List.of(0, 1, 2), ids);
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /** {@code WHERE id < 100 | LIMIT limit} over {@link #multiRowGroupFile()}: statistics prove every group all-match. */
+    private CloseableIterator<Page> openAllMatchLimit(ParquetIoWatermark watermark, int limit) throws IOException {
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+        Expression filter = new LessThan(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 100, DataType.INTEGER), null);
+        ParquetFormatReader reader = optimizedReader().withIoWatermark(watermark)
+            .withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        return reader.read(
+            new ImmediateAsyncStorage(multiRowGroupFile(), asyncIo),
+            FormatReadContext.builder().batchSize(64).rowLimit(limit).build()
+        );
+    }
+
+    /** Drives {@code iter} through readiness until it ends or {@code maxPages} pages were taken, returning the ids. */
+    private static List<Integer> drainIds(CloseableIterator<Page> iter, int maxPages) {
+        List<Integer> ids = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        int pages = 0;
+        while (pages < maxPages && iter.isExhausted() == false) {
+            assertTrue("scan did not finish; ids so far " + ids, System.nanoTime() < deadline);
+            if (iter.waitForReady().isDone() == false) {
+                continue;
+            }
+            Page page = iter.tryAdvance();
+            if (page == null) {
+                continue;
+            }
+            pages++;
+            IntBlock block = page.getBlock(0);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                ids.add(block.getInt(p));
+            }
+            page.releaseBlocks();
+        }
+        return ids;
+    }
+
     public void testRevokeLookAheadDoesNotConsumeNextGroupRetry() throws Exception {
         byte[] parquet = multiRowGroupFile();
         FailOnceAfterArmStorage storage = new FailOnceAfterArmStorage(parquet, asyncIo, new IOException("injected post-revoke miss"));

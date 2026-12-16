@@ -1,0 +1,13 @@
+{
+  "properties": {
+    "service": {
+      "type": "keyword"
+    },
+    "team": {
+      "type": "keyword"
+    },
+    "escalation": {
+      "type": "keyword"
+    }
+  }
+}

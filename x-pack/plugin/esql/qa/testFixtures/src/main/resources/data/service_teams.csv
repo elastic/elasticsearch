@@ -1,0 +1,7 @@
+service:keyword,team:keyword,escalation:keyword
+auth-api,identity,page
+billing-api,payments,page
+cdn-edge,edge,ticket
+orders-api,commerce,page
+web-backend,web,ticket
+web-frontend,web,ticket

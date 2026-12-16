@@ -1,0 +1,24 @@
+{
+  "properties": {
+    "@timestamp": {
+      "type": "date"
+    },
+    "http": {
+      "properties": {
+        "response": {
+          "properties": {
+            "status_code": {
+              "type": "long"
+            }
+          }
+        }
+      }
+    },
+    "msg": {
+      "type": "keyword"
+    },
+    "service": {
+      "type": "keyword"
+    }
+  }
+}

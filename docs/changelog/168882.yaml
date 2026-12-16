@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168882
+summary: Reject a PromQL `or` below a function that equals a top-level `or` with a 400 instead of a 500
+type: bug

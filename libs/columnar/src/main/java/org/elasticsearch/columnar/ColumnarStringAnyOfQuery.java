@@ -73,6 +73,7 @@ public final class ColumnarStringAnyOfQuery extends Query {
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+        final ScanBudget.LeafBudget leafBudget = budget.forSearcher(searcher);
         return new ConstantScoreWeight(this, boost) {
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
@@ -92,11 +93,12 @@ public final class ColumnarStringAnyOfQuery extends Query {
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        budget.check(searcher);
                         final BinaryDocValues values = reader.getBinaryDocValues(field);
                         if (values == null) {
                             return DocIdSetIterator.empty();
                         }
+                        // Checked once the column is open and before it is read: the first read allocates.
+                        leafBudget.check(context, values);
                         if (values instanceof StringColumnSource columnar) {
                             assert columnar.singleValued() == singleValued : "framing of [" + field + "] differs between query and column";
                             return columnar.reader().matchAnyOf(terms, membership);

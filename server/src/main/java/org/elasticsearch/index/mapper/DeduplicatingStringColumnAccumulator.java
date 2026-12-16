@@ -63,6 +63,13 @@ final class DeduplicatingStringColumnAccumulator {
         hasEntries = true;
     }
 
+    /** Like {@link #record}, and a no-op when the pair is already there. */
+    void recordIfAbsent(int doc, BytesRef value) {
+        if (noDuplicateOrd(doc, intern(value))) {
+            record(doc, value);
+        }
+    }
+
     private boolean noDuplicateOrd(int doc, int ord) {
         final int[] ords = docOrds[doc];
         if (ords != null) {

@@ -7,22 +7,51 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeResponse;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
+import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchContextIdForNode;
+import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpClient;
+import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.TargetShards;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
@@ -133,6 +162,108 @@ public class QuerySnapshotTests extends ESTestCase {
         assertFalse(snapshot.markClosed());
     }
 
+    /**
+     * An open snapshot is renewed every quarter of its keep-alive with the same keep-alive, until it's closed, its task is
+     * cancelled, or its task ends.
+     */
+    public void testRenewedUntilClosed() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        BytesReference pit = SearchContextId.encode(List.of(), Map.of(), TransportVersion.current(), List.of());
+        List<RenewPointInTimeRequest> renewals = new ArrayList<>();
+        AtomicInteger closes = new AtomicInteger();
+        Client client = new NoOpClient(tasks.getThreadPool()) {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == TransportOpenPointInTimeAction.TYPE) {
+                    listener.onResponse((Response) new OpenPointInTimeResponse(pit, 0, 0, 0, 0, SearchResponse.Clusters.EMPTY));
+                } else if (action == TransportRenewPointInTimeAction.TYPE) {
+                    renewals.add((RenewPointInTimeRequest) request);
+                    // a renewal that fails doesn't stop the next ones
+                    listener.onFailure(new IllegalStateException("simulated"));
+                } else {
+                    assertThat(action, equalTo(TransportClosePointInTimeAction.TYPE));
+                    closes.incrementAndGet();
+                }
+            }
+        };
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").keepAlive(TimeValue.timeValueSeconds(60));
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+        QuerySnapshot snapshot = opened.actionGet();
+
+        long start = tasks.getCurrentTimeMillis();
+        tasks.runTasksUpToTimeInOrder(start + 14_999);
+        assertThat(renewals.size(), equalTo(0));
+        tasks.runTasksUpToTimeInOrder(start + 45_000);
+        assertThat(renewals.size(), equalTo(3));
+        for (RenewPointInTimeRequest renewal : renewals) {
+            assertThat(renewal.id(), equalTo(pit));
+            assertThat(renewal.keepAlive(), equalTo(request.keepAlive()));
+            assertThat(renewal.getParentTask(), equalTo(new TaskId("node", task.getId())));
+        }
+
+        int end = between(0, 2);
+        if (end == 0) {
+            QuerySnapshots.close(client, snapshot);
+        } else if (end == 1) {
+            TaskCancelHelper.cancel(task, "test");
+        } else {
+            // a query that ends without closing its snapshot
+            taskManager.unregister(task);
+        }
+        tasks.runAllTasksInTimeOrder();
+        assertThat(closes.get(), equalTo(1));
+        assertThat("no renewal once closed", renewals.size(), equalTo(3));
+    }
+
+    /**
+     * The next renewal waits for the previous one to time out, so renewals don't pile up when they don't answer.
+     */
+    public void testRenewalWaitsForThePreviousOne() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        BytesReference pit = SearchContextId.encode(List.of(), Map.of(), TransportVersion.current(), List.of());
+        AtomicInteger renewals = new AtomicInteger();
+        Client client = new NoOpClient(tasks.getThreadPool()) {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == TransportOpenPointInTimeAction.TYPE) {
+                    listener.onResponse((Response) new OpenPointInTimeResponse(pit, 0, 0, 0, 0, SearchResponse.Clusters.EMPTY));
+                } else if (action == TransportRenewPointInTimeAction.TYPE) {
+                    // never answers
+                    renewals.incrementAndGet();
+                }
+            }
+        };
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").keepAlive(TimeValue.timeValueSeconds(60));
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+        QuerySnapshot snapshot = opened.actionGet();
+
+        // sent at 15s, times out at 22.5s, so the next one is sent at 37.5s
+        long start = tasks.getCurrentTimeMillis();
+        tasks.runTasksUpToTimeInOrder(start + 37_499);
+        assertThat(renewals.get(), equalTo(1));
+        tasks.runTasksUpToTimeInOrder(start + 37_500);
+        assertThat(renewals.get(), equalTo(2));
+        QuerySnapshots.close(client, snapshot);
+        tasks.runAllTasksInTimeOrder();
+        assertThat(renewals.get(), equalTo(2));
+    }
+
     private DiscoveryNode copy(int i) {
         List<DiscoveryNode> nodes = new ArrayList<>();
         for (int c = 0; c < routing.size(); c++) {
@@ -143,6 +274,13 @@ public class QuerySnapshotTests extends ESTestCase {
 
     private static SearchContextIdForNode reader(DiscoveryNode node, String searcherId) {
         return new SearchContextIdForNode(null, node.getId(), new ShardSearchContextId("session", randomNonNegativeLong(), searcherId));
+    }
+
+    private static final class QueryRequest extends AbstractTransportRequest {
+        @Override
+        public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+            return new CancellableTask(id, type, action, "a test query", parentTaskId, headers);
+        }
     }
 
     private static QuerySnapshot snapshot(Map<ShardId, SearchContextIdForNode> shards) {

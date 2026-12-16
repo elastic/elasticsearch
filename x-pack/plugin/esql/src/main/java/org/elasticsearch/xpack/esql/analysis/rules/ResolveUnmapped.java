@@ -27,7 +27,9 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
@@ -39,12 +41,15 @@ import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -52,8 +57,10 @@ import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -93,6 +100,11 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * synthetic fields. The only thing done at a view is answering an outer reference at the view branch's output with
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
+ * <p>
+ * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
+ * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
+ * the left side only, so the walks for it skip the subquery (see {@link #isOtherScope}). A subquery source that also received the
+ * field would shadow the left side's column, as the right side of a join wins a name clash.
  */
 public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
@@ -194,6 +206,21 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
     }
 
+    /**
+     * Whether {@code parent}'s child at {@code childIndex} belongs to another scope than {@code parent}: a view body, or the subquery
+     * of a {@link SubqueryJoin}. A reference of {@code parent}'s scope is neither nullified nor loaded in there. The subquery of an
+     * IN is walked: the join an IN becomes outputs none of the subquery's columns, so a field added in there can't replace a left one.
+     */
+    private static boolean isOtherScope(LogicalPlan parent, int childIndex) {
+        return ViewUtils.isViewBody(parent, childIndex)
+            || (parent instanceof SubqueryJoin && childIndex == IndependentSubqueryJoin.SUBQUERY_CHILD_INDEX);
+    }
+
+    /** Applies {@code rule} bottom-up to the nodes of {@code plan}'s own scope: see {@link #isOtherScope}. */
+    private static LogicalPlan transformUpInScope(LogicalPlan plan, Function<LogicalPlan, LogicalPlan> rule) {
+        return plan.transformUpSkipBranch(ResolveUnmapped::isOtherScope, rule);
+    }
+
     private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
         if (plan.childrenResolved() == false) {
             return plan;
@@ -248,7 +275,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     private static LogicalPlan nullify(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved) {
         // For EsRelation sources: add null-typed fields to the relation's output
-        var transformed = ViewUtils.transformUpOutsideViews(plan, p -> {
+        var transformed = transformUpInScope(plan, p -> {
             if (p instanceof EsRelation esr) {
                 List<FieldAttribute> fieldsToNullify = fieldsToNullify(unresolved, Expressions.names(esr.output()));
                 return withAdditionalAttributesUnlessLookup(esr, fieldsToNullify, true);
@@ -272,7 +299,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     private static LogicalPlan nullifyNonEsRelationSources(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved) {
         // EqlRelation was already handled above (fields added to its output), so it must be excluded here — otherwise
         // the Eval-atop fallback would reach assertSourceType, whose default arm throws on the EQL source.
-        return ViewUtils.transformUpOutsideViews(plan, p -> switch (p) {
+        return transformUpInScope(plan, p -> switch (p) {
             case UnaryPlan unary when unary.child() instanceof LeafPlan leaf
                 && leaf instanceof EsRelation == false
                 && leaf instanceof EqlRelation == false -> evalUnresolvedAtopUnary(unary, nullAliases(unresolved));
@@ -302,7 +329,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         Set<UnresolvedAttribute> unresolved,
         BiConsumer<BranchIdentity, String> onViewNullFill
     ) {
-        // TODO: this will need to be revisited for non-lookup joining or scenarios where we won't want extraction from specific sources
+        // TODO: this will need to be revisited for scenarios where we won't want extraction from specific sources
         if (plan.anyMatch(p -> p instanceof UnionAll)) {
             // Outer references only: a name already surfaced by a branch resolves through the merge output. #142033
             Set<String> surfacedByAnyBranch = mainSpineUnionBranchOutputNames(plan);
@@ -325,8 +352,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@code _source} lacks the field; under NULLIFY the same untyped null every other nullified source produces.
      * The boundary is each view branch of a {@link BranchPlan}, found by descending non-view branches; the Eval sits
      * atop the whole branch, making the null a column of the view's output rather than an input to the body's own
-     * processing, and the view's body is never entered. A {@link Join}'s right side is an independent scope whose
-     * output must keep its arity (lookup index or IN-subquery RHS), so only the left side is walked.
+     * processing, and the view's body is never entered. A {@link Join}'s right side is an independent scope, so only the
+     * left side is walked: a lookup index or an IN-subquery RHS must keep the arity of its output, and a fill in the subquery
+     * of a JOIN on a subquery would add a column that replaces the left side's.
      * <p>
      * {@code onViewNullFill} receives the view branch's identity and the field name of every fill that only happened because
      * the mode stops at the view boundary; see {@link #nullFillViewOutput}.
@@ -404,12 +432,12 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Adds {@code _source} keyword loaders for {@code toLoad} to every non-LOOKUP {@link EsRelation} reachable from {@code plan}
-     * outside view bodies; Row/LocalRelation sources can't load from {@code _source}, so in a merge they contribute nulls to the
-     * column (see {@code ResolveRefs#resolveMergePlan}).
+     * Adds {@code _source} keyword loaders for {@code toLoad} to every non-LOOKUP {@link EsRelation} of {@code plan}'s own scope
+     * (see {@link #isOtherScope}); Row/LocalRelation sources can't load from {@code _source}, so in a merge they contribute nulls to
+     * the column (see {@code ResolveRefs#resolveMergePlan}).
      */
     private static LogicalPlan loadIntoSources(LogicalPlan plan, Set<UnresolvedAttribute> toLoad) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> {
+        return transformUpInScope(plan, p -> {
             if (p instanceof EsRelation esr) {
                 List<FieldAttribute> fieldsToLoad = fieldsToLoad(toLoad, Expressions.names(esr.output()));
                 return withAdditionalAttributesUnlessLookup(esr, fieldsToLoad, true);
@@ -479,8 +507,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Inserts an Eval atop each child of the given {@code nAry}, if the child is a non-EsRelation LeafPlan outside view bodies.
-     * EsRelation sources are handled separately by adding fields to their output.
+     * Inserts an Eval atop each child of the given {@code nAry}, if the child is a non-EsRelation LeafPlan of {@code nAry}'s own
+     * scope (see {@link #isOtherScope}). EsRelation sources are handled separately by adding fields to their output.
      */
     private static LogicalPlan evalUnresolvedAtopNaryNonEsRelation(LogicalPlan nAry, List<Alias> nullAliases) {
         List<LogicalPlan> newChildren = new ArrayList<>(nAry.children().size());
@@ -490,7 +518,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             if (child instanceof LeafPlan source
                 && source instanceof EsRelation == false
                 && source instanceof EqlRelation == false
-                && ViewUtils.isViewBody(nAry, i) == false) {
+                && isOtherScope(nAry, i) == false) {
                 assertSourceType(source);
                 child = new Eval(source.source(), source, nullAliases);
                 changed = true;
@@ -572,14 +600,17 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * written in a view body fails resolution exactly as it would without the setting, which does not reach through the view boundary.
      */
     private static LinkedHashMap<String, List<UnresolvedAttribute>> collectUnresolved(LogicalPlan plan) {
-        Set<String> aliasedGroupings = aliasNamesInAggregateGroupings(plan);
+        Set<UnresolvedAttribute> exportedGroupingAliases = exportedGroupingAliases(plan);
 
         LinkedHashMap<String, List<UnresolvedAttribute>> unresolved = new LinkedHashMap<>();
         Consumer<UnresolvedAttribute> sink = ua -> {
             if (leaveUnresolved(ua) == false
                 // The aggs will "export" the aliases as UnresolvedAttributes part of their .aggregates(); we don't need to consider those
-                // as they'll be resolved as refs once the aliased expression is resolved.
-                && aliasedGroupings.contains(ua.name()) == false) {
+                // as they'll be resolved as refs once the aliased expression is resolved. Only those exports are skipped, and not every
+                // reference with the name of a grouping alias: a reference inside the definition of a grouping alias, as in
+                // `BY tag = TO_UPPER(tag)`, or a bare grouping, as in `BY tag = TO_UPPER(x), tag`, names an input field, which may be
+                // unmapped, and so does a reference outside the aggregation that has the name of an alias that another one exports.
+                && exportedGroupingAliases.contains(ua) == false) {
                 unresolved.computeIfAbsent(ua.name(), k -> new ArrayList<>()).add(ua);
             }
         };
@@ -620,12 +651,31 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         } else if (node instanceof AbstractInSubqueryJoin sj) {
             // RHS surfaces the same single-column name, so the generic else-branch would mask an unmapped IN left key. #142033
             collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
+        } else if (node instanceof SubqueryJoin sj) {
+            // The generic else-branch would mask an unmapped left key that the subquery outputs. A right key is not a candidate: the
+            // subquery is a scope of its own, so a key it does not output fails verification as an unknown column of the right side.
+            // Nor is a left key while the subquery lacks a right key: the join fails on that key anyway, and a left key nullified or
+            // loaded alongside would be reported without the side of the join it is missing from.
+            Set<String> rightOutputNames = new HashSet<>(Expressions.names(sj.right().output()));
+            if (sj.config().rightFields().stream().allMatch(key -> key.resolved() || rightOutputNames.contains(key.name()))) {
+                collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
+            }
         } else {
             Set<String> childOutputNames = new HashSet<>();
             for (LogicalPlan child : node.children()) {
                 for (Attribute a : child.output()) {
                     childOutputNames.add(a.name());
                 }
+            }
+            // The nested field that NESTED_EXPAND names, or that a NESTED_ANY predicate reads, binds to the private nested scope that the
+            // child outputs, and ResolveRefs does that later than this rule can run. Until then the name is unresolved, but it is not an
+            // unmapped field to load or nullify: that would make a column that replaces the nested field, and the command would reject it.
+            Set<UnresolvedAttribute> boundToNestedScope = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (Expression expr : node.expressions()) {
+                if (node instanceof NestedExpand expand && expr == expand.target()) {
+                    expr.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add);
+                }
+                expr.forEachDown(NestedAny.class, nestedAny -> nestedAny.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add));
             }
             for (Expression expr : node.expressions()) {
                 // The name of an ENRICH policy that cannot be resolved is a placeholder that carries the policy error. It is not a field
@@ -634,7 +684,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     continue;
                 }
                 expr.forEachUp(UnresolvedAttribute.class, ua -> {
-                    if (childOutputNames.contains(ua.name()) == false) {
+                    if (childOutputNames.contains(ua.name()) == false
+                        && (boundToNestedScope.contains(ua) && childOutputNames.contains(NestedScopeField.PREFIX + ua.name())) == false) {
                         sink.accept(ua);
                     }
                 });
@@ -675,19 +726,39 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * @return the names of the aliases used in the grouping expressions of any Aggregate found in the plan outside view bodies.
+     * @return the {@link UnresolvedAttribute}s, by identity, in the aggregates of an Aggregate found in the plan outside view bodies that
+     * name one of its own aliased groupings. {@code STATS ... BY alias = expression} adds a reference to {@code alias} to the
+     * aggregates, which is the output of the grouping and not an input field, and an aggregate may use it too, as in
+     * {@code STATS s = SUM(x) + alias BY alias = expression}. A grouping that is also one of the aggregates is left out, as its references
+     * are input references: that is a bare grouping, which is the same reference in both, and the groupings of an INLINE STATS, which
+     * are in the aggregates themselves. So are the references of other nodes, even when they have the name of an alias that an Aggregate
+     * exports: they are looked for in the output of their own children.
      */
-    private static Set<String> aliasNamesInAggregateGroupings(LogicalPlan plan) {
-        Set<String> aliasNames = new HashSet<>();
+    private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
+        Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
         ViewUtils.forEachOutsideViews(plan, p -> {
             if (p instanceof Aggregate agg) {
+                Set<String> aliasNames = new HashSet<>();
+                Set<Expression> groupings = Collections.newSetFromMap(new IdentityHashMap<>());
                 for (var grouping : agg.groupings()) {
+                    groupings.add(grouping);
                     if (grouping instanceof Alias alias) {
                         aliasNames.add(alias.name());
                     }
                 }
+                if (aliasNames.isEmpty() == false) {
+                    for (NamedExpression aggregate : agg.aggregates()) {
+                        if (groupings.contains(aggregate) == false) {
+                            aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
+                                if (aliasNames.contains(ua.name())) {
+                                    exported.add(ua);
+                                }
+                            });
+                        }
+                    }
+                }
             }
         });
-        return aliasNames;
+        return exported;
     }
 }

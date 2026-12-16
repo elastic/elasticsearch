@@ -1,0 +1,5 @@
+area: "Vector Search"
+issues: []
+pr: 169578
+summary: Add a new `segment_build` circuit breaker for ASH training operations
+type: enhancement

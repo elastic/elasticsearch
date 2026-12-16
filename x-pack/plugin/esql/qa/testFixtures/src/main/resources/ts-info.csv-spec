@@ -1,5 +1,6 @@
 tsInfoBasic
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::tsInfoBasic[]
 TS k8s
@@ -50,6 +51,7 @@ network.total_cost     | k8s                 | usd          | counter           
 
 tsInfoWithKeep
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | KEEP metric_name, dimensions | SORT metric_name, dimensions;
 ignoreOrder:true
 
@@ -94,6 +96,7 @@ network.total_cost     | "{""cluster"":""staging"",""pod"":""two"",""region"":""
 
 tsInfoWithWhere
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_type == "counter" | SORT metric_name, dimensions;
 ignoreOrder:true
 
@@ -120,6 +123,7 @@ network.total_cost     | k8s                 | usd          | counter           
 
 tsInfoFilterByGauge
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::tsInfoFilterByGauge[]
 TS k8s
@@ -153,6 +157,7 @@ network.eth0.tx        | k8s                 | packets      | gauge             
 
 tsInfoCountDistinct
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | STATS ts_count = COUNT(*);
 ignoreOrder:true
 
@@ -162,6 +167,7 @@ ts_count:long
 
 tsInfoCountByMetricName
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::tsInfoCountByMetric[]
 TS k8s
@@ -183,6 +189,7 @@ series_count:long | metric_name:keyword
 
 tsInfoCountDistinctByDimensions
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::tsInfoCountDistinctByDimensions[]
 TS k8s
@@ -209,6 +216,7 @@ metric_count:long | dimensions:keyword
 
 tsInfoDiscoverWithFilter
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::tsInfoDiscover[]
 TS k8s
@@ -236,6 +244,7 @@ network.total_cost     | k8s                 | usd          | counter           
 
 tsInfoSelectColumns
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::tsInfoKeep[]
 TS k8s
@@ -264,6 +273,7 @@ network.total_cost     | "{""cluster"":""prod"",""pod"":""two"",""region"":""[eu
 
 tsInfoValuesDimensionFieldsByMetric
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_type == "counter" | STATS dims = VALUES(dimension_fields) BY metric_name, metric_type | SORT metric_name;
 
 dims:keyword           | metric_name:keyword    | metric_type:keyword
@@ -273,6 +283,7 @@ dims:keyword           | metric_name:keyword    | metric_type:keyword
 
 tsInfoMinDimensionFieldsByMetric
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_type == "counter" | STATS dim = MIN(dimension_fields) BY metric_name, metric_type | SORT metric_name;
 
 dim:keyword | metric_name:keyword    | metric_type:keyword
@@ -282,6 +293,7 @@ cluster     | network.total_cost     | counter
 
 tsInfoMaxDimensionFieldsByMetric
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_type == "counter" | STATS dim = MAX(dimension_fields) BY metric_name, metric_type | SORT metric_name;
 
 dim:keyword | metric_name:keyword    | metric_type:keyword
@@ -291,6 +303,7 @@ region      | network.total_cost     | counter
 
 tsInfoCountDistinctDimensionFieldsByMetric
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_type == "counter" | STATS dims = COUNT_DISTINCT(dimension_fields) BY metric_name, metric_type | SORT metric_name;
 
 dims:long | metric_name:keyword    | metric_type:keyword
@@ -300,6 +313,7 @@ dims:long | metric_name:keyword    | metric_type:keyword
 
 tsInfoValuesDimensionFieldsByMetricStackedFilters
 required_capability: ts_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_name LIKE "network.*" | WHERE metric_type == "gauge" | STATS dims = VALUES(dimension_fields) BY metric_name | SORT metric_name;
 
 dims:keyword           | metric_name:keyword

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170321
+summary: "ESQL:DS: Test Parquet integer dictionary filters once per entry"
+type: enhancement

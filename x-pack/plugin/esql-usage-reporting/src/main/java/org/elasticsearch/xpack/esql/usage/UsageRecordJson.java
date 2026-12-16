@@ -73,6 +73,8 @@ public final class UsageRecordJson {
         builder.endObject();
 
         SourceIdentity source = record.source();
+        // The wire format of the Usage API needs the Cloud values; a local identity has none and goes to the store, never here.
+        assert source.local() == false : "a local identity cannot be sent to the Usage API";
         builder.startObject("source");
         // must agree with the prefix of the record id, which the builder derives from the same constant
         builder.field("id", HostedUsageRecordBuilder.SOURCE_ID_PREFIX + source.nodeId());

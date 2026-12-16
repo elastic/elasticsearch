@@ -38,9 +38,11 @@ import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettingProvider;
 import org.elasticsearch.index.IndexSettingProviders;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperParsingException;
@@ -366,7 +368,7 @@ public class MetadataIndexTemplateService {
         // These two validation checks are only scoped to the component template itself (and don't depend on any other entities in the
         // cluster state) and could thus be done in the transport action. However, since we're parsing mappings here, we shouldn't be doing
         // it directly on the transport thread. Instead, we should fork to a different threadpool (management/generic).
-        validateTemplate(finalComponentTemplate.template().settings(), finalComponentTemplate.template().mappings(), indicesService, name);
+        validateComponentTemplateMappings(finalComponentTemplate.template(), indicesService, name);
         validate(name, finalComponentTemplate.template(), List.of(), null);
 
         ProjectMetadata projectWithComponentTemplateAdded = ProjectMetadata.builder(project).put(name, finalComponentTemplate).build();
@@ -2065,6 +2067,36 @@ public class MetadataIndexTemplateService {
             }
             return null;
         });
+    }
+
+    /**
+     * A component template is validated alone, but its index mode may come from another component it is composed with. So when it does
+     * not set {@code index.mode} and fails in the standard mode, it is also tried in the {@link IndexMode#COLUMNAR} mode, which accepts
+     * the strict columnar only mapping parameters (e.g. {@code multi_value}). If both fail, the standard mode error is thrown with the
+     * columnar mode error attached as suppressed, since either may be the one the user needs. The
+     * composed template is still validated with its resolved settings, so a component valid only in a columnar mode cannot reach an
+     * index of another mode.
+     */
+    private static void validateComponentTemplateMappings(Template template, IndicesService indicesService, String name)
+        throws IOException {
+        Settings settings = template.settings() == null ? Settings.EMPTY : template.settings();
+        try {
+            validateTemplate(settings, template.mappings(), indicesService, name);
+        } catch (Exception e) {
+            if (IndexSettings.MODE.exists(settings)) {
+                throw e;
+            }
+            Settings columnarSettings = Settings.builder()
+                .put(settings)
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                .build();
+            try {
+                validateTemplate(columnarSettings, template.mappings(), indicesService, name);
+            } catch (Exception columnarFailure) {
+                e.addSuppressed(columnarFailure);
+                throw e;
+            }
+        }
     }
 
     /**

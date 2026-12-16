@@ -1,5 +1,8 @@
 ---
 navigation_title: "GeoIP"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/geoip-processor.html
 ---
@@ -10,18 +13,14 @@ mapped_pages:
 The `geoip` processor adds information about the geographical location of an IPv4 or IPv6 address.
 
 $$$geoip-automatic-updates$$$
-By default, the processor uses the GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN IP geolocation databases from [MaxMind](http://dev.maxmind.com/geoip/geoip2/geolite2/), shared under the CC BY-SA 4.0 license. It automatically downloads these databases if your nodes can connect to the `[*.]d24a988e385e0074d717b6bdaea58f0d.r2.cloudflarestorage.com` domains and either:
+By default, the processor uses the GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN IP geolocation databases from [MaxMind](http://dev.maxmind.com/geoip/geoip2/geolite2/), shared under the CC BY-SA 4.0 license. {{es}} automatically downloads these databases from the [Elastic GeoIP endpoint](https://geoip.elastic.co/v1/database?elastic_geoip_service_tos=agree) when you save a pipeline with a `geoip` or `ip_location` processor. Allow time for the download before testing geolocation. In {{serverless-full}}, use these automatically managed databases.
 
-* `ingest.geoip.downloader.eager.download` is set to true
-* your cluster has at least one pipeline with a `geoip` or `ip_location` processor
+:::{note}
+:applies_to: serverless: unavailable
+In {{stack}}, your nodes must be able to reach the Elastic GeoIP endpoint and the `[*.]d24a988e385e0074d717b6bdaea58f0d.r2.cloudflarestorage.com` domains. To download databases before creating a pipeline, set `ingest.geoip.downloader.eager.download` to `true`. View download statistics with the [GeoIP stats API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-geo-ip-stats).
 
-{{es}} automatically downloads updates for these databases from the Elastic GeoIP endpoint: [https://geoip.elastic.co/v1/database](https://geoip.elastic.co/v1/database?elastic_geoip_service_tos=agree). To get download statistics for these updates, use the [GeoIP stats API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-geo-ip-stats).
-
-If your cluster can’t connect to the Elastic GeoIP endpoint or you want to manage your own updates, see [Manage your own IP geolocation database updates](#manage-geoip-database-updates).
-
-If you would like to have {{es}} download database files directly from Maxmind using your own provided license key, see [Create or update IP geolocation database configuration](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-put-ip-location-database).
-
-If {{es}} can’t connect to the endpoint for 30 days all updated databases will become invalid. {{es}} will stop enriching documents with ip geolocation data and will add `tags: ["_geoip_expired_database"]` field instead.
+If your cluster can't reach the endpoint for 30 days, the downloaded databases expire and the processor adds `tags: ["_geoip_expired_database"]` to documents in place of geolocation data. You can [manage your own database updates](#manage-geoip-database-updates) or [configure downloads directly from MaxMind](https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-put-ip-location-database) with your own license key.
+:::
 
 ## Using the `geoip` Processor in a Pipeline [using-ingest-geoip]
 
@@ -31,13 +30,13 @@ $$$ingest-geoip-options$$$
 | --- | --- | --- | --- |
 | `field` | yes | - | The field to get the IP address from for the geographical lookup. |
 | `target_field` | no | geoip | The field that will hold the geographical information looked up from the database. |
-| `database_file` | no | GeoLite2-City.mmdb | The database filename referring to one of the automatically downloaded GeoLite2 databases (GeoLite2-City.mmdb, GeoLite2-Country.mmdb, or GeoLite2-ASN.mmdb), or the name of a supported database file in the `ingest-geoip` config directory, or the name of a [configured database](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-get-ip-location-database) (with the `.mmdb` suffix appended). |
+| `database_file` | no | GeoLite2-City.mmdb | The filename of a managed GeoLite2 database (`GeoLite2-City.mmdb`, `GeoLite2-Country.mmdb`, or `GeoLite2-ASN.mmdb`). In {{stack}}, you can also use a database file in the `ingest-geoip` config directory or the name of a [configured database](https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-get-ip-location-database) with the `.mmdb` suffix appended. |
 | `properties` | no | [`continent_name`, `country_iso_code`, `country_name`, `region_iso_code`, `region_name`, `city_name`, `location`] * | Controls what properties are added to the `target_field` based on the ip geolocation lookup. |
 | `ignore_missing` | no | `false` | If `true` and `field` does not exist, the processor quietly exits without modifying the document |
 | `first_only` | no | `true` | If `true` only first found ip geolocation data, will be returned, even if `field` contains array |
-| `download_database_on_pipeline_creation` | no | `true` | If `true` (and if `ingest.geoip.downloader.eager.download` is `false`), the missing database is downloaded when the pipeline is created. Else, the download is triggered by when the pipeline is used as the `default_pipeline` or `final_pipeline` in an index. |
+| `download_database_on_pipeline_creation` | no | `true` | If `true`, creating the pipeline triggers the download of a missing database. If `false`, the download starts when the pipeline is set as an index's `default_pipeline` or `final_pipeline`. In {{stack}}, this option applies when `ingest.geoip.downloader.eager.download` is `false`. |
 
-*Depends on what is available in `database_file`:
+Available properties depend on the database selected with `database_file`. In {{serverless-short}}, the lists for GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN apply.
 
 * If a GeoLite2 City or GeoIP2 City database is used, then the following fields may be added under the `target_field`: `ip`, `country_iso_code`, `country_name`, `country_in_european_union`, `registered_country_iso_code`, `registered_country_name`, `registered_country_in_european_union`, `continent_code`, `continent_name`, `region_iso_code`, `region_name`, `city_name`, `postal_code`, `timezone`, `location`, and `accuracy_radius`. The fields actually added depend on what has been found and which properties were configured in `properties`.
 * If a GeoLite2 Country or GeoIP2 Country database is used, then the following fields may be added under the `target_field`: `ip`, `country_iso_code`, `country_name`, `country_in_european_union`, `registered_country_iso_code`, `registered_country_name`, `registered_country_in_european_union`, `continent_code`, and `continent_name`. The fields actually added depend on what has been found and which properties were configured in `properties`.
@@ -207,6 +206,9 @@ PUT my_ip_locations
 
 
 ## Manage your own IP geolocation database updates [manage-geoip-database-updates]
+```{applies_to}
+serverless: unavailable
+```
 
 If you can’t [automatically update](#geoip-automatic-updates) your IP geolocation databases from the Elastic endpoint, you have a few other options:
 
@@ -278,6 +280,9 @@ You can create a service that mimics the Elastic GeoIP endpoint. You can then ge
 {{es}} ensures that only one node in the cluster downloads geolocation database updates at once. The node responsible for each download will record messages in its logs if it encounters any problems during the download. When troubleshooting problems with geolocation database updates, consult the logs from all the nodes in the cluster to gather accurate troubleshooting information.
 
 ## Node Settings [ingest-geoip-settings]
+```{applies_to}
+serverless: unavailable
+```
 
 The `geoip` processor supports the following setting:
 
@@ -288,6 +293,9 @@ Note that these settings are node settings and apply to all `geoip` and `ip_loca
 
 
 ## Cluster settings [geoip-cluster-settings]
+```{applies_to}
+serverless: unavailable
+```
 
 $$$ingest-geoip-downloader-enabled$$$
 

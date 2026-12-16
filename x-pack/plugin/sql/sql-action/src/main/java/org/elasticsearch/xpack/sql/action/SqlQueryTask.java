@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.sql.action;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
@@ -23,6 +24,12 @@ public class SqlQueryTask extends StoredAsyncTask<SqlQueryResponse> {
     private final Mode mode;
     private final SqlVersion sqlVersion;
     private final boolean columnar;
+    /**
+     * The index pattern the query reads from, as written in the query: one index expression or a comma-separated list of them.
+     * {@code null} until the query is parsed far enough to know it, and for queries that read no index. Runtime-only state of
+     * the node that runs the query: it is not serialized.
+     */
+    private volatile String indexPattern;
 
     public SqlQueryTask(
         long id,
@@ -42,6 +49,17 @@ public class SqlQueryTask extends StoredAsyncTask<SqlQueryResponse> {
         this.mode = mode;
         this.sqlVersion = sqlVersion;
         this.columnar = columnar;
+    }
+
+    /** Records the index pattern the query reads from, so that it can be reported once the query completes or fails. */
+    public void setIndexPattern(String indexPattern) {
+        this.indexPattern = indexPattern;
+    }
+
+    /** The index pattern the query reads from, or {@code null} if the query has none (yet). */
+    @Nullable
+    public String indexPattern() {
+        return indexPattern;
     }
 
     @Override

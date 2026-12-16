@@ -2,6 +2,13 @@ setup:
   - requires:
       test_runner_features: [capabilities]
       capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
         - method: PUT
           path: /{index}
           capabilities: [slice_indexing]
@@ -40,26 +47,10 @@ setup:
 ---
 "PIT search respects slice scoping":
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       open_point_in_time:
         index: slice_pit_index
         keep_alive: 5m
-  - set: { id: point_in_time_unscoped_id }
-
-  - do:
-      search:
-        body:
-          size: 10
-          query:
-            match_all: {}
-          pit:
-            id: "$point_in_time_unscoped_id"
-            keep_alive: 1m
-  - match: { hits.total.value: 2 }
-
-  - do:
-      close_point_in_time:
-        body:
-          id: "$point_in_time_unscoped_id"
 
   - do:
       open_point_in_time:
@@ -67,6 +58,18 @@ setup:
         _slice: a
         keep_alive: 5m
   - set: { id: point_in_time_a_id }
+
+  # a search over a point in time names the slice too
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      search:
+        body:
+          size: 10
+          query:
+            match_all: {}
+          pit:
+            id: "$point_in_time_a_id"
+            keep_alive: 1m
 
   - do:
       search:
@@ -173,13 +176,40 @@ setup:
           id: "$slice_a_pit_id"
 
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       open_point_in_time:
         index: slice_pit_open_index
         keep_alive: 5m
-  - match: { _shards.total: 2 }
-  - set: { id: slice_unscoped_pit_id }
+
+---
+"Multi search over a point in time honours the slice of its pit object":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [point_in_time_slice_in_every_search]
+      reason: the slice of a pit object was only applied by the search endpoint
+  - do:
+      open_point_in_time:
+        index: slice_pit_index
+        _slice: a,b
+        keep_alive: 5m
+  - set: { id: point_in_time_id }
+
+  - do:
+      msearch:
+        body:
+          - {}
+          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: a } }
+          - {}
+          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: b } }
+  - match: { responses.0.hits.total.value: 1 }
+  - match: { responses.0.hits.hits.0._source.value: va }
+  - match: { responses.1.hits.total.value: 1 }
+  - match: { responses.1.hits.hits.0._source.value: vb }
 
   - do:
       close_point_in_time:
         body:
-          id: "$slice_unscoped_pit_id"
+          id: "$point_in_time_id"

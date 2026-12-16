@@ -80,10 +80,6 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
         "line \\d+:\\d+(?: \\(in view \\[[^\\]]*]\\))?: unmapped_fields=\"LOAD_ALL\" only supports the FROM, .* and subquery commands; "
             + "\\[([^\\]]+)] is not supported yet"
     );
-    /** The verifier rejects a JOIN on a subquery under any non-default unmapped_fields with a message of its own. */
-    private static final Pattern UNSUPPORTED_SUBQUERY_JOIN_PROBLEM_PATTERN = Pattern.compile(
-        "line \\d+:\\d+(?: \\(in view \\[[^\\]]*]\\))?: JOIN on a subquery is not supported with unmapped_fields=\"(?i:load_all)\""
-    );
     private static final Pattern FULL_TEXT_FUNCTION_PATTERN = Pattern.compile(
         "(?i)\\b(KQL|QSTR|MATCH_PHRASE|MATCH)\\s*\\(|\\bMATCH\\b|\\w+\\s*:\\s*\""
     );
@@ -128,17 +124,7 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
         }
     }
 
-    private static final List<KnownError> KNOWN_ERRORS = List.of(
-        // Remove when fixed: STATS ... BY an alias named like the unmapped field it reads fails with "Unknown column"
-        new KnownError(
-            "https://github.com/elastic/elasticsearch/issues/165752",
-            "employees",
-            "job_positions",
-            Set.of("string.groupByMvMin", "string.groupByMvMax"),
-            VerificationException.class,
-            Pattern.compile("Found 1 problem\\nline \\d+:\\d+: Unknown column \\[job_positions]")
-        )
-    );
+    private static final List<KnownError> KNOWN_ERRORS = List.of();
 
     private static final List<KnownWrongResult> KNOWN_WRONG_RESULTS = List.of(
         // Remove when fixed: WHERE (f IS NOT NULL OR ...) AND f IS NULL over an unmapped field returns every row whose field is null
@@ -284,8 +270,6 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
             final String problemCommand;
             if (unsupported.matches()) {
                 problemCommand = unsupported.group(1);
-            } else if (UNSUPPORTED_SUBQUERY_JOIN_PROBLEM_PATTERN.matcher(problem).matches()) {
-                problemCommand = "JOIN on a subquery";
             } else {
                 return null;
             }
@@ -352,7 +336,7 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
         CsvTestsDataLoader.TestDataset dataset = CsvTestsDataLoader.CSV_DATASET.get(indexName);
         if (dataset == null
             || dataset.mappingFileName() == null
-            || dataset.dataFileName() == null
+            || dataset.hasData() == false
             || ENRICH_SOURCE_INDICES.contains(indexName)) {
             return Set.of();
         }

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -17,7 +18,10 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
+import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -25,7 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
-import org.elasticsearch.xpack.esql.rule.Rule;
+import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,20 +42,31 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType
 
 /**
  * Replaces each {@link SubqueryJoin} with a {@link HashJoin} whose build side is the subquery. The session runs the subquery as a
- * sub-plan and swaps in its result, as it does for PromQL's joins (see {@link HashJoin#firstSubPlan}), and the join runs on the
- * coordinator.
+ * sub-plan and swaps in its result, as it does for PromQL's joins (see {@link HashJoin#withSubPlanResult}).
+ * <p>
+ * The join runs next to the left side's rows, on the data nodes, when every node can read it (see
+ * {@link HashJoin#ESQL_HASH_JOIN_ON_DATA_NODES}), and otherwise on the coordinator. The physical planner still runs it on the
+ * coordinator when its left side doesn't run on the data nodes, such as after a {@code LIMIT} or {@code STATS}. A join whose left
+ * side reads a remote cluster or a linked project also runs on the coordinator, so the subquery's result never leaves the
+ * coordinating cluster. The left side's rows come to the coordinator instead, as for {@code LOOKUP JOIN _coordinator:}, and no
+ * command that runs on a remote cluster can follow the join (see {@code Join#checkForRemoteJoinBlockers} and
+ * {@code Enrich#checkForRemoteEnrichBlockers}).
  * <p>
  * The other rules treat the subquery as a query of its own (see {@link IndependentSubqueryJoin}), which a {@link HashJoin} is not,
  * so this runs after all of them. The verifier then sees the {@link HashJoin}, which checks what the join can't run (see
  * {@link HashJoin.Kind}). The plan's output doesn't change.
  */
-public final class ReplaceSubqueryJoinWithHashJoin extends Rule<LogicalPlan, LogicalPlan> {
+public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<LogicalPlan, LogicalPlan, LogicalOptimizerContext> {
 
     @Override
-    public LogicalPlan apply(LogicalPlan plan) {
+    public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext context) {
+        boolean dataNodesCanJoin = context.minimumVersion().supports(HashJoin.ESQL_HASH_JOIN_ON_DATA_NODES);
         List<Lowered> lowered = new ArrayList<>();
         LogicalPlan result = plan.transformUp(SubqueryJoin.class, join -> {
-            Project project = toHashJoin(join);
+            ExecuteLocation location = dataNodesCanJoin && readsRemoteIndices(join.left()) == false
+                ? ExecuteLocation.ANY
+                : ExecuteLocation.COORDINATOR;
+            Project project = toHashJoin(join, location);
             lowered.add(new Lowered(project, join.config().leftFields()));
             return project;
         });
@@ -62,6 +77,23 @@ public final class ReplaceSubqueryJoinWithHashJoin extends Rule<LogicalPlan, Log
             result = pruneUnusedColumns(result, lowered.get(i));
         }
         return result;
+    }
+
+    /**
+     * Whether {@code plan}'s own query reads an index of a remote cluster or a linked project. The subquery of a join on the left
+     * runs on its own, so its indices don't count: once lowered, that join is a {@link HashJoin}, whose build side is its subquery.
+     * Lookup relations are skipped too, as they do not determine where the left fragment runs.
+     */
+    private static boolean readsRemoteIndices(LogicalPlan plan) {
+        if (plan instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && relation.hasRemoteIndices()) {
+            return true;
+        }
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
+            if (readsRemoteIndices(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -77,7 +109,7 @@ public final class ReplaceSubqueryJoinWithHashJoin extends Rule<LogicalPlan, Log
      * join instead keeps its left key over a subquery column of the same name. A left key only has the name of a subquery column
      * once the optimizer replaces it with the column it is an alias of, and then it moves to a column of its own.
      */
-    private static Project toHashJoin(SubqueryJoin join) {
+    private static Project toHashJoin(SubqueryJoin join, ExecuteLocation location) {
         Source source = join.source();
         List<Attribute> leftFields = join.config().leftFields();
         List<Attribute> rightFields = join.config().rightFields();
@@ -109,7 +141,7 @@ public final class ReplaceSubqueryJoinWithHashJoin extends Rule<LogicalPlan, Log
             subquery = new Project(source, new Eval(source, subquery, rightCasts), projections);
         }
 
-        HashJoin hashJoin = new HashJoin(source, left, subquery, leftKeys, rightKeys, join.rightOutputFields(), kind(join));
+        HashJoin hashJoin = new HashJoin(source, left, subquery, leftKeys, rightKeys, join.rightOutputFields(), kind(join), location);
         return new Project(source, hashJoin, join.output());
     }
 
@@ -181,7 +213,7 @@ public final class ReplaceSubqueryJoinWithHashJoin extends Rule<LogicalPlan, Log
     /**
      * Narrows the {@code Project} of {@code lowered}, a join that {@link #toHashJoin} put in {@code plan}, to the columns the rest of
      * the plan reads, and the left side of its hash join to those columns and the keys. The join is replaced after the optimizer pruned
-     * the plan, so nothing else narrows it. Its left side runs on the data nodes and the join on the coordinator, and the physical
+     * the plan, so nothing else narrows it. When the join runs on the coordinator and its left side on the data nodes, the physical
      * planner sends the coordinator every column that a plan there reads, which for the join's projection and the hash join's own
      * output is every left column.
      */

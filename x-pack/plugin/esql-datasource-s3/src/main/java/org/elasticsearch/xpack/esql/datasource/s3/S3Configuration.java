@@ -148,12 +148,14 @@ public class S3Configuration extends FileDataSourceConfiguration {
         return DATA_SOURCE_FIELDS.keySet();
     }
 
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static S3Configuration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new S3Configuration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static S3Configuration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new S3Configuration(raw, preexistingSecretKeys);
+        return new S3Configuration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -308,13 +310,15 @@ public class S3Configuration extends FileDataSourceConfiguration {
         return hasStoredSecret(ACCESS_KEY.name()) && hasStoredSecret(SECRET_KEY.name());
     }
 
+    static final String UNRESOLVED_AUTH_MESSAGE = "S3 data source requires credentials: set access_key and secret_key "
+        + "(optionally session_token for STS temporary credentials); "
+        + "set auth=anonymous for public buckets; "
+        + "set auth=managed_identity to use the node's instance role "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with role_arn";
+
     @Override
     public String unresolvedAuthMessage() {
-        return "S3 data source requires credentials: set access_key and secret_key "
-            + "(optionally session_token for STS temporary credentials); "
-            + "set auth=anonymous for public buckets; "
-            + "set auth=managed_identity to use the node's instance role "
-            + "(requires the esql.external.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with role_arn";
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 }

@@ -64,11 +64,13 @@ public class ComputeListenerTests extends ESTestCase {
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
+            0,
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             SearchLoadMetrics.EMPTY,
+            0L,
             randomList(
                 0,
                 2,

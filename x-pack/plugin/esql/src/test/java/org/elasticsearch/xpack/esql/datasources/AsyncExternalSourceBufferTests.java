@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -93,6 +94,21 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         buffer.finish(true);
     }
 
+    public void testPollPageCallbackRunsBeforeSizeDrops() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        buffer.addPage(createTestPage(2, 10));
+        assertEquals(1, buffer.size());
+        AtomicBoolean sawPageWhileSized = new AtomicBoolean();
+        Page polled = buffer.pollPage(page -> {
+            assertEquals(1, buffer.size());
+            sawPageWhileSized.set(true);
+        });
+        assertTrue(sawPageWhileSized.get());
+        assertEquals(0, buffer.size());
+        polled.releaseBlocks();
+        buffer.finish(true);
+    }
+
     public void testWaitForSpaceCompletesOnFinish() {
         long maxBufferBytes = 1500;
         AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
@@ -141,6 +157,46 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         assertSame("STOP keeps the queued page reachable", queued, buffer.pollPage());
         queued.releaseBlocks();
         buffer.finish(true);
+    }
+
+    /** STOP marks a running read partial before the buffer completes, so the driver's final status carries it. */
+    public void testStopMarksPartialBeforeCompletion() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicBoolean partialAtCompletion = new AtomicBoolean();
+        buffer.addCompletionListener(ActionListener.running(() -> partialAtCompletion.set(buffer.isPartial())));
+
+        assertTrue(buffer.stop());
+        assertTrue(buffer.isFinished());
+        assertTrue(partialAtCompletion.get());
+    }
+
+    /** STOP after the producer finished on its own cuts nothing and leaves the read complete. */
+    public void testStopAfterNaturalFinishIsNotPartial() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        assertTrue(buffer.finish(false));
+
+        assertFalse(buffer.stop());
+        assertFalse(buffer.isPartial());
+    }
+
+    /** STOP racing natural EOF: exactly one wins, and the read is partial only if STOP won. */
+    public void testStopRacingNaturalFinishIsPartialOnlyIfStopWins() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            AtomicBoolean eofWon = new AtomicBoolean();
+            Thread producer = new Thread(() -> {
+                safeAwait(barrier);
+                eofWon.set(buffer.finish(false));
+            });
+            producer.start();
+            safeAwait(barrier);
+            boolean stopWon = buffer.stop();
+            producer.join();
+
+            assertNotEquals(stopWon, eofWon.get());
+            assertEquals(stopWon, buffer.isPartial());
+        }
     }
 
     public void testWaitForReadyOrFinishedCompletesOnFailure() {

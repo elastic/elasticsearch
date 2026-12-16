@@ -23,6 +23,7 @@ import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.search.internal.MaxClauseCountQueryVisitor;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.ml.inference.results.ErrorInferenceResults;
 import org.elasticsearch.xpack.core.ml.inference.results.WarningInferenceResults;
@@ -30,6 +31,7 @@ import org.elasticsearch.xpack.inference.InferenceException;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -120,6 +122,14 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
         this.inferenceResultsMap = inferenceResultsMap;
         this.inferenceInfoFuture = inferenceInfoFuture;
         this.interceptedCcsRequest = interceptedCcsRequest;
+    }
+
+    /**
+     * Returns inference results.
+     * The returned map is an unmodifiable view, and the results must be treated as read-only.
+     */
+    public Map<FullyQualifiedInferenceId, InferenceResults> getInferenceResults() {
+        return inferenceResultsMap == null ? Map.of() : Collections.unmodifiableMap(inferenceResultsMap);
     }
 
     /**
@@ -397,18 +407,22 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
 
     private static void inferenceResultsErrorCheck(Map<FullyQualifiedInferenceId, InferenceResults> inferenceResultsMap) {
         for (var entry : inferenceResultsMap.entrySet()) {
-            String inferenceId = entry.getKey().inferenceId();
+            // Formats the inference ID as cluster_alias:inference_id for a remote cluster, and leaves a local inference ID unqualified
+            String qualifiedInferenceId = RemoteClusterAware.buildRemoteIndexName(
+                entry.getKey().clusterAlias(),
+                entry.getKey().inferenceId()
+            );
             InferenceResults inferenceResults = entry.getValue();
 
             if (inferenceResults instanceof ErrorInferenceResults errorInferenceResults) {
                 // Use InferenceException here so that the status code is set by the cause
                 throw new InferenceException(
-                    "Inference ID [" + inferenceId + "] query inference error",
+                    "Inference ID [" + qualifiedInferenceId + "] query inference error",
                     errorInferenceResults.getException()
                 );
             } else if (inferenceResults instanceof WarningInferenceResults warningInferenceResults) {
                 throw new IllegalStateException(
-                    "Inference ID [" + inferenceId + "] query inference warning: " + warningInferenceResults.getWarning()
+                    "Inference ID [" + qualifiedInferenceId + "] query inference warning: " + warningInferenceResults.getWarning()
                 );
             }
         }

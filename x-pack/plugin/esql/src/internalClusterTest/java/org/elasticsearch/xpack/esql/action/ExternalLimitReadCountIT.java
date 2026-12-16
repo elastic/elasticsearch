@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -96,6 +97,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(ParquetDataSourcePlugin.class, CsvDataSourcePlugin.class);
+    }
+
+    @Before
+    public void resetCountingStorageProvider() {
+        CountingStorageProvider.reset();
     }
 
     /**
@@ -202,13 +208,91 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * Cold CSV {@code LIMIT} starting from an uncached listing pays Phase-1 + Page-1 LIST on the first query;
+     * an identical cold repeat reuses the prefix cache and pays zero LISTs.
+     */
+    public void testCsvColdRepeatLimitPaysZeroListsOnSecondQuery() throws Exception {
+        String dataset = registerCsvDataset("csv_cold_repeat_limit", FILES, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 3")) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat("cold query pays Phase-1 + Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat("cold query issues Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 3")) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat("cold-repeat LIMIT must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("cold-repeat LIMIT must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+    }
+
+    /**
+     * S2b-2 terminal-first-page CSV pin: when a paged scan hits EOF on page 1, S2b-2 promotes the
+     * compacted listing to {@code listingStore} so an identical repeat pays 0 LISTs.
+     */
+    public void testCsvTerminalFirstPageLimitPromotesToListingStoreAndRepeatPaysZero() throws Exception {
+        String dataset = registerCsvDataset("csv_terminal_p1_promote", 12, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(12);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("cold query pays Phase-1 + Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat("cold query issues terminal Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(12);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("repeat after terminal Page-1 EOF must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("repeat after terminal Page-1 EOF must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("repeat after terminal Page-1 EOF must issue 0 child LISTs", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * S2b-2 multi-page EOF tail pin: a multi-page paged drain reaching EOF promotes the full compacted
+     * listing to {@code listingStore} and invalidates {@code prefixListingStore}, so repeats pay 0 LISTs.
+     */
+    public void testCsvMultiPageDrainPromotesToListingStoreAndRepeatPaysZero() throws Exception {
+        String dataset = registerCsvDataset("csv_multipage_eof_promote", 5, 1);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 5 files * 1 row, listPageSize=2 -> Page 1 (2) + Page 2 (2) + Page 3 (1, EOF).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("cold drain pays Phase-1 + 3 Phase-2 pages", CountingStorageProvider.listingPasses(), equalTo(4L));
+        assertThat("cold drain issues 3 Phase-2 LIST pages", CountingStorageProvider.listingPages(), equalTo(3L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("repeat after multi-page EOF must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("repeat after multi-page EOF must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("repeat after multi-page EOF must issue 0 child LISTs", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
      * After schema is warm, a coordinator LIMIT the first page covers issues one LIST page.
      * NOAA LIMIT 10 is the same gate against a large glob; this fixture is the in-tree pin.
      */
     public void testLimitTenListsOnePage() throws Exception {
         String dataset = registerCsvDataset("limit10_page", 12, 50);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -328,7 +412,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         int fileCount = 6;
         String dataset = registerCsvDataset("limit_all_pages", fileCount, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -346,7 +430,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testHiveStarGlobLimitTenListsOnePage() throws Exception {
         String dataset = registerHiveStarCsv("hive_star_page", 2, 3, 10);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -367,7 +451,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testHiveYearStarLimitTenListsOnePage() throws Exception {
         String dataset = registerHiveYearStarCsv("hive_year_star", 2, 3, 10);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -418,7 +502,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testGlobstarPrefixLimitTenListsOnePage() throws Exception {
         String dataset = registerGlobstarCsv("ooni_globstar", 6, 10);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -440,7 +524,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testLaterPageSkipWarningReachesTheClient() throws Exception {
         String dataset = registerCsvWithShortLaterFile("page2_skip", 4, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -453,7 +537,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testLimitStatsHasNoPagedListing() throws Exception {
         String dataset = registerCsvDataset("limit_stats", 6, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -596,7 +680,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         int fileCount = 12;
         String dataset = registerCsvActionDataset("where_page4", fileCount, 10, f -> f >= 9);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(3);
 
@@ -620,7 +704,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         int fileCount = 40;
         String dataset = registerCsvActionSizedDataset("listing_order", fileCount, 10, 200, f -> f == 0);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -651,7 +735,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         int fileCount = 12;
         String dataset = registerCsvDataset("limit_prefetch_bound", fileCount, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -668,7 +752,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testInvalidTokenOnPageTwoFailsCleanly() throws Exception {
         String dataset = registerCsvDataset("bad_token", 6, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -741,7 +825,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testCancelWhileParkedOnRefill() throws Exception {
         String dataset = registerCsvDataset("cancel_refill", 6, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -768,7 +852,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testStopWhileParkedOnRefill() throws Exception {
         String dataset = registerCsvDataset("stop_refill", 6, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -804,7 +888,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testStopCutIsPartialWhenResponseIsStoredBeforeStopReturns() throws Exception {
         String dataset = registerCsvDataset("stop_refill_stored_first", 6, 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -855,7 +939,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     private void warmSchemaAndPageListings(String coordinator, String dataset) {
         CountingStorageProvider.reset();
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
     }

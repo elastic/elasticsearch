@@ -668,3 +668,28 @@ tests:
   - :x-pack:plugin:encryption:internalClusterTest
   method: testKeyIsGeneratedOnFreshCluster
   issue: https://github.com/elastic/elasticsearch/issues/170499
+- class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
+  tasks:
+  - :x-pack:plugin:ccr:internalClusterTest
+  method: testCrossClusterReplicationForTSDBWithSyntheticId
+  issue: https://github.com/elastic/elasticsearch/issues/170503
+- class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
+  tasks:
+  - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
+  method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
+  issue: https://github.com/elastic/elasticsearch/issues/170505
+- class: org.elasticsearch.xpack.stateless.engine.SearchEngineTests
+  tasks:
+  - :x-pack:plugin:stateless:test
+  method: testSegmentGenerationListenerNotLeakedOnConcurrentClose
+  issue: https://github.com/elastic/elasticsearch/issues/170510
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testCancellationOfSplitRightBeforeHandoff
+  issue: https://github.com/elastic/elasticsearch/issues/170524
+- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testLimitTenListsOnePage
+  issue: https://github.com/elastic/elasticsearch/issues/170527

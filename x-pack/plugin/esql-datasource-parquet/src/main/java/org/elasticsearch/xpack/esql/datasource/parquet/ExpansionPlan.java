@@ -177,6 +177,22 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
         return null;
     }
 
+    /**
+     * Whether {@code name} is, in this file, a field of the element of {@code list} and not a value outside it. A name the file
+     * does not have at all is neither: it is a missing column like any other.
+     */
+    static boolean isChildInFile(MessageType fileSchema, String list, String name) {
+        if (name.startsWith(list + ".") == false || find(fileSchema, name, Type::isPrimitive) != null) {
+            return false;
+        }
+        String[] listPath = find(fileSchema, list, ExpansionPlan::isListOfStructs);
+        if (listPath == null || isListOfStructs(fileSchema.getType(listPath)) == false) {
+            return false;
+        }
+        GroupType element = ParquetFormatReader.listElement(fileSchema.getType(listPath).asGroupType()).asGroupType();
+        return find(element, name.substring(list.length() + 1), field -> true) != null;
+    }
+
     static boolean isListOfStructs(Type field) {
         Type element = field.isPrimitive() ? null : ParquetFormatReader.listElement(field.asGroupType());
         return element != null && ParquetFormatReader.isStruct(element);

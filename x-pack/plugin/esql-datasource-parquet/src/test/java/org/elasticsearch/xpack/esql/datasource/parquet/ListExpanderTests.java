@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,20 +42,18 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 
 public class ListExpanderTests extends ListReadTestCase {
-
-    private static final String NULL_ELEMENTS = "column [items]: lists with null elements";
 
     /** Where values that cannot be converted are reported, as null; {@code null} fails the read instead. */
     private SkipWarnings coercionWarnings;
     private boolean dropsFailed;
 
-    /** Two elements, an empty list, a null list, an element without a field, and a null element beside a real one. */
+    /** Two elements, an empty list, a null list, an element without a field, and a null element beside a real one: a row each. */
     public void testWorkedExample() throws IOException {
         File file = file(
             "optional binary sku (STRING); optional int64 qty;",
@@ -73,6 +72,7 @@ public class ListExpanderTests extends ListReadTestCase {
                 "1: [null, null, null]",
                 "2: [null, null, null]",
                 "3: [null, null, c]",
+                "4: [null, null, null]",
                 "4: [null, 4, d]"
             ),
             expand(file, between(1, 10), row -> true, read)
@@ -110,29 +110,19 @@ public class ListExpanderTests extends ListReadTestCase {
             keep[r] = random().nextInt(keepOneIn) == 0;
         }
         List<String> expected = new ArrayList<>();
-        boolean droppedElement = false;
         for (int r = 0; r < rows.length; r++) {
             if (keep[r] == false) {
                 continue;
             }
             List<?> elements = rows[r] == null ? List.of() : (List<?>) rows[r];
-            int given = 0;
-            for (Object element : elements) {
-                if (element == null) {
-                    droppedElement = true;
-                    continue;
-                }
-                given++;
-                expected.add(r + ": " + read.stream().map(f -> ((Map<?, ?>) element).get(f.name())).toList());
-            }
-            if (given == 0) {
-                expected.add(r + ": " + read.stream().map(f -> null).toList());
+            // A null or empty list is one entry without an element.
+            for (Object element : elements.isEmpty() ? Arrays.asList((Object) null) : elements) {
+                expected.add(r + ": " + read.stream().map(f -> element == null ? null : ((Map<?, ?>) element).get(f.name())).toList());
             }
         }
         List<String> actual = expand(file, randomFrom(1, 7, 64, 100, 5000), r -> keep[r], read.toArray(DatasetField[]::new));
         assertEquals(schema, expected, actual);
-        assertEquals(droppedElement, warnings.contains(NULL_ELEMENTS));
-        assertEquals("one summary and one detail", droppedElement ? 2 : 0, warnings.size());
+        assertEquals("nothing is left out, so nothing warns", List.of(), warnings);
     }
 
     private Object randomRow(int maxElements, int nullElementIn10) {
@@ -311,6 +301,36 @@ public class ListExpanderTests extends ListReadTestCase {
         assertThat(e.getMessage(), containsString("[items.y] has a value in row [103] where [items.x] has no element"));
     }
 
+    /** A level no element can have, in a child that is not the reference, would bind the next value to the wrong element. */
+    public void testLevelAboveTheMaximumInAChildFails() {
+        PageReader x = pages(page(reps(0, 1, 0), defs(VALUE, VALUE, VALUE), 1));
+        PageReader y = pages(page(reps(0, 1, 0), defs(VALUE, VALUE + 1, VALUE), 1));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(Map.of("x", x, "y", y), 2, 64));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.y] in file [" + FILE + "]"));
+        assertThat(e.getMessage(), containsString("definition levels of [items.y]: level [5] is outside [0, 4]"));
+    }
+
+    /** The same when the value cannot be converted and the read drops such elements: the file is still malformed. */
+    public void testUnconvertibleValueWhereTheReferenceHasNoElementFails() {
+        dropsFailed = true;
+        coercionWarnings = new SkipWarnings("conversion", warnings::add);
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x; optional int64 y;"));
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.UNSIGNED_LONG)), FILE)
+            .plan();
+        assertSame(plan.fields().get(0).info(), plan.reference());
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 0), defs(VALUE, EMPTY_LIST), 1)),
+            "y",
+            pages(page(reps(0, 0), defs(VALUE, VALUE), -5))
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan, pages::get, 2, 100, 64, row -> true, blockFactory)
+        );
+        assertThat(e.getMessage(), containsString("[items.y] has a value in row [102] where [items.x] has no element"));
+    }
+
     public void testRowGroupStartingInsideARowFails() {
         Map<String, PageReader> pages = Map.of("x", pages(page(reps(1, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
         assertMalformed("[items.x] starts the row group after row [100] inside a row", pages, 2);
@@ -328,7 +348,7 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.x] has more than the [1] rows of the row group after row [100]", pages, 1);
     }
 
-    /** Counts the entries of dropped rows: whole rows, a row that goes on, and none for a row that only now turns out empty. */
+    /** Counts the entries of dropped rows: whole rows and a row that goes on. */
     public void testRemovedEntries() {
         int[] reps = reps(0, 1, 1, 0, 0);
         int[] defs = defs(VALUE, NULL_ELEMENT, VALUE, VALUE, NULL_ELEMENT);
@@ -342,7 +362,7 @@ public class ListExpanderTests extends ListReadTestCase {
         try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), true, 4, 0, blockFactory)) {
             int firstRow = 0;
             while (expander.nextBatch(2)) {
-                // Only the third row, which has nothing but a null element, and the last are kept.
+                // Only the third row, which is a null element, and the last are kept.
                 int from = firstRow;
                 int[] kept = IntStream.range(0, expander.rows()).filter(r -> from + r >= 2).toArray();
                 try (Expanded expanded = expander.read(kept, kept.length, blockFactory)) {
@@ -351,38 +371,46 @@ public class ListExpanderTests extends ListReadTestCase {
                 firstRow += expander.rows();
             }
         }
-        assertEquals(List.of("0 out, 2 removed", "0 out, 1 removed", "0 out, 1 removed", "1 out, 0 removed", "1 out, 0 removed"), batches);
+        assertEquals(List.of("0 out, 2 removed", "0 out, 1 removed", "1 out, 1 removed", "1 out, 0 removed"), batches);
     }
 
-    public void testNullElementsAreDroppedWithOneWarning() {
+    /** A null element is a row of nulls, wherever it is in its list, and nothing warns. */
+    public void testNullElementsGiveRows() {
         int[] reps = reps(0, 1, 1, 0, 1, 0);
         int[] defs = defs(NULL_ELEMENT, VALUE, NULL_ELEMENT, VALUE, NULL_FIELD, NULL_ELEMENT);
-        // The last row has only a null element, and still gives a row.
-        List<String> expected = List.of("0: [1, 10]", "1: [2, 11]", "1: [null, null]", "2: [null, null]");
+        List<String> expected = List.of(
+            "0: [null, null]",
+            "0: [1, 10]",
+            "0: [null, null]",
+            "1: [2, 11]",
+            "1: [null, null]",
+            "2: [null, null]"
+        );
         for (int batch = 1; batch < 8; batch++) {
             warnings.clear();
             Map<String, PageReader> pages = Map.of("x", pages(page(reps, defs, 1)), "y", pages(page(reps, defs, 10)));
             assertEquals("batch " + batch, expected, expandFake(pages, 3, batch));
-            assertEquals(List.of(ListExpander.NULL_ELEMENTS_SUMMARY, NULL_ELEMENTS), warnings);
+            assertEquals(List.of(), warnings);
         }
     }
 
-    /** Whether a row of null elements gives a row of its own is only known once the next page shows where it ends. */
-    public void testNullElementAtAPageEnd() {
+    /** Null elements at a page end and at a batch end are rows like any other. */
+    public void testNullElementsAcrossPages() {
         for (int batch = 1; batch < 6; batch++) {
             PageReader x = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1), v1(reps(1, 1), defs(2, 4), 2), v1(reps(0), defs(4), 3));
             PageReader y = pages(v1(reps(0, 0, 1, 1, 1, 0), defs(4, 2, 2, 2, 4, 4), 1));
+            List<String> nulls = Collections.nCopies(3, "1: [null, null]");
             List<String> rows = expandFake(Map.of("x", x, "y", y), 3, batch);
-            assertEquals("the row has an element after all", List.of("0: [1, 1]", "1: [2, 2]", "2: [3, 3]"), rows);
+            assertEquals(concat(List.of("0: [1, 1]"), nulls, List.of("1: [2, 2]", "2: [3, 3]")), rows);
             x = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1), v1(reps(1), defs(2), 2), v1(reps(0), defs(4), 2));
             y = pages(v1(reps(0, 0, 1, 1, 0), defs(4, 2, 2, 2, 4), 1));
             rows = expandFake(Map.of("x", x, "y", y), 3, batch);
-            assertEquals("the row has none", List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), rows);
+            assertEquals("a row of only null elements", concat(List.of("0: [1, 1]"), nulls, List.of("2: [2, 2]")), rows);
             // A page without entries after it, as the row's end.
             x = pages(v1(reps(0, 0), defs(4, 2), 1), v1(reps(1), defs(2), 2), v1(reps(), defs(), 2));
             y = pages(v1(reps(0, 0, 1), defs(4, 2, 2), 1));
             rows = expandFake(Map.of("x", x, "y", y), 2, batch);
-            assertEquals("the last row has none", List.of("0: [1, 1]", "1: [null, null]"), rows);
+            assertEquals("the last row", List.of("0: [1, 1]", "1: [null, null]", "1: [null, null]"), rows);
         }
     }
 
@@ -397,6 +425,10 @@ public class ListExpanderTests extends ListReadTestCase {
         assertEquals(List.of("0: [1, 1]", "2: [5, 5]"), expand(plan(), pages::get, 3, 0, 100, row -> row != 1, blockFactory));
     }
 
+    private static List<String> concat(List<String> first, List<String> middle, List<String> last) {
+        return Stream.of(first, middle, last).flatMap(List::stream).toList();
+    }
+
     /** With no child to read, only levels are: the values are not even valid. */
     public void testCountWithoutChildren() {
         ExpansionPlan plan = ExpansionPlan.resolve(
@@ -406,7 +438,11 @@ public class ListExpanderTests extends ListReadTestCase {
         ).plan();
         assertEquals(List.of(), plan.fields());
         PageReader sku = pages(page(reps(0, 1, 0, 0, 0, 1), defs(4, 3, 0, 1, 2, 4), 1));
-        assertEquals(List.of("0: []", "0: []", "1: []", "2: []", "3: []"), expand(plan, name -> sku, 4, 0, 3, row -> true, blockFactory));
+        // The last row has a null element and an element: two rows.
+        assertEquals(
+            List.of("0: []", "0: []", "1: []", "2: []", "3: []", "3: []"),
+            expand(plan, name -> sku, 4, 0, 3, row -> true, blockFactory)
+        );
     }
 
     /** An element of nothing but lists is counted from a leaf in one of them, whose further entries are no elements. */
@@ -445,7 +481,7 @@ public class ListExpanderTests extends ListReadTestCase {
             boolean succeeded = false;
             try {
                 List<DatasetField> read = List.of(value("sku", DataType.KEYWORD), value("qty", DataType.LONG));
-                assertEquals(4000, onRowGroup(file, factory, read, e -> drain(e, 500, r -> true, factory)).size());
+                assertEquals(6000, onRowGroup(file, factory, read, e -> drain(e, 500, r -> true, factory)).size());
                 succeeded = true;
             } catch (CircuitBreakingException e) {
                 tripped++;
@@ -467,18 +503,15 @@ public class ListExpanderTests extends ListReadTestCase {
         long value = 1;
         for (int r = 0; r < rows; r++) {
             int elements = rarely() ? 0 : between(1, 8);
-            boolean given = false;
             for (int e = 0; e < Math.max(1, elements); e++) {
                 reps.add(e == 0 ? 0 : 1);
                 defs.add(elements == 0 ? randomFrom(NULL_LIST, EMPTY_LIST) : randomIntBetween(0, 3) == 0 ? NULL_ELEMENT : VALUE);
                 if (defs.getLast() == VALUE) {
                     expected.add(r + ": [" + value + ", " + value + "]");
                     value++;
-                    given = true;
+                } else {
+                    expected.add(r + ": [null, null]");
                 }
-            }
-            if (given == false) {
-                expected.add(r + ": [null, null]");
             }
         }
         for (int batch : new int[] { 1, between(2, 9), 1000 }) {
@@ -503,37 +536,8 @@ public class ListExpanderTests extends ListReadTestCase {
         return levels.stream().mapToInt(Integer::intValue).toArray();
     }
 
-    /** A read that fails gives no answer, so it does not warn of what it would have left out. */
-    public void testNoWarningFromAReadThatFails() {
-        for (int nth = 0;; nth++) {
-            warnings.clear();
-            AtomicInteger untilTrip = new AtomicInteger(nth);
-            CircuitBreaker tripping = new LimitedBreaker("nth", ByteSizeValue.ofMb(64)) {
-                @Override
-                public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                    boolean trip = untilTrip.getAndDecrement() == 0;
-                    super.addEstimateBytesAndMaybeBreak(trip ? ByteSizeValue.ofGb(1).getBytes() : bytes, label);
-                }
-            };
-            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
-            PageReader x = pages(page(reps(0, 1, 1), defs(VALUE, NULL_ELEMENT, VALUE), 1));
-            PageReader y = pages(page(reps(0, 1, 1), defs(VALUE, NULL_ELEMENT, VALUE), 1));
-            try {
-                assertEquals(
-                    List.of("0: [1, 1]", "0: [2, 2]"),
-                    expand(plan(), Map.of("x", x, "y", y)::get, 1, 0, 64, row -> true, factory)
-                );
-                assertTrue(warnings.contains(NULL_ELEMENTS));
-                assertThat("charges that tripped", nth, greaterThan(2));
-                return;
-            } catch (CircuitBreakingException e) {
-                assertEquals("charge " + nth, List.of(), warnings);
-            }
-        }
-    }
-
-    /** A row of only null elements at a page end is given by a batch without entries; every charge of the read trips once. */
-    public void testBreakerTripInABatchWithoutEntries() {
+    /** A row of only null elements that ends a page; every charge of the read trips once. */
+    public void testBreakerTripWithNullElementsAtAPageEnd() {
         int trips = 0;
         for (boolean tripped = true; tripped; trips += tripped ? 1 : 0) {
             AtomicInteger untilTrip = new AtomicInteger(trips);
@@ -549,7 +553,7 @@ public class ListExpanderTests extends ListReadTestCase {
             PageReader y = pages(v1(reps(0, 0, 1, 1, 0), defs(4, 2, 2, 2, 4), 1));
             try {
                 List<String> rows = expand(plan(), Map.of("x", x, "y", y)::get, 3, 0, 64, row -> true, factory);
-                assertEquals(List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), rows);
+                assertEquals(List.of("0: [1, 1]", "1: [null, null]", "1: [null, null]", "1: [null, null]", "2: [2, 2]"), rows);
                 tripped = false;
             } catch (CircuitBreakingException e) {
                 tripped = true;
@@ -604,7 +608,10 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
-    /** An element with a value that cannot be converted gives no row, and takes no other element with it. */
+    /**
+     * An element with a value that cannot be converted gives no row, and takes no other element with it: a null element beside
+     * it keeps its row, and a row whose every element fails gives none.
+     */
     public void testElementsThatCannotBeConvertedAreDropped() throws IOException {
         dropsFailed = true;
         coercionWarnings = new SkipWarnings("conversion", warnings::add);
@@ -623,7 +630,9 @@ public class ListExpanderTests extends ListReadTestCase {
         String row = ": [" + qty + ", good]";
         for (int maxEntries : new int[] { 1, 2, 64 }) {
             for (int without : new int[] { -1, 0, 2 }) {
-                List<String> expected = new ArrayList<>(List.of("0" + row, "0" + row, "3: [null, null]", "4" + row));
+                List<String> expected = new ArrayList<>(
+                    List.of("0" + row, "0" + row, "2: [null, null]", "2: [null, null]", "3: [null, null]", "4" + row)
+                );
                 expected.removeIf(r -> r.startsWith(without + ":"));
                 int[] failed = new int[1];
                 List<String> actual = onRowGroup(
@@ -733,7 +742,6 @@ public class ListExpanderTests extends ListReadTestCase {
         long rowsBefore,
         BlockFactory factory
     ) {
-        SkipWarnings nullElements = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warnings::add);
         return new ListExpander(
             plan,
             pages,
@@ -744,7 +752,6 @@ public class ListExpanderTests extends ListReadTestCase {
             factory.breaker(),
             dropsFailed,
             coercionWarnings,
-            nullElements,
             warnings::add
         );
     }

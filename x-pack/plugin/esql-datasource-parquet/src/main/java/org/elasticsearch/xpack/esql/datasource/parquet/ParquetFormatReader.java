@@ -4466,10 +4466,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (pushedExpressions != null) {
             for (String name : pushedExpressions.predicateColumnNames()) {
-                boolean unrequestedChild = name.startsWith(list + ".") && ExpansionPlan.find(fileSchema, name, Type::isPrimitive) == null;
-                if (isExpanded(name) || unrequestedChild) {
+                if (isExpanded(name) || ExpansionPlan.isChildInFile(fileSchema, list, name)) {
                     throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands it");
                 }
+            }
+        }
+        if (dynamicThreshold != null) {
+            String name = dynamicThreshold.columnName();
+            if (isExpanded(name) || ExpansionPlan.isChildInFile(fileSchema, list, name)) {
+                throw new IllegalStateException("a sort's threshold on [" + name + "] cannot be pushed to a read that expands it");
             }
         }
     }

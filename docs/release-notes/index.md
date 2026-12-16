@@ -21,9 +21,6 @@ To check for security updates, go to [Security announcements for the Elastic sta
 % *
 
 ## 9.5.8 [elasticsearch-9.5.8-release-notes]
-```{applies_to}
-stack: ga 9.5.8
-```
 
 ### Features and enhancements [elasticsearch-9.5.8-features-enhancements]
 

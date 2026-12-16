@@ -12,7 +12,6 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
-import org.elasticsearch.xpack.esql.datasources.QueryBudgetedStorageObject.QueryPermitGuard;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -219,7 +218,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
-        QueryPermitGuard guard = new QueryPermitGuard(limiter::release);
+        PermitGuard guard = new PermitGuard(limiter::release);
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
         SubscribableListener<Void> ticket = limiter.acquireAsync(() -> cancelled.get() || cancel.getAsBoolean(), executor);
         ticket.addListener(new ActionListener<>() {
@@ -272,7 +271,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
             listener.onFailure(e);
             return () -> {};
         }
-        QueryPermitGuard guard = new QueryPermitGuard(limiter::release);
+        PermitGuard guard = new PermitGuard(limiter::release);
         try {
             return delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
@@ -307,7 +306,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         DirectBufferFactory factory,
         Executor executor,
         ActionListener<DirectReadBuffer> listener,
-        QueryPermitGuard guard,
+        PermitGuard guard,
         AtomicReference<Releasable> getHandle,
         AtomicBoolean cancelled
     ) {

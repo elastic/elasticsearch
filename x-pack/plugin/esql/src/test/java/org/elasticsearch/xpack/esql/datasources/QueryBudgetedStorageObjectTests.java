@@ -509,11 +509,11 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
         AtomicInteger responses = new AtomicInteger();
         AtomicInteger failures = new AtomicInteger();
 
-        try (MockLog mockLog = MockLog.capture(QueryBudgetedStorageObject.class)) {
+        try (MockLog mockLog = MockLog.capture(PermitGuard.class)) {
             mockLog.addExpectation(
                 new MockLog.ExceptionSeenEventExpectation(
                     "dropped callback throw logged",
-                    QueryBudgetedStorageObject.class.getCanonicalName(),
+                    PermitGuard.class.getCanonicalName(),
                     Level.WARN,
                     "async read failed after terminal completion",
                     IllegalStateException.class,

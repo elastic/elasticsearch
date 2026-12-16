@@ -12,6 +12,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -93,7 +94,9 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * {@link FetchPhaseMode#ALWAYS} plans it.
  * <p>
  * {@link #mode} turns the rule on and picks its mode. {@link FetchPhaseMode#ALWAYS} skips {@link #paysOff}. The rule
- * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}.
+ * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}. Query
+ * approximation checks the optimized plan again and turns it into plans that sample the rows. It doesn't know
+ * {@link Fetch} either, so an approximated plan stays eager.
  */
 public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan, LogicalOptimizerContext> {
     private static final Logger logger = LogManager.getLogger(PlanFetch.class);
@@ -114,6 +117,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (context.minimumVersion().supports(PLANNER_MINIMUM) == false) {
             // the query still runs, eagerly, also when it asks for the fetch phase
             return declined(plan, "a node of the cluster can't read fetch requests");
+        }
+        if (ApproximationPlan.is(plan)) {
+            // approximation checks the optimized plan again and fails on a Fetch
+            return declined(plan, "the query is approximated");
         }
         Shape shape = shape(plan);
         if (mode == FetchPhaseMode.AUTO) {

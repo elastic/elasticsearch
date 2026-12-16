@@ -360,3 +360,140 @@ id:keyword | v:integer | type:keyword | pvalue:double
 f1         | 1         | null         | null
 f2         | 1         | null         | null
 ;
+
+// INLINE STATS takes a child as a grouping, named by its text
+inlineStatsByAChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: inline_stats
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| INLINE STATS c = COUNT(*), m = MAX(a.host), e = COUNT(a.env) BY a.host
+| KEEP id, a.host, c, m, e
+| SORT id
+;
+
+id:keyword | a.host:keyword | c:long | m:keyword | e:long
+f1         | a              | 1      | a         | 1
+f2         | c              | 1      | c         | 0
+;
+
+// The grouping has the name of the map that it reads from
+inlineStatsByAGroupingWithTheNameOfTheMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: inline_stats
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| INLINE STATS c = COUNT(*) BY a = a.host
+| KEEP id, a, c
+| SORT id
+;
+
+id:keyword | a:keyword | c:long
+f1         | a         | 1
+f2         | c         | 1
+;
+
+inlineStatsOverChildrenWithoutAGrouping
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: inline_stats
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| INLINE STATS m = MAX(a.host), e = COUNT(a.env)
+| KEEP id, m, e
+| SORT id
+;
+
+id:keyword | m:keyword | e:long
+f1         | c         | 1
+f2         | c         | 1
+;
+
+// Each branch of a FORK reads from the map in its own scope
+forkReadsChildrenInEachBranch
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| FORK (WHERE a.host == "c") (WHERE a.env == "prod" | EVAL h = a.host)
+| KEEP id, _fork, h
+| SORT _fork, id
+;
+
+id:keyword | _fork:keyword | h:keyword
+f2         | fork1         | null
+f1         | fork2         | a
+;
+
+// The grouping [a] hides the map of that name from the aggregates, so [a.host] is under no map and is unmapped
+nullifyANameUnderAMapThatAGroupingHides
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| STATS v = VALUES(a.host) BY a = id
+| SORT a
+;
+
+v:null | a:keyword
+null   | f1
+null   | f2
+;
+
+// The map that an ENRICH brings in answers for a name that no column has
+readFromTheMapOfAnEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+| EVAL zone = attributes.zone
+| KEEP id, attributes.host, zone
+;
+
+id:keyword | attributes.host:keyword | zone:keyword
+k1         | k                       | L
+;
+
+// In an aggregate the name of a grouping is the grouping, and every other name under the map is read from it
+aggregateOverChildrenOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| STATS c = COUNT(*) WHERE a.env == "prod", m = MAX(a.host), e = VALUES(a.env) BY a.host
+| SORT a.host
+;
+
+c:long | m:keyword | e:keyword | a.host:keyword
+1      | a         | prod      | a
+0      | c         | null      | c
+;
+
+groupByAnAliasWithTheNameOfAChild
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| STATS m = MAX(a.env) BY a.env = a.host
+| SORT a.env
+;
+
+m:keyword | a.env:keyword
+a         | a
+c         | c
+;

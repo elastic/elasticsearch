@@ -10,15 +10,16 @@
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
+import org.elasticsearch.index.store.ShardCodecState;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The W the segments of one shard share, per field, and until there is one, the sum of its flushes' samples that the next
@@ -26,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * until a merge of its field takes it or a W is shared. State of the shard's {@link ShardCodecStateDirectory}; a writer
  * whose directory isn't wrapped gets a registry of its own.
  */
-final class AshProjectionRegistry implements Accountable {
+final class AshProjectionRegistry implements ShardCodecState {
 
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionRegistry.class) + 3
         * RamUsageEstimator.shallowSizeOfInstance(ConcurrentHashMap.class);
@@ -105,15 +106,29 @@ final class AshProjectionRegistry implements Accountable {
                 field,
                 (f, current) -> current != null && current.refused() == false ? current
                     : shared(f, originalDim, nDims).isPresent() || pendingSums.containsKey(f) ? null
-                    : new SecondMomentAccumulator(
-                        f,
-                        originalDim,
-                        requiredSampleSize,
-                        sum -> completed(f, new PendingSum(sum, originalDim, nDims)),
-                        breaker
-                    )
+                    : newAccumulator(f, originalDim, nDims, requiredSampleSize, breaker)
             )
         );
+    }
+
+    private SecondMomentAccumulator newAccumulator(
+        String field,
+        int originalDim,
+        int nDims,
+        int requiredSampleSize,
+        CircuitBreaker breaker
+    ) {
+        AtomicReference<SecondMomentAccumulator> accumulator = new AtomicReference<>();
+        accumulator.set(
+            new SecondMomentAccumulator(
+                field,
+                originalDim,
+                requiredSampleSize,
+                sum -> completed(field, accumulator.get(), new PendingSum(sum, originalDim, nDims)),
+                breaker
+            )
+        );
+        return accumulator.get();
     }
 
     /** Returns the field's {@link SecondMomentAccumulator} if one was started ({@link #accumulator}) and is still registered. */
@@ -121,11 +136,18 @@ final class AshProjectionRegistry implements Accountable {
         return Optional.ofNullable(accumulators.get(field)).filter(accumulator -> accumulator.refused() == false);
     }
 
-    /** Makes a completed sum the field's pending sum, and removes its accumulator, unless a W was shared meanwhile. */
-    void completed(String field, PendingSum pending) {
+    /**
+     * Makes the sum {@code accumulator} completed the field's pending sum, and removes the accumulator, unless it is no
+     * longer the field's, as when a W was shared or the transient state released meanwhile, or a W was shared meanwhile;
+     * otherwise drops the sum.
+     */
+    void completed(String field, SecondMomentAccumulator accumulator, PendingSum pending) {
+        if (accumulators.remove(field, accumulator) == false) {
+            pending.sum().close();
+            return;
+        }
         Pending previous = pendingSums.put(field, pending);
         assert previous == null : "a field's accumulator starts only without a pending sum";
-        accumulators.remove(field);
         // a W shared meanwhile dropped the pending sums before this one was put
         if (shared(field, pending.originalDim(), pending.nDims()).isPresent() && pendingSums.remove(field, pending)) {
             pending.sum().close();
@@ -177,6 +199,26 @@ final class AshProjectionRegistry implements Accountable {
                     : current
             );
             dropSum(field);
+        }
+    }
+
+    /**
+     * Discards the fields' accumulators and pending sums, releasing their reservations, and keeps their shared W. A sum a
+     * merge took is released by the merge; a batch building is released when its build ends; and the flushes of a field
+     * without a shared W start a new accumulator.
+     */
+    @Override
+    public void releaseTransientState() {
+        for (String field : accumulators.keySet()) {
+            SecondMomentAccumulator accumulator = accumulators.remove(field);
+            if (accumulator != null) {
+                accumulator.discard();
+            }
+        }
+        for (var entry : pendingSums.entrySet()) {
+            if (entry.getValue() instanceof PendingSum pending && pendingSums.remove(entry.getKey(), pending)) {
+                pending.sum().close();
+            }
         }
     }
 

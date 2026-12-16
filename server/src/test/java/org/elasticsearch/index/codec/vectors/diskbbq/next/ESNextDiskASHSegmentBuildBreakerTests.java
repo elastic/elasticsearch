@@ -303,4 +303,26 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
         }
         assertThat(breaker.getTrippedCount(), equalTo(0L));
     }
+
+    /**
+     * The sum a shard's flushes hold on the breaker is released when the shard goes inactive, after which a flush starts a
+     * new one, and when its directory closes.
+     */
+    public void testReleasingTheShardsTransientStateReleasesTheSum() throws IOException {
+        CircuitBreaker breaker = roomyBreaker();
+        ShardCodecStateDirectory dir = (ShardCodecStateDirectory) ShardCodecStateDirectory.wrap(newDirectory());
+        try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
+            flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+            assertThat("the sum so far", breaker.getUsed(), greaterThan(0L));
+            if (randomBoolean()) {
+                dir.releaseTransientState();
+                assertThat("released on going inactive", breaker.getUsed(), equalTo(0L));
+                flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+                assertThat("a new sum", breaker.getUsed(), greaterThan(0L));
+            }
+        } finally {
+            dir.close();
+        }
+        assertThat("released on close", breaker.getUsed(), equalTo(0L));
+    }
 }

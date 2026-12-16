@@ -123,6 +123,8 @@ import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.store.ShardCodecState;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.index.store.StoreUtils;
@@ -5405,6 +5407,7 @@ public class IndexShardTests extends IndexShardTestCase {
             }
         }
         assertEquals(4, segments.size());
+        CodecState codecState = ShardCodecStateDirectory.getOrCreate(shard.store().directory(), CodecState.class, CodecState::new);
 
         shard.flushOnIdle(0);
         assertFalse(shard.isActive());
@@ -5416,8 +5419,24 @@ public class IndexShardTests extends IndexShardTestCase {
                 assertTrue(segment.committed);
                 assertTrue(segment.search);
             }
+            assertThat("released once idle", codecState.released.get(), equalTo(1));
         });
         closeShards(shard);
+    }
+
+    /** Codec state of a shard that counts how often its transient state is released. */
+    private static final class CodecState implements ShardCodecState {
+        final AtomicInteger released = new AtomicInteger();
+
+        @Override
+        public void releaseTransientState() {
+            released.incrementAndGet();
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            return 0;
+        }
     }
 
     public void testFlushTimeExcludingWaiting() throws Exception {

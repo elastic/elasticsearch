@@ -30,7 +30,9 @@ import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresent;
 import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresentWith;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
@@ -164,6 +166,13 @@ public class AshProjectionRegistryTests extends ESTestCase {
         }
     }
 
+    /** Completes {@code pending} as the field's accumulator does, or as one no longer registered if it has none. */
+    private static void complete(AshProjectionRegistry registry, AshProjectionRegistry.PendingSum pending) {
+        SecondMomentAccumulator accumulator = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE)
+            .orElseGet(() -> new SecondMomentAccumulator("f", DIMS, FULL_SAMPLE, sum -> {}, NoopCircuitBreaker.INSTANCE));
+        registry.completed("f", accumulator, pending);
+    }
+
     private static AshProjectionRegistry.PendingSum pendingSum() {
         return pendingSum(NoopCircuitBreaker.INSTANCE);
     }
@@ -190,7 +199,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
         AshProjectionRegistry registry = registry();
         AshProjectionRegistry.PendingSum pending = pendingSum(breaker);
         long bytes = breaker.getUsed();
-        registry.completed("f", pending);
+        complete(registry, pending);
         assertThat(breaker.getUsed(), equalTo(bytes));
         if (randomBoolean()) {
             AshProjectionRegistry.PendingSum taken = registry.takePendingSum("f", DIMS, N_DIMS).orElseThrow();
@@ -202,7 +211,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
         }
         assertThat(breaker.getUsed(), equalTo(0L));
         registry.offer("f", learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
-        registry.completed("f", pendingSum(breaker));
+        complete(registry, pendingSum(breaker));
         assertThat("completed after a W is shared", breaker.getUsed(), equalTo(0L));
     }
 
@@ -221,7 +230,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
         long empty = registry.ramBytesUsed();
         registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE).orElseThrow();
         AshProjectionRegistry.PendingSum pending = pendingSum();
-        registry.completed("f", pending);
+        complete(registry, pending);
         assertThat(
             registry.ramBytesUsed(),
             equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + RamUsageEstimator.sizeOf(pending.sum().secondMoment()))
@@ -258,7 +267,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
     /** A merge learning W from the taken sum gets the W shared meanwhile by a full-sample flush, not its own. */
     public void testOfferReturnsProjectionSharedWhileLearning() {
         AshProjectionRegistry registry = registry();
-        registry.completed("f", pendingSum());
+        complete(registry, pendingSum());
         registry.takePendingSum("f", DIMS, N_DIMS).orElseThrow();
         AshProjectionMatrix flushed = learned(N_DIMS, FULL_SAMPLE);
         assertThat(registry.offer("f", flushed, FULL_SAMPLE), sameInstance(flushed));
@@ -272,7 +281,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
     public void testSharedProjectionDropsPendingSum() {
         AshProjectionRegistry registry = registry();
         long empty = registry.ramBytesUsed();
-        registry.completed("f", pendingSum());
+        complete(registry, pendingSum());
         AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
         if (randomBoolean()) {
             registry.replace("f", learned(N_DIMS, FULL_SAMPLE), full, FULL_SAMPLE);
@@ -280,7 +289,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
             registry.offer("f", full, FULL_SAMPLE);
         }
         assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
-        registry.completed("f", pendingSum());
+        complete(registry, pendingSum());
         assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
         assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
     }
@@ -292,5 +301,33 @@ public class AshProjectionRegistryTests extends ESTestCase {
         registry.offer("f", matrix, FULL_SAMPLE);
         long withMatrix = registry.ramBytesUsed();
         assertThat(withMatrix - empty, greaterThanOrEqualTo(matrix.ramBytesUsed()));
+    }
+
+    /**
+     * Releasing the transient state drops accumulators and pending sums, releasing their reservations, and keeps the shared
+     * W; a sum a merge took stays reserved until the merge closes it, and fields without a W start new accumulators.
+     */
+    public void testReleasingTransientStateKeepsOnlySharedProjections() {
+        CircuitBreaker breaker = ESNextDiskASHSegmentBuildBreakerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        AshProjectionRegistry registry = registry();
+        complete(registry, pendingSum(breaker));
+        boolean taken = randomBoolean();
+        Optional<AshProjectionRegistry.PendingSum> learning = taken ? registry.takePendingSum("f", DIMS, N_DIMS) : Optional.empty();
+        SecondMomentAccumulator accumulator = registry.accumulator("g", DIMS, N_DIMS, FULL_SAMPLE, breaker).orElseThrow();
+        AshProjectionMatrix shared = learned(N_DIMS, FULL_SAMPLE);
+        registry.offer("h", shared, FULL_SAMPLE);
+
+        registry.releaseTransientState();
+        assertThat(registry.shared("h", DIMS, N_DIMS), isPresentWith(sameInstance(shared)));
+        assertThat(registry.startedAccumulator("g"), isEmpty());
+        assertThat(registry.accumulator("g", DIMS, N_DIMS, FULL_SAMPLE, breaker), isPresentWith(not(sameInstance(accumulator))));
+        assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
+        if (taken) {
+            assertThat("held by the merge", breaker.getUsed(), greaterThan(0L));
+            learning.orElseThrow().sum().close();
+            registry.abandonPendingSum("f");
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, breaker), isPresent());
     }
 }

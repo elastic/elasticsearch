@@ -20,7 +20,6 @@ import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
-import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.lucene.Lucene;
@@ -36,6 +35,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -137,6 +137,30 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
         }
     }
 
+    /** Releasing the transient state reaches each state, as when the shard goes inactive, and so does closing the directory. */
+    public void testReleaseTransientStateReachesStates() throws IOException {
+        ShardCodecStateDirectory stateDirectory = new ShardCodecStateDirectory(newDirectory());
+        StateA a = ShardCodecStateDirectory.getOrCreate(stateDirectory, StateA.class, StateA::new);
+        ShardCodecStateDirectory.getOrCreate(stateDirectory, StateB.class, StateB::new);
+        stateDirectory.releaseTransientState();
+        assertThat(a.released.get(), equalTo(1));
+        stateDirectory.close();
+        assertThat(a.released.get(), equalTo(2));
+    }
+
+    /** A {@link Store} releases its codecs' transient state when asked, and when it closes. */
+    public void testStoreReleasesTransientState() throws IOException {
+        ShardId shardId = new ShardId("index", "_na_", 1);
+        Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(), new DummyShardLock(shardId));
+        StateA state = ShardCodecStateDirectory.getOrCreate(store.directory(), StateA.class, StateA::new);
+        store.releaseTransientCodecState();
+        assertThat(state.released.get(), equalTo(1));
+        store.close();
+        assertThat(state.released.get(), equalTo(2));
+        store.releaseTransientCodecState();
+        assertThat("closed", state.released.get(), equalTo(2));
+    }
+
     private static void assertSegmentsReachState(List<SegmentInfo> segments, int expectedSegments, String expectedSource, StateA state) {
         assertThat(segments, hasSize(expectedSegments));
         for (SegmentInfo segment : segments) {
@@ -162,14 +186,21 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
         return infos;
     }
 
-    private static final class StateA implements Accountable {
+    private static final class StateA implements ShardCodecState {
+        final AtomicInteger released = new AtomicInteger();
+
+        @Override
+        public void releaseTransientState() {
+            released.incrementAndGet();
+        }
+
         @Override
         public long ramBytesUsed() {
             return 1000;
         }
     }
 
-    private static final class StateB implements Accountable {
+    private static final class StateB implements ShardCodecState {
         @Override
         public long ramBytesUsed() {
             return 2000;

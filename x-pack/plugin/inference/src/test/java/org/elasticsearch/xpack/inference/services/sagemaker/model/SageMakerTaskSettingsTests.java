@@ -11,7 +11,7 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.xpack.inference.services.InferenceSettingsTestCase;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerStoredTaskSchema;
-import org.elasticsearch.xpack.inference.services.sagemaker.schema.openai.SageMakerOpenAiTaskSettings;
+import org.elasticsearch.xpack.inference.services.sagemaker.schema.openai.TestSageMakerTaskSchemas;
 
 import java.io.IOException;
 import java.util.Map;
@@ -95,7 +95,7 @@ public class SageMakerTaskSettingsTests extends InferenceSettingsTestCase<SageMa
      */
     private static SageMakerStoredTaskSchema differentApiTaskSettings(SageMakerStoredTaskSchema current) {
         if (SageMakerStoredTaskSchema.NO_OP.equals(current)) {
-            return new SageMakerOpenAiTaskSettings(randomAlphaOfLength(8));
+            return TestSageMakerTaskSchemas.openAiWithUser(randomAlphaOfLength(8));
         }
         return SageMakerStoredTaskSchema.NO_OP;
     }

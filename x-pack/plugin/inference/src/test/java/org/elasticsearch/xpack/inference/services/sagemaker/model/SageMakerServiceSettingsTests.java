@@ -18,7 +18,7 @@ import org.elasticsearch.xpack.inference.services.ServiceFields;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerSchemas;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerSchemasTests;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerStoredServiceSchema;
-import org.elasticsearch.xpack.inference.services.sagemaker.schema.elastic.ElasticTextEmbeddingPayload;
+import org.elasticsearch.xpack.inference.services.sagemaker.schema.elastic.TestElasticApiServiceSettings;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -173,7 +173,7 @@ public class SageMakerServiceSettingsTests extends InferenceSettingsTestCase<Sag
      */
     private static SageMakerStoredServiceSchema differentApiServiceSettings(SageMakerStoredServiceSchema current) {
         if (SageMakerStoredServiceSchema.NO_OP.equals(current)) {
-            return new ElasticTextEmbeddingPayload.ApiServiceSettings(
+            return TestElasticApiServiceSettings.apiServiceSettings(
                 randomIntBetween(1, 100),
                 randomBoolean(),
                 randomFrom(SimilarityMeasure.values()),

@@ -11,6 +11,8 @@ description: How ES|QL queries fields that aren't in the index mapping, using th
 {{esql}} can query fields that are not defined in your index mapping, with no reindex and no change to the mapping. The [`SET unmapped_fields`](directives/set.md#esql-unmapped_fields) directive controls how each query handles them.
 
 An unmapped field is a field in indexed documents that the index' mapping does not define. By default, {{esql}} treats such fields as `null` and returns an error if a referenced field is not mapped in any index.
+The same applies when a wildcard index pattern matches no indices: `FROM` alone returns no rows, but a query that references a field fails with an `Unknown column` error.
+To return no rows instead of an error, set `unmapped_fields` to `NULLIFY`.
 
 For more about how `NULL` behaves in expressions, filters, sorting, and aggregation, refer to [Working with NULL values in {{esql}}](/reference/query-languages/esql/esql-null-values.md).
 

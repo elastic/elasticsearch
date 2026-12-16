@@ -638,3 +638,8 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
+- class: org.elasticsearch.xpack.esql.action.TransportEsqlStreamQueryActionIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testConsumerFailureAfterTheQueryFinishedFailsTheAction
+  issue: https://github.com/elastic/elasticsearch/issues/170706

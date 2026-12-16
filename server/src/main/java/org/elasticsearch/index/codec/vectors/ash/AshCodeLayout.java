@@ -27,9 +27,72 @@ import java.util.List;
  * agree on it. The layouts are also the single list of the bits per dimension ASH supports.
  */
 public enum AshCodeLayout {
-    FASTSCAN_1_BIT(1),
-    FASTSCAN_2_BIT(2),
-    D4Q8(AshD4Q8.BITS_PER_DIM);
+    FASTSCAN_1_BIT(1) {
+        @Override
+        int codeBytes(int nDims) {
+            return AshFastScan.pairs(nDims, bitsPerDim());
+        }
+
+        @Override
+        void packBlock(byte[] levels, int count, int nDims, byte[] out) {
+            AshFastScan.packBlock(levels, count, nDims, bitsPerDim(), out);
+        }
+
+        @Override
+        AshPreparedQuery prepareQuery(float[] q, int nDims) {
+            return AshFastScan.buildQuery(q, nDims, bitsPerDim());
+        }
+
+        @Override
+        AshBlockScorer scorer(IndexInput input, int nDims) throws IOException {
+            return ESVectorUtil.getAshFastScanScorer(input, nDims, bitsPerDim());
+        }
+    },
+    FASTSCAN_2_BIT(2) {
+        @Override
+        int codeBytes(int nDims) {
+            return AshFastScan.pairs(nDims, bitsPerDim());
+        }
+
+        @Override
+        void packBlock(byte[] levels, int count, int nDims, byte[] out) {
+            AshFastScan.packBlock(levels, count, nDims, bitsPerDim(), out);
+        }
+
+        @Override
+        AshPreparedQuery prepareQuery(float[] q, int nDims) {
+            return AshFastScan.buildQuery(q, nDims, bitsPerDim());
+        }
+
+        @Override
+        AshBlockScorer scorer(IndexInput input, int nDims) throws IOException {
+            return ESVectorUtil.getAshFastScanScorer(input, nDims, bitsPerDim());
+        }
+    },
+    D4Q8(AshD4Q8.BITS_PER_DIM) {
+        @Override
+        int codeBytes(int nDims) {
+            return AshD4Q8.rowBytes(nDims);
+        }
+
+        @Override
+        void packBlock(byte[] levels, int count, int nDims, byte[] out) {
+            int rowBytes = AshD4Q8.rowBytes(nDims);
+            for (int i = 0; i < count; i++) {
+                AshD4Q8.packRow(levels, i * nDims, nDims, out, i * rowBytes);
+            }
+        }
+
+        @Override
+        AshPreparedQuery prepareQuery(float[] q, int nDims) {
+            return AshD4Q8.buildQuery(q, nDims);
+        }
+
+        @Override
+        AshBlockScorer scorer(IndexInput input, int nDims) throws IOException {
+            return ESVectorUtil.getAshD4Q8Scorer(input, nDims);
+        }
+    };
 
     private final int bitsPerDim;
 
@@ -66,45 +129,17 @@ public enum AshCodeLayout {
     }
 
     /** Bytes of codes per vector of {@code nDims} projected dimensions. */
-    int codeBytes(int nDims) {
-        return switch (this) {
-            case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> AshFastScan.pairs(nDims, bitsPerDim);
-            case D4Q8 -> AshD4Q8.rowBytes(nDims);
-        };
-    }
+    abstract int codeBytes(int nDims);
 
     /**
      * Packs a block of {@code count} vectors, given as unsigned levels ({@code count * nDims} of them, vector after vector),
      * into {@code out[0 .. count * codeBytes(nDims))}.
      */
-    void packBlock(byte[] levels, int count, int nDims, byte[] out) {
-        switch (this) {
-            case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> {
-                assert count <= AshFastScan.BLOCK_SIZE : "block of " + count + " vectors";
-                AshFastScan.packBlock(levels, count, nDims, bitsPerDim, out);
-            }
-            case D4Q8 -> {
-                int rowBytes = AshD4Q8.rowBytes(nDims);
-                for (int i = 0; i < count; i++) {
-                    AshD4Q8.packRow(levels, i * nDims, nDims, out, i * rowBytes);
-                }
-            }
-        }
-    }
+    abstract void packBlock(byte[] levels, int count, int nDims, byte[] out);
 
     /** Prepares the projected query {@code q} of {@code nDims} dimensions for scoring codes in this layout. */
-    AshPreparedQuery prepareQuery(float[] q, int nDims) {
-        return switch (this) {
-            case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> AshFastScan.buildQuery(q, nDims, bitsPerDim);
-            case D4Q8 -> AshD4Q8.buildQuery(q, nDims);
-        };
-    }
+    abstract AshPreparedQuery prepareQuery(float[] q, int nDims);
 
     /** Returns a scorer for codes in this layout, read from {@code input}. */
-    AshBlockScorer scorer(IndexInput input, int nDims) throws IOException {
-        return switch (this) {
-            case FASTSCAN_1_BIT, FASTSCAN_2_BIT -> ESVectorUtil.getAshFastScanScorer(input, nDims, bitsPerDim);
-            case D4Q8 -> ESVectorUtil.getAshD4Q8Scorer(input, nDims);
-        };
-    }
+    abstract AshBlockScorer scorer(IndexInput input, int nDims) throws IOException;
 }

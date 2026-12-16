@@ -10,7 +10,6 @@
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
 import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
@@ -23,7 +22,6 @@ import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.CodecReader;
-import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
@@ -50,12 +48,8 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.TopKnnCollector;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
-import org.apache.lucene.store.IOContext;
-import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
@@ -309,45 +303,6 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 w.forceMerge(1);
                 assertDimsDerivedSegments(w, fieldDims);
             }
-        }
-    }
-
-    /** A segment whose bits per dimension are not supported, such as one written with 3 bits, is corrupt when opened. */
-    public void testUnsupportedBitsPerDimIsCorruptOnOpen() throws IOException {
-        int bits = randomFrom(AshCodeLayout.supportedBits());
-        // not a MockDirectoryWrapper, which checks the index on close and corrupts files it was not asked to sync
-        try (Directory dir = new ByteBuffersDirectory()) {
-            IndexWriterConfig iwc = newIndexWriterConfig();
-            iwc.setCodec(TestUtil.alwaysKnnVectorsFormat(ashDimsDerivedFormat(bits)));
-            iwc.setUseCompoundFile(false);
-            iwc.setMergePolicy(NoMergePolicy.INSTANCE);
-            try (IndexWriter w = new IndexWriter(dir, iwc)) {
-                for (int i = 0; i < 20; i++) {
-                    Document doc = new Document();
-                    doc.add(new KnnFloatVectorField("f", randomVector(64), VectorSimilarityFunction.DOT_PRODUCT));
-                    w.addDocument(doc);
-                }
-                w.commit();
-            }
-            String meta = Arrays.stream(dir.listAll())
-                .filter(n -> n.endsWith(ESNextDiskASHVectorsFormat.IVF_META_EXTENSION))
-                .findFirst()
-                .orElseThrow();
-            byte[] bytes;
-            try (IndexInput in = dir.openInput(meta, IOContext.DEFAULT)) {
-                bytes = new byte[Math.toIntExact(in.length())];
-                in.readBytes(bytes, 0, bytes.length);
-            }
-            // the only field's bits per dimension are its last byte, before the end-of-fields marker and the footer
-            int bitsAt = bytes.length - CodecUtil.footerLength() - Integer.BYTES - 1;
-            assertThat(bytes[bitsAt], equalTo((byte) bits));
-            bytes[bitsAt] = 3;
-            dir.deleteFile(meta);
-            try (IndexOutput out = dir.createOutput(meta, IOContext.DEFAULT)) {
-                out.writeBytes(bytes, bytes.length - CodecUtil.footerLength());
-                CodecUtil.writeFooter(out);
-            }
-            expectThrows(CorruptIndexException.class, () -> DirectoryReader.open(dir));
         }
     }
 

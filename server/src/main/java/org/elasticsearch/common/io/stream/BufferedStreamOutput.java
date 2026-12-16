@@ -245,7 +245,7 @@ public class BufferedStreamOutput extends StreamOutput {
     @Override
     public void writeVIntArray(int[] values) throws IOException {
         int position = this.position;
-        if ((values.length + 1) * MAX_VINT_BYTES <= endPosition - position) {
+        if ((/* beware overflow */ (long) values.length + 1) * MAX_VINT_BYTES <= endPosition - position) {
             position = putVInt(buffer, values.length, position);
             for (var value : values) {
                 position = putVInt(buffer, value, position);
@@ -363,7 +363,12 @@ public class BufferedStreamOutput extends StreamOutput {
     public void writeString(String str) throws IOException {
         final int charCount = str.length();
         int position = this.position;
+<<<<<<< HEAD
         if (MAX_VINT_BYTES + charCount * MAX_CHAR_BYTES <= endPosition - position) {
+=======
+        if (MAX_VINT_BYTES + /* beware overflow */ (long) charCount * MAX_CHAR_BYTES <= endPosition - position) {
+            final var buffer = this.buffer;
+>>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
             position = putVInt(buffer, charCount, position);
             for (int i = 0; i < charCount; i++) {
                 position = putCharUtf8(buffer, str.charAt(i), position);
@@ -381,7 +386,12 @@ public class BufferedStreamOutput extends StreamOutput {
         } else {
             final int charCount = str.length();
             int position = this.position;
+<<<<<<< HEAD
             if (1 + MAX_VINT_BYTES + charCount * MAX_CHAR_BYTES <= endPosition - position) {
+=======
+            if (1 + MAX_VINT_BYTES + /* beware overflow */ (long) charCount * MAX_CHAR_BYTES <= endPosition - position) {
+                final var buffer = this.buffer;
+>>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
                 buffer[position++] = (byte) 1;
                 position = putVInt(buffer, charCount, position);
                 for (int i = 0; i < charCount; i++) {
@@ -399,7 +409,12 @@ public class BufferedStreamOutput extends StreamOutput {
     public void writeGenericString(String str) throws IOException {
         final int charCount = str.length();
         int position = this.position;
+<<<<<<< HEAD
         if (1 + MAX_VINT_BYTES + charCount * MAX_CHAR_BYTES <= endPosition - position) {
+=======
+        if (1 + MAX_VINT_BYTES + /* beware overflow */ (long) charCount * MAX_CHAR_BYTES <= endPosition - position) {
+            final var buffer = this.buffer;
+>>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
             buffer[position++] = (byte) 0;
             position = putVInt(buffer, charCount, position);
             for (int i = 0; i < charCount; i++) {
@@ -430,6 +445,7 @@ public class BufferedStreamOutput extends StreamOutput {
         }
     }
 
+<<<<<<< HEAD
     private static int putCharUtf8(byte[] buffer, int c, int position) {
         if (c <= 0x7F) {
             buffer[position++] = ((byte) c);
@@ -437,6 +453,22 @@ public class BufferedStreamOutput extends StreamOutput {
             buffer[position++] = ((byte) (0xE0 | c >> 12 & 0x0F));
             buffer[position++] = ((byte) (0x80 | c >> 6 & 0x3F));
             buffer[position++] = ((byte) (0x80 | c >> 0 & 0x3F));
+=======
+    @Override
+    public void writeText(Text text) throws IOException {
+        if (text.hasBytes()) {
+            super.writeText(text);
+            return;
+        }
+        final String str = text.string();
+        final int byteLength = UnicodeUtil.calcUTF16toUTF8Length(str, 0, str.length());
+        final int position = this.position;
+        if (/* beware overflow */ byteLength <= endPosition - position - Integer.BYTES) {
+            ByteUtils.writeIntBE(byteLength, buffer, position);
+            final int end = UnicodeUtil.UTF16toUTF8(str, 0, str.length(), buffer, position + Integer.BYTES);
+            assert end == position + Integer.BYTES + byteLength : end + " vs " + position + " plus " + byteLength;
+            this.position = end;
+>>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
         } else {
             buffer[position++] = ((byte) (0xC0 | c >> 6 & 0x1F));
             buffer[position++] = ((byte) (0x80 | c >> 0 & 0x3F));

@@ -11,6 +11,7 @@ package org.elasticsearch.index.mapper.extras;
 
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressedXContent;
@@ -21,7 +22,11 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.SourceToParse;
+import org.elasticsearch.index.query.ExistsQueryBuilder;
+import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.hamcrest.CoreMatchers;
@@ -85,6 +90,28 @@ public class RankFeatureMetaFieldMapperTests extends MapperServiceTestCase {
             e.getCause().getMessage(),
             CoreMatchers.containsString("Field [" + rfMetaField + "] is a metadata field and cannot be added inside a document.")
         );
+    }
+
+    public void testExistsQueryIsBadRequest() throws Exception {
+        MapperService mapperService = createMapperService(fieldMapping(b -> b.field("type", "rank_feature")));
+        SearchExecutionContext context = createSearchExecutionContext(mapperService);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new ExistsQueryBuilder(RankFeatureMetaFieldMapper.NAME).toQuery(context)
+        );
+        assertEquals("Cannot run exists query on [_feature]", e.getMessage());
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
+    }
+
+    public void testTermQueryIsBadRequest() throws Exception {
+        MapperService mapperService = createMapperService(fieldMapping(b -> b.field("type", "rank_feature")));
+        SearchExecutionContext context = createSearchExecutionContext(mapperService);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new TermQueryBuilder(RankFeatureMetaFieldMapper.NAME, "field").toQuery(context)
+        );
+        assertEquals("The [_feature] field may not be queried directly", e.getMessage());
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
     }
 
     @Override

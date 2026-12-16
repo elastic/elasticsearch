@@ -265,7 +265,8 @@ public class SystemIndexStreamWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder builder) {
+        public void append(EscfBulkWriter.Batch batch) {
+            EscfBatchBuilder builder = batch.byRow();
             String streamId = metadata.streamId();
             EscfRowBuffer row = builder.beginRow();
             stringField(row, STREAM_ID_FIELD, streamId);
@@ -349,7 +350,8 @@ public class SystemIndexStreamWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder builder) {
+        public void append(EscfBulkWriter.Batch batch) {
+            EscfBatchBuilder builder = batch.byRow();
             byte[] streamIdBytes = streamId.getBytes(StandardCharsets.UTF_8);
             EscfRowBuffer row = builder.beginRow();
             row.stringField(STREAM_ID_FIELD, streamIdBytes, 0, streamIdBytes.length);

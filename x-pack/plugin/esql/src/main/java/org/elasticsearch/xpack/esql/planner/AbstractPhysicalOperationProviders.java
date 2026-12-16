@@ -208,9 +208,7 @@ public abstract class AbstractPhysicalOperationProviders {
                 supplierContexts::add,
                 context
             );
-            if (aggregatorMode == AggregatorMode.INITIAL
-                && aggregateExec instanceof TimeSeriesAggregateExec == false
-                && context.queryPragmas().fuseLastAggregations()) {
+            if (aggregatorMode == AggregatorMode.INITIAL && aggregateExec instanceof TimeSeriesAggregateExec == false) {
                 supplierContexts = fuseLastAggregations(supplierContexts);
             }
             for (AggFunctionSupplierContext s : supplierContexts) {

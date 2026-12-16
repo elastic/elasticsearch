@@ -15,14 +15,11 @@ import java.util.List;
  * Supplies {@link FusedLastBytesRefByLongGroupingAggregatorFunction}: {@code count} grouped {@code LAST}
  * aggregations of {@code BytesRef} values over one {@code long} sort column, reading raw rows.
  */
-public final class FusedLastBytesRefByLongAggregatorFunctionSupplier implements AggregatorFunctionSupplier {
-    private final int count;
-
-    public FusedLastBytesRefByLongAggregatorFunctionSupplier(int count) {
+public record FusedLastBytesRefByLongAggregatorFunctionSupplier(int count) implements AggregatorFunctionSupplier {
+    public FusedLastBytesRefByLongAggregatorFunctionSupplier {
         if (count < 2) {
             throw new IllegalArgumentException("fusing LAST needs at least two aggregations, got " + count);
         }
-        this.count = count;
     }
 
     @Override

@@ -7,10 +7,9 @@
 
 package org.elasticsearch.compute.aggregation;
 
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
@@ -18,6 +17,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.compute.test.RandomBlock;
 import org.elasticsearch.core.Releasables;
 
 import java.util.ArrayList;
@@ -142,22 +142,7 @@ public class FusedLastBytesRefByLongGroupingAggregatorFunctionTests extends Comp
         Block[] blocks = new Block[valueCount + 1];
         try {
             for (int c = 0; c < valueCount; c++) {
-                try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(rows)) {
-                    for (int r = 0; r < rows; r++) {
-                        int count = randomFrom(0, 1, 1, 1, 2);
-                        if (count == 0) {
-                            builder.appendNull();
-                        } else if (count == 1) {
-                            builder.appendBytesRef(new BytesRef(randomAlphaOfLength(between(0, 8))));
-                        } else {
-                            builder.beginPositionEntry();
-                            builder.appendBytesRef(new BytesRef(randomAlphaOfLength(3)));
-                            builder.appendBytesRef(new BytesRef(randomAlphaOfLength(3)));
-                            builder.endPositionEntry();
-                        }
-                    }
-                    blocks[c] = builder.build();
-                }
+                blocks[c] = RandomBlock.randomBlock(blockFactory, ElementType.BYTES_REF, rows, true, 1, 2, 0, 0).block();
             }
             try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(rows)) {
                 for (int r = 0; r < rows; r++) {

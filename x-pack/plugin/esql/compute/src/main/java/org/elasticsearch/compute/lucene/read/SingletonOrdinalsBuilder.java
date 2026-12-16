@@ -225,16 +225,10 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                     }
                     offsets[uniqueCount] = copies.length();
 
-                    // Remap once before allocating: copies contains each term only once, but the output repeats it for every match.
-                    long byteCount = 0;
-                    for (int i = 0; i < expectedCount; i++) {
-                        if (ords[i] != -1) {
-                            int o = Arrays.binarySearch(sortedOrds, 0, uniqueCount, ords[i]);
-                            assert 0 <= o && o < uniqueCount;
-                            ords[i] = o;
-                            byteCount += offsets[o + 1] - offsets[o];
-                        }
-                    }
+                    // With no repeats or nulls, the dictionary already contains exactly the bytes we need.
+                    boolean allDistinct = uniqueCount == expectedCount;
+                    boolean contiguous = maxOrd - minOrd == uniqueCount - 1;
+                    long byteCount = allDistinct ? copies.length() : remapAndCountBytes(sortedOrds, uniqueCount, offsets);
 
                     /*
                      * It'd be better if BytesRefBlock could run off of a deduplicated list of
@@ -245,12 +239,16 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                     try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount, byteCount)) {
                         for (int i = 0; i < expectedCount; i++) {
                             int o = ords[i];
-                            if (o == -1) {
+                            if (allDistinct) {
+                                o = contiguous ? o - minOrd : Arrays.binarySearch(sortedOrds, o);
+                                assert o >= 0 && sortedOrds[o] == ords[i];
+                            } else if (o == -1) {
                                 builder.appendNull();
                                 continue;
+                            } else {
+                                // A subsequent build needs the original Lucene ordinals.
+                                ords[i] = sortedOrds[o];
                             }
-                            // A subsequent build needs the original Lucene ordinals.
-                            ords[i] = sortedOrds[o];
                             scratch.offset = offsets[o];
                             scratch.length = offsets[o + 1] - scratch.offset;
                             builder.appendBytesRef(scratch);
@@ -264,6 +262,19 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
         } catch (IOException e) {
             throw new UncheckedIOException("error resolving ordinals", e);
         }
+    }
+
+    private long remapAndCountBytes(int[] sortedOrds, int uniqueCount, int[] offsets) {
+        long byteCount = 0;
+        for (int i = 0; i < expectedCount; i++) {
+            if (ords[i] != -1) {
+                int o = Arrays.binarySearch(sortedOrds, 0, uniqueCount, ords[i]);
+                assert 0 <= o && o < uniqueCount;
+                ords[i] = o;
+                byteCount += offsets[o + 1] - offsets[o];
+            }
+        }
+        return byteCount;
     }
 
     @Override

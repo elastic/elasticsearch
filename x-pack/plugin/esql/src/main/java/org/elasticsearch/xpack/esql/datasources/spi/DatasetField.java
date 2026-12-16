@@ -12,13 +12,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
-import java.util.function.BiPredicate;
+import java.util.function.Predicate;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -123,67 +122,28 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     }
 
     /**
-     * This field with only the children on the given paths, such as {@code _element.sku} for a child of a list's element. The
-     * last child a path names is kept whole. A list always keeps its element.
-     *
-     * @throws IllegalArgumentException when a path names nothing
+     * This field with only the leaves that {@code keep} takes by their path, which is the path {@link #leaves()} gives them.
+     * A struct is kept for the leaves kept below it, and never for its own name. A list or a map below this field is one
+     * leaf, kept whole or not at all. A list always keeps its element.
      */
-    public DatasetField prune(Collection<String> paths) {
-        for (String path : paths) {
-            if (has(path) == false) {
-                throw new IllegalArgumentException("field [" + name + "] has nothing at [" + path + "]");
-            }
-        }
-        return keep(paths, true);
+    public DatasetField retainLeaves(Predicate<String> keep) {
+        return retain("", keep);
     }
 
-    /**
-     * As {@link #prune}, but a path that names nothing is left out, and so is one that names a struct: a struct's children
-     * are kept only by their own paths. A list or a map below this field is kept whole or not at all, so a path that goes
-     * through one names nothing.
-     */
-    public DatasetField pruneToExisting(Collection<String> paths) {
-        return keep(paths, false);
-    }
-
-    private DatasetField keep(Collection<String> paths, boolean wholeStructs) {
-        Map<String, List<String>> below = new HashMap<>();
-        if (kind == Kind.LIST) {
-            below.put(ELEMENT_NAME, new ArrayList<>());
-        }
+    private DatasetField retain(String prefix, Predicate<String> keep) {
         Map<String, DatasetField> kept = new HashMap<>();
-        for (String path : paths) {
-            DatasetField named = children.get(path);
-            if (named != null && (wholeStructs || named.kind != Kind.STRUCT)) {
-                kept.put(path, named);
-            }
-            forEachSplit(path, (child, rest) -> {
-                if ((wholeStructs || child.kind == Kind.STRUCT) && child.has(rest)) {
-                    below.computeIfAbsent(child.name(), n -> new ArrayList<>()).add(rest);
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                DatasetField narrowed = child.retain(path + ".", keep);
+                if (narrowed.children.isEmpty() == false || kind == Kind.LIST) {
+                    kept.put(child.name(), narrowed);
                 }
-                return false;
-            });
-        }
-        below.forEach((child, rest) -> kept.computeIfAbsent(child, n -> children.get(n).keep(rest, wholeStructs)));
-        return new DatasetField(name, kind, dataType, nullable, kept);
-    }
-
-    private boolean has(String path) {
-        return children.containsKey(path) || forEachSplit(path, DatasetField::has);
-    }
-
-    /**
-     * Calls {@code use} with each child that {@code path} can go through and the rest of the path, until it returns true. A
-     * name can have dots, so there can be more than one.
-     */
-    private boolean forEachSplit(String path, BiPredicate<DatasetField, String> use) {
-        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1)) {
-            DatasetField child = children.get(path.substring(0, dot));
-            if (child != null && use.test(child, path.substring(dot + 1))) {
-                return true;
+            } else if (kind == Kind.LIST || keep.test(path)) {
+                kept.put(child.name(), child);
             }
         }
-        return false;
+        return new DatasetField(name, kind, dataType, nullable, kept);
     }
 
     /**

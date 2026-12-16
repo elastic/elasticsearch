@@ -347,8 +347,9 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
          * surrounding "estimator bias" discussion, which notes the fit is not exact -- there's a
          * small, bitsPerDim-dependent bias -- but the pairs are tightly clustered around the line).
          *
-         * Thresholds below are about 1.5x the maximum relative RMSE observed over 2000 seeds
-         * (0.33 for 3 bits, 0.19 for 4 bits).
+         * Thresholds below are about 1.5x the maximum relative RMSE observed over 1000 seeds
+         * (1.17 for 1 bit, 0.62 for 2 bits, 0.17 for 4 bits). At 1 bit the error is larger than the dot products
+         * themselves, so that threshold only guards against regressions; the format tests check the recall it gives.
          */
         int dim = 128;
         int nVectors = 200;
@@ -357,7 +358,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         record Config(int bitsPerDim, double relRmseThreshold) {}
 
-        for (var config : List.of(new Config(3, 0.5), new Config(4, 0.3))) {
+        for (var config : List.of(new Config(1, 1.75), new Config(2, 0.9), new Config(4, 0.3))) {
             AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
                 1.0f,
                 Integer.MAX_VALUE,
@@ -401,14 +402,11 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                     for (int j = 0; j < blockSize; j++) {
                         float trueDot = ESVectorUtil.dotProduct(query, vectors[start + j], dim);
 
-                        byte[] packed = ESVectorUtil.ashPack(encoder.code(j), config.bitsPerDim());
                         float reconstructed = referenceScore(
                             qt,
-                            new float[] { queryDotCentroid },
-                            packed,
-                            0,
+                            queryDotCentroid,
+                            encoder.code(j),
                             nDims,
-                            config.bitsPerDim(),
                             encoder.scale(j),
                             encoder.offset(j)
                         );
@@ -422,22 +420,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                 assertThat("bitsPerDim=" + config.bitsPerDim() + " relative RMSE too high", relRmse, lessThan(config.relRmseThreshold()));
             }
         }
-    }
-
-    public void testScorerSingleVector() {
-        int nDims = 2;
-        int bitsPerDim = 2;
-        // Valid 2-bit centered codes: values from {-1.5, -0.5, 0.5, 1.5}
-        float[] encodedVector = { 0.5f, -0.5f };
-        float scale = 1.0f;
-        float offset = 0.0f;
-
-        // queryTransformed = [1.0, 0.5] (raw q @ W with zero centroid)
-        // dot = 1.0*0.5 + 0.5*(-0.5) = 0.25
-        // result = 0.25 * 1.0 + 0.0 + 0.0 = 0.25
-        byte[] packed = ESVectorUtil.ashPack(encodedVector, bitsPerDim);
-        float score = referenceScore(new float[] { 1.0f, 0.5f }, new float[] { 0.0f }, packed, 0, nDims, bitsPerDim, scale, offset);
-        assertEquals(0.25f, score, 1e-4f);
     }
 
     public void testTooFewVectorsAreNotLearned() throws IOException {
@@ -513,26 +495,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         // Method.LEARNED with too few vectors falls back to random and reports not-learned.
         assertFalse(learnedQuantizer.train(ord -> vectors[ord], 1, dim, centroidGetter).learned());
-    }
-
-    public void testMultiBitPackAndScore() {
-        // 2-bit quantizer: levels are -1.5, -0.5, 0.5, 1.5
-        int bitsPerDim = 2;
-        int nDims = 10;
-        float[] codes = { 0.5f, -1.5f, 1.5f, -0.5f, 0.5f, 1.5f, -0.5f, -1.5f, 0.5f, 1.5f };
-        byte[] packed = ESVectorUtil.ashPack(codes, bitsPerDim);
-        assertEquals(bitsPerDim * ((nDims + 7) >>> 3), packed.length);
-
-        float[] qt = { 0.5f, 0.3f, -0.2f, 0.8f, 0.1f, -0.4f, 0.6f, -0.7f, 0.9f, -0.1f };
-        float scale = 1.2f;
-        float offset = -0.1f;
-        float qdc = 0.4f;
-
-        // Compute reference score via plain float dot product
-        double dot = ESVectorUtil.dotProduct(qt, codes, nDims);
-        float floatScore = (float) dot * scale + qdc + offset;
-        float multiBitScore = referenceScore(qt, new float[] { qdc }, packed, 0, nDims, bitsPerDim, scale, offset);
-        assertEquals(floatScore, multiBitScore, 1e-4f);
     }
 
     public void testTrainRecoversPlantedSubspace() throws IOException {
@@ -1391,7 +1353,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
                     for (int j = 0; j < blockSize; j++) {
                         int i = cluster[start + j];
-                        byte[] packed = ESVectorUtil.ashPack(encoder.code(j), bitsPerDim);
 
                         for (int q = 0; q < nQueries; q++) {
                             double exactDot = ESVectorUtil.dotProduct(queries[q], vectors[i]);
@@ -1399,11 +1360,9 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
                             float approxScore = referenceScore(
                                 qt[q],
-                                new float[] { (float) qDotC },
-                                packed,
-                                0,
+                                (float) qDotC,
+                                encoder.code(j),
                                 nDims,
-                                bitsPerDim,
                                 encoder.scale(j),
                                 encoder.offset(j)
                             );
@@ -1522,7 +1481,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     /** The scale applies the gain to the cosine between the projected vector and its code. */
     public void testScaleAppliesTheGain() throws IOException {
         int dim = randomIntBetween(64, 256);
-        int bitsPerDim = randomFrom(1, 2, 3, 4);
+        int bitsPerDim = randomFrom(AshCodeLayout.supportedBits());
         int nVectors = 50;
 
         AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
@@ -1570,7 +1529,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
     public void testInt8BlockEncoderMatchesFloatBlockEncoder() throws IOException {
         int dim = randomIntBetween(128, 512);
-        int bitsPerDim = randomIntBetween(1, 4);
+        int bitsPerDim = randomFrom(AshCodeLayout.supportedBits());
         int nVectors = 100;
         // does not divide nVectors, so the last block is a partial one
         int maxBlockSize = 32;
@@ -1702,32 +1661,17 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             .toArray();
     }
 
-    /**
-     * Reference scorer for test verification: computes the ASH approximate dot product
-     * from packed bit-plane codes and corrections.
-     */
+    /** The approximate dot product ASH reconstructs from a vector's centered codes, its scale and offset, and q·μ. */
     private static float referenceScore(
         float[] queryTransformed,
-        float[] queryConstants,
-        byte[] packedCodes,
-        int codeOffset,
+        float queryDotCentroid,
+        float[] codes,
         int nDims,
-        int bitsPerDim,
         float scale,
         float offset
     ) {
-        int planeBytes = (nDims + 7) >>> 3;
-        int numLevels = 1 << bitsPerDim;
-        float centerOffset = (numLevels - 1) / 2.0f;
-        float sum = ESVectorUtil.sum(queryTransformed, nDims);
-
-        float dot = -centerOffset * sum;
-        for (int p = 0; p < bitsPerDim; p++) {
-            float planeSum = ESVectorUtil.ipFloatBit(queryTransformed, 0, packedCodes, codeOffset + p * planeBytes, nDims);
-            dot = Math.fma(1 << p, planeSum, dot);
-        }
-
-        return Math.fma(dot, scale, queryConstants[0] + offset);
+        float dot = ESVectorUtil.dotProduct(queryTransformed, codes, nDims);
+        return Math.fma(dot, scale, queryDotCentroid + offset);
     }
 
     /** A segment build breaker that refuses reservations over {@code limitBytes}. */

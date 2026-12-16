@@ -430,7 +430,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
     /**
      * The bulk built from the front of a page and how many hits it took, including hits that added no entry because they were
-     * rejected by {@link #accept} or turned into a noop by the script.
+     * ignored by {@link #accept} or turned into a noop by the script.
      */
     private record BulkChunk(BulkRequest request, int hitsTaken) {}
 

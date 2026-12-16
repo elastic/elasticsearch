@@ -383,10 +383,6 @@ tests:
   - :server:internalClusterTest
   method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
   issue: https://github.com/elastic/elasticsearch/issues/166260
-- class: org.elasticsearch.ingest.attachment.heappressure.AttachmentTextCopiesHeapPressureIT
-  issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
-  issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396

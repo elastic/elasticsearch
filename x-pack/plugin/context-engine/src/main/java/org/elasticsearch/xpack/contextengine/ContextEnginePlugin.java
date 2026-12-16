@@ -67,7 +67,7 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
     public static final String CONTEXT_ENGINE_SESSION_EVENTS_MANAGED_INDEX_VERSION_VARIABLE =
         "kibana.context.engine.session.events.managed.index.version";
 
-    private static final int CONTEXT_ENGINE_SESSION_MEMORY_MAPPINGS_VERSION = 1;
+    private static final int CONTEXT_ENGINE_SESSION_MEMORY_MAPPINGS_VERSION = 2;
 
     /** Data stream registered in {@link #getSystemDataStreamDescriptors()}. */
     public static final String CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME = ".context-engine-session-memory";

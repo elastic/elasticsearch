@@ -760,6 +760,29 @@ public class ObjectMapper extends Mapper {
             }
         }
 
+        /**
+         * Returns whether {@code dynamic: false} on {@code objectName} must be ignored, warning when it is. Strict columnar modes keep
+         * unmapped fields out of {@code _source} too, so {@code dynamic: false} would silently discard them. Indices created on or after
+         * {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore it and leave {@code dynamic} unset, so the object inherits its
+         * parent's setting, or keeps its current one on a mapping update. It is ignored rather than rejected because shared templates
+         * (OTel, APM, ...) set it and also apply to columnar indices. Older indices keep honoring it.
+         */
+        static boolean ignoreDynamicFalse(MappingParserContext parserContext, String objectName) {
+            if (parserContext.getIndexSettings().getMode().isStrictColumnar()
+                && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE)) {
+                // Fixed key so the logger deduplicates: templates and dynamic templates re-parse their mapping repeatedly.
+                deprecationLogger.warn(
+                    DeprecationCategory.MAPPINGS,
+                    "dynamic_false_ignored_in_columnar",
+                    "[dynamic: false] on object [{}] is ignored in columnar index modes, because unmapped fields can't be kept in "
+                        + "_source. The [dynamic] setting the object already has, or inherits, applies instead.",
+                    objectName
+                );
+                return true;
+            }
+            return false;
+        }
+
         @SuppressWarnings({ "unchecked", "rawtypes" })
         protected static boolean parseObjectOrDocumentTypeProperties(
             String fieldName,
@@ -781,7 +804,10 @@ public class ObjectMapper extends Mapper {
                     builder.dynamic(Dynamic.FLATTENED);
                 } else {
                     boolean dynamic = XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".dynamic");
-                    builder.dynamic(dynamic ? Dynamic.TRUE : Dynamic.FALSE);
+                    // Leaving dynamic unset keeps an ignored false out of the persisted mapping.
+                    if (dynamic || ignoreDynamicFalse(parserContext, builder.leafName()) == false) {
+                        builder.dynamic(dynamic ? Dynamic.TRUE : Dynamic.FALSE);
+                    }
                 }
                 return true;
             } else if (fieldName.equals("enabled")) {

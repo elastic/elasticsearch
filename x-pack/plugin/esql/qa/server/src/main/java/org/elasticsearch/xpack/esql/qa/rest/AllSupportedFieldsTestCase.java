@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1835,27 +1836,38 @@ public class AllSupportedFieldsTestCase extends ESRestTestCase {
      * uses. Read off the index rather than assumed, since an index can be created at an older version.
      */
     private String columnarStringLoader() throws IOException {
-        return usesColumnarCodec() ? "column_at_a_time:BytesRefsFromColumnarPayload" : "column_at_a_time:BlockDocValuesReader.Bytes";
+        return createdOnOrAfter(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG)
+            ? "column_at_a_time:BytesRefsFromColumnarPayload"
+            : "column_at_a_time:BlockDocValuesReader.Bytes";
     }
 
-    private Boolean usesColumnarCodec;
+    /** As {@link #columnarStringLoader()}, for an ip field, which moved to the payload at {@link IndexVersions#COLUMNAR_IP_FIELD}. */
+    private String columnarIpLoader() throws IOException {
+        return createdOnOrAfter(IndexVersions.COLUMNAR_IP_FIELD)
+            ? "column_at_a_time:BytesRefsFromColumnarPayload"
+            : "column_at_a_time:BlockDocValuesReader.Bytes";
+    }
 
-    private boolean usesColumnarCodec() throws IOException {
-        if (usesColumnarCodec == null) {
+    private final Map<IndexVersion, Boolean> createdOnOrAfter = new HashMap<>();
+
+    private boolean createdOnOrAfter(IndexVersion version) throws IOException {
+        Boolean cached = createdOnOrAfter.get(version);
+        if (cached == null) {
             // Every index this run reads, since they are named after the mode and, where a run has one per node, after the node too.
             // Only the single-node run asserts the loaders, so there is one answer to find.
             Request request = new Request("GET", "/" + indexName(indexMode, null) + "*/_settings/index.version.created");
             request.addParameter("flat_settings", "true");
             Map<?, ?> response = entityAsMap(client().performRequest(request));
             assertThat("no index to read the version off", response.keySet(), not(empty()));
-            usesColumnarCodec = false;
+            cached = false;
             for (Object forIndex : response.values()) {
                 Map<?, ?> settings = (Map<?, ?>) ((Map<?, ?>) forIndex).get("settings");
                 IndexVersion created = IndexVersion.fromId(Integer.parseInt(settings.get("index.version.created").toString()));
-                usesColumnarCodec |= created.onOrAfter(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG);
+                cached |= created.onOrAfter(version);
             }
+            createdOnOrAfter.put(version, cached);
         }
-        return usesColumnarCodec;
+        return cached;
     }
 
     ListMatcher loadersFor(DataType type) throws IOException {
@@ -1895,7 +1907,7 @@ public class AllSupportedFieldsTestCase extends ESRestTestCase {
                 ? matchesList().item("column_at_a_time:null").item("row_stride:BlockSourceReader.Ints")
                 : matchesList().item("column_at_a_time:IntsFromDocValues.Singleton");
             case IP -> useStoredLoader() ? matchesList().item("column_at_a_time:null").item("row_stride:BlockSourceReader.Ips")
-                : indexMode.isStrictColumnar() ? matchesList().item("column_at_a_time:BlockDocValuesReader.Bytes")
+                : indexMode.isStrictColumnar() ? matchesList().item(columnarIpLoader())
                 : matchesList().item("column_at_a_time:BytesRefsFromOrds.Singleton");
             case KEYWORD -> useStoredLoader() ? matchesList().item("column_at_a_time:null").item("row_stride:BlockSourceReader.Bytes")
                 : indexMode.isStrictColumnar() ? matchesList().item(columnarStringLoader())

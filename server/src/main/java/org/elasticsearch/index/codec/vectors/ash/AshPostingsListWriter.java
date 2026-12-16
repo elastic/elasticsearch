@@ -19,6 +19,8 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.packed.PackedInts;
 import org.apache.lucene.util.packed.PackedLongValues;
 import org.elasticsearch.common.CheckedIntFunction;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidSupplier;
 import org.elasticsearch.index.codec.vectors.diskbbq.ClusterAssignmentBuilder;
@@ -32,6 +34,7 @@ import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 
@@ -57,6 +60,12 @@ public class AshPostingsListWriter {
     static final double REUSE_ENERGY_TOLERANCE = 0.02;
 
     /**
+     * The fraction of the energy a W retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) that
+     * it may fall short by on a segment's vectors and still be used for the segment, by a flush or a merge.
+     */
+    static final double RETAINED_ENERGY_TOLERANCE = 0.05;
+
+    /**
      * Most multiplications by the second-moment matrix to run when warm-starting W from an inherited
      * projection matrix at merge time. Far fewer than learning W from a random starting basis may need,
      * since the inherited matrix is already a good starting subspace.
@@ -80,18 +89,50 @@ public class AshPostingsListWriter {
     }
 
     /**
-     * Where the projection matrix of the segment being written comes from: trained from its vectors, or, at merge, the
-     * matrix of an input segment, reused as-is or warm-started from. An input segment's matrix must project the field's
-     * dimensions to the configured projected dimensions.
+     * Where the projection matrix of the segment being written comes from:
+     * <ul>
+     *     <li>trained from the segment's vectors;</li>
+     *     <li>the matrix the shard's segments share;</li>
+     *     <li>at merge, the matrix of an input segment, reused as-is;</li>
+     *     <li>at merge, the matrix of an input segment, warm-started from.</li>
+     * </ul>
+     * A matrix passed in must project the field's dimensions to the configured projected dimensions.
      */
     public sealed interface ProjectionSource {
+        /**
+         * The pre-existing matrix from a previous source.
+         */
+        Optional<AshProjectionMatrix> existingMatrix();
+
         /** Train W from the segment's vectors. */
-        record Train() implements ProjectionSource {}
+        record Train() implements ProjectionSource {
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.empty();
+            }
+        }
+
+        /** Use the shard's shared matrix if it fits, see {@link AsymmetricHashingQuantizer#useSharedIfFits}. */
+        record Shared(AshProjectionMatrix matrix) implements ProjectionSource {
+            public Shared {
+                Objects.requireNonNull(matrix);
+            }
+
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.of(matrix);
+            }
+        }
 
         /** Keep an input segment's matrix if it fits, see {@link AsymmetricHashingQuantizer#reuseIfFits}. */
         record ReuseIfFits(AshProjectionMatrix matrix) implements ProjectionSource {
             public ReuseIfFits {
                 Objects.requireNonNull(matrix);
+            }
+
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.of(matrix);
             }
         }
 
@@ -99,6 +140,11 @@ public class AshPostingsListWriter {
         record WarmStart(AshProjectionMatrix matrix) implements ProjectionSource {
             public WarmStart {
                 Objects.requireNonNull(matrix);
+            }
+
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.of(matrix);
             }
         }
     }
@@ -117,6 +163,9 @@ public class AshPostingsListWriter {
      * @param projectionSource where W comes from; a matrix passed in must project {@code originalDim} to the configured
      *        projected dimensions.
      * @param trainingFactor the size of the sample W is learned from, as a multiple of the vector dimension.
+     * @param breaker the breaker that checking or learning W reserves its working memory on. If it refuses, the segment is
+     *        written with the matrix of {@code projectionSource} unchanged, or with the seeded projection if W was to be
+     *        trained, so a flush or merge under memory pressure completes with a W that needs no memory to get.
      */
     public PostingsOffsetAndLength buildAndWrite(
         FieldInfo fieldInfo,
@@ -131,7 +180,8 @@ public class AshPostingsListWriter {
         VectorSimilarityFunction similarityFunction,
         boolean skipDocIds,
         ProjectionSource projectionSource,
-        int trainingFactor
+        int trainingFactor,
+        CircuitBreaker breaker
     ) throws IOException {
         int nVectors = assignments.length;
         int originalDim = fieldInfo.getVectorDimension();
@@ -155,12 +205,14 @@ public class AshPostingsListWriter {
             ashConfig.trainingIterations(),
             trainingFactor,
             42L,
-            quantizerExec
+            quantizerExec,
+            breaker
         );
 
         int nDims = ashQuantizer.nDims(originalDim);
 
         // Projection matrix selection:
+        // - the shard's shared W: keep it unchanged, with its id, if it fits and the segment is large enough to learn W from.
         // - merge with a W to reuse: keep it unchanged, with its id, if it fits the merged vectors.
         // - merge with a W to warm-start from: run a couple of steps of subspace iteration against the merged set's
         // second-moment matrix, then apply a new rotation.
@@ -168,27 +220,30 @@ public class AshPostingsListWriter {
         // Procrustes iterations are configured); or, for a segment too small to learn from or a field without
         // dimensionality reduction, the seeded projection.
         CheckedIntFunction<float[], IOException> centroidGetter = i -> centroidSupplier.centroid(assignments[i]);
-        final AsymmetricHashingQuantizer.TrainedProjection trained = switch (projectionSource) {
-            case ProjectionSource.Train() -> ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
-            // reuseIfFits and trainWarmStart check the matrix's shape themselves
-            case ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> ashQuantizer.reuseIfFits(
-                vectors,
-                nVectors,
-                originalDim,
-                centroidGetter,
-                matrix,
-                WARM_START_REFINE_ITERATIONS,
-                REUSE_ENERGY_TOLERANCE
-            );
-            case ProjectionSource.WarmStart(AshProjectionMatrix matrix) -> ashQuantizer.trainWarmStart(
-                vectors,
-                nVectors,
-                originalDim,
-                centroidGetter,
-                matrix,
-                WARM_START_REFINE_ITERATIONS
-            );
-        };
+        AsymmetricHashingQuantizer.TrainedProjection trained;
+        try {
+            trained = trainProjection(ashQuantizer, projectionSource, vectors, nVectors, originalDim, centroidGetter);
+        } catch (CircuitBreakingException e) {
+            // Nothing is allocated or written before the reservation that throws, so the segment can be written as if the
+            // projection had been chosen without training
+            Optional<AshProjectionMatrix> fallback = projectionSource.existingMatrix();
+            if (fallback.isPresent()) {
+                logger.info(
+                    "ASH projection training for field [{}] refused by circuit breaker [{}], using existing projection [{}]",
+                    fieldInfo.name,
+                    breaker.getName(),
+                    fallback.get().id()
+                );
+                trained = AsymmetricHashingQuantizer.unchangedProjection(fallback.get());
+            } else {
+                logger.info(
+                    "ASH projection training for field [{}] refused by circuit breaker [{}], using random projection",
+                    fieldInfo.name,
+                    breaker.getName()
+                );
+                trained = ashQuantizer.seededProjection(originalDim, nDims);
+            }
+        }
 
         // Store the projection matrix for later serialization. The quantizer reports whether W may be inherited or
         // warm-started at merge; the seeded projection, used by segments too small to learn from and by full-dimension
@@ -214,6 +269,46 @@ public class AshPostingsListWriter {
             similarityFunction,
             skipDocIds
         );
+    }
+
+    private static AsymmetricHashingQuantizer.TrainedProjection trainProjection(
+        AsymmetricHashingQuantizer ashQuantizer,
+        ProjectionSource projectionSource,
+        CheckedIntFunction<float[], IOException> vectors,
+        int nVectors,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroidGetter
+    ) throws IOException {
+        return switch (projectionSource) {
+            case ProjectionSource.Train() -> ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
+            // useSharedIfFits, reuseIfFits and trainWarmStart check the matrix's shape themselves
+            case ProjectionSource.Shared(AshProjectionMatrix matrix) -> ashQuantizer.useSharedIfFits(
+                vectors,
+                nVectors,
+                originalDim,
+                centroidGetter,
+                matrix,
+                RETAINED_ENERGY_TOLERANCE
+            );
+            case ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> ashQuantizer.reuseIfFits(
+                vectors,
+                nVectors,
+                originalDim,
+                centroidGetter,
+                matrix,
+                WARM_START_REFINE_ITERATIONS,
+                REUSE_ENERGY_TOLERANCE,
+                RETAINED_ENERGY_TOLERANCE
+            );
+            case ProjectionSource.WarmStart(AshProjectionMatrix matrix) -> ashQuantizer.trainWarmStart(
+                vectors,
+                nVectors,
+                originalDim,
+                centroidGetter,
+                matrix,
+                WARM_START_REFINE_ITERATIONS
+            );
+        };
     }
 
     /**

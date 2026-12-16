@@ -99,6 +99,22 @@ public class CrossClusterEqlCommandEnrichAndLookupJoinIT extends AbstractEnrichB
         }
     }
 
+    /**
+     * A remote index read only by an IN subquery doesn't make the LOOKUP JOIN after EQL remote: the join runs on the events,
+     * which EQL returns to the coordinating node.
+     */
+    public void testLookupJoinAfterEqlWithRemoteInSubquery() {
+        for (String eqlSource : List.of(LOCAL_EQL_SOURCE, REMOTE_EQL_SOURCE)) {
+            String query = eqlSource
+                + " | WHERE os IN (FROM "
+                + REMOTE_CLUSTER_1
+                + ":eql_events | WHERE os == \"Linux\" | KEEP os) | LOOKUP JOIN os_lookup ON os | KEEP os, family";
+            try (EsqlQueryResponse resp = runQuery(query, null)) {
+                assertThat(query, getValuesList(resp), equalTo(List.of(List.of("Linux", "desktop"))));
+            }
+        }
+    }
+
     public void testEnrichAfterEqlUsesLocalPolicy() {
         for (String eqlSource : List.of(LOCAL_EQL_SOURCE, REMOTE_EQL_SOURCE)) {
             for (Enrich.Mode mode : List.of(Enrich.Mode.ANY, Enrich.Mode.COORDINATOR)) {

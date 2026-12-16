@@ -17,8 +17,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.store.MMapDirectory;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
@@ -26,9 +24,7 @@ import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ES940OSQVectorsScorer;
 import org.elasticsearch.simdvec.ScoringQuery;
-import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
 
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Stream;
@@ -46,12 +42,6 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
     private final byte queryBits;
     private final VectorSimilarityFunction similarityFunction;
     private final ES940OSQVectorsScorer.BitEncoding bitEncoding;
-
-    public enum DirectoryType {
-        NIOFS,
-        MMAP,
-        SNAP
-    }
 
     public ES940OSQVectorsScorerTests(
         DirectoryType directoryType,
@@ -105,7 +95,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         final byte[] vector = new byte[length];
         final int queryBytes = queryPackedLength(dimensions);
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("tests.bin", IOContext.DEFAULT)) {
                 for (int i = 0; i < numVectors; i++) {
                     random().nextBytes(vector);
@@ -165,7 +155,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         final int length = docPackedLength(dimensions);
         final int queryBytes = queryPackedLength(dimensions);
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("tests.bin", IOContext.DEFAULT)) {
                 final byte[] vector = new byte[length];
                 Arrays.fill(vector, (byte) 0xFF);
@@ -208,7 +198,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
         byte[] paddingBytes = new byte[padding];
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
@@ -371,7 +361,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
         byte[] paddingBytes = new byte[padding];
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
@@ -546,7 +536,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
         byte[] paddingBytes = new byte[padding];
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
@@ -713,7 +703,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         final int length = docPackedLength(dimensions);
         final int queryBytes = queryPackedLength(dimensions);
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testNegInf.bin", IOContext.DEFAULT)) {
                 byte[] vector = new byte[length];
                 for (int i = 0; i < bulkSize; i++) {
@@ -821,14 +811,6 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         for (int i = 0; i < dimensions; i++) {
             vector[i] = (byte) (vector[i] & 0x7F);
         }
-    }
-
-    private Directory newParametrizedDirectory() throws IOException {
-        return switch (directoryType) {
-            case NIOFS -> new NIOFSDirectory(createTempDir());
-            case MMAP -> new MMapDirectory(createTempDir());
-            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
-        };
     }
 
     @ParametersFactory

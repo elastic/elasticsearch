@@ -31,6 +31,7 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
@@ -507,6 +508,58 @@ public class ExternalWorkerReadinessTests extends ESTestCase {
         assertTrue(
             ExternalException.hasCondition(expectThrows(Exception.class, waited::actionGet), ExternalException.Condition.WORKER_NOT_READY)
         );
+        assertNoWaiters();
+    }
+
+    /**
+     * A condition that comes true with no change to the nodes, a query that needs no more results, say, ends the wait through the
+     * handle, well inside the bound. Once the outcome is decided the handle does nothing.
+     */
+    public void testAWaitIsEvaluatedAgainThroughItsHandle() throws Exception {
+        setWorkerReadyTimeout(TimeValue.timeValueMinutes(1));
+        AtomicBoolean ready = new AtomicBoolean();
+        AtomicInteger evaluations = new AtomicInteger();
+        PlainActionFuture<Void> waited = new PlainActionFuture<>();
+        Runnable recheck = readiness.awaitEligibleWorker(() -> {
+            evaluations.incrementAndGet();
+            return ready.get();
+        }, task(), WHAT, waited);
+        assertFalse(waited.isDone());
+
+        ready.set(true);
+        recheck.run();
+
+        assertNull(waited.actionGet(TimeValue.timeValueSeconds(10)));
+        assertNoWaiters();
+        int afterTheOutcome = evaluations.get();
+        recheck.run();
+        assertThat(evaluations.get(), equalTo(afterTheOutcome));
+    }
+
+    /**
+     * No cluster event comes on a node that stops, and its scheduler may drop the timer of a wait: every wait fails when the
+     * cluster service stops, and one that starts afterwards fails at once.
+     */
+    public void testWaitsFailWhenTheClusterServiceStops() {
+        setWorkerReadyTimeout(TimeValue.timeValueMinutes(1));
+        List<PlainActionFuture<Void>> waits = randomList(1, 3, PlainActionFuture::new);
+        for (PlainActionFuture<Void> waited : waits) {
+            readiness.awaitEligibleWorker(() -> false, task(), WHAT, waited);
+        }
+        assertThat(readiness.waiterCount(), equalTo(waits.size()));
+
+        clusterService.stop();
+
+        for (PlainActionFuture<Void> waited : waits) {
+            assertTrue(waited.isDone());
+            expectThrows(NodeClosedException.class, waited::actionGet);
+        }
+        assertNoWaiters();
+
+        PlainActionFuture<Void> late = new PlainActionFuture<>();
+        readiness.awaitEligibleWorker(() -> false, task(), WHAT, late);
+        assertTrue(late.isDone());
+        expectThrows(NodeClosedException.class, late::actionGet);
         assertNoWaiters();
     }
 

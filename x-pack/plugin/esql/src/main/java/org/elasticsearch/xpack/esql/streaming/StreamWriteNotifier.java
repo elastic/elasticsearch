@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -44,7 +43,6 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
     private final Executor executor;
     // lists are only changed inside compute, and are owned by the caller once removed from the map
     private final Map<String, List<Waiter>> waiters = new ConcurrentHashMap<>();
-    private final AtomicInteger waiterCount = new AtomicInteger();
 
     public StreamWriteNotifier(ThreadPool threadPool) {
         this.threadPool = threadPool;
@@ -83,7 +81,6 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
         waiters.compute(streamId, (id, list) -> {
             List<Waiter> updated = list == null ? new ArrayList<>() : list;
             updated.add(waiter);
-            waiterCount.incrementAndGet();
             return updated;
         });
         if (shardClosed.getAsBoolean()) {
@@ -150,7 +147,7 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
     }
 
     int waiterCount() {
-        return waiterCount.get();
+        return waiters.values().stream().mapToInt(List::size).sum();
     }
 
     /**
@@ -227,7 +224,6 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
                 }
             }
             remove(this);
-            waiterCount.decrementAndGet();
             return true;
         }
     }

@@ -16,7 +16,6 @@ import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Strings;
 
@@ -45,20 +44,19 @@ final class ChildPageReader implements PageReader, Releasable {
     private long levelsRead;
 
     private final EntryBits rowStarts;
-    @Nullable
-    private final MissingElements missingElements;
+    private final DefinitionLevels definitionLevels;
 
     private final Levels rows = new Levels();
     private final Levels entries = new Levels();
 
-    /** @param missingElements filled from this leaf, and dropped from and closed by the caller; {@code null} for none */
+    /** @param definitionLevels gets the definition levels of each page that is read */
     ChildPageReader(
         PageReader pages,
         ColumnDescriptor descriptor,
         String name,
         String fileLocation,
         CircuitBreaker breaker,
-        @Nullable MissingElements missingElements
+        DefinitionLevels definitionLevels
     ) {
         this.pages = pages;
         this.descriptor = descriptor;
@@ -66,7 +64,7 @@ final class ChildPageReader implements PageReader, Releasable {
         this.fileLocation = fileLocation;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
-        this.missingElements = missingElements;
+        this.definitionLevels = definitionLevels;
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -159,7 +157,7 @@ final class ChildPageReader implements PageReader, Releasable {
         );
     }
 
-    private void readLevels(int count, ByteBuffer repetitionLevels, ByteBuffer definitionLevels, boolean lengthPrefixed) {
+    private void readLevels(int count, ByteBuffer repetitionLevels, ByteBuffer definitions, boolean lengthPrefixed) {
         int maxRep = descriptor.getMaxRepetitionLevel();
         // In an inner list, a level above 1 continues an element's inner list and is no entry of the expanded one.
         boolean inInnerList = maxRep > 1;
@@ -167,25 +165,19 @@ final class ChildPageReader implements PageReader, Releasable {
         if (inInnerList) {
             entries.init(repetitionLevels, maxRep, 2, lengthPrefixed);
         }
-        if (missingElements != null) {
-            missingElements.startPage(definitionLevels, descriptor.getMaxDefinitionLevel(), lengthPrefixed);
-        }
+        definitionLevels.startPage(definitions, descriptor.getMaxDefinitionLevel(), lengthPrefixed);
         for (int left = count; left > 0; left -= CHUNK) {
             int chunk = Math.min(CHUNK, left);
             rows.read(chunk);
             if (inInnerList) {
                 entries.read(chunk);
             }
-            if (missingElements != null) {
-                missingElements.readChunk(chunk);
-            }
+            definitionLevels.readChunk(chunk);
             for (int w = 0, at = 0; at < chunk; w++, at += 64) {
                 int bits = Math.min(64, chunk - at);
                 long entry = inInnerList ? entries.word(w) : -1L >>> -bits;
                 rowStarts.appendSelected(rows.word(w), entry);
-                if (missingElements != null) {
-                    missingElements.append(w, entry);
-                }
+                definitionLevels.append(w, entry);
             }
         }
         levelsRead += count;
@@ -194,6 +186,29 @@ final class ChildPageReader implements PageReader, Releasable {
     @Override
     public void close() {
         rowStarts.close();
+    }
+
+    /** What is made of the definition levels, which are read in step with the repetition levels. */
+    interface DefinitionLevels {
+
+        /** For a leaf whose definition levels only its own decoder needs. */
+        DefinitionLevels IGNORED = new DefinitionLevels() {
+            @Override
+            public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {}
+
+            @Override
+            public void readChunk(int levels) {}
+
+            @Override
+            public void append(int word, long entries) {}
+        };
+
+        void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed);
+
+        void readChunk(int levels);
+
+        /** Takes the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
+        void append(int word, long entries);
     }
 
     /** A run over one page's levels that marks the ones below a threshold. */

@@ -4565,7 +4565,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int rowsToRead = emitter.nextBatch(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
-        // An expansion never reads from the middle of a row group, but a limit can cut its end off.
+        // A row group whose every page is needed is read from its first row, but a limit can cut its end off.
         long rowsInGroup = emitter.needsEveryPage() ? currentGroupRowsForBudget : reader.getRowGroups().get(rowGroupOrdinal).getRowCount();
         int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
 

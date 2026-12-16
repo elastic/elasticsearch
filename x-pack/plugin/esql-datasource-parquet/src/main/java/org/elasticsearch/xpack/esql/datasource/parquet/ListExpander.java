@@ -56,7 +56,7 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /** One leaf of the element in this row group, of which only the levels are read. */
+    /** One leaf of the element in this row group, read for its levels. */
     private class Leaf implements Releasable {
         final String name;
         final ChildPageReader pages;
@@ -214,7 +214,7 @@ final class ListExpander implements Releasable {
                     field.name(),
                     fileLocation,
                     breaker,
-                    isReference ? missingElements : null
+                    isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
                 children[slot] = new Child(field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
                 leaves.add(children[slot]);
@@ -506,20 +506,19 @@ final class ListExpander implements Releasable {
 
     private void checkNoValues(Block[] blocks, @Nullable int[] kept, int count) {
         int position = 0;
-        for (int entry = missingElements.nextMissing(0, entries); entry < entries; entry = missingElements.nextMissing(
-            entry + 1,
-            entries
-        )) {
+        int entry = missingElements.nextMissing(0, entries);
+        while (entry < entries) {
             if (kept == null) {
                 checkNoValue(blocks, entry, entry);
-                continue;
+            } else {
+                while (position < count && kept[position] < entry) {
+                    position++;
+                }
+                if (position < count && kept[position] == entry) {
+                    checkNoValue(blocks, position, entry);
+                }
             }
-            while (position < count && kept[position] < entry) {
-                position++;
-            }
-            if (position < count && kept[position] == entry) {
-                checkNoValue(blocks, position, entry);
-            }
+            entry = missingElements.nextMissing(entry + 1, entries);
         }
     }
 

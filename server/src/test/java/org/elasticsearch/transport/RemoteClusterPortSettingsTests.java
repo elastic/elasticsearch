@@ -212,4 +212,59 @@ public class RemoteClusterPortSettingsTests extends ESTestCase {
             equalTo(9400)
         );
     }
+
+    public void testMaxAuthenticatedRequestHeaderSizeDefaultsToAtLeastMaxRequestHeaderSize() {
+        final Setting<ByteSizeValue> setting = RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE;
+        assertThat(setting.get(Settings.EMPTY), equalTo(ByteSizeValue.ofMb(1)));
+        assertThat(
+            setting.get(Settings.builder().put(RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.getKey(), "512kb").build()),
+            equalTo(ByteSizeValue.ofMb(1))
+        );
+        assertThat(
+            setting.get(Settings.builder().put(RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.getKey(), "2mb").build()),
+            equalTo(ByteSizeValue.ofMb(2))
+        );
+        assertThat(setting.get(Settings.builder().put(setting.getKey(), "4mb").build()), equalTo(ByteSizeValue.ofMb(4)));
+    }
+
+    public void testMaxAuthenticatedRequestHeaderSizeBounds() {
+        final Setting<ByteSizeValue> setting = RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE;
+        final IllegalArgumentException tooSmall = expectThrows(
+            IllegalArgumentException.class,
+            () -> setting.get(Settings.builder().put(setting.getKey(), "63b").build())
+        );
+        assertThat(tooSmall.getMessage(), containsString("must be >= [64b]"));
+        final IllegalArgumentException tooLarge = expectThrows(
+            IllegalArgumentException.class,
+            () -> setting.get(Settings.builder().put(setting.getKey(), "3gb").build())
+        );
+        assertThat(tooLarge.getMessage(), containsString("must be <= [2gb]"));
+    }
+
+    public void testMaxAuthenticatedRequestHeaderSizeMustNotBeLessThanMaxRequestHeaderSize() {
+        final Setting<ByteSizeValue> setting = RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE;
+        final String maxRequestHeaderSizeKey = RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.getKey();
+
+        final IllegalArgumentException lessThanDefault = expectThrows(
+            IllegalArgumentException.class,
+            () -> setting.get(Settings.builder().put(setting.getKey(), "32kb").build())
+        );
+        assertThat(
+            lessThanDefault.getMessage(),
+            equalTo(
+                "[remote_cluster.max_authenticated_request_header_size] (32kb) must not be less than "
+                    + "[remote_cluster.max_request_header_size] (64kb)"
+            )
+        );
+
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> setting.get(Settings.builder().put(maxRequestHeaderSizeKey, "2mb").put(setting.getKey(), "1mb").build())
+        );
+
+        assertThat(
+            setting.get(Settings.builder().put(maxRequestHeaderSizeKey, "2mb").put(setting.getKey(), "2mb").build()),
+            equalTo(ByteSizeValue.ofMb(2))
+        );
+    }
 }

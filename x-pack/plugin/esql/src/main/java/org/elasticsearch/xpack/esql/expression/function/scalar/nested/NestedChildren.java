@@ -13,6 +13,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntVector;
@@ -135,13 +136,16 @@ public final class NestedChildren implements Releasable {
                 if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
                     return keyChild(context, driverContext, name, type, union, settings, configuration);
                 }
+                if (fieldType instanceof AbstractScriptFieldType) {
+                    // A script field type, such as a runtime field, runs on the parent documents, so this shard has no such child
+                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+                }
                 BlockLoader loader = context.nestedChildBlockLoader(
                     name,
                     new BlockLoaderWarnings(driverContext, Source.EMPTY),
                     settings.blockLoaderSizeOrdinals(),
                     settings.blockLoaderSizeScript()
                 );
-                BitSetProducer parents = shards.get(shard).parents();
                 if (loader instanceof FallbackSyntheticSourceBlockLoader fallback) {
                     // The child's own _ignored_source misses the values the nested object or an object above it keeps whole, so
                     // they are read from the _source. It holds them under the paths of the field, not of an alias to it, and
@@ -149,15 +153,7 @@ public final class NestedChildren implements Releasable {
                     Set<String> sourcePaths = context.executionContext().sourcePath(fieldType.name());
                     loader = new NestedChildSourceBlockLoader(fallback, sourcePaths.isEmpty() ? Set.of(fieldType.name()) : sourcePaths);
                 }
-                if (fieldType instanceof AbstractScriptFieldType && parents != null) {
-                    // This shard maps the name as a runtime field, which runs on the parent rather than on the child
-                    loader = new NestedParentBlockLoader(
-                        loader,
-                        parents,
-                        context::newSourceLoader,
-                        NestedParentBlockLoader.valueBlockFactory(driverContext.blockFactory())
-                    );
-                } else if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
+                if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
                     driverContext.addWarning(
                         Strings.format(
                             "Field [%s] cannot be retrieved from the filtered _source of index [%s]; returning null",
@@ -233,7 +229,7 @@ public final class NestedChildren implements Releasable {
     private final ElementType[] types;
     /** Block 0 of each page the reader gives is the child documents and the child fields follow it. */
     private final int[] fieldsProjection;
-    /** Block 0 of each page {@link #read} loads is the parent positions and the child fields follow it. */
+    /** Block 0 of each page {@link #read} loads is the parent positions, the child fields follow it, and the child documents end it. */
     private final int[] readProjection;
     @Nullable
     private Buffers buffers;
@@ -250,13 +246,14 @@ public final class NestedChildren implements Releasable {
         this.reader = reader;
         this.types = types;
         this.fieldsProjection = IntStream.range(1, 1 + types.length).toArray();
-        this.readProjection = IntStream.range(1, 2 + types.length).toArray();
+        this.readProjection = IntStream.concat(IntStream.range(1, 2 + types.length), IntStream.of(0)).toArray();
     }
 
     /**
      * Reads the children of the parents at the positions of {@code parents} that are {@code included} and hands them, in
      * parent order, to {@code consumer} in pages of at most {@link #PAGE_SIZE} children. Block 0 of each page is an
-     * {@link IntVector} of each child's parent position, and the child fields follow it. Each page is released once
+     * {@link IntVector} of each child's parent position, the child fields follow it, and the last block is the {@link DocBlock} of
+     * the child documents, which a search of the children runs on. Each page is released once
      * {@code consumer} returns.
      */
     void read(DocVector parents, IntPredicate included, Consumer<Page> consumer) {
@@ -642,8 +639,7 @@ public final class NestedChildren implements Releasable {
         /**
          * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
          * A parent is split across batches only when it has more than {@code maxRows} children. It then starts a batch of its own, and
-         * the batch holding its last children ends with it, so it never shares a batch with another parent. A runtime field under the
-         * nested path is read from the parent, and the reader keeps that value only while consecutive children share their parent.
+         * the batch holding its last children ends with it, so it never shares a batch with another parent.
          */
         private void fill() {
             boolean resumed = entered;

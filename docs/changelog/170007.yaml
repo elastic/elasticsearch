@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170007
+summary: "ES|QL|DS: Add Parquet bloom-skip profile counter"
+type: enhancement

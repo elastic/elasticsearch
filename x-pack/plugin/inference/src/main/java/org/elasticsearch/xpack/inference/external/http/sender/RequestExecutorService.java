@@ -120,13 +120,6 @@ public class RequestExecutorService implements RequestExecutor {
         RateLimiter create(double accumulatedTokensLimit, double tokensPerTimeUnit, TimeUnit unit);
     }
 
-    // TODO: for later (after 8.18)
-    // TODO: pass in divisor to RateLimiterCreator
-    // TODO: another map for service/task-type-key -> set of RateLimitingEndpointHandler (used for updates; update divisor and then update
-    // all endpoint handlers)
-    // TODO: one map for service/task-type-key -> divisor (this gets also read when we create an inference endpoint)
-    // TODO: divisor value read/writes need to be synchronized in some way
-
     // default for testing
     static final RateLimiterCreator DEFAULT_RATE_LIMIT_CREATOR = RateLimiter::new;
     private static final Logger logger = LogManager.getLogger(RequestExecutorService.class);

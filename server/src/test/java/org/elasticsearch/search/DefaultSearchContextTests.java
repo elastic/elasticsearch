@@ -19,6 +19,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
@@ -68,6 +69,7 @@ import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.search.aggregations.bucket.range.DateRangeAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.LegacyReaderContext;
@@ -97,7 +99,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.function.ToLongFunction;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -578,7 +579,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
     }
 
     public void testDetermineMaximumNumberOfSlicesNoExecutor() {
-        ToLongFunction<String> fieldCardinality = name -> { throw new UnsupportedOperationException(); };
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> { throw new UnsupportedOperationException(); };
         assertEquals(
             1,
             DefaultSearchContext.determineMaximumNumberOfSlices(
@@ -603,7 +604,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
 
     public void testDetermineMaximumNumberOfSlicesNotThreadPoolExecutor() {
         ExecutorService notThreadPoolExecutor = Executors.newWorkStealingPool();
-        ToLongFunction<String> fieldCardinality = name -> { throw new UnsupportedOperationException(); };
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> { throw new UnsupportedOperationException(); };
         assertEquals(
             1,
             DefaultSearchContext.determineMaximumNumberOfSlices(
@@ -636,7 +637,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
             new ThreadContext(Settings.EMPTY),
             EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
         );
-        ToLongFunction<String> fieldCardinality = name -> -1;
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> -1;
         assertEquals(
             executorPoolSize,
             DefaultSearchContext.determineMaximumNumberOfSlices(
@@ -710,7 +711,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
     }
 
     private void assertNumberOfSlices(ShardSearchRequest request, int executorPoolSize, int expectedNumberOfSlices) {
-        ToLongFunction<String> fieldCardinality = name -> { throw new UnsupportedOperationException(); };
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> { throw new UnsupportedOperationException(); };
         ThreadPoolExecutor threadPoolExecutor = EsExecutors.newFixed(
             "test",
             executorPoolSize,
@@ -752,7 +753,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
             new ThreadContext(Settings.EMPTY),
             EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
         );
-        ToLongFunction<String> fieldCardinality = name -> { throw new UnsupportedOperationException(); };
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> { throw new UnsupportedOperationException(); };
 
         for (int i = 0; i < executorPoolSize; i++) {
             assertTrue(threadPoolExecutor.getQueue().offer(() -> {}));
@@ -804,7 +805,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
 
     public void testIsParallelCollectionSupportedForResults() {
         SearchSourceBuilder searchSourceBuilderOrNull = randomBoolean() ? null : new SearchSourceBuilder();
-        ToLongFunction<String> fieldCardinality = name -> -1;
+        FieldCardinalityResolver fieldCardinality = (name, limit) -> -1;
         for (var resultsType : SearchService.ResultsType.values()) {
             switch (resultsType) {
                 case NONE, RANK_FEATURE, FETCH -> assertFalse(
@@ -929,15 +930,20 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
     public void testGetFieldCardinality() throws IOException {
         try (BaseDirectoryWrapper dir = newDirectory()) {
             final int numDocs = scaledRandomIntBetween(100, 200);
-            try (RandomIndexWriter w = new RandomIndexWriter(random(), dir, new IndexWriterConfig())) {
+            final int numSegments = 3;
+            try (IndexWriter w = new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
                 for (int i = 0; i < numDocs; ++i) {
                     Document doc = new Document();
                     doc.add(new SortedSetDocValuesField("high", new BytesRef(Integer.toString(i))));
                     doc.add(new SortedSetDocValuesField("low", new BytesRef(Integer.toString(i % 3))));
                     w.addDocument(doc);
+                    if ((i + 1) % (numDocs / numSegments) == 0 && (i + 1) / (numDocs / numSegments) < numSegments) {
+                        w.commit();
+                    }
                 }
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertEquals(numSegments, reader.leaves().size());
                 BinaryIndexFieldData binaryIndexFieldData = new BinaryIndexFieldData("high", CoreValuesSourceType.KEYWORD);
                 assertEquals(-1, DefaultSearchContext.getFieldCardinality(binaryIndexFieldData, reader));
                 SortedOrdinalsIndexFieldData nonExistent = new SortedOrdinalsIndexFieldData(
@@ -963,7 +969,12 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
                     new NoneCircuitBreakerService(),
                     null
                 );
-                assertEquals(3, DefaultSearchContext.getFieldCardinality(low, reader));
+                // each segment has the 3 values
+                assertEquals(3 * numSegments, DefaultSearchContext.getFieldCardinality(low, reader));
+                // each segment is below the limit: exact count
+                assertEquals(3, DefaultSearchContext.getFieldCardinality(low, reader, 4));
+                // one segment reaches the limit: the sum
+                assertEquals(numDocs, DefaultSearchContext.getFieldCardinality(high, reader, 2));
             }
         }
     }

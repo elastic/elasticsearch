@@ -105,6 +105,7 @@ server/src/main/java/org/elasticsearch/bootstrap/Bootstrap.java @elastic/es-core
 server/src/main/java/org/elasticsearch/common/cli @elastic/es-core-infra
 server/src/main/java/org/elasticsearch/plugins @elastic/es-core-infra
 test/framework/src/main/java/org/elasticsearch/bootstrap/BootstrapForTesting.java @elastic/es-core-infra
+x-pack/plugin/metering-usage-store @elastic/es-core-infra
 
 # Security
 x-pack/plugin/core/src/main/java/org/elasticsearch/xpack/core/security/authz/privilege @elastic/es-security

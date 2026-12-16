@@ -1574,6 +1574,76 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
     }
 
+    /// A search shard that is closed while its recovery waits on offline warming releases its shard lock at once, without waiting for the
+    /// warming to drain.
+    public void testShardLockIsReleasedWithoutWaitingForWarmingToDrainOnceShardIsClosed() throws Exception {
+        startMasterOnlyNode();
+
+        final Settings nodeSettings = Settings.builder()
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            // Offline warming only happens on the internal replicated-files path, and the suite randomises it, so force it on. The
+            // warming ratio defaults to zero, which would leave nothing for the byte-range warmer to warm.
+            .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+            .build();
+        startIndexNode(nodeSettings);
+        final String searchNode = startSearchNode(nodeSettings);
+        ensureStableCluster(3);
+
+        final String indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 0).build());
+        indexDocs(indexName, randomIntBetween(1, 100));
+        refresh(indexName);
+
+        // Hold the offline warming tasks back so that the recovery stays blocked waiting for warming, and make sure it does wait.
+        final var capturedTasks = new CopyOnWriteArrayList<ActionListener<Releasable>>();
+        final var warmCacheReturnedLatch = new CountDownLatch(1);
+        final var warmingService = getSharedBlobCacheWarmingService(searchNode);
+        warmingService.setAwaitWarmingForSearchRecovery(true);
+        warmingService.setScheduleWarmingTaskInterceptor(capturedTasks::add);
+        warmingService.setWarmCacheReturnedCallback(warmCacheReturnedLatch::countDown);
+
+        setReplicaCount(1, indexName);
+        safeAwait(warmCacheReturnedLatch);
+        assertTrue(
+            "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
+            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+        );
+
+        final var searchShard = findSearchShard(indexName);
+        final var store = searchShard.store();
+        assertThat(searchShard.state(), equalTo(IndexShardState.RECOVERING));
+        assertTrue("the shard is expected to hold its lock while it recovers", isShardLocked(searchNode, indexName));
+
+        // Remove the copy while its recovery waits on the warming. The warming tasks are still held back, yet the recovery lets go of the
+        // store, and with it of the shard lock: taking the lock waits until it is released, and fails if that takes too long.
+        setReplicaCount(0, indexName);
+        internalCluster().getInstance(NodeEnvironment.class, searchNode)
+            .shardLock(searchShard.shardId(), "test: the shard lock is released", TimeUnit.SECONDS.toMillis(30))
+            .close();
+        assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
+        assertTrue(store.isClosing());
+        assertFalse("the recovery must not keep a reference to the store", store.hasReferences());
+
+        // The tasks that were held back can still be let go afterwards: the store is closed, so they skip their work.
+        warmingService.setScheduleWarmingTaskInterceptor(null);
+        for (var task : capturedTasks) {
+            task.onResponse(() -> {});
+        }
+    }
+
+    /// Whether the node holds the lock of shard 0 of the index. The shard ids that the node environment returns carry no valid index UUID,
+    /// so the shard is matched on the index name.
+    private static boolean isShardLocked(String node, String indexName) {
+        return internalCluster().getInstance(NodeEnvironment.class, node)
+            .lockedShards()
+            .stream()
+            .anyMatch(shardId -> shardId.getIndexName().equals(indexName) && shardId.id() == 0);
+    }
+
     public void testRelocateIndexingShardWithMultipleBlobsPrewarmsRegionZero() throws Exception {
         relocateShardWithMultipleBlobs(false);
     }

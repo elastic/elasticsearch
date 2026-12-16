@@ -10,16 +10,19 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
+import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 
 /**
  * Creates extractors for an ES|QL datafeed. {@code timeColumn} is the time column as {@code DESCRIBE} reported it when the task
- * started: extractors filter the source on its name and size chunks by its bucket interval. {@code extraFilters}, when not null,
+ * started: extractors filter the source on its name and align windows to its bucket interval. {@code extraFilters}, when not null,
  * is added to the request filter of every extractor query, as the DSL extractors add it to the search query.
  */
 public record EsqlDataExtractorFactory(
@@ -85,25 +88,41 @@ public record EsqlDataExtractorFactory(
     }
 
     @Override
-    public DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
+    public DataExtractor newExtractor(long start, long end) {
+        Window window = windowOf(start, end);
+        long bucketSpanMs = job.getAnalysisConfig().getBucketSpan().millis();
+        TimeValue chunkSpan = datafeed.getChunkingConfig().getTimeSpan();
+        long maxSpanMs = chunkSpan != null ? chunkSpan.millis() : 1000 * bucketSpanMs;
         // The rows of one ES|QL time bucket must come from one query. Raw rows may be read in windows down to 1 ms.
         long minWindowMs = timeColumn.bucketMillis() > 0 ? timeColumn.bucketMillis() : 1L;
         return new EsqlWindowedDataExtractor(
-            newEsqlExtractor(start, end),
+            newEsqlExtractor(window.start(), window.end()),
             bucketSpanMs,
-            multiBucket,
+            window.multiBucket(),
             maxSpanMs,
             minWindowMs,
             EsqlDataExtractor.INJECTED_ROW_LIMIT
         );
     }
 
-    @Override
-    public DataExtractor newExtractor(long start, long end) {
-        return newEsqlExtractor(start, end);
+    /** The span an extractor reads and whether it covers several buckets. */
+    record Window(long start, long end, boolean multiBucket) {}
+
+    Window windowOf(long start, long end) {
+        long gridMs = timeColumn.bucketMillis();
+        // Floors start so the bucket containing an unaligned job start is kept (row time = bucket floor). Raw rows keep source
+        // timestamps, so they need no grid, and flooring a resume start would re-read posted rows. End rounds down so the
+        // still-open bucket at the window edge is never extracted (real-time relies on this).
+        long alignedStart = gridMs > 0 ? Intervals.alignToFloor(start, gridMs) : start;
+        long alignedEnd = gridMs > 0 ? Intervals.alignToFloor(end, gridMs) : end;
+        assert alignedStart <= alignedEnd : "window start [" + alignedStart + "] is after end [" + alignedEnd + "]";
+        // A window up to the datafeed frequency is read as one bucket: a realtime cycle spans at most one frequency.
+        long frequencyMs = datafeed.getFrequencyOrDefault(job.getAnalysisConfig().getBucketSpan(), NamedXContentRegistry.EMPTY, gridMs)
+            .millis();
+        return new Window(alignedStart, alignedEnd, alignedEnd - alignedStart > frequencyMs);
     }
 
-    private EsqlDataExtractor newEsqlExtractor(long start, long end) {
+    EsqlDataExtractor newEsqlExtractor(long start, long end) {
         EsqlDataExtractorContext ctx = new EsqlDataExtractorContext(
             job.getId(),
             datafeed.getEsqlQuery(),

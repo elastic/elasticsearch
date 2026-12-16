@@ -17,6 +17,8 @@ import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
+import org.elasticsearch.cluster.metadata.IndexReshardingState;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
@@ -45,6 +47,7 @@ import org.junit.After;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -54,6 +57,7 @@ import java.util.Set;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -225,6 +229,11 @@ public class BatchModeRouterTests extends ESTestCase {
         Map<ShardId, List<BulkItemRequest>> requestsByShard = new HashMap<>();
         int slot = 0;
         for (DocWriteRequest<?> docWriteRequest : bulkRequest.requests) {
+            if (docWriteRequest == null) {
+                // an item that had already failed, which the real loop passes over as well
+                slot++;
+                continue;
+            }
             IndexRequest request = (IndexRequest) docWriteRequest;
             BulkItemRequest item = new BulkItemRequest(slot++, request);
             if (skipRows.contains(request.indexSource().rowIndex())) {
@@ -762,6 +771,79 @@ public class BatchModeRouterTests extends ESTestCase {
         router.close();
     }
 
+    public void testInlineEncodersRouteAnIndexBeingSplitByTheStateOfItsTarget() throws IOException {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        IndexMetadata unsplit = plainMetadata("splitting", 1, true);
+        ShardId sourceShard = new ShardId(unsplit.getIndex(), 0);
+        ShardId targetShard = new ShardId(unsplit.getIndex(), 1);
+        IndexReshardingState.Split.TargetShardState targetState = randomFrom(
+            IndexReshardingState.Split.TargetShardState.CLONE,
+            IndexReshardingState.Split.TargetShardState.HANDOFF,
+            IndexReshardingState.Split.TargetShardState.SPLIT
+        );
+        IndexReshardingMetadata resharding = IndexReshardingMetadata.newSplitByMultiple(1, 2);
+        if (targetState != IndexReshardingState.Split.TargetShardState.CLONE) {
+            resharding = resharding.transitionSplitTargetToNewState(targetShard, IndexReshardingState.Split.TargetShardState.HANDOFF);
+        }
+        if (targetState == IndexReshardingState.Split.TargetShardState.SPLIT) {
+            resharding = resharding.transitionSplitTargetToNewState(targetShard, IndexReshardingState.Split.TargetShardState.SPLIT);
+        }
+        IndexMetadata splitting = IndexMetadata.builder(unsplit)
+            .reshardingMetadata(resharding)
+            .reshardAddShards(2)
+            .setRoutingNumShards(2)
+            .build();
+
+        // The shard that each document is for once the target shard has the handoff, as an index of two shards routes it
+        IndexRouting routingOfTwoShards = IndexRouting.fromIndexMetadata(plainMetadata("splitting", 2));
+        Map<String, Integer> shardForId = new HashMap<>();
+        List<String> ids = new ArrayList<>();
+        for (int shard = 0; shard < 2; shard++) {
+            for (int i = randomIntBetween(3, 15); i > 0; i--) {
+                String id;
+                do {
+                    id = randomAlphaOfLength(10);
+                } while (shardForId.containsKey(id) || routingOfTwoShards.indexShard(new IndexRequest().id(id)) != shard);
+                shardForId.put(id, shard);
+                ids.add(id);
+            }
+        }
+        Collections.shuffle(ids, random());
+        BulkRequest bulkRequest = new BulkRequest();
+        for (String id : ids) {
+            bulkRequest.add(new IndexRequest("splitting").id(id).source("{\"id\":\"" + id + "\"}", XContentType.JSON));
+        }
+
+        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
+        assertThat(router, notNullValue());
+        var requestsByShard = routeAll(router, bulkRequest, project(splitting));
+        Map<ShardId, SourceBatch> batches = takeShardBatches(router);
+
+        Set<ShardId> shardsWithItems = targetState == IndexReshardingState.Split.TargetShardState.CLONE
+            ? Set.of(sourceShard)
+            : Set.of(sourceShard, targetShard);
+        assertThat(requestsByShard.keySet(), equalTo(shardsWithItems));
+        assertThat(batches.keySet(), equalTo(shardsWithItems));
+        assertShardsAligned(requestsByShard, batches);
+        for (Map.Entry<ShardId, List<BulkItemRequest>> entry : requestsByShard.entrySet()) {
+            for (BulkItemRequest item : entry.getValue()) {
+                IndexRequest indexRequest = (IndexRequest) item.request();
+                int expectedShard = targetState == IndexReshardingState.Split.TargetShardState.CLONE
+                    ? 0
+                    : shardForId.get(indexRequest.id());
+                assertThat(
+                    "shard of " + indexRequest.id() + " with the target in " + targetState,
+                    entry.getKey().id(),
+                    equalTo(expectedShard)
+                );
+                // The row of the item is the document of the item, not that of another item that its shard's batch has
+                indexRequest.indexSource().ensureInlineSource();
+                assertThat(asMap(indexRequest.source()), equalTo(Map.of("id", indexRequest.id())));
+            }
+        }
+        router.close();
+    }
+
     public void testInlineEncodersAllIndicesDisabledProducesNoBatches() {
         ProjectMetadata project = project(plainMetadata("disabled", 2, false));
         BulkRequest bulkRequest = new BulkRequest();
@@ -811,6 +893,103 @@ public class BatchModeRouterTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("items hold only " + (numDocs - 1) + " of them"));
         assertThat(e.getMessage(), containsString("the first without one is row " + rowWithoutItem));
         assertFalse("the bulk no longer holds the batch", bulkRequest.hasPreBuiltBatches());
+    }
+
+    /**
+     * An item whose index could not be created or rolled over has failed and been taken out of the bulk by the time it is
+     * routed, which leaves its slot empty and its row without an item. Such a bulk is routed for the items that are left.
+     */
+    public void testAcceptsRowsOfItemsThatAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("myindex", batch, row));
+        }
+        int failed = randomIntBetween(0, numDocs - 1);
+        bulkRequest.requests().set(failed, null);
+        bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
+        BatchRouterSet.create(bulkRequest, true, recycler).close();
+    }
+
+    /** One item that already failed accounts for one row without an item, and not for a second that the producer left out. */
+    public void testRejectsMoreRowsWithNoItemThanItemsThatAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(3, 20);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 1; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("myindex", batch, row));
+        }
+        bulkRequest.requests().set(0, null);
+        bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("have 2 rows that no item holds, but only 1 of its items failed"));
+        assertFalse("the bulk no longer holds the batch", bulkRequest.hasPreBuiltBatches());
+    }
+
+    /**
+     * An index that cannot be created fails every item that targets it, so the usual shape is a bulk with a batch that no item
+     * is left for, next to batches that are whole. The items of the others are routed, and no row of that batch is.
+     */
+    public void testRoutesTheOtherBatchesWhenEveryItemOfABatchAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch failedBatch = buildBatch(numDocs);
+        EscfBatch otherBatch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("index-a", failedBatch, row));
+            bulkRequest.add(rowRequest("index-b", otherBatch, row));
+        }
+        for (int slot = 0; slot < bulkRequest.requests().size(); slot += 2) {
+            bulkRequest.requests().set(slot, null);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("index-a", failedBatch, "index-b", otherBatch));
+        int numShards = randomIntBetween(1, 3);
+        ProjectMetadata project = project(plainMetadata("index-a", numShards), plainMetadata("index-b", numShards));
+
+        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
+        try {
+            var requestsByShard = routeAll(router, bulkRequest, project);
+            Map<ShardId, SourceBatch> batches = takeShardBatches(router);
+            assertShardsAligned(requestsByShard, batches);
+            int routed = 0;
+            for (Map.Entry<ShardId, List<BulkItemRequest>> entry : requestsByShard.entrySet()) {
+                assertThat(entry.getKey().getIndexName(), equalTo("index-b"));
+                routed += entry.getValue().size();
+            }
+            assertThat(routed, equalTo(numDocs));
+        } finally {
+            router.close();
+        }
+    }
+
+    /**
+     * When items have already failed, the rows without an item are counted over all the batches, as the batch of a failed item
+     * is not known. So the bulk is rejected for the count, without blaming the batch whose items failed.
+     */
+    public void testRejectsGapNextToABatchWhoseItemsAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch failedBatch = buildBatch(numDocs);
+        EscfBatch gapBatch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("failedindex", failedBatch, row));
+        }
+        // the producer left the first row of this batch without an item
+        for (int row = 1; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("gapindex", gapBatch, row));
+        }
+        for (int slot = 0; slot < numDocs; slot++) {
+            bulkRequest.requests().set(slot, null);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of("failedindex", failedBatch, "gapindex", gapBatch));
+
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(
+            e.getMessage(),
+            containsString("have " + (numDocs + 1) + " rows that no item holds, but only " + numDocs + " of its items failed")
+        );
+        assertThat(e.getMessage(), not(containsString("failedindex")));
     }
 
     /**

@@ -586,7 +586,8 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
         BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         try (
             CloseableIterator<Page> it = new ParquetFormatReader(bf, true).withPushedFilter(pushed)
-                .read(nativeAsyncStorage(parquetData), FormatReadContext.builder().batchSize(1024).build())
+                // batchSize=950 ends mid-page 9 so trailing skip still decompresses instead of skipping whole page
+                .read(nativeAsyncStorage(parquetData), FormatReadContext.builder().batchSize(950).build())
         ) {
             // Phase 1 (predicate decode) + Phase 2 (projection prefetch) must succeed; arm only
             // once next() is about to run readBatchSparse's trailing skip.

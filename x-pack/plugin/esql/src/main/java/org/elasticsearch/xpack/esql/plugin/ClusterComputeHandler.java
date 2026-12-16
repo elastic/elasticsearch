@@ -106,6 +106,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
             cluster.connection,
             childSessionId,
             queryPragmas.exchangeBufferSize(),
+            ExchangeService.OpenKind.CROSS_CLUSTER,
             searchExecutor,
             listener.delegateFailure((l, unused) -> {
                 final CancellableTask groupTask;

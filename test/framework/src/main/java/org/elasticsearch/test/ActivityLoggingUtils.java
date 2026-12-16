@@ -9,8 +9,14 @@
 
 package org.elasticsearch.test;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
+import org.elasticsearch.common.logging.AccumulatingMockAppender;
 import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.common.logging.Loggers;
+import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
 
 import java.util.Map;
@@ -52,6 +58,28 @@ public class ActivityLoggingUtils {
         var builder = Settings.builder();
         builder.put(QUERY_LOGGER_LOG_SYSTEM.getKey(), (String) null);
         updateClusterSettings(builder);
+    }
+
+    /**
+     * Runs {@code query} with the query log on, and returns the fields of the last query it logged.
+     */
+    public static Map<String, String> lastQueryLog(Runnable query) throws IllegalAccessException {
+        Logger queryLog = LogManager.getLogger(QueryLogging.QUERY_LOGGER_NAME);
+        Level level = queryLog.getLevel();
+        AccumulatingMockAppender appender = new AccumulatingMockAppender("last_query_log");
+        appender.start();
+        Loggers.addAppender(queryLog, appender);
+        Loggers.setLevel(queryLog, Level.TRACE);
+        enableLoggers();
+        try {
+            query.run();
+            return getMessageData(appender.getLastEventAndReset());
+        } finally {
+            disableLoggers();
+            Loggers.removeAppender(queryLog, appender);
+            Loggers.setLevel(queryLog, level);
+            appender.stop();
+        }
     }
 
     private static String stringify(Object t) {

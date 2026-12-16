@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 
 import java.util.HashSet;
@@ -1251,6 +1250,20 @@ public class EsqlCapabilities {
          * join whose left side reads a remote index runs on the coordinator.
          */
         JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * The short forms of a JOIN on a subquery: {@code LEFT JOIN} for {@code LEFT OUTER JOIN}, {@code JOIN} for {@code INNER JOIN},
+         * and a bare name for a subquery that only reads it, as in {@code FROM a | JOIN b ON key} for
+         * {@code FROM a | INNER JOIN (FROM b) ON key}. The name can be an index, view, dataset or named subquery, as in {@code FROM}.
+         */
+        JOIN_ON_SUBQUERY_SHORT_FORMS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name after the
+         * join that neither side outputs is nullified or loaded on the left side only, a name inside the subquery follows the mode
+         * there, and under {@code LOAD_ALL} the {@code _unmapped_fields} column comes from the left side only.
+         */
+        JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
@@ -4688,6 +4701,14 @@ public class EsqlCapabilities {
         FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
+         * subqueries, in its warning about the columns it left unchanged. One that is always null, such as a field of a type ES|QL
+         * does not support, is still skipped without a warning.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
+         */
+        FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of
@@ -5219,13 +5240,25 @@ public class EsqlCapabilities {
 
         /**
          * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field.
-         * Snapshot-only until the command is advertised.
+         * Follows {@link EsqlPlugin#NESTED_FEATURE_FLAG}. Later nested capabilities follow this one.
          */
-        NESTED_EXPAND(Build.current().isSnapshot()),
+        NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
+         * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
+         * rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
+         * children.
+         */
+        RUNTIME_FIELDS_UNDER_NESTED_PATH,
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
-         * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
+         * per row and a last line (with {@code complete}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
          * Also covers the body fields {@code max_rows} and {@code max_bytes}, which end the response early, and
          * {@code store}, of which only {@code none} is accepted.
@@ -5287,9 +5320,9 @@ public class EsqlCapabilities {
         /**
          * The fetch phase for {@code TopN}: with the {@code fetch_phase} pragma or the {@code esql.query.fetch_phase.enabled}
          * setting, a query loads the columns it only needs after its {@code TopN} for the rows that survive it. The setting
-         * is on by default in builds with the feature flag.
+         * is on by default.
          */
-        FETCH_PHASE(EsqlFlags.FETCH_PHASE_FEATURE_FLAG),
+        FETCH_PHASE,
 
         /**
          * A time-series {@code STATS} grouped by the same dimension twice (e.g. {@code BY cluster, c2 = cluster}) reads
@@ -5310,9 +5343,9 @@ public class EsqlCapabilities {
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
-         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         * for "no filter on this".
          */
-        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+        PARAM_ANY_VALUE,
 
         /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
@@ -5352,6 +5385,14 @@ public class EsqlCapabilities {
          * The usage information for ESQL has a {@code source_commands} section.
          */
         USAGE_SOURCE_COMMANDS,
+
+        /**
+         * The usage information for ESQL breaks {@code FILLNULL} down into {@code fillnull.*} counters: the target form
+         * ({@code target.all_columns}, {@code target.pattern}, {@code target.names}), the fill value
+         * ({@code value.default}, {@code value.null}, {@code value.literal}), and {@code rejected} for queries the
+         * {@code esql.query.max_fillnull_fields} cap turns away.
+         */
+        USAGE_CONTAINS_FILLNULL_DETAIL,
 
         /**
          * The usage information for ESQL reports the size of the files found by external-source listing as
@@ -5405,6 +5446,44 @@ public class EsqlCapabilities {
          * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
          */
         FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
+
+        /**
+         * A {@code _tsid} loaded with {@code METADATA _tsid} can only be returned. Passing it to a function or operator, such as
+         * {@code COUNT_DISTINCT(_tsid)}, or grouping a {@code STATS} by it fails verification. Before, some of these uses worked and
+         * others failed to plan, for example {@code VALUES(_tsid)} with "illegal data type [_tsid]".
+         */
+        TSID_ONLY_RETURNED,
+
+        /**
+         * A scored {@code AND} or {@code OR} adds nothing for a side that has no score for a row, such as a runtime
+         * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
+         */
+        FIX_SCORE_AND_OR_NULL_SIDE,
+
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
+
+        /**
+         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
+         */
+        USAGE_DIRECT_CLIENTS,
+
+        /**
+         * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
+         * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
+         * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a
+         * score sort, which could drop rows when combined with a {@code LIMIT}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/160616">#160616</a>.
+         */
+        FIX_SCORE_FILTER_PUSHDOWN,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

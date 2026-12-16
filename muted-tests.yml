@@ -572,11 +572,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
   issue: https://github.com/elastic/elasticsearch/issues/170050
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testZeroSplitPageOneStillRefills
-  issue: https://github.com/elastic/elasticsearch/issues/170136
 - class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

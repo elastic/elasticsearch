@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -101,6 +102,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     @Before
     public void resetCountingStorageProvider() {
+        CountingStorageProvider.reset();
+    }
+
+    @After
+    public void resetCountingStorageProviderAfter() {
         CountingStorageProvider.reset();
     }
 

@@ -101,7 +101,7 @@ final class ExpansionLimitIntervalsSource extends IntervalsSource {
      * This source only ever wraps the root of an intervals query, so it has no parent that would pull up its disjunctions.
      */
     @Override
-    public Collection<IntervalsSource> pullUpDisjunctions() {
+    public Collection<IntervalsSource> pullUpDisjunctions(int maxGaps) {
         return List.of(this);
     }
 

@@ -270,6 +270,22 @@ final class ColumnChunkPrefetcher {
         return totalBytes;
     }
 
+    /** Total coalesced GET bytes that {@link CoalescedRangeReader} will request for {@code ranges}. */
+    static long computeMergedRangeBytes(List<CoalescedRangeReader.ByteRange> ranges) {
+        if (ranges.isEmpty()) {
+            return 0L;
+        }
+        long totalBytes = 0L;
+        for (CoalescedRangeReader.MergedRange mr : CoalescedRangeReader.mergeRanges(
+            ranges,
+            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+            BOUND_WASTE
+        )) {
+            totalBytes += mr.length();
+        }
+        return totalBytes;
+    }
+
     /**
      * Computes the byte ranges for column chunks in a row group. Each column chunk has a
      * starting position and total size in the file metadata.

@@ -14,8 +14,10 @@ import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
@@ -33,8 +35,13 @@ public final class BinaryDocValuesContainsTermQuery extends AbstractBinaryDocVal
     private final BytesRef containsTerm;
 
     BinaryDocValuesContainsTermQuery(String fieldName, BytesRef containsTerm, BinaryDocValuesFormat binaryFormat) {
-        super(fieldName, bytes -> contains(bytes, containsTerm), binaryFormat);
-        this.containsTerm = Objects.requireNonNull(containsTerm);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(containsTerm)), fieldName, binaryFormat);
+    }
+
+    /** Takes a term this query owns, so the matcher and the field share the same copy. */
+    private BinaryDocValuesContainsTermQuery(BytesRef ownedTerm, String fieldName, BinaryDocValuesFormat binaryFormat) {
+        super(fieldName, bytes -> contains(bytes, ownedTerm), binaryFormat);
+        this.containsTerm = ownedTerm;
     }
 
     @Override
@@ -43,7 +50,11 @@ public final class BinaryDocValuesContainsTermQuery extends AbstractBinaryDocVal
         if (values == null) {
             return null;
         }
-        BinaryDocValuesDecodeCharge.charge(charger, context, values);
+        charger.charge(
+            context,
+            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+        );
         // tryContainsIterator scans the whole doc blob including the multi-valued length-prefix framing, so it is only
         // correct for single-valued fields where no length prefixes exist.
         final DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(fieldName + COUNT_FIELD_SUFFIX);

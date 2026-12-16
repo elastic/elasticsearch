@@ -306,7 +306,7 @@ public abstract class IntervalBuilder {
         }
 
         @Override
-        public Collection<IntervalsSource> pullUpDisjunctions() {
+        public Collection<IntervalsSource> pullUpDisjunctions(int maxGaps) {
             return Collections.emptyList();
         }
 

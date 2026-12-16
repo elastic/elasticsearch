@@ -8,12 +8,15 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.async.AsyncStopRequest;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
@@ -30,6 +33,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.asyncEsqlQuer
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
 
 /**
@@ -115,6 +119,99 @@ public class IntoAsyncStopIT extends AbstractPausableIntegTestCase {
         assertThat(tasks("indices:data/write/bulk*"), empty());
         refresh(DESTINATION);
         assertThat("nothing landed after the stop", count(), equalTo((long) pageSize()));
+    }
+
+    /** A stop that is asked for again while the first one waits must not close the exchange that the statistics come through. */
+    public void testStoppingAgainReportsTheSame() throws Exception {
+        createDestination("foo", "pause_me");
+        scriptPermits.drainPermits();
+        scriptPermits.release(pageSize());
+        String asyncId = start("FROM test | KEEP foo, pause_me | INTO " + DESTINATION);
+        try {
+            assertBusy(() -> {
+                refresh(DESTINATION);
+                assertThat("the first page is written while the read is paused", count(), equalTo((long) pageSize()));
+            });
+            var first = client().execute(EsqlAsyncStopAction.INSTANCE, new AsyncStopRequest(asyncId));
+            assertBusy(() -> assertTrue("the stop has taken effect", stoppedQueryIsPartial()));
+            int stopTasks = tasks(EsqlAsyncStopAction.NAME).size();
+            var second = client().execute(EsqlAsyncStopAction.INSTANCE, new AsyncStopRequest(asyncId));
+            // The second stop finds no writer left to stop. If it took that for a query without one, it would close the exchange
+            // that the statistics come through. Let it get there before the reads go on.
+            assertBusy(() -> assertThat(tasks(EsqlAsyncStopAction.NAME).size(), greaterThan(stopTasks)));
+            scriptPermits.release(numberOfDocs());
+            for (var stop : List.of(first, second)) {
+                try (EsqlQueryResponse stopped = stop.actionGet(60, TimeUnit.SECONDS)) {
+                    assertThat(stopped.isPartial(), is(true));
+                    assertThat(stats(stopped), equalTo(Arrays.asList((long) pageSize(), (long) pageSize(), 0L, 0L, 0L, null)));
+                }
+            }
+        } finally {
+            scriptPermits.release(numberOfDocs());
+        }
+        refresh(DESTINATION);
+        assertThat(count(), equalTo((long) pageSize()));
+    }
+
+    /**
+     * Not every node is asked for its rows at once. The ones that are not asked yet when the query is stopped must not be asked
+     * afterwards: their writers were not there to be stopped, and would write all their rows.
+     */
+    public void testStopDoesNotStartTheWritesOfOtherNodes() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String source = "test-two-nodes";
+        XContentBuilder mapping = JsonXContent.contentBuilder().startObject();
+        mapping.startObject("runtime").startObject("pause_me").field("type", "long");
+        mapping.startObject("script").field("source", "").field("lang", "pause").endObject().endObject().endObject();
+        assertAcked(
+            indicesAdmin().prepareCreate(source)
+                .setSettings(indexSettings(2, 0).put("index.routing.allocation.total_shards_per_node", 1))
+                .setMapping(mapping.endObject())
+        );
+        // Enough rows for either shard to hold more than a page of them
+        int docs = 20 * pageSize();
+        var bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < docs; i++) {
+            bulk.add(prepareIndex(source).setId(Integer.toString(i)).setSource("foo", i));
+        }
+        assertFalse(bulk.get().hasFailures());
+        createDestination("foo", "pause_me");
+
+        scriptPermits.drainPermits();
+        scriptPermits.release(pageSize());
+        QueryPragmas pragmas = new QueryPragmas(
+            Settings.builder()
+                .put("data_partitioning", "shard")
+                .put("page_size", pageSize())
+                .put("max_concurrent_nodes_per_cluster", 1)
+                .build()
+        );
+        var request = asyncEsqlQueryRequest("FROM " + source + " | KEEP foo, pause_me | INTO " + DESTINATION).pragmas(pragmas)
+            .waitForCompletionTimeout(TimeValue.timeValueNanos(1))
+            .keepOnCompletion(false);
+        String asyncId;
+        try (EsqlQueryResponse initial = client().execute(EsqlQueryAction.INSTANCE, request).actionGet(60, TimeUnit.SECONDS)) {
+            assertThat(initial.isRunning(), is(true));
+            asyncId = initial.asyncExecutionId().get();
+        }
+        try {
+            assertBusy(() -> {
+                refresh(DESTINATION);
+                assertThat("the first page of the first node is written", count(), equalTo((long) pageSize()));
+            });
+            var stop = client().execute(EsqlAsyncStopAction.INSTANCE, new AsyncStopRequest(asyncId));
+            assertBusy(() -> assertTrue("the stop has taken effect", stoppedQueryIsPartial()));
+            scriptPermits.release(docs);
+            try (EsqlQueryResponse stopped = stop.actionGet(60, TimeUnit.SECONDS)) {
+                assertThat(stopped.isPartial(), is(true));
+                assertThat(stats(stopped), equalTo(Arrays.asList((long) pageSize(), (long) pageSize(), 0L, 0L, 0L, null)));
+            }
+        } finally {
+            scriptPermits.release(docs);
+        }
+        assertBusy(() -> assertThat(tasks(EsqlQueryAction.NAME), empty()));
+        refresh(DESTINATION);
+        assertThat("the second node wrote nothing", count(), equalTo((long) pageSize()));
     }
 
     private void createDestination(String... longFields) {

@@ -1135,22 +1135,28 @@ public class ExchangeServiceTests extends ESTestCase {
             AtomicInteger runs = new AtomicInteger();
             Releasable hooks = exchange1.addSinkStopHooks(exchangeId, List.of(() -> false, () -> runs.incrementAndGet() == 1));
             assertThat("the sink was asked to stop before, so hooks that come late run right away", runs.get(), equalTo(1));
-            assertFalse("the driver was stopped already", stopInputs(remoteSink));
+            assertTrue("asking again says that a driver was stopped, though it is not stopped twice", stopInputs(remoteSink));
             assertThat(runs.get(), equalTo(2));
             assertFalse("the sink stays open for what the drivers finish with", sink.isFinished());
 
             hooks.close();
-            assertFalse(stopInputs(remoteSink));
+            assertTrue("the driver is done, but its sink may still be draining", stopInputs(remoteSink));
             assertThat("the hooks of a finished driver do not run", runs.get(), equalTo(2));
 
+            // Hooks that their compute never removed go with the exchange
+            AtomicInteger leaked = new AtomicInteger();
+            exchange1.addSinkStopHooks(exchangeId, List.of(() -> leaked.incrementAndGet() < 0));
+            assertThat(leaked.get(), equalTo(1));
             exchange1.finishSinkHandler(exchangeId, new RuntimeException("done"));
+            assertFalse("a finished exchange is not stopped any more", stopInputs(remoteSink));
+            assertThat(leaked.get(), equalTo(1));
             AtomicInteger late = new AtomicInteger();
             exchange1.addSinkStopHooks(exchangeId, List.of(() -> late.incrementAndGet() == 1)).close();
-            assertThat("a finished exchange is not stopped any more", late.get(), equalTo(0));
+            assertThat(late.get(), equalTo(0));
         }
     }
 
-    public void testStopInputsStopsADriverThroughItsHook() {
+    public void testStopInputsStopsADriverThroughItsHook() throws Exception {
         MockTransportService node0 = newTransportService();
         ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
         exchange0.registerTransportHandler(node0);
@@ -1186,12 +1192,31 @@ public class ExchangeServiceTests extends ESTestCase {
             exchange0.stopSessionInputs("unknown", unknown);
             assertFalse(unknown.actionGet(10, TimeUnit.SECONDS));
 
+            // A sink that is added once the inputs are stopped is asked to stop its own right away
+            assertTrue(sourceHandler.inputsStopped());
+            String lateId = sessionId + "/2";
+            ExchangeSinkHandler lateSink = exchange1.createSinkHandler(lateId, randomExchangeBuffer());
+            AtomicBoolean lateStopped = new AtomicBoolean();
+            exchange1.addSinkStopHooks(lateId, List.of(() -> lateStopped.compareAndSet(false, true)));
+            PlainActionFuture<Void> lateDone = new PlainActionFuture<>();
+            sourceHandler.addRemoteSink(
+                exchange0.newRemoteSink(task, lateId, node0, node0.getConnection(node1.getLocalNode())),
+                true,
+                () -> {},
+                1,
+                lateDone
+            );
+            assertBusy(() -> assertTrue(lateStopped.get()));
+            assertFalse(lateSink.isFinished());
+
             // The exchange is still there to be finished as usual
             PlainActionFuture<Boolean> finished = new PlainActionFuture<>();
             exchange0.finishSessionEarly(sessionId, finished);
             assertTrue(finished.actionGet(10, TimeUnit.SECONDS));
             sinkDone.actionGet(10, TimeUnit.SECONDS);
+            lateDone.actionGet(10, TimeUnit.SECONDS);
             exchange1.finishSinkHandler(exchangeId, null);
+            exchange1.finishSinkHandler(lateId, null);
         }
     }
 

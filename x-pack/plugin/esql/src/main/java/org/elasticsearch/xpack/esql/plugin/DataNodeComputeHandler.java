@@ -232,12 +232,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ) {
             @Override
             boolean isQueryFinished() {
-                return exchangeSource.isFinished();
+                // A query whose inputs were stopped is winding down: it takes what the nodes that run it finish with, and no more
+                return exchangeSource.isFinished() || exchangeSource.inputsStopped();
             }
 
             @Override
             void addQueryFinishedListener(ActionListener<Void> listener) {
-                exchangeSource.addCompletionListener(listener);
+                ActionListener<Void> once = ActionListener.notifyOnce(listener);
+                exchangeSource.addCompletionListener(once);
+                exchangeSource.addInputsStoppedListener(once);
             }
 
             @Override
@@ -247,7 +250,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 Map<Index, AliasFilter> aliasFilters,
                 NodeListener nodeListener
             ) {
-                if (exchangeSource.isFinished()) {
+                if (exchangeSource.isFinished() || exchangeSource.inputsStopped()) {
                     nodeListener.onSkip();
                     return;
                 }
@@ -1389,7 +1392,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          * the failure that made the walk move on, {@code null} for attempt 0 on a worker resolved at dispatch.
          */
         private void advance(int attempt, @Nullable Exception cause) {
-            if (dispatch.exchangeSource().isFinished()) {
+            if (dispatch.exchangeSource().isFinished() || dispatch.exchangeSource().inputsStopped()) {
                 // the query needs no more results, as the shard path skips a node then
                 endQuietly();
                 return;

@@ -2894,18 +2894,6 @@ public class ComputeService {
                 hookExecInfo = null;
                 registeredStopHooks = null;
             }
-            // The drivers of another node's query have no task to register with. Their stop hooks run when the source of the
-            // exchange that they fill asks its sinks to stop their inputs, which is how an async STOP ends the writes of an INTO.
-            final Releasable sinkStopHooks;
-            if (task instanceof EsqlQueryTask == false) {
-                List<BooleanSupplier> hooks = new ArrayList<>(drivers.size());
-                for (Driver d : drivers) {
-                    hooks.add(d::runStopHooks);
-                }
-                sinkStopHooks = exchangeService.addSinkStopHooks(DataNodeComputeHandler.exchangeIdOf(context.sessionId()), hooks);
-            } else {
-                sinkStopHooks = () -> {};
-            }
             long planningBytesRead = planningBytesRead(directoryBytesRead, bytesBefore);
             // Pass the ORIGINAL plan (immutable, not transformed) for profiling
             ActionListener<Void> driverListener = addCompletionInfo(
@@ -2952,6 +2940,19 @@ public class ComputeService {
                     }
                     l.onFailure(exceeded);
                 }), capWatcher::close);
+            }
+            // The drivers of another node's query have no task to register with. Their stop hooks run when the source of the
+            // exchange that they fill asks its sinks to stop their inputs, which is how an async STOP ends the writes of an INTO.
+            // Registered last, so that nothing that fails between here and the drivers leaves them behind.
+            final Releasable sinkStopHooks;
+            if (task instanceof EsqlQueryTask == false) {
+                List<BooleanSupplier> hooks = new ArrayList<>(drivers.size());
+                for (Driver d : drivers) {
+                    hooks.add(d::runStopHooks);
+                }
+                sinkStopHooks = exchangeService.addSinkStopHooks(DataNodeComputeHandler.exchangeIdOf(context.sessionId()), hooks);
+            } else {
+                sinkStopHooks = () -> {};
             }
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {

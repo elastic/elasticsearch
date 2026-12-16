@@ -154,8 +154,11 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private final Map<String, ExchangeSourceHandler> exchangeSources = ConcurrentCollections.newConcurrentMap();
     /** The stop hooks of the drivers that fill a sink, by the id of its exchange, see {@link #addSinkStopHooks}. */
     private final Map<String, List<BooleanSupplier>> sinkStopHooks = ConcurrentCollections.newConcurrentMap();
-    /** The exchanges whose sinks were asked to stop their inputs, until they finish. */
-    private final Set<String> stoppedSinks = ConcurrentCollections.newConcurrentSet();
+    /**
+     * The exchanges whose sinks were asked to stop their inputs, until they finish, with whether that stopped a driver. A driver
+     * that was stopped is still running while its sink drains, so asking again answers the same.
+     */
+    private final Map<String, Boolean> stoppedSinks = ConcurrentCollections.newConcurrentMap();
     private final Map<String, LocalExchange> localExchanges = ConcurrentCollections.newConcurrentMap();
     // Registry for bidirectional batch exchange servers, keyed by serverToClientId
     private final Map<String, BidirectionalBatchExchangeServer> batchExchangeServers = ConcurrentCollections.newConcurrentMap();
@@ -391,6 +394,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             logger.debug("removing exchange [{}]: the connection of its opener closed before it was claimed", exchangeId);
         }
         stoppedSinks.remove(exchangeId);
+        // Their drivers remove them when they are done. This is for a compute that failed before it ran them.
+        sinkStopHooks.remove(exchangeId);
         if (sinkHandler == null) {
             return;
         }
@@ -639,8 +644,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             all.addAll(hooks);
             return all;
         });
-        if (stoppedSinks.contains(exchangeId)) {
-            runStopHooks(hooks);
+        if (stoppedSinks.containsKey(exchangeId) && runStopHooks(hooks)) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
         }
         return () -> sinkStopHooks.computeIfPresent(exchangeId, (id, registered) -> {
             List<BooleanSupplier> remaining = new ArrayList<>(registered);
@@ -649,17 +654,26 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         });
     }
 
-    /** Runs the stop hooks of the sink of {@code exchangeId}, and returns whether any of them stopped a driver. */
+    /**
+     * Runs the stop hooks of the sink of {@code exchangeId}, and returns whether any of them stopped a driver, now or when the
+     * sink was asked before: such a driver is winding down, and its sink has to stay open for what it finishes with.
+     */
     boolean stopSinkInputs(String exchangeId) {
-        if (sinks.containsKey(exchangeId)) {
-            // For the drivers that are not created yet. A sink that finished in between removes it again when its exchange is finished.
-            stoppedSinks.add(exchangeId);
-            if (sinks.containsKey(exchangeId) == false) {
-                stoppedSinks.remove(exchangeId);
-            }
+        if (sinks.containsKey(exchangeId) == false) {
+            return false;
         }
+        // Recorded first, for the drivers that are not created yet
+        stoppedSinks.putIfAbsent(exchangeId, false);
         List<BooleanSupplier> hooks = sinkStopHooks.get(exchangeId);
-        return hooks != null && runStopHooks(hooks);
+        if (hooks != null && runStopHooks(hooks)) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        boolean stopped = stoppedSinks.getOrDefault(exchangeId, false);
+        if (sinks.containsKey(exchangeId) == false) {
+            // The sink finished in between, and its exchange was removed before this recorded the stop
+            stoppedSinks.remove(exchangeId);
+        }
+        return stopped;
     }
 
     private static boolean runStopHooks(List<BooleanSupplier> hooks) {

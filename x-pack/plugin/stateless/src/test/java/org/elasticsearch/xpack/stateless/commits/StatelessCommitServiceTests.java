@@ -47,6 +47,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.FilterIndexCommit;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.CheckedConsumer;
@@ -63,6 +64,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.threadpool.ThreadPoolStats;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.action.FetchShardCommitsInUseAction;
@@ -96,10 +98,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -474,9 +478,18 @@ public class StatelessCommitServiceTests extends ESTestCase {
      * would call {@code fireUploadedGenerationListeners(gen_N+1.ccGen)}, which (since gen N &lt; gen N+1)
      * would also satisfy gen N's listener prematurely. The fix serialises copies via a single-slot
      * ThrottledTaskRunner so gen N+1's copy only starts after gen N's copy is done.
+     *
+     * <p>The single-slot runner only keeps that order if gen N's copy is queued before gen N+1's. To give
+     * gen N+1 every chance to queue its copy first, the test holds the thread that publishes gen 1 each
+     * time it hands a task to the shard write pool, until that task has finished or some copy has started.
+     * If publishing gen 1 also lets gen 2 upload, that thread is held until gen 2's blob is written. It
+     * then completes gen 2's upload itself and queues gen 2's copy, all before it queues gen 1's copy, so
+     * gen 2's copy is the first to run and the test fails.
      */
     public void testFullyUploadedListenerDoesNotFireBeforeItsCopyCompletes() throws Exception {
         CountDownLatch gen1ListenerFiredLatch = new CountDownLatch(1);
+        CountDownLatch gen1PublishingLatch = new CountDownLatch(1);
+        CountDownLatch allowGen1Publish = new CountDownLatch(1);
         try (var testHarness = new SplitCopyObservingNode()) {
             List<StatelessCommitRef> commitRefs = testHarness.generateIndexCommits(2);
             StatelessCommitRef commit1 = commitRefs.get(0);
@@ -495,19 +508,49 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 ActionListener.wrap(ignored -> gen1ListenerFiredLatch.countDown(), e -> gen1ListenerFiredLatch.countDown())
             );
 
+            // Upload consumers run on the thread that is about to publish the commit. Pause gen1 there, and
+            // mark that thread as the one to hold after each task it hands to the shard write pool.
+            testHarness.commitService.addConsumerForNewUploadedBcc(testHarness.shardId, uploadedBccInfo -> {
+                if (uploadedBccInfo.uploadedBcc().lastCompoundCommit().generation() == commit1.getGeneration()) {
+                    testHarness.holdAfterDispatchThreadRef.set(Thread.currentThread());
+                    gen1PublishingLatch.countDown();
+                    safeAwait(allowGen1Publish);
+                }
+            });
+
             testHarness.commitService.onCommitCreation(commit1);
             testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit1.getGeneration());
             testHarness.commitService.onCommitCreation(commit2);
             testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit2.getGeneration());
 
-            // Wait for gen2's BCC blob to be written (gen2 local upload done while gen1's copy is blocked).
-            // Gen2 cannot start until gen1's copy has been queued, and the single-slot runner holds gen2's
-            // copy behind gen1, so the first copyBlob call is gen1's.
-            safeAwait(testHarness.bccWrittenLatch);
-            safeAwait(testHarness.copyStartedLatch);
-            assertThat(testHarness.firstCopyStartedNameRef.get(), equalTo(blobNameFromGeneration(commit1.getGeneration())));
+            // Gen2's upload task starts on the shard write pool and then waits for gen1. Let gen1 publish only
+            // once that task has run, so that gen2 is already waiting. The pool is then idle, except for the
+            // publishing thread if it belongs to that pool.
+            safeAwait(gen1PublishingLatch);
+            final int expectedActive = testHarness.holdAfterDispatchThreadRef.get()
+                .getName()
+                .contains("[" + StatelessThreadPools.SHARD_WRITE_THREAD_POOL + "]") ? 1 : 0;
+            try {
+                assertBusy(() -> {
+                    for (ThreadPoolStats.Stats stats : testHarness.threadPool.stats()) {
+                        if (stats.name().equals(StatelessThreadPools.SHARD_WRITE_THREAD_POOL)) {
+                            assertThat(stats.queue(), equalTo(0));
+                            assertThat(stats.active(), equalTo(expectedActive));
+                        }
+                    }
+                });
+            } finally {
+                allowGen1Publish.countDown();
+            }
 
             try {
+                // Wait for gen2's BCC blob to be written (gen2 local upload done while gen1's copy is blocked).
+                // Gen2 cannot start until gen1's copy has been queued, and the single-slot runner holds gen2's
+                // copy behind gen1, so the first copyBlob call is gen1's.
+                safeAwait(testHarness.bccWrittenLatch);
+                safeAwait(testHarness.copyStartedLatch);
+                assertThat(testHarness.firstCopyStartedNameRef.get(), equalTo(blobNameFromGeneration(commit1.getGeneration())));
+
                 // check ordering
                 assertFalse(
                     "gen1's fully-uploaded listener fired before its own copy completed",
@@ -4343,7 +4386,11 @@ public class StatelessCommitServiceTests extends ESTestCase {
      *   <li>{@link #copyBlockedNameRef} — set to the blob name whose copy should block on
      *       {@link #copyBlocker} until it is counted down. {@link #copyStartedLatch} counts down when
      *       that copy enters {@code copyBlob}, and {@link #copyFinishedLatch} counts down once it returns.
-     *       {@link #firstCopyStartedNameRef} records the blob name of the first {@code copyBlob} call.</li>
+     *       {@link #firstCopyStartedNameRef} records the blob name of the first {@code copyBlob} call, and
+     *       {@link #firstCopyStartedLatch} counts down when that call starts.</li>
+     *   <li>{@link #holdAfterDispatchThreadRef} — set to a thread that must wait, after each task it hands to
+     *       the shard write pool, until that task has finished or the first copy has started. Unset by
+     *       default, which holds no thread.</li>
      * </ul>
      */
     private class SplitCopyObservingNode extends FakeStatelessNode {
@@ -4354,6 +4401,10 @@ public class StatelessCommitServiceTests extends ESTestCase {
         final CountDownLatch copyStartedLatch = new CountDownLatch(1);
         final CountDownLatch copyFinishedLatch = new CountDownLatch(1);
         final AtomicReference<String> firstCopyStartedNameRef = new AtomicReference<>();
+        final CountDownLatch firstCopyStartedLatch = new CountDownLatch(1);
+        final AtomicReference<Thread> holdAfterDispatchThreadRef = new AtomicReference<>();
+        // The latch the held thread is currently waiting on, if any, so that the first copy can release it.
+        private final AtomicReference<CountDownLatch> currentHoldRef = new AtomicReference<>();
 
         SplitCopyObservingNode() throws IOException {
             super(
@@ -4404,7 +4455,13 @@ public class StatelessCommitServiceTests extends ESTestCase {
                     long blobSize,
                     @Nullable Executor executor
                 ) throws IOException {
-                    firstCopyStartedNameRef.compareAndSet(null, blobName);
+                    if (firstCopyStartedNameRef.compareAndSet(null, blobName)) {
+                        firstCopyStartedLatch.countDown();
+                        final CountDownLatch currentHold = currentHoldRef.get();
+                        if (currentHold != null) {
+                            currentHold.countDown();
+                        }
+                    }
                     if (blobName.equals(copyBlockedNameRef.get())) {
                         copyStartedLatch.countDown();
                         try {
@@ -4424,6 +4481,119 @@ public class StatelessCommitServiceTests extends ESTestCase {
         @Override
         protected Settings nodeSettings() {
             return Settings.builder().put(super.nodeSettings()).put(STATELESS_UPLOAD_MAX_AMOUNT_COMMITS.getKey(), 1).build();
+        }
+
+        @Override
+        protected ThreadPool createThreadPool(Settings nodeSettings) {
+            return new TestThreadPool("test", nodeSettings, StatelessPlugin.statelessExecutorBuilders(nodeSettings, true)) {
+                @Override
+                public ExecutorService executor(String name) {
+                    final ExecutorService executor = super.executor(name);
+                    return StatelessThreadPools.SHARD_WRITE_THREAD_POOL.equals(name) ? new HoldingExecutorService(executor) : executor;
+                }
+            };
+        }
+
+        /**
+         * Hands tasks to the shard write pool. After the thread in {@link #holdAfterDispatchThreadRef} hands
+         * over a task, it waits until that task has finished or the first copy has started. Uploads and
+         * split-target copies both run on that pool, so this is the only point where a test can hold a thread
+         * between starting the next upload and queueing a copy.
+         */
+        private class HoldingExecutorService extends AbstractExecutorService {
+            private final ExecutorService delegate;
+
+            HoldingExecutorService(ExecutorService delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                // The thread pool is created by the superclass constructor, before the fields of this node are assigned.
+                final AtomicReference<Thread> threadToHold = holdAfterDispatchThreadRef;
+                if (threadToHold == null || threadToHold.get() != Thread.currentThread()) {
+                    delegate.execute(command);
+                    return;
+                }
+                final CountDownLatch hold = new CountDownLatch(1);
+                currentHoldRef.set(hold);
+                delegate.execute(notifyWhenDone(command, hold));
+                // Checked after publishing the latch: a copy that started before it was published cannot release it.
+                if (firstCopyStartedLatch.getCount() > 0) {
+                    safeAwait(hold);
+                }
+            }
+
+            /**
+             * Wraps a task so that the latch is counted down once it has run or was rejected. The pool treats an
+             * {@link AbstractRunnable} specially, so the wrapper of one is an {@link AbstractRunnable} too.
+             */
+            private static Runnable notifyWhenDone(Runnable command, CountDownLatch done) {
+                if (command instanceof AbstractRunnable abstractRunnable) {
+                    return new AbstractRunnable() {
+                        @Override
+                        public boolean isForceExecution() {
+                            return abstractRunnable.isForceExecution();
+                        }
+
+                        @Override
+                        public void onRejection(Exception e) {
+                            try {
+                                abstractRunnable.onRejection(e);
+                            } finally {
+                                done.countDown();
+                            }
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            // AbstractRunnable#run handles the failures of the wrapped task itself
+                            throw new AssertionError(e);
+                        }
+
+                        @Override
+                        protected void doRun() {
+                            try {
+                                abstractRunnable.run();
+                            } finally {
+                                done.countDown();
+                            }
+                        }
+                    };
+                }
+                return () -> {
+                    try {
+                        command.run();
+                    } finally {
+                        done.countDown();
+                    }
+                };
+            }
+
+            @Override
+            public void shutdown() {
+                delegate.shutdown();
+            }
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                return delegate.shutdownNow();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return delegate.isShutdown();
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return delegate.isTerminated();
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return delegate.awaitTermination(timeout, unit);
+            }
         }
     }
 }

@@ -1005,10 +1005,6 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 // virtualBcc and may close it.
                 final long translogReleaseEndFile = virtualBcc.getLastPendingCompoundCommit().getTranslogReleaseEndFile();
                 final long ccGeneration = uploadedBcc.lastCompoundCommit().generation();
-                // getSplitTargets() is a live view. Decide once whether this upload has targets and use that
-                // decision for both queueing the copy and running afterCopies inline. A second read can disagree.
-                final Set<ShardId> splitTargets = commitState.getSplitTargets();
-                final boolean hasSplitTargets = splitTargets.isEmpty() == false;
                 // Every upload takes the same three steps, with or without split targets:
                 // 1. Publish the commit (latestUploadedBcc) without releasing the next upload.
                 // 2. Queue this generation's copy to the split targets, if there are any.
@@ -1031,6 +1027,14 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     cleanup(false);
                     return;
                 }
+                // Read the split targets only after the commit is published. A starting split marks its target
+                // first and then reads latestUploadedBcc to decide where its bulk copy stops, so either this
+                // upload sees the target and copies the commit, or the split sees the commit and bulk-copies it.
+                // Reading the targets before publishing would let a commit fall between the two.
+                // getSplitTargets() is a live view. Decide once whether this upload has targets and use that
+                // decision for both queueing the copy and running afterCopies inline. A second read can disagree.
+                final Set<ShardId> splitTargets = commitState.getSplitTargets();
+                final boolean hasSplitTargets = splitTargets.isEmpty() == false;
                 // Copies to split targets and search-node notification are dispatched after the commit is published
                 // so that relocation and notification cleanup observe latestUploadedBcc. Fully-uploaded listeners
                 // (flush) and sendNewUploadedCommitNotification stay gated on copy completion.
@@ -1069,7 +1073,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 final Releasable copyPermit;
                 try {
                     copyPermit = objectStoreService.acquireCopyPermit();
-                } catch (Exception e) {
+                } catch (IllegalStateException e) {
                     // Service is already shutting down; treat the same as a closed shard.
                     cleanup(true);
                     return;
@@ -1129,6 +1133,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                                     return;
                                 }
                             }
+                            // This runs in generation order: copy tasks are submitted to splitTargetCopyExecutor in
+                            // generation order, because the next upload is released only after this generation's
+                            // copy has been queued, and the single-slot runner executes them one at a time.
                             afterCopies(commitState, blobReference, uploadedBcc, ccGeneration);
                         } finally {
                             copyPermit.close();

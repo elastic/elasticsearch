@@ -720,7 +720,7 @@ public class RootObjectMapper extends ObjectMapper {
                 Boolean enabled = null;
                 Object dynamicVal = facets.get("dynamic");
                 if (dynamicVal != null) {
-                    dynamic = parsePrefixDynamic(prefix, dynamicVal);
+                    dynamic = parsePrefixDynamic(prefix, dynamicVal, parserContext);
                 }
                 Object passthroughVal = facets.get("passthrough");
                 if (passthroughVal != null) {
@@ -728,9 +728,15 @@ public class RootObjectMapper extends ObjectMapper {
                 }
                 Object enabledVal = facets.get("enabled");
                 if (enabledVal != null) {
-                    enabled = parsePrefixEnabled(prefix, enabledVal);
+                    enabled = parsePrefixEnabled(prefix, enabledVal, parserContext);
                 }
-                builder.prefixProperties.put(prefix, new PrefixProperties(dynamic, passthrough, enabled));
+                PrefixProperties prefixProperties = new PrefixProperties(dynamic, passthrough, enabled);
+                // An entry left empty only by an ignored dynamic: false or enabled: false carries nothing, so keep it out of the
+                // persisted mapping.
+                boolean ignoredFacet = (dynamicVal != null && dynamic == null) || (enabledVal != null && enabled == null);
+                if (prefixProperties.isEmpty() == false || ignoredFacet == false) {
+                    builder.prefixProperties.put(prefix, prefixProperties);
+                }
             }
             return true;
         }
@@ -784,9 +790,11 @@ public class RootObjectMapper extends ObjectMapper {
     /**
      * Parses a {@code dynamic} value for use in {@code prefix_properties.<prefix>.dynamic}.
      * Accepts {@code true}, {@code false}, and {@code strict} (case-insensitive).
-     * {@code runtime} is explicitly rejected because it is not supported in strict columnar mode.
+     * {@code runtime} is explicitly rejected because it is not supported in strict columnar mode. Returns {@code null} for {@code false}
+     * on the indices that ignore it at the object level too (see {@link ObjectMapper.TypeParser#ignoreDynamicFalse}).
      */
-    private static Dynamic parsePrefixDynamic(String key, Object value) {
+    @Nullable
+    private static Dynamic parsePrefixDynamic(String key, Object value, MappingParserContext parserContext) {
         if (value instanceof String == false) {
             throw new MapperParsingException("[prefix_properties." + key + ".dynamic] must be a string value");
         }
@@ -797,6 +805,9 @@ public class RootObjectMapper extends ObjectMapper {
         // Dynamic.FLATTENED is accepted only at the root (see ObjectMapper.TypeParser), never per prefix (Dynamic.valueOf would accept it).
         if (str.equalsIgnoreCase("flattened")) {
             throw new MapperParsingException("[prefix_properties." + key + ".dynamic] does not support [flattened]");
+        }
+        if (str.equalsIgnoreCase("false") && ObjectMapper.TypeParser.ignoreDynamicFalse(parserContext, key)) {
+            return null;
         }
         try {
             return Dynamic.valueOf(str.toUpperCase(Locale.ROOT));
@@ -819,8 +830,25 @@ public class RootObjectMapper extends ObjectMapper {
         }
     }
 
-    private static boolean parsePrefixEnabled(String key, Object value) {
-        return nodeBooleanValue(value, "prefix_properties." + key + ".enabled");
+    /**
+     * Parses {@code prefix_properties.<prefix>.enabled}. In strict columnar modes {@code enabled: false} is not supported: it is ignored,
+     * with a deprecation warning, so that no value is stored for it. Returns {@code null} in that case.
+     */
+    @Nullable
+    private static Boolean parsePrefixEnabled(String key, Object value, MappingParserContext parserContext) {
+        boolean enabled = nodeBooleanValue(value, "prefix_properties." + key + ".enabled");
+        if (enabled == false && ObjectMapper.TypeParser.ignoreEnabledFalse(parserContext)) {
+            DEPRECATION_LOGGER.warn(
+                DeprecationCategory.MAPPINGS,
+                "columnar_enabled_false",
+                "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; "
+                    + "the setting is removed from the mapping",
+                key,
+                parserContext.getIndexSettings().getMode()
+            );
+            return null;
+        }
+        return enabled;
     }
 
     @Override

@@ -32,7 +32,7 @@ readonly CONFIGURATION_CACHE_ARGS=(
 # Note: run-gradle.sh launches Gradle through the Tooling API, which rejects daemon
 # options such as --no-daemon.
 echo "--- Warm-up dry run without configuration cache: $*"
-.ci/scripts/run-gradle.sh --dry-run "$@"
+.ci/scripts/run-gradle.sh --dry-run --no-configuration-cache "$@"
 
 echo "--- First dry run with configuration cache (stores the entry): $*"
 .ci/scripts/run-gradle.sh --dry-run "${CONFIGURATION_CACHE_ARGS[@]}" "$@"

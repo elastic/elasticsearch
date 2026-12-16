@@ -47,14 +47,11 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.SchemaSampleStream;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
@@ -67,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.TextFormatStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -324,7 +322,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@code DateUtils.UTC_DATE_TIME_FORMATTER}). The downstream {@code DateFormatters.from} call
      * already defaults to {@link ZoneOffset#UTC} when the parsed accessor carries no zone, so the
      * extra {@code withZone} call would only allocate a second {@link DateFormatter} for no
-     * behavioural difference on this hot path.
+     * behavioural difference on this hot path. A zoned formatter also declines every
+     * {@link DateFormatter#tryParseMillis}, which would turn {@link #tryParseIsoDate} off.
      */
     private static final DateFormatter ISO_DATETIME_FAST_FORMATTER = DateFormatter.forPattern("strict_date_optional_time");
 
@@ -412,6 +411,40 @@ public class CsvFormatReader implements SegmentableFormatReader {
             result = result * 10 + (c - '0');
         }
         return result;
+    }
+
+    /** Longest cell {@link #tryParseIsoDate} takes: {@code YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM}. */
+    private static final int MAX_ISO_DATE_LENGTH = 35;
+
+    /**
+     * Allocation-free parse of a UTF-8 ISO-8601 date cell to the epoch millis or nanos the String path
+     * ({@code tryParseDatetime} / {@code tryParseDateNanos}) yields for a column without a format;
+     * {@link DateFormatter#DECLINED} defers to that path.
+     * Millis also take the {@link #tryParseSpaceSeparatedDatetimeMillis} shapes, with the space in {@code b} swapped
+     * for a {@code T} during the parse only.
+     */
+    static long tryParseIsoDate(byte[] b, int len, boolean nanos) {
+        if (nanos) {
+            return EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER.tryParseNanos(b, 0, len);
+        }
+        boolean space = (len == 19 || (len == 23 && b[19] == '.' && b[22] >= '0' && b[22] <= '9')) && b[10] == ' ';
+        if (space) {
+            b[10] = 'T';
+        }
+        long millis = ISO_DATETIME_FAST_FORMATTER.tryParseMillis(b, 0, len);
+        if (space) {
+            b[10] = ' ';
+        }
+        return millis;
+    }
+
+    /** Cheap necessary condition for {@link #tryParseIsoDate} to take a cell; one failing it is spared the UTF-8 copy. */
+    static boolean isIsoDateShaped(char[] buf, int start, int len, boolean nanos) {
+        return len >= 10
+            && len <= MAX_ISO_DATE_LENGTH
+            && buf[start + 4] == '-'
+            && (len == 10
+                || (len >= 19 && (buf[start + 10] == 'T' || (nanos == false && buf[start + 10] == ' ' && (len == 19 || len == 23)))));
     }
 
     static final String CONFIG_DELIMITER = "delimiter";
@@ -517,7 +550,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private final boolean multilineFields;
     private final String format;
     private final List<String> extensions;
-    private final List<Attribute> resolvedSchema;
+    private final List<DatasetField> resolvedSchema;
     private final int schemaSampleSize;
     private final long schemaSampleBytes;
     private final int schemaMaxFields;
@@ -661,7 +694,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         CsvFormatOptions options,
         String format,
         List<String> extensions,
-        List<Attribute> resolvedSchema,
+        List<DatasetField> resolvedSchema,
         int schemaSampleSize,
         long schemaSampleBytes,
         int schemaMaxFields,
@@ -708,7 +741,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         CsvFormatOptions options,
         String format,
         List<String> extensions,
-        List<Attribute> resolvedSchema,
+        List<DatasetField> resolvedSchema,
         int schemaSampleSize,
         long schemaSampleBytes,
         int schemaMaxFields,
@@ -1213,7 +1246,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     @Override
-    public CsvFormatReader withSchema(List<Attribute> schema) {
+    public CsvFormatReader withSchema(List<DatasetField> schema) {
         return new CsvFormatReader(
             blockFactory,
             options,
@@ -1380,7 +1413,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      *
      * @param headerFields the file's header names, or {@code null} for a headerless file
      */
-    private int[] fieldIndexes(List<Attribute> readSchema, String[] headerFields, StorageObject object) {
+    private int[] fieldIndexes(List<DatasetField> readSchema, String[] headerFields, StorageObject object) {
         if (readSchema == null) {
             return null;
         }
@@ -1407,7 +1440,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * headerless split — collapses to a single response warning through the identical-string dedup of the warning
      * layer, rather than flooding one per file.
      */
-    private static void warnAbsentColumns(HeaderBinding binding, List<Attribute> readSchema, Consumer<String> warningSink) {
+    private static void warnAbsentColumns(HeaderBinding binding, List<DatasetField> readSchema, Consumer<String> warningSink) {
         if (binding == null || warningSink == null) {
             return;
         }
@@ -1720,7 +1753,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         List<String> warnings = new ArrayList<>();
         List<WidenedColumn> widenedColumns = new ArrayList<>();
         InferredSchema inferred = readSchema(object, warnings::add, widenedColumns::add);
-        List<Attribute> schema = inferred.schema();
+        List<DatasetField> schema = inferred.schema();
         String location = object.path().objectName();
         // mtime required for cache participation; sizeInBytes best-effort (stream-only sources throw from length()).
         long mtimeMillis;
@@ -1804,17 +1837,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private InferredSchema readSchema(StorageObject object, Consumer<String> warningSink, Consumer<WidenedColumn> widenedColumnSink)
         throws IOException {
         String sourceLocation = object.path().objectName();
-        InputStream stream = object.newStream();
-        // Abort rather than close: providers like S3 drain remaining bytes on close() to reuse
-        // the connection. We read only the schema prefix of what may be a multi-GB file, so
-        // draining would block for the full object transfer time. Schema results are cached,
-        // so discarding the connection here is acceptable. The abort is wrapped in a Closeable
-        // so try-with-resources attaches any abort-time error as a suppressed exception on the
-        // primary failure rather than replacing it.
-        try (stream) {
+        InputStream stream = SchemaSampleStream.open(object, schemaSampleBytes);
+        // A finished sample drains a short tail so the connection can return to the pool. A leftover
+        // past the pool threshold is dropped. A typed header, and a failed sample, abort.
+        boolean drain = false;
+        try {
             CsvLogicalRecordReader recordReader = openLeadingRecords(stream);
             if (options.headerRow() == false) {
-                return inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
+                InferredSchema inferred = inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
+                drain = true;
+                return inferred;
             }
             String headerLine = consumeHeaderLine(recordReader);
             if (headerLine == null) {
@@ -1829,14 +1861,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         + " has no schema line: the object is empty or contains only comments"
                 );
             }
-            List<Attribute> typedSchema = parseSchema(headerLine);
+            List<DatasetField> typedSchema = parseSchema(headerLine);
             if (typedSchema != null) {
                 checkUniqueAttributeNames(typedSchema);
                 return new InferredSchema(typedSchema, 0L, 0);
             }
             InferredSchema inferred = inferSchemaFromSample(headerLine, recordReader, sourceLocation, warningSink, widenedColumnSink);
             checkUniqueAttributeNames(inferred.schema());
+            drain = true;
             return inferred;
+        } finally {
+            SchemaSampleStream.release(stream, drain);
         }
     }
 
@@ -1925,7 +1960,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
             boolean[] sawUndecodableTemporal = new boolean[columnNames.length];
             List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-            List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+            List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
                 columnNames,
                 typeInferenceRows(sample.rows(), columnNames.length, shortRowIsNotData()),
                 options.datetimeFormatter(),
@@ -1968,7 +2003,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             try (Releasable charge = chargeSyntheticColumns(columns)) {
                 boolean[] sawUndecodableTemporal = new boolean[columns];
                 List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-                List<Attribute> schema = inferSyntheticSchema(
+                List<DatasetField> schema = inferSyntheticSchema(
                     sample.rows(),
                     options.columnPrefix(),
                     options.datetimeFormatter(),
@@ -2095,7 +2130,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * Infers a schema for a headerless sample, naming columns from {@code prefix}. Both call sites must
      * guarantee {@code sampleRows} is non-empty.
      */
-    static List<Attribute> inferSyntheticSchema(
+    static List<DatasetField> inferSyntheticSchema(
         List<String[]> sampleRows,
         String prefix,
         @Nullable DateFormatter datetimeFormatter,
@@ -2121,10 +2156,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * Without this guard the optimizer's {@code PlanConsistencyChecker} would later 500 with a
      * "duplicate output attribute" error that is hard to map back to the CSV input.
      */
-    private static void checkUniqueAttributeNames(List<Attribute> attributes) {
+    private static void checkUniqueAttributeNames(List<DatasetField> attributes) {
         Set<String> seen = new HashSet<>(attributes.size());
         LinkedHashSet<String> duplicates = null;
-        for (Attribute a : attributes) {
+        for (DatasetField a : attributes) {
             if (seen.add(a.name()) == false) {
                 if (duplicates == null) {
                     duplicates = new LinkedHashSet<>();
@@ -2261,10 +2296,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
     record SchemaSample(List<String[]> rows, long reservedBytes, long[] rowStartBytes, boolean recordCapDropped) {}
 
     /** Schema plus the sample width used to size LIMIT cuts. */
-    private record InferredSchema(List<Attribute> schema, long sampleBytes, int sampleRows) {}
+    private record InferredSchema(List<DatasetField> schema, long sampleBytes, int sampleRows) {}
 
     /** The bracket elements {@code null_field} dropped from one cell, held until the row's width is accepted. */
-    private record DroppedElements(List<String> messages, String value, Attribute attr) {}
+    private record DroppedElements(List<String> messages, String value, DatasetField attr) {}
 
     /** Hard cap on consecutive parse failures during schema sampling, applied INDEPENDENTLY of
      *  the user's {@link ErrorPolicy}. Jackson's stream-based CSV parser cannot guarantee
@@ -2717,8 +2752,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // upstream caller has built a FormatReadContext with an explicit policy. The planner
         // path always sets context.errorPolicy() explicitly.
         ErrorPolicy effective = context.errorPolicy() != null ? context.errorPolicy() : effectivePolicy;
-        List<Attribute> effectiveSchema;
-        List<Attribute> readSchema = context.readSchema();
+        List<DatasetField> effectiveSchema;
+        List<DatasetField> readSchema = context.readSchema();
         // Raw field index per schema column, or null for the positional contract. Set for a headered file that has columns
         // to bind, and for a headerless file under a DECLARED schema; see fieldIndexes.
         HeaderBinding headerBinding = null;
@@ -3026,7 +3061,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * names were read once from the file's start and passed down. Identical binding to the first-chunk path,
      * including duplicate-header rejection, so the two cannot drift apart.
      */
-    private HeaderBinding bindToHeaderNames(String[] headerNames, List<Attribute> readSchema, StorageObject object) {
+    private HeaderBinding bindToHeaderNames(String[] headerNames, List<DatasetField> readSchema, StorageObject object) {
         // Normalise here rather than trusting the caller: a read that owns the file's start derives these names
         // from the header line, while a later chunk gets them from whoever read the header for it, and a producer
         // that trimmed surrounding whitespace differently would bind a header cell of [" value "] on the first chunk
@@ -3210,7 +3245,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * @param fields the already-split header fields, parallel to the returned names
      */
     private String[] headerColumnNames(String headerLine, String[] fields) {
-        List<Attribute> typed = parseSchema(headerLine); // non-null iff the header carries type annotations
+        List<DatasetField> typed = parseSchema(headerLine); // non-null iff the header carries type annotations
         String[] names = new String[fields.length];
         for (int i = 0; i < fields.length; i++) {
             if (typed != null && i < typed.size()) {
@@ -3222,7 +3257,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         return names;
     }
 
-    private List<Attribute> parseSchema(String schemaLine) {
+    private List<DatasetField> parseSchema(String schemaLine) {
         try (HeaderBudget budget = newHeaderBudget()) {
             String[] columns = splitFieldsForOptions(schemaLine, options, effectiveMaxFields(), budget);
             if (hasTypeAnnotations(columns)) {
@@ -3246,8 +3281,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         return false;
     }
 
-    private List<Attribute> parseTypedSchema(String[] columns) {
-        List<Attribute> attributes = new ArrayList<>(columns.length);
+    private List<DatasetField> parseTypedSchema(String[] columns) {
+        List<DatasetField> attributes = new ArrayList<>(columns.length);
         for (String column : columns) {
             String trimmedColumn = column.trim();
             String[] parts = trimmedColumn.split(":");
@@ -3265,7 +3300,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             String trimmedType = parts[1].trim();
             String typeName = trimmedType.toUpperCase(Locale.ROOT);
             DataType dataType = parseDataType(typeName);
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, name, dataType, Nullability.TRUE, null, false));
+            attributes.add(DatasetField.value(name, dataType, true));
         }
         return attributes;
     }
@@ -4376,7 +4411,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final InputStream stream;
         private final List<String> projectedColumns;
         private final int batchSize;
-        private final List<Attribute> preResolvedSchema;
+        private final List<DatasetField> preResolvedSchema;
         /**
          * Whether the schema was pinned by the plan rather than read off this file's own header. It is what a
          * missing binding means: with no pinned schema the schema IS that header, so its size states this file's
@@ -4430,7 +4465,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         /** The read context's informational sink; the read-time null-marker hint goes here. */
         @Nullable
         private final Consumer<String> warningSink;
-        private List<Attribute> schema;
+        private List<DatasetField> schema;
         /**
          * Raw field index per pinned-schema position, or {@code null} when schema position and file position coincide:
          * no schema is pinned and the reader's own inference is the schema, or the pinned schema was inferred for a
@@ -4485,7 +4520,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          */
         private int sourceIndexBound;
         private DataType[] projectedTypes;
-        private Attribute[] projectedAttrs;
+        private DatasetField[] projectedAttrs;
         /**
          * Per-projected-column declared date formatter, or {@code null} for a column with no declared {@code format}.
          * {@code null} array when no column declares one. Resolved ONCE in {@link #initProjection} (never per row) from
@@ -4616,7 +4651,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final boolean directBlockPlain;
         /** True when the direct-to-block quoted (RFC 4180) path is eligible (decided once in {@link #read}). */
         private final boolean directBlockQuoted;
-        /** Per-projected-column reusable UTF-8 scratch for keyword/text fields; null until first use. */
+        /** Per-projected-column reusable UTF-8 scratch for keyword/text and date fields; null until first use. */
         private BytesRef[] keywordScratch;
         /** Reusable accumulator for quoted/escaped field content on the direct quoted path. */
         private StringBuilder quotedBuf;
@@ -4735,7 +4770,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             InputStream stream,
             List<String> projectedColumns,
             int batchSize,
-            List<Attribute> preResolvedSchema,
+            List<DatasetField> preResolvedSchema,
             @Nullable HeaderBinding headerBinding,
             boolean pinnedSchema,
             ErrorPolicy errorPolicy,
@@ -5126,7 +5161,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             long mtimeMillis,
             String fingerprint,
             ExternalStats.Stats stats,
-            List<Attribute> resolvedSchema,
+            List<DatasetField> resolvedSchema,
             OptionalLong lengthSize
         ) {
             SourceStatistics sourceStats = TextFormatStats.build(Optional.of(stats), lengthSize, resolvedSchema, statsMaxExtremumBytes);
@@ -5584,13 +5619,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
             routeCsvIterator(null, false);
         }
 
-        private List<Attribute> inferSchemaFromBatchReader(String headerLine) throws IOException {
+        private List<DatasetField> inferSchemaFromBatchReader(String headerLine) throws IOException {
             try (HeaderBudget budget = newHeaderBudget()) {
                 return inferSchemaFromBatchReader(headerLine, budget);
             }
         }
 
-        private List<Attribute> inferSchemaFromBatchReader(String headerLine, HeaderBudget budget) throws IOException {
+        private List<DatasetField> inferSchemaFromBatchReader(String headerLine, HeaderBudget budget) throws IOException {
             String[] columnNames = splitFieldsForOptions(headerLine, options, effectiveMaxFields(), budget);
             if (options.quoting()) {
                 // No type annotations on this path, so the fields are bare names — unwrap RFC 4180 quoting.
@@ -5619,7 +5654,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             maybeHintUndecodedNullMarker(sample.rows(), messageLocation, warningSink);
             boolean[] sawUndecodableTemporal = new boolean[columnNames.length];
             List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-            List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+            List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
                 columnNames,
                 typeInferenceRows(sample.rows(), columnNames.length, shortRowIsNotData()),
                 options.datetimeFormatter(),
@@ -5630,7 +5665,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             return schema;
         }
 
-        private List<Attribute> inferSchemaHeaderlessFromBatchReader() throws IOException {
+        private List<DatasetField> inferSchemaHeaderlessFromBatchReader() throws IOException {
             routeCsvIterator(newCsvIterator(recordReader), true);
             SchemaSample sample = collectSampleRows(
                 csvIterator,
@@ -5654,7 +5689,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             try (Releasable charge = chargeSyntheticColumns(columns)) {
                 boolean[] sawUndecodableTemporal = new boolean[columns];
                 List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-                List<Attribute> schema = inferSyntheticSchema(
+                List<DatasetField> schema = inferSyntheticSchema(
                     sample.rows(),
                     options.columnPrefix(),
                     options.datetimeFormatter(),
@@ -5833,7 +5868,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 }
             }
             projectedTypes = new DataType[columnCount];
-            projectedAttrs = new Attribute[columnCount];
+            projectedAttrs = new DatasetField[columnCount];
             for (int i = 0; i < columnCount; i++) {
                 SyntheticColumns.Kind kind = syntheticKinds[i];
                 if (kind != null) {
@@ -5843,7 +5878,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     projectedAttrs[i] = SyntheticColumns.newAttribute(kind);
                     continue;
                 }
-                Attribute attr = schema.get(schemaPos[i]);
+                DatasetField attr = schema.get(schemaPos[i]);
                 projectedAttrs[i] = attr;
                 projectedTypes[i] = attr.dataType();
             }
@@ -5853,7 +5888,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             if (declaredDateFormats.isEmpty() == false) {
                 declaredFormatters = new DateFormatter[columnCount];
                 for (int i = 0; i < columnCount; i++) {
-                    Attribute attr = projectedAttrs[i];
+                    DatasetField attr = projectedAttrs[i];
                     String pattern = attr != null ? declaredDateFormats.get(attr.name()) : null;
                     if (pattern != null) {
                         declaredFormatters[i] = DateFormatter.forPattern(pattern);
@@ -6655,7 +6690,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          */
         private final List<String> pendingFieldErrors = new ArrayList<>();
         private final List<String> pendingFieldValues = new ArrayList<>();
-        private final List<Attribute> pendingFieldAttrs = new ArrayList<>();
+        private final List<DatasetField> pendingFieldAttrs = new ArrayList<>();
         /** Bracket cells {@code null_field} dropped elements from; see {@link #onDroppedElements}. */
         private final List<DroppedElements> pendingDroppedElements = new ArrayList<>();
         /** First coercion error on a row under SKIP_ROW/FAIL_FAST; the row is doomed, but the walk finishes to count it. */
@@ -7043,7 +7078,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * Direct-to-block field splitting and typed conversion for the plain (unquoted, unescaped,
          * non-bracket) path. Walks the record range {@code [from, to)} once, splitting on the delimiter,
          * and converts each projected field straight from its character range into the typed staging
-         * slots, with no per-cell {@link String} for integers, longs, doubles, or keyword/text values.
+         * slots, with no per-cell {@link String} for integers, longs, doubles, ISO-8601 dates, or keyword/text values.
          *
          * @return {@code true} if the row was accepted, {@code false} if rejected by the error policy
          */
@@ -7094,8 +7129,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         /**
          * Converts the character range {@code [start, end)} of {@code line} for the given target type
          * and stores the result in the typed staging slot {@code bufIdx} (see {@link #appendStagedRow}).
-         * The hot numeric, double, and keyword types are parsed directly from the character range; the
-         * remaining types fall back to the shared {@link #emitConvertedStageField} path on a (cold)
+         * The hot numeric, double, keyword, and ISO-8601 date types are parsed directly from the character range; the
+         * remaining types and cells fall back to the shared {@link #emitConvertedStageField} path on a (cold)
          * substring so error handling and value semantics stay identical to the Jackson path.
          *
          * @return {@code true} if the field was accepted, {@code false} if a row-level error was
@@ -7207,10 +7242,25 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                     }
                 }
+                case DATETIME, DATE_NANOS -> {
+                    // An ISO-8601 cell of a column without a format parses with no String; the rest keeps the String path.
+                    boolean nanos = dt == DataType.DATE_NANOS;
+                    if (datetimeFormatter == null
+                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)
+                        && isIsoDateShaped(buf, start, len, nanos)) {
+                        BytesRef utf8 = keywordRef(bufIdx, buf, start, len);
+                        long epoch = tryParseIsoDate(utf8.bytes, utf8.length, nanos);
+                        if (epoch != DateFormatter.DECLINED) {
+                            stageLongValue(bufIdx, epoch);
+                            return true;
+                        }
+                    }
+                    return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
+                }
                 // UNSIGNED_LONG must stay on this cold path: the LONG fast arm above accumulates a raw signed
                 // value and can neither sign-flip nor represent anything above Long.MAX_VALUE, so routing
                 // unsigned_long through it would silently corrupt exactly the (2^63, 2^64) values it exists for.
-                case UNSIGNED_LONG, DATETIME, DATE_NANOS, BOOLEAN, IP, VERSION, NULL -> {
+                case UNSIGNED_LONG, BOOLEAN, IP, VERSION, NULL -> {
                     return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                 }
                 default -> throw new IllegalArgumentException("Unsupported data type: " + dt);
@@ -7296,7 +7346,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * {@link BytesRef} and returns it. The caller stages the reference in a typed staging slot and
          * the page builder copies the bytes synchronously on append, so reusing one scratch per column
          * across rows is safe (a distinct scratch per column avoids in-row aliasing between two
-         * keyword columns).
+         * keyword columns). A date column only parses the bytes, right away.
          */
         private BytesRef keywordRef(int bufIdx, char[] buf, int start, int len) {
             BytesRef ref = keywordScratch[bufIdx];
@@ -8264,7 +8314,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             checkBudget(cause);
         }
 
-        private void onFieldError(String message, String value, Attribute attr) {
+        private void onFieldError(String message, String value, DatasetField attr) {
             errorCount++;
             String summarizedValue = ErrorExcerpts.summarize(value);
             skipWarnings.add("row [" + totalRowCount + "], column [" + attr.name() + "]: " + message);
@@ -8287,7 +8337,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * left, reads null. The cell costs the
          * error budget once, however many of its elements failed, as a cell nulled by {@link #onFieldError} does.
          */
-        private void onDroppedElements(List<String> messages, String value, Attribute attr) {
+        private void onDroppedElements(List<String> messages, String value, DatasetField attr) {
             errorCount++;
             for (String message : messages) {
                 skipWarnings.addRemovedFromMultiValue("row [" + totalRowCount + "], column [" + attr.name() + "]: " + message);

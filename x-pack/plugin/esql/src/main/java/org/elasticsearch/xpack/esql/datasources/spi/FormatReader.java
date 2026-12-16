@@ -12,7 +12,8 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 
 import java.io.Closeable;
@@ -146,7 +147,7 @@ public interface FormatReader extends Closeable {
         });
     }
 
-    default List<Attribute> schema(StorageObject object) throws IOException {
+    default List<DatasetField> schema(StorageObject object) throws IOException {
         return metadata(object).schema();
     }
 
@@ -262,6 +263,15 @@ public interface FormatReader extends Closeable {
     }
 
     /**
+     * Returns a format reader configured with optional metadata-only pruning conditions.
+     * Conditions are opportunistic and safely ignorable; readers that do not implement metadata
+     * pruning return {@code this}.
+     */
+    default FormatReader withPruningConditions(List<Expression> pruningConditions) {
+        return this;
+    }
+
+    /**
      * Returns the aggregate pushdown support for this format.
      * Only format readers with column statistics in their metadata (Parquet, ORC) override this.
      */
@@ -270,7 +280,7 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a format reader configured with the schema attributes, letting the reader skip
+     * Returns a format reader configured with the schema fields, letting the reader skip
      * re-reading/inferring the schema from the file header on every read — especially important for
      * split-based reads where the split may start mid-file (no header available).
      * <p>
@@ -286,10 +296,10 @@ public interface FormatReader extends Closeable {
      * Formats with embedded schemas (Parquet, ORC) may ignore this since they always read
      * the schema from the file metadata.
      *
-     * @param schema the schema attributes, or null to clear. NOT necessarily planning-phase — see above.
+     * @param schema the schema fields, or null to clear. NOT necessarily planning-phase — see above.
      * @return a new reader with the schema set, or {@code this} if the schema is not needed
      */
-    default FormatReader withSchema(List<Attribute> schema) {
+    default FormatReader withSchema(List<DatasetField> schema) {
         return this;
     }
 
@@ -588,6 +598,18 @@ public interface FormatReader extends Closeable {
      * the lazily created singleton. Default is a no-op; Parquet forwards it to the byte watermark.
      */
     default void bindAdmissionTracker(AdmissionTracker tracker) {}
+
+    /**
+     * Whether this reader supports coercing a column stored as {@code from} into an explicitly
+     * declared target type {@code to} at read time. Defaults to {@link DeclaredTypeCoercions#supports};
+     * formats with a format-specific read-time coercion beyond the shared ingest set override this
+     * without widening {@link DeclaredTypeCoercions#supports} for other formats or mapper parity
+     * (e.g., Parquet {@code UINT_32} widens to {@code LONG} and may carry IPv4 addresses, whereas
+     * ingest mappers and ORC signed {@code bigint -> ip} remain rejected).
+     */
+    default boolean supportsDeclaredCoercion(DataType from, DataType to) {
+        return DeclaredTypeCoercions.supports(from, to);
+    }
 
     /**
      * Returns this reader's {@link RowPositionStrategy} — the dispatcher applies it polymorphically

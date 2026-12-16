@@ -15,6 +15,7 @@ import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.AsyncOperator;
+import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.GroupedLimitOperator;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.LimitOperator;
@@ -95,6 +96,11 @@ public final class EsqlProfileSchemaRegistry {
                 Operator.Status.ExtraStatus.class,
                 ParallelHashAggregationOperator.PartitioningStatus.ENTRY,
                 ParallelHashAggregationOperator.PartitioningStatus.PROFILE_SCHEMA
+            ),
+            ProfileSchema.Variant.fromEntry(
+                Operator.Status.ExtraStatus.class,
+                EvalOperator.PerEvaluatorStatus.ENTRY,
+                EvalOperator.PerEvaluatorStatus.PROFILE_SCHEMA
             )
         );
     }

@@ -12,16 +12,11 @@ import com.fasterxml.jackson.core.JsonFactoryBuilder;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.StreamReadFeature;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.FilterInputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.SequenceInputStream;
-
 class NdJsonUtils {
     /**
-     * Shared {@link JsonFactory} for all NDJSON parsing. Tuned for high-throughput streaming reads.
+     * {@link JsonFactory} for NDJSON schema inference ({@link NdJsonSchemaInferrer}), tuned for
+     * high-throughput streaming reads with Jackson's {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}
+     * enabled. {@link NdJsonPageDecoder} uses {@link #DECODER_JSON_FACTORY} instead.
      * <p>
      * We deliberately do <b>not</b> reuse {@code org.elasticsearch.xcontent.provider.json.ESJsonFactory}
      * from {@code libs/x-content/impl}: that factory lives in a JPMS package which the
@@ -50,7 +45,11 @@ class NdJsonUtils {
      *       The cost is a per-name insert into a per-object seen-set, paid on every read. That is the
      *       price of agreeing with ingest; the alternative, tracking only projected names, is cheaper
      *       but would both miss duplicates confined to unprojected fields and make the drop depend on
-     *       the projection.</li>
+     *       the projection. To keep ingest agreement without Jackson's per-object {@code HashSet}
+     *       allocation and resize overhead on wide records, {@link NdJsonPageDecoder} uses
+     *       {@link #DECODER_JSON_FACTORY} (which disables Jackson's {@code STRICT_DUPLICATE_DETECTION})
+     *       together with a reusable generation-stamped {@code ObjectSeenSet} stack that polices both
+     *       decoded objects and skipped subtrees.</li>
      *   <li>{@link StreamReadFeature#AUTO_CLOSE_SOURCE} disabled - schema inference may call
      *       {@link JsonParser#close()} while recovering from malformed JSON; that must not close a
      *       wrapping codec stream (e.g. bzip2) that is still being read.</li>
@@ -87,6 +86,13 @@ class NdJsonUtils {
         .build();
 
     /**
+     * Decoder-only twin of {@link #JSON_FACTORY} with Jackson's {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}
+     * disabled so {@link NdJsonPageDecoder} can replace Jackson's per-object {@code DupDetector}
+     * ({@code HashSet}) with its own reusable generation-stamped {@code ObjectSeenSet} stack.
+     */
+    static final JsonFactory DECODER_JSON_FACTORY = JSON_FACTORY.rebuild().disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
+
+    /**
      * Whether {@code name} addresses a path of nested field names rather than one literal name, which is to say
      * whether it holds a dot at all. {@link NdJsonSchemaInferrer} and {@link NdJsonPageDecoder} must agree on this: a
      * name the inferrer records as one literal column has to be the same name the decoder resolves as one literal
@@ -101,213 +107,5 @@ class NdJsonUtils {
      */
     static boolean isFieldPath(String name) {
         return name.indexOf('.') >= 0;
-    }
-
-    /**
-     * Given a parser and the stream it reads from, restart parsing at the next line.
-     * <p>
-     * A bare number (e.g. {@code 42\n}) causes Jackson to consume the line terminator as a
-     * lookahead byte while scanning the number's end, leaving the parser's current location already
-     * at the start of the following record. This is detected by comparing line numbers: when
-     * {@code getCurrentLocation().getLineNr() > getTokenLocation().getLineNr()}, the terminator
-     * was already consumed and {@link JsonParser#releaseBuffered} positions the reconstructed
-     * stream at the following record — running the scan loop would consume that record through its
-     * own terminator, silently dropping it. Jackson increments its line counter on {@code '\n'} and
-     * bare {@code '\r'}, so the comparison is accurate for LF, CR, and CRLF line endings.
-     * <p>
-     * Invalid bare tokens (e.g. {@code not_json}, lone {@code -}) follow a different Jackson path
-     * ({@code _reportInvalidToken} / {@code _parseNegNumber}) that also consumes the line terminator
-     * but does NOT increment the line counter. The line-number comparison misses this class. When
-     * {@code input} is a {@link LineTerminatorTrackingStream}, its lookbehind buffer provides a
-     * second detection: after {@link JsonParser#releaseBuffered}, the byte at position
-     * {@code totalDelivered - releasedSize - 1} in the delivered stream is the last byte the parser
-     * actually processed; if it is {@code '\n'} or {@code '\r'}, the parser has already crossed the
-     * line and the forward scan must be skipped.
-     *
-     * @param parser the JSON parser
-     * @param input  the stream the parser reads from (typically a {@link LineTerminatorTrackingStream})
-     * @return a new stream to read from
-     */
-    static InputStream moveToNextLine(JsonParser parser, InputStream input) throws IOException {
-        boolean alreadyCrossedLine = parser.getCurrentLocation().getLineNr() > parser.getTokenLocation().getLineNr();
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        parser.releaseBuffered(baos);
-        parser.close();
-
-        if (alreadyCrossedLine == false && input instanceof LineTerminatorTrackingStream tracker) {
-            alreadyCrossedLine = tracker.wasLastConsumedByteTerminator(baos.size());
-        }
-
-        // Unwrap the tracker so RecoveredStream.prependReleasedBuffer can coalesce across recoveries,
-        // and the scan reads directly from the underlying stream without disturbing tracking state.
-        LineTerminatorTrackingStream outerTracker = null;
-        InputStream base = input;
-        if (input instanceof LineTerminatorTrackingStream ltt) {
-            outerTracker = ltt;
-            base = ltt.baseStream();
-        }
-
-        if (baos.size() > 0) {
-            if (base instanceof RecoveredStream recoveredStream) {
-                recoveredStream.prependReleasedBuffer(baos);
-            } else {
-                base = new RecoveredStream(baos, base);
-            }
-        }
-
-        if (alreadyCrossedLine == false) {
-            int c;
-            while ((c = base.read()) != -1) {
-                if (c == '\n' || c == '\r') {
-                    break;
-                }
-            }
-        }
-
-        // Reset and reuse the tracker (resets totalDelivered to 0 so the next parser starts fresh).
-        if (outerTracker != null) {
-            outerTracker.reset(base);
-            return outerTracker;
-        }
-        return base;
-    }
-
-    /**
-     * A {@link FilterInputStream} that maintains a circular lookbehind buffer of the last
-     * {@link #RING_SIZE} bytes delivered to any reader (i.e. to the Jackson parser). Used by
-     * {@link #moveToNextLine} to detect whether an invalid bare token consumed the line terminator
-     * without bumping Jackson's line counter.
-     * <p>
-     * After {@link JsonParser#releaseBuffered} the released buffer contains unprocessed bytes from
-     * Jackson's internal buffer. The byte at stream position
-     * {@code totalDelivered - releasedSize - 1} is the last byte Jackson actually processed. If it
-     * is {@code '\n'} or {@code '\r'}, the parser already crossed the line boundary and the forward
-     * scan in {@link #moveToNextLine} must not run.
-     * <p>
-     * Ring buffer size: Jackson's internal input buffer does not exceed 8192 bytes. The released
-     * buffer is a suffix of that internal buffer, so {@code releasedSize <= 8192}. A ring of 8193
-     * bytes therefore always covers the position we need.
-     */
-    static final class LineTerminatorTrackingStream extends FilterInputStream {
-        private static final int RING_SIZE = 8193;
-        private final byte[] ring = new byte[RING_SIZE];
-        private long totalDelivered = 0;
-
-        LineTerminatorTrackingStream(InputStream in) {
-            super(in);
-        }
-
-        @Override
-        public int read() throws IOException {
-            int b = in.read();
-            if (b != -1) {
-                ring[(int) (totalDelivered % RING_SIZE)] = (byte) b;
-                totalDelivered++;
-            }
-            return b;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            int n = in.read(b, off, len);
-            if (n > 0) {
-                // If n exceeds the ring, only the tail (last RING_SIZE bytes) matters for lookbehind.
-                int toCopy = Math.min(n, RING_SIZE);
-                int srcOff = off + n - toCopy;
-                int start = (int) ((totalDelivered + n - toCopy) % RING_SIZE);
-                int end = start + toCopy;
-                if (end <= RING_SIZE) {
-                    System.arraycopy(b, srcOff, ring, start, toCopy);
-                } else {
-                    int firstPart = RING_SIZE - start;
-                    System.arraycopy(b, srcOff, ring, start, firstPart);
-                    System.arraycopy(b, srcOff + firstPart, ring, 0, toCopy - firstPart);
-                }
-                totalDelivered += n;
-            }
-            return n;
-        }
-
-        @Override
-        public long skip(long n) throws IOException {
-            long skipped = 0;
-            byte[] buf = new byte[(int) Math.min(n, 4096)];
-            while (skipped < n) {
-                int toRead = (int) Math.min(n - skipped, buf.length);
-                int r = read(buf, 0, toRead);
-                if (r < 0) break;
-                skipped += r;
-            }
-            return skipped;
-        }
-
-        InputStream baseStream() {
-            return in;
-        }
-
-        void reset(InputStream newIn) {
-            this.in = newIn;
-            this.totalDelivered = 0;
-        }
-
-        /**
-         * Returns {@code true} when the byte at position
-         * {@code totalDelivered - releasedSize - 1} in the delivered stream was a line
-         * terminator ({@code '\n'} or {@code '\r'}), indicating that the Jackson parser
-         * consumed the bad line's terminator and is already positioned at the start of the
-         * next line.
-         *
-         * @param releasedSize the value of {@code baos.size()} after
-         *                     {@link JsonParser#releaseBuffered}
-         */
-        boolean wasLastConsumedByteTerminator(int releasedSize) {
-            long pos = totalDelivered - releasedSize - 1;
-            if (pos < 0 || pos < totalDelivered - RING_SIZE) {
-                return false;
-            }
-            byte b = ring[(int) (pos % RING_SIZE)];
-            return b == '\n' || b == '\r';
-        }
-    }
-
-    private static class RecoveredStream extends InputStream {
-        private SequenceInputStream delegate;
-        // Released from Jackson's internal buffers
-        private ByteArrayInputStream releasedStream;
-        // Original stream
-        private final InputStream baseStream;
-
-        RecoveredStream(ByteArrayOutputStream buffer, InputStream baseStream) {
-            this.releasedStream = new ByteArrayInputStream(buffer.toByteArray());
-            this.baseStream = baseStream;
-            this.delegate = new SequenceInputStream(releasedStream, baseStream);
-        }
-
-        void prependReleasedBuffer(ByteArrayOutputStream buffer) throws IOException {
-            // Re-add any previously released bytes
-            releasedStream.transferTo(buffer);
-            this.releasedStream = new ByteArrayInputStream(buffer.toByteArray());
-            this.delegate = new SequenceInputStream(releasedStream, baseStream);
-        }
-
-        @Override
-        public int read() throws IOException {
-            return delegate.read();
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            return delegate.read(b, off, len);
-        }
-
-        @Override
-        public int available() throws IOException {
-            return delegate.available();
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
-        }
     }
 }

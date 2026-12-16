@@ -19,7 +19,7 @@ import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -340,7 +340,7 @@ public class NdJsonIngestParityTests extends MapperServiceTestCase {
     private Map<String, List<Long>> readerLeaves(String json) throws IOException {
         var object = new BytesStorageObject("memory://parity.ndjson", (json + "\n").getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         Map<String, List<Long>> leaves = new TreeMap<>();
         try (var iterator = reader.read(object, FormatReadContext.builder().batchSize(100).errorPolicy(ErrorPolicy.STRICT).build())) {
             assertTrue(iterator.hasNext());

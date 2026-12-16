@@ -12,6 +12,7 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
@@ -36,7 +37,9 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 /**
  * Master-only service that tracks JVM heap bytes required to load trained models referenced by ingest pipelines.
@@ -51,12 +54,61 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     private final ThreadPool threadPool;
 
     private final ConcurrentHashMap<ProjectId, Set<String>> referencedModelsByProject = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, OptionalLong> globalModelSizes = new ConcurrentHashMap<>();
-    private final Set<String> fetchScheduledModelIds = ConcurrentHashMap.newKeySet();
+    /**
+     * Resolved size and in-flight fetch of each tracked model. They live in one entry so that every transition (schedule, complete,
+     * drop) is a single atomic {@code compute}; keeping them in separate collections leaves a window in which one says "fetch done"
+     * and the other does not yet hold the size.
+     */
+    private final ConcurrentHashMap<String, ModelState> modelStates = new ConcurrentHashMap<>();
+    private final AtomicLong fetchTokens = new AtomicLong();
     private final AtomicReference<HeapRequirement> cachedRequirement = new AtomicReference<>(new HeapRequirement(0L, true));
     private final AtomicBoolean initialized = new AtomicBoolean(false);
     private volatile TimeValue resolvedModelSizeRevalidateInterval = RESOLVED_MODEL_SIZE_REVALIDATE_INTERVAL;
     private volatile Scheduler.Cancellable revalidateCancellable;
+
+    /**
+     * @param size resolved heap bytes; empty until the first fetch succeeds
+     * @param fetchToken identifies the in-flight fetch whose completion may update this entry, or {@link #NO_FETCH}. A completion
+     *                   carrying another token belongs to a model that was dropped (and possibly re-added) and is ignored.
+     * @param revalidatePending a revalidation was requested while a fetch was in flight and runs when that fetch completes
+     */
+    private record ModelState(OptionalLong size, long fetchToken, boolean revalidatePending) {
+
+        static final long NO_FETCH = 0L;
+        static final ModelState UNRESOLVED = new ModelState(OptionalLong.empty(), NO_FETCH, false);
+
+        ModelState {
+            assert fetchToken != NO_FETCH || revalidatePending == false : "revalidation can only be pending while a fetch is in flight";
+        }
+
+        boolean fetchInFlight() {
+            return fetchToken != NO_FETCH;
+        }
+
+        boolean needsInitialFetch() {
+            return size.isEmpty() && fetchInFlight() == false;
+        }
+
+        boolean needsRevalidation() {
+            return size.isPresent() && size.getAsLong() > 0;
+        }
+
+        ModelState withSize(OptionalLong newSize) {
+            return new ModelState(newSize, fetchToken, revalidatePending);
+        }
+
+        ModelState withFetch(long token) {
+            return new ModelState(size, token, false);
+        }
+
+        ModelState withRevalidatePending() {
+            return new ModelState(size, fetchToken, true);
+        }
+
+        ModelState withoutFetch(OptionalLong newSize) {
+            return new ModelState(newSize, NO_FETCH, false);
+        }
+    }
 
     public IngestModelMemoryService(TrainedModelProvider trainedModelProvider, ThreadPool threadPool) {
         this.trainedModelProvider = trainedModelProvider;
@@ -132,8 +184,7 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     private void clearAllState() {
         stopPeriodicRevalidation();
         referencedModelsByProject.clear();
-        globalModelSizes.clear();
-        fetchScheduledModelIds.clear();
+        modelStates.clear();
         recomputeHeapRequirement();
     }
 
@@ -166,7 +217,7 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     }
 
     private void revalidateResolvedModelSizes() {
-        for (String modelId : globalModelSizes.keySet()) {
+        for (String modelId : modelStates.keySet()) {
             scheduleRevalidateIfNeeded(modelId);
         }
     }
@@ -174,8 +225,8 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     private synchronized void recomputeHeapRequirement() {
         long total = 0L;
         boolean exact = true;
-        for (var entry : globalModelSizes.entrySet()) {
-            OptionalLong size = entry.getValue();
+        for (ModelState state : modelStates.values()) {
+            OptionalLong size = state.size();
             if (size.isPresent()) {
                 total += size.getAsLong();
             } else {
@@ -203,7 +254,7 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
         }
         for (String modelId : added) {
             perProject.add(modelId);
-            globalModelSizes.putIfAbsent(modelId, OptionalLong.empty());
+            modelStates.putIfAbsent(modelId, ModelState.UNRESOLVED);
         }
         for (String modelId : nowReferenced) {
             scheduleFetchIfNeeded(modelId);
@@ -212,76 +263,92 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
     }
 
     private void reconcileGlobalAfterProjectDrop(String modelId) {
-        boolean stillReferenced = referencedModelsByProject.values().stream().anyMatch(set -> set.contains(modelId));
+        boolean stillReferenced = isReferenced(modelId);
         if (stillReferenced == false) {
-            globalModelSizes.remove(modelId);
-            fetchScheduledModelIds.remove(modelId);
+            modelStates.remove(modelId);
             recomputeHeapRequirement();
         }
     }
 
     private void scheduleFetchIfNeeded(String modelId) {
-        OptionalLong currentSize = globalModelSizes.get(modelId);
-        if (currentSize == null || currentSize.isPresent()) {
-            return;
+        long token = fetchTokens.incrementAndGet();
+        ModelState updated = modelStates.computeIfPresent(
+            modelId,
+            (id, state) -> state.needsInitialFetch() ? state.withFetch(token) : state
+        );
+        if (updated != null && updated.fetchToken() == token) {
+            dispatchFetch(modelId, token, false);
         }
-        scheduleModelSizeFetch(modelId, false);
     }
 
     private void scheduleRevalidateIfNeeded(String modelId) {
-        OptionalLong currentSize = globalModelSizes.get(modelId);
-        if (currentSize == null || currentSize.isEmpty() || currentSize.getAsLong() <= 0) {
-            return;
+        long token = fetchTokens.incrementAndGet();
+        ModelState updated = modelStates.computeIfPresent(modelId, (id, state) -> {
+            if (state.needsRevalidation() == false) {
+                return state;
+            }
+            // Do not drop the request while a fetch is in flight: that fetch may be older than the change being revalidated.
+            return state.fetchInFlight() ? state.withRevalidatePending() : state.withFetch(token);
+        });
+        if (updated != null && updated.fetchToken() == token) {
+            dispatchFetch(modelId, token, true);
         }
-        scheduleModelSizeFetch(modelId, true);
     }
 
-    private void scheduleModelSizeFetch(String modelId, boolean revalidate) {
-        if (fetchScheduledModelIds.add(modelId) == false) {
-            return;
-        }
+    private void dispatchFetch(String modelId, long token, boolean revalidate) {
+        ActionListener<TrainedModelConfig> listener = ActionListener.wrap(
+            config -> completeFetch(modelId, token, current -> storedSizeForConfig(config)),
+            e -> onFetchFailure(modelId, token, revalidate, e)
+        );
+        // ActionRunnable routes a throw from getTrainedModel, or a rejected task, to the listener; otherwise the fetch token would
+        // stay set and block every later fetch of this model.
         threadPool.executor(MachineLearning.UTILITY_THREAD_POOL_NAME)
             .execute(
-                () -> trainedModelProvider.getTrainedModel(
-                    modelId,
-                    GetTrainedModelsAction.Includes.empty(),
-                    null,
-                    ActionListener.wrap(config -> {
-                        propagateModelSize(modelId, storedSizeForConfig(config));
-                        fetchScheduledModelIds.remove(modelId);
-                    }, e -> {
-                        if (revalidate) {
-                            handleRevalidationFetchFailure(modelId, e);
-                        } else {
-                            handleInitialFetchFailure(modelId, e);
-                        }
-                        fetchScheduledModelIds.remove(modelId);
-                    })
+                ActionRunnable.wrap(
+                    listener,
+                    l -> trainedModelProvider.getTrainedModel(modelId, GetTrainedModelsAction.Includes.empty(), null, l)
                 )
             );
     }
 
-    private void handleInitialFetchFailure(String modelId, Exception e) {
+    private void onFetchFailure(String modelId, long token, boolean revalidate, Exception e) {
         if (ExceptionsHelper.unwrapCause(e) instanceof ResourceNotFoundException) {
-            // Inference endpoint, typo, or permanently missing model — terminal zero ingest heap.
+            // Inference endpoint, typo, deleted or permanently missing model: terminal zero ingest heap.
             logger.debug("Ingest model [{}] not found; treating heap contribution as 0: {}", modelId, e.getMessage());
-            propagateModelSize(modelId, OptionalLong.of(0L));
+            completeFetch(modelId, token, current -> OptionalLong.of(0L));
         } else {
-            // Transient error — leave empty so the next ingest/alias change can retry.
-            logger.debug("Could not fetch config for ingest model [{}]: {}", modelId, e.getMessage());
-            recomputeHeapRequirement();
+            // Transient error: keep the last resolved size (an over-estimate is safe for autoscaling) or stay unresolved so
+            // that the next ingest or alias change retries.
+            logger.debug("Could not {} config for ingest model [{}]: {}", revalidate ? "revalidate" : "fetch", modelId, e.getMessage());
+            completeFetch(modelId, token, UnaryOperator.identity());
         }
     }
 
-    private void handleRevalidationFetchFailure(String modelId, Exception e) {
-        if (ExceptionsHelper.unwrapCause(e) instanceof ResourceNotFoundException) {
-            logger.debug("Ingest model [{}] deleted; treating heap contribution as 0: {}", modelId, e.getMessage());
-            propagateModelSize(modelId, OptionalLong.of(0L));
-        } else {
-            // Keep the last resolved size — safe over-estimate without worsening autoscaling.
-            logger.debug("Could not revalidate ingest model [{}]: {}", modelId, e.getMessage());
-            recomputeHeapRequirement();
+    /**
+     * Applies the outcome of the fetch identified by {@code token} and clears its in-flight marker in one atomic step.
+     * Ignored when the model was dropped meanwhile, even if it was re-added and is now being fetched by a newer fetch.
+     */
+    private void completeFetch(String modelId, long token, UnaryOperator<OptionalLong> sizeUpdate) {
+        long followUpToken = fetchTokens.incrementAndGet();
+        ModelState updated = modelStates.computeIfPresent(modelId, (id, state) -> {
+            if (state.fetchToken() != token) {
+                return state;
+            }
+            if (isReferenced(id) == false) {
+                return null;
+            }
+            OptionalLong newSize = sizeUpdate.apply(state.size());
+            ModelState resolved = state.withoutFetch(newSize);
+            return state.revalidatePending() && resolved.needsRevalidation() ? resolved.withFetch(followUpToken) : resolved;
+        });
+        recomputeHeapRequirement();
+        if (updated != null && updated.fetchToken() == followUpToken) {
+            dispatchFetch(modelId, followUpToken, true);
         }
+    }
+
+    private boolean isReferenced(String modelId) {
+        return referencedModelsByProject.values().stream().anyMatch(set -> set.contains(modelId));
     }
 
     private static OptionalLong storedSizeForConfig(TrainedModelConfig config) {
@@ -292,37 +359,23 @@ public class IngestModelMemoryService implements ClusterStateListener, IngestMod
         return OptionalLong.of(config.getModelSize());
     }
 
-    private void propagateModelSize(String modelId, OptionalLong size) {
-        boolean stillReferenced = referencedModelsByProject.values().stream().anyMatch(set -> set.contains(modelId));
-        if (stillReferenced == false) {
-            globalModelSizes.remove(modelId);
-            fetchScheduledModelIds.remove(modelId);
-            recomputeHeapRequirement();
-            return;
-        }
-        globalModelSizes.put(modelId, size);
-        recomputeHeapRequirement();
-    }
-
     // Visible for tests
     OptionalLong getGlobalModelSizeForTests(String modelId) {
-        return globalModelSizes.get(modelId);
+        ModelState state = modelStates.get(modelId);
+        return state == null ? null : state.size();
     }
 
     boolean isTrackingModelForProjectForTests(ProjectId projectId, String modelId) {
         return referencedModelsByProject.getOrDefault(projectId, Set.of()).contains(modelId);
     }
 
-    void propagateModelSizeForTests(String modelId, OptionalLong size) {
-        propagateModelSize(modelId, size);
-    }
-
     boolean isFetchScheduledForTests(String modelId) {
-        return fetchScheduledModelIds.contains(modelId);
+        ModelState state = modelStates.get(modelId);
+        return state != null && state.fetchInFlight();
     }
 
     boolean hasScheduledFetchesForTests() {
-        return fetchScheduledModelIds.isEmpty() == false;
+        return modelStates.values().stream().anyMatch(ModelState::fetchInFlight);
     }
 
     void setResolvedModelSizeRevalidateIntervalForTests(TimeValue interval) {

@@ -16,12 +16,17 @@ import java.io.IOException;
 
 /**
  * Writes a column's byte stream as chunks: values are appended in order, and a chunk is emitted once it
- * reaches either of its {@link ChunkBounds}. A chunk is cut wherever the byte bound falls, including inside
- * a value, so no chunk is ever larger than the bound however large a single value is.
+ * reaches either of its {@link ChunkBounds}. A chunk is cut wherever the byte bound falls, inside a value
+ * unless the caller {@link #fit}s each value first, so no chunk is ever larger than the bound.
  *
  * <p>Two tables locate a value. Callers record each value's offset in the <em>uncompressed</em> stream
  * themselves, which is what {@link #uncompressedLength()} returns after each append; this class records
  * where each chunk starts in that stream and where it lands in the file.
+ *
+ * <p>A stream written in document order is told where each document starts, and closes its chunk at the first cut
+ * point of a new {@link BlockWindows block window} if the previous window closed a chunk or the chunk holds at least
+ * half of either bound. A smaller chunk of a window that closed none stays open for the next window, so a sparse column
+ * keeps full chunks. Bytes cannot be appended in a new window before that cut point is reached.
  *
  * <p>The chunks go to the data and the two tables to the navigation, each as it is produced. Nothing on the
  * heap grows with the column: one chunk is buffered, and a table holds at most one block of its entries.
@@ -34,6 +39,7 @@ public final class ChunkedBytesWriter {
         int numChunks,
         long uncompressedLength,
         long dataOffset,
+        long dataLength,
         MonotonicWriter.Table starts,
         MonotonicWriter.Table fileOffsets
     ) {}
@@ -54,9 +60,14 @@ public final class ChunkedBytesWriter {
     private long uncompressedLength = 0;
     private int numChunks = 0;
     private boolean finished = false;
+    private final BlockWindows windows;
+    private int lastDoc = -1;
+    private boolean windowStarted = false;
+    private boolean closedInWindow = false;
 
-    public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, IndexOutput data, IndexOutput navigation) {
+    public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, BlockWindows windows, IndexOutput data, IndexOutput navigation) {
         this.codec = codec;
+        this.windows = windows;
         this.compressor = codec.newCompressor();
         this.bounds = bounds;
         this.data = data;
@@ -82,6 +93,7 @@ public final class ChunkedBytesWriter {
      * is enforced as the bytes arrive.
      */
     public void boundary(int values) throws IOException {
+        cutAtWindowStart();
         // A chunk with no bytes in it is nothing to decompress and nothing to cut, so only a chunk that holds
         // something closes: a run of zero-length values reaches the value bound while holding no bytes at all.
         if (pendingLength > 0 && pendingValues + values > bounds.maxValues()) {
@@ -91,10 +103,44 @@ public final class ChunkedBytesWriter {
     }
 
     /**
+     * Closes the pending chunk if a value of {@code length} bytes does not fit in what is left of it, so the value starts
+     * the next chunk. A value larger than a chunk still spreads over as many as it takes.
+     */
+    public void fit(int length) throws IOException {
+        cutAtWindowStart();
+        if (pendingLength > 0 && length > bounds.targetBytes() - pendingLength) {
+            flushChunk();
+        }
+    }
+
+    /** Marks the start of document {@code doc}, in a stream written in document order. */
+    public void startDoc(int doc) {
+        assert windows.docOrdered() : "a stream not in document order has no documents";
+        assert doc >= lastDoc : "document " + doc + " after " + lastDoc;
+        if (lastDoc >= 0 && windows.windowOf(doc) != windows.windowOf(lastDoc)) {
+            windowStarted = true;
+        }
+        lastDoc = doc;
+    }
+
+    private void cutAtWindowStart() throws IOException {
+        if (windowStarted) {
+            windowStarted = false;
+            if (pendingLength > 0
+                && (closedInWindow || pendingLength >= bounds.targetBytes() / 2 || pendingValues >= bounds.maxValues() / 2)) {
+                flushChunk();
+            }
+            closedInWindow = false;
+        }
+    }
+
+    /**
      * Appends bytes to the pending chunk, closing it every time it fills. A run of bytes longer than a chunk
      * is spread over as many as it takes, so the bound holds whatever the caller appends in one go.
      */
     public void append(byte[] bytes, int offset, int length) throws IOException {
+        assert windows.docOrdered() == false || (lastDoc >= 0 && windowStarted == false)
+            : "bytes appended before the first document or before the cut point of a new window";
         int at = offset;
         int remaining = length;
         while (remaining > 0) {
@@ -120,11 +166,12 @@ public final class ChunkedBytesWriter {
         }
         if (numChunks == 0) {
             // Nothing was written, so there is no chunk for a table to locate.
-            return new Chunks(codec.id(), 0, 0, dataOffset, MonotonicWriter.Table.NONE, MonotonicWriter.Table.NONE);
+            return new Chunks(codec.id(), 0, 0, dataOffset, 0, MonotonicWriter.Table.NONE, MonotonicWriter.Table.NONE);
         }
         // Past-the-end markers, so a chunk's extent is the gap to the next entry.
-        record(uncompressedLength, data.getFilePointer() - dataOffset);
-        return new Chunks(codec.id(), numChunks, uncompressedLength, dataOffset, starts.finish(), fileOffsets.finish());
+        final long dataLength = data.getFilePointer() - dataOffset;
+        record(uncompressedLength, dataLength);
+        return new Chunks(codec.id(), numChunks, uncompressedLength, dataOffset, dataLength, starts.finish(), fileOffsets.finish());
     }
 
     private void flushChunk() throws IOException {
@@ -134,6 +181,7 @@ public final class ChunkedBytesWriter {
         pendingLength = 0;
         pendingValues = 0;
         numChunks++;
+        closedInWindow = true;
     }
 
     private void record(long start, long fileOffset) throws IOException {

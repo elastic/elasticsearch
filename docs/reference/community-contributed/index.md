@@ -1,12 +1,17 @@
 ---
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/client/community/current/index.html
+applies_to:
+  stack: ga
+  serverless: ga
 ---
 
 # Community-contributed clients
 
 :::{note}
 This is a list of clients submitted by members of the Elastic community. Elastic does not support or endorse these clients.
+
+Check each client's compatibility with your {{es}} version or {{serverless-short}} project before you use it.
 
 If you'd like to add a new client to this list, please [open a pull request](https://github.com/elastic/elasticsearch/blob/main/CONTRIBUTING.md).
 :::

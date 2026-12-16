@@ -25,7 +25,6 @@ import org.elasticsearch.cluster.action.index.MappingUpdatedAction;
 import org.elasticsearch.cluster.coordination.CoordinationDiagnosticsService;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.metadata.IndexMetadataVerifier;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.allocation.RecoveryDirectCancellationService;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -286,20 +285,21 @@ public class Node implements Closeable {
         injector.getInstance(PeerRecoverySourceService.class).start();
 
         // Load (and maybe upgrade) the metadata stored on disk
-        final GatewayMetaState gatewayMetaState = injector.getInstance(GatewayMetaState.class);
-        gatewayMetaState.start(
-            settings(),
-            transportService,
-            clusterService,
-            injector.getInstance(MetaStateService.class),
-            injector.getInstance(IndexMetadataVerifier.class),
-            injector.getInstance(MetadataUpgrader.class),
-            injector.getInstance(PersistedClusterStateService.class),
-            pluginsService.filterPlugins(ClusterCoordinationPlugin.class).toList(),
-            injector.getInstance(CompatibilityVersions.class)
-        );
+        injector.getInstance(GatewayMetaState.class)
+            .start(
+                settings(),
+                transportService,
+                clusterService,
+                injector.getInstance(MetaStateService.class),
+                injector.getInstance(IndexMetadataVerifier.class),
+                injector.getInstance(MetadataUpgrader.class),
+                injector.getInstance(PersistedClusterStateService.class),
+                pluginsService.filterPlugins(ClusterCoordinationPlugin.class).toList(),
+                injector.getInstance(CompatibilityVersions.class)
+            );
         // TODO: Do not expect that the legacy metadata file is always present https://github.com/elastic/elasticsearch/issues/95211
-        if (Assertions.ENABLED && DiscoveryNode.isStateless(settings()) == false) {
+        // Master-ineligible nodes may defer writing legacy node metadata until their first commit.
+        if (Assertions.ENABLED && DiscoveryNode.isStateless(settings()) == false && DiscoveryNode.isMasterNode(settings())) {
             try {
                 final NodeMetadata nodeMetadata = NodeMetadata.FORMAT.loadLatestState(
                     logger,
@@ -313,12 +313,8 @@ public class Node implements Closeable {
                 assert false : e;
             }
         }
-        // we load the global state here (the persistent part of the cluster state stored on disk) to
-        // pass it to the bootstrap checks to allow plugins to enforce certain preconditions based on the recovered state.
-        final Metadata onDiskMetadata = gatewayMetaState.getPersistedState().getLastAcceptedState().metadata();
-        assert onDiskMetadata != null : "metadata is null but shouldn't"; // this is never null
         validateNodeBeforeAcceptingRequests(
-            new BootstrapContext(environment, onDiskMetadata),
+            new BootstrapContext(environment),
             transportService.boundAddress(),
             pluginsService.flatMap(Plugin::getBootstrapChecks).toList()
         );

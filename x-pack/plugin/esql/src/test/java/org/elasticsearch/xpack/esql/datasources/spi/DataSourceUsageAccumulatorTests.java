@@ -147,7 +147,7 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         // files 5 → lt_10 bucket (index 1)
         assertThat(acc.discoveryFilesScanned(1), equalTo(1L));
         // bytes 512 → lt_1k bucket (index 3)
-        assertThat(acc.discoveryBytesScanned(3), equalTo(1L));
+        assertThat(acc.discoveryBytesListed(3), equalTo(1L));
     }
 
     public void testRecordDiscoveryFailure() {
@@ -297,7 +297,7 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         // verify one populated bucket per histogram family (exact bucket derived from input values above)
         assertThat(counters.get("datasources.storage.requests.duration.lt_10ms"), equalTo(2L)); // two 5ms requests
         assertThat(counters.get("datasources.discovery.files_scanned.lt_10"), equalTo(1L));     // 5 files → index 1
-        assertThat(counters.get("datasources.discovery.bytes_scanned.lt_1k"), equalTo(1L));     // 512 bytes → index 3
+        assertThat(counters.get("datasources.discovery.bytes_listed.lt_1k"), equalTo(1L));     // 512 bytes → index 3
         assertThat(counters.get("datasources.parse.splits_scanned.lt_10"), equalTo(1L));        // 3 splits → index 1
         assertThat(counters.get("datasources.config.datasources.changes.by_op.created"), equalTo(0L));
         assertThat(counters.get("datasources.config.datasets.changes.by_op.rejected"), equalTo(0L));

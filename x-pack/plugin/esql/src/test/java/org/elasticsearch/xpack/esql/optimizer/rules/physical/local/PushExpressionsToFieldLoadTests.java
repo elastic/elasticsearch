@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -29,6 +30,8 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.SpatialDocValuesFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Length;
 import org.elasticsearch.xpack.esql.expression.function.vector.DotProduct;
@@ -59,6 +62,8 @@ import java.util.Map;
 import static org.elasticsearch.test.TransportVersionUtils.randomVersionSupporting;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -692,6 +697,37 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertNotNull("Should find EvalExec with pushed LENGTH for 'fieldLength'", evalExec);
     }
 
+    // ---- NESTED_ANY test ----
+
+    public void testLengthInsideNestedAnyIsNotPushed() {
+        PhysicalPlan plan = nestedPlannerOptimizer().plan("FROM ne | WHERE NESTED_ANY(LENGTH(items.sku) > 3)");
+
+        FilterExec filter = findFirst(plan, FilterExec.class);
+        NestedPredicate predicate = as(filter.condition(), NestedPredicate.class);
+        assertThat(predicate.body().references(), equalTo(AttributeSet.of(predicate.inputs())));
+        assertThat(findAllPushedFields(plan), is(empty()));
+    }
+
+    public void testGeohashInsideNestedAnyIsNotPushedOrReadFromDocValues() {
+        PhysicalPlan plan = nestedPlannerOptimizer().plan(
+            "FROM ne | EVAL h = NESTED_ANY(ST_GEOHASH(items.loc, 3) IS NOT NULL) | KEEP id, h"
+        );
+
+        EvalExec eval = findFirst(plan, EvalExec.class);
+        NestedPredicate predicate = as(eval.fields().getFirst().child(), NestedPredicate.class);
+        assertThat(predicate.body().references(), equalTo(AttributeSet.of(predicate.inputs())));
+        List<SpatialDocValuesFunction> spatial = new ArrayList<>();
+        predicate.body().forEachDown(SpatialDocValuesFunction.class, spatial::add);
+        assertThat(spatial, hasSize(1));
+        assertThat(spatial.getFirst().spatialDocValues(), is(false));
+        assertThat(findAllPushedFields(plan), is(empty()));
+    }
+
+    private TestPlannerOptimizer nestedPlannerOptimizer() {
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        return new TestPlannerOptimizer(config, nestedAnalyzer(NestedPredicate.VERSION).configuration(config).buildAnalyzer());
+    }
+
     // ---- Fork test ----
 
     public void testPushableFunctionsInFork() {
@@ -722,9 +758,6 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     // ---- Subquery test ----
 
     public void testPushableFunctionsInSubqueries() {
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled());
-
         PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
             from test_all, (from test_all | eval s = length(text) | keep s)
             | eval t = v_dot_product(dense_vector, [1, 2, 3])

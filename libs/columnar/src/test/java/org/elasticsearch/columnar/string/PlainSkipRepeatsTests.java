@@ -15,7 +15,8 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOSupplier;
-import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 
 import java.io.IOException;
@@ -71,11 +72,12 @@ public class PlainSkipRepeatsTests extends ColumnarStringTestCase {
                 dir,
                 IOContext.DEFAULT,
                 out.outputs(),
-                out.skipIndex()
+                out.skipIndex(),
+                ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE
             );
         }
         try (IndexOutput meta = dir.createOutput("metadata", IOContext.DEFAULT)) {
-            written.writeTo(meta, FormatVersion.CURRENT);
+            written.writeTo(meta, ColumnarTestUtils.writeVersionFor(written.hasNullSlots()));
         }
     }
 

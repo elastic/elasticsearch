@@ -170,7 +170,7 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
     /// Completes with the shard's [SearchEngine] once the shard has finished starting up, or an exception if the index is closed or the
     /// engine is absent.
     ///
-    /// N.b. the listener is completed after the shard recovers, which includes offline warming which can take more than 10 minutes.
+    /// N.b. currently the listener is invoked after offline warming, which can take more than 10 minutes.
     static SubscribableListener<SearchEngine> waitForSearchEngine(IndexShard shard) {
         // Step 1: wait to ensure the shard is no longer in the process of starting up: when this step completes the shard either now
         // has an engine, or it closed without ever creating an engine.

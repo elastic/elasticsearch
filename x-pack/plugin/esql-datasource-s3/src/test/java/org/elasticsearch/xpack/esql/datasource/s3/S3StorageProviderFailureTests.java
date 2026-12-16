@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.StorageProviderRegistry;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
@@ -47,6 +48,11 @@ public class S3StorageProviderFailureTests extends ESTestCase {
 
     private static final StoragePath PATH = StoragePath.of("s3://test-bucket/data/file.parquet");
     private static final StoragePath PREFIX = StoragePath.of("s3://test-bucket/data");
+
+    public void testNullConfigurationNamesTheMissingAuthSettings() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new S3StorageProvider((S3Configuration) null));
+        assertEquals(S3Configuration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
+    }
 
     public void testExistsTypesEveryRetryableStatus() {
         for (int status : new int[] { 429, 500, 502, 503, 504 }) {
@@ -300,6 +306,67 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         S3StorageProvider provider = new S3StorageProvider(config, client);
         TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
         assertThat(ex.getMessage(), containsString("AccessDenied"));
+    }
+
+    public void testListObjectsPageContinuationTokenRejectionClassification() throws IOException {
+        S3Client client = mock(S3Client.class);
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        // AWS 400 InvalidArgument mentioning continuation token on resumed page -> InvalidListingContinuationException.
+        S3Exception tokenRejected = s3FailureWithErrorCodeAndMessage(
+            400,
+            "InvalidArgument",
+            "The continuation token provided is incorrect"
+        );
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(tokenRejected);
+        InvalidListingContinuationException thrown = expectThrows(
+            InvalidListingContinuationException.class,
+            () -> provider.listObjectsPage(PREFIX, "", true, "tok-1")
+        );
+        assertSame(tokenRejected, thrown.getCause());
+
+        // Same error without a continuation token (page 1) is NOT a token rejection.
+        IOException pageOneErr = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, null));
+        assertFalse(pageOneErr instanceof InvalidListingContinuationException);
+
+        // Generic 400 InvalidArgument without continuation-token wording stays plain IOException.
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+            s3FailureWithErrorCodeAndMessage(400, "InvalidArgument", "Invalid prefix parameter")
+        );
+        IOException genericArg = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+        assertFalse(genericArg instanceof InvalidListingContinuationException);
+
+        // InvalidRequest and non-S3 error code InvalidContinuationToken stay plain IOException.
+        for (String code : new String[] { "InvalidRequest", "InvalidContinuationToken" }) {
+            when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+                s3FailureWithErrorCodeAndMessage(400, code, "The continuation token provided is incorrect")
+            );
+            IOException nonMatch = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+            assertFalse(
+                code + " must not map to InvalidListingContinuationException",
+                nonMatch instanceof InvalidListingContinuationException
+            );
+        }
+
+        // InvalidToken stays ExternalCredentialsExpiredException (expired STS/session credentials, not continuation token).
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+            s3FailureWithErrorCodeAndMessage(400, "InvalidToken", "The continuation token provided is incorrect")
+        );
+        expectThrows(ExternalCredentialsExpiredException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+    }
+
+    private static S3Exception s3FailureWithErrorCodeAndMessage(int status, String errorCode, String message) {
+        return (S3Exception) S3Exception.builder()
+            .statusCode(status)
+            .message(message)
+            .awsErrorDetails(
+                AwsErrorDetails.builder()
+                    .errorCode(errorCode)
+                    .errorMessage(message)
+                    .sdkHttpResponse(SdkHttpResponse.builder().statusCode(status).build())
+                    .build()
+            )
+            .build();
     }
 
     public void testTestConnectionAuthorizationHeaderMalformedIsUntestable() {

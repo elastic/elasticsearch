@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.csv;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -16,6 +17,8 @@ import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Pins the per-record byte accounting that {@link CsvLogicalRecordReader} exposes via
@@ -428,5 +431,60 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
     public void testRecordTooLargeInQuotedFieldDrainsPastALaterBracketWithCrlf() throws IOException {
         String input = "ok,1\r\n" + "\"" + "x".repeat(30) + "\r\nzz\",[a\r\nb]\r\n" + "fin,3\r\n";
         assertBracketAwareDrainsToFin(newCappedReader(input, 20), input);
+    }
+
+    public void testLineSpanAfterDoubledQuoteFollowerAtCap() throws IOException {
+        String input = "ok,1\n\"" + "x".repeat(18) + "\"\"\nzz\",2\nfin,3\n";
+        for (boolean bulk : new boolean[] { false, true }) {
+            CsvLogicalRecordReader reader = newFailOnLineSpanCappedReader(input, 20, false, bulk);
+            assertEquals("ok,1", nextRecordText(reader, bulk));
+            ExternalClientException ex = expectThrows(ExternalClientException.class, () -> nextRecordText(reader, bulk));
+            assertThat(ex.getCause(), instanceOf(CsvLogicalRecordReader.LineSpanningRecordException.class));
+        }
+    }
+
+    public void testEscapedBackslashBeforeClosingQuoteAtCapDoesNotReportLineSpan() throws IOException {
+        String input = "ok,1\n\"" + "x".repeat(18) + "\\\\\",2\nfin,3\n";
+        for (boolean bulk : new boolean[] { false, true }) {
+            CsvLogicalRecordReader reader = newFailOnLineSpanCappedReader(input, 20, true, bulk);
+            assertEquals("ok,1", nextRecordText(reader, bulk));
+            assertThrows(CsvRecordTooLargeException.class, () -> nextRecordText(reader, bulk));
+            assertEquals("fin,3", nextRecordText(reader, bulk));
+        }
+    }
+
+    public void testEscapedBackslashBeforeNewlineAtCapEndsPhysicalLine() throws IOException {
+        String input = "ok,1\n" + "x".repeat(19) + "\\\\\nfin,3\n";
+        for (boolean bulk : new boolean[] { false, true }) {
+            CsvLogicalRecordReader reader = newFailOnLineSpanCappedReader(input, 20, true, bulk);
+            assertEquals("ok,1", nextRecordText(reader, bulk));
+            assertThrows(CsvRecordTooLargeException.class, () -> nextRecordText(reader, bulk));
+            assertEquals(5L + 22L, reader.bytesRead());
+            assertEquals("fin,3", nextRecordText(reader, bulk));
+        }
+    }
+
+    private static CsvLogicalRecordReader newFailOnLineSpanCappedReader(String input, int cap, boolean escapeAware, boolean bulk) {
+        CsvLogicalRecordReader reader = new CsvLogicalRecordReader(
+            new BufferedReader(new StringReader(input)),
+            '"',
+            ',',
+            '\\',
+            cap,
+            StandardCharsets.UTF_8,
+            true,
+            escapeAware
+        ).failOnLineSpan();
+        return bulk ? reader.enableBulkBuffering() : reader;
+    }
+
+    private static String nextRecordText(CsvLogicalRecordReader reader, boolean bulk) throws IOException {
+        if (bulk == false) {
+            return reader.readRecord(false);
+        }
+        if (reader.nextRecord() == false) {
+            return null;
+        }
+        return new String(reader.recordBuffer(), 0, reader.recordLength());
     }
 }

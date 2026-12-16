@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170585
+summary: "ESQL:DS: Prove Parquet row groups all-match from dictionaries"
+type: enhancement

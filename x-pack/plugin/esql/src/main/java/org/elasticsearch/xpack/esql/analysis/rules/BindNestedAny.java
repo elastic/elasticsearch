@@ -81,8 +81,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     private static Expression scope(NestedAny nested, List<Attribute> childrenOutput, Set<String> assigned) {
+        String named = nested.collection() instanceof Attribute collection ? collection.name() : null;
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
-            Attribute field = nestedField(attribute, childrenOutput, assigned);
+            Attribute field = nestedField(attribute, childrenOutput, assigned, named);
             return field == null ? attribute : field;
         });
     }
@@ -346,8 +347,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return output.stream().anyMatch(column -> column.synthetic() == false && column.name().equals(name));
     }
 
-    private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
-        Attribute datasetChild = datasetChild(attribute, output, assigned);
+    private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {
+        Attribute datasetChild = datasetChild(attribute, output, assigned, named);
         if (datasetChild != null) {
             return datasetChild;
         }
@@ -407,32 +408,54 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * when no list column of {@code output} holds it. A column the query defines with the child's name, or with the list's, does not
      * leave the field readable.
      */
-    private static Attribute datasetChild(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
-        DatasetFieldAttribute column = datasetOwner(attribute, output);
+    private static Attribute datasetChild(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {
+        DatasetFieldAttribute column = datasetOwner(attribute, output, named);
         return column == null ? null : datasetChild(attribute, column, output, assigned);
     }
 
     /**
-     * The list column of {@code output} that holds the field {@code name} reads below its elements. Of the columns that do, the one
-     * with the longest name wins, so the choice does not depend on the order of the output.
+     * The list column of {@code output} that holds the field {@code name} reads below its elements: the column the predicate names
+     * when it holds the field, else the one with the longest name, so the choice does not depend on the order of the output. A column
+     * whose elements have two fields with one path does not hold the field, and is reported only when no other column does.
      */
-    private static DatasetFieldAttribute datasetOwner(Attribute name, List<Attribute> output) {
+    private static DatasetFieldAttribute datasetOwner(Attribute name, List<Attribute> output, String named) {
         DatasetFieldAttribute owner = null;
+        DatasetFieldAttribute ambiguous = null;
         for (Attribute candidate : output) {
-            if (candidate instanceof DatasetFieldAttribute column
-                && name.name().startsWith(column.name() + ".")
-                && (owner == null || column.name().length() > owner.name().length())
-                && holds(column, name)) {
-                owner = column;
+            if (candidate instanceof DatasetFieldAttribute column && name.name().startsWith(column.name() + ".")) {
+                Boolean holds = holds(column, name);
+                if (holds == null) {
+                    ambiguous = longer(column, ambiguous);
+                } else if (holds) {
+                    if (column.name().equals(named)) {
+                        return column;
+                    }
+                    owner = longer(column, owner);
+                }
             }
+        }
+        if (owner == null && ambiguous != null) {
+            datasetLeaves(ambiguous, name);
         }
         return owner;
     }
 
-    /** Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. */
-    private static boolean holds(DatasetFieldAttribute column, Attribute name) {
+    private static DatasetFieldAttribute longer(DatasetFieldAttribute column, DatasetFieldAttribute current) {
+        return current == null || column.name().length() > current.name().length() ? column : current;
+    }
+
+    /**
+     * Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. {@code null} when two fields
+     * of the elements have one path.
+     */
+    private static Boolean holds(DatasetFieldAttribute column, Attribute name) {
         String relative = name.name().substring(column.name().length() + 1);
-        SortedMap<String, DatasetField> leaves = datasetLeaves(column, name);
+        SortedMap<String, DatasetField> leaves;
+        try {
+            leaves = leavesOf(column);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
         return leaves.containsKey(relative) || leaves.keySet().stream().anyMatch(path -> path.startsWith(relative + "."));
     }
 
@@ -471,23 +494,24 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /** The values, lists and maps below the elements of {@code column}, by their path below an element. */
     private static SortedMap<String, DatasetField> datasetLeaves(DatasetFieldAttribute column, Expression reader) {
-        DatasetField element = column.field().element();
-        if (element == null) {
-            return new TreeMap<>();
-        }
         try {
-            return element.leaves();
+            return leavesOf(column);
         } catch (IllegalArgumentException e) {
             throw error(reader, "NESTED_ANY cannot read [" + column.name() + "]: " + e.getMessage());
         }
     }
 
+    private static SortedMap<String, DatasetField> leavesOf(DatasetFieldAttribute column) {
+        DatasetField element = column.field().element();
+        return element == null ? new TreeMap<>() : element.leaves();
+    }
+
     /** The list column of {@code input} that a child read below a dataset's list names, or {@code null} for another attribute. */
-    private static DatasetFieldAttribute datasetColumn(Attribute attribute, LogicalPlan input) {
+    private static DatasetFieldAttribute datasetColumn(Attribute attribute, LogicalPlan input, String named) {
         if (attribute.getClass() != ReferenceAttribute.class || attribute.synthetic() == false) {
             return null;
         }
-        return datasetOwner(attribute, input.output());
+        return datasetOwner(attribute, input.output(), named);
     }
 
     private static boolean listOfStructs(DatasetFieldAttribute column) {
@@ -501,7 +525,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             return true;
         }
         boolean[] reads = { false };
-        nested.body().forEachDown(Attribute.class, attribute -> reads[0] |= datasetColumn(attribute, input) != null);
+        nested.body().forEachDown(Attribute.class, attribute -> reads[0] |= datasetColumn(attribute, input, null) != null);
         return reads[0];
     }
 
@@ -526,7 +550,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, Attribute> channelsByName = new HashMap<>();
         List<String> relativePaths = new ArrayList<>();
         for (Attribute attribute : attributes.values()) {
-            DatasetFieldAttribute owner = datasetColumn(attribute, input);
+            DatasetFieldAttribute owner = datasetColumn(attribute, input, named == null ? null : named.name());
             if (owner == null) {
                 throw error(nested, "Field [" + attribute.name() + "] is outside the nested scope");
             }

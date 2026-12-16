@@ -161,11 +161,11 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
 
     /** The iterator keys column chunks by dotted path, so it could not tell two leaves with the same one apart. */
     private static void checkUnambiguous(List<ColumnDescriptor> fileColumns, ExpansionPlan plan, String fileLocation) {
-        Set<ColumnDescriptor> leaves = plan.leaves();
         Set<String> paths = plan.leafPaths();
+        Set<String> seen = new HashSet<>();
         for (ColumnDescriptor leaf : fileColumns) {
             String path = String.join(".", leaf.getPath());
-            if (paths.contains(path) && leaves.contains(leaf) == false) {
+            if (paths.contains(path) && seen.add(path) == false) {
                 throw refusal(plan.column(), fileLocation, "the file has two columns with the path [" + path + "]");
             }
         }

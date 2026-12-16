@@ -434,7 +434,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     private static void checkValue(NestedAny nested, FieldAttribute read) {
         if (((NestedScopeField) read.field()).kind() != NestedScopeField.Kind.VALUE) {
-            throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + publicName(read) + "]");
+            throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [{}]", publicName(read));
         }
     }
 
@@ -446,33 +446,33 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (isRuntimeFieldOfTheRows(input, name)) {
             throw error(
                 nested,
-                "NESTED_ANY cannot read ["
-                    + name
-                    + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
+                "NESTED_ANY cannot read [{}]: it is a runtime field in some indices; exclude those indices to read the nested field",
+                name
             );
         }
     }
 
     private static VerificationException outsideScopeError(NestedAny nested, String name) {
-        return error(nested, "Field [" + name + "] is outside the nested scope");
+        return error(nested, "Field [{}] is outside the nested scope", name);
     }
 
     private static VerificationException conflictError(NestedAny nested, String name, String conflict) {
-        return error(nested, "NESTED_ANY cannot read [" + name + "]: " + conflict);
+        return error(nested, "NESTED_ANY cannot read [{}]: {}", name, conflict);
     }
 
     private static VerificationException replacedByColumnError(Expression expression, String name) {
-        return error(expression, "NESTED_ANY cannot use [" + name + "]: a column of that name replaces it here");
+        return error(expression, "NESTED_ANY cannot use [{}]: a column of that name replaces it here", name);
     }
 
     private static VerificationException lookupError(NestedAny nested, String name) {
         return error(
             nested,
-            "NESTED_ANY cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
+            "NESTED_ANY cannot read [{}] from a LOOKUP JOIN index; that index's documents are not the rows being read",
+            name
         );
     }
 
-    private static VerificationException error(Expression expression, String message) {
-        return new VerificationException(List.of(Failure.fail(expression, message)));
+    private static VerificationException error(Expression expression, String message, Object... args) {
+        return new VerificationException(List.of(Failure.fail(expression, message, args)));
     }
 }

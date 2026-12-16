@@ -314,6 +314,12 @@ public final class ExternalSliceQueue {
     /**
      * Plans a {@link PrefetchedPage} into splits. Called from {@link #refill} only while
      * {@code noFurtherCandidates} is still false at the producer.
+     * <p>
+     * Ownership contract: once {@link #plan} is entered without throwing synchronously, the
+     * implementation owns {@code page.listingReservation()} across normal return as well as
+     * asynchronous {@code listener} completion or failure. If {@link #plan} throws synchronously
+     * before handing off, {@link ExternalSliceQueue} retains ownership, closes
+     * {@code page.listingReservation()}, and settles {@code listener}.
      */
     @FunctionalInterface
     public interface PlanPage {
@@ -709,18 +715,18 @@ public final class ExternalSliceQueue {
      * hold calls this so a cancel or LIMIT stop does not keep page-N split shells on the breaker.
      */
     public void close() {
+        List<Releasable> refunds = List.of();
         try {
-            dropPrefetch();
-        } finally {
             if (lock != null) {
-                final List<Releasable> refunds;
                 synchronized (lock) {
                     closed = true;
                     continuation = null;
                     refunds = takeAllPageLeasesLocked();
                 }
-                Releasables.close(refunds);
             }
+            dropPrefetch();
+        } finally {
+            Releasables.close(refunds);
         }
     }
 
@@ -841,9 +847,11 @@ public final class ExternalSliceQueue {
             return;
         }
         final PrefetchedPage detached;
+        final boolean alreadyClosed;
         synchronized (lock) {
             detached = detachAbandonedIfAbandonedLocked(listener);
-            if (detached == NOT_ABANDONED && prefetched == page) {
+            alreadyClosed = closed;
+            if (detached == NOT_ABANDONED && alreadyClosed == false && prefetched == page) {
                 prefetched = null;
             }
         }
@@ -851,21 +859,59 @@ public final class ExternalSliceQueue {
             completeAbandoned(detached, listener);
             return;
         }
-        Releasable listingReservation = page.listingReservation();
+        if (alreadyClosed) {
+            if (failure != null) {
+                failRefill(listener, failure);
+            } else {
+                succeedRefill(listener);
+            }
+            return;
+        }
+        if (closed) {
+            closeAndSettleDetached(page, listener, null);
+            return;
+        }
+        BooleanSupplier boundCancelled = () -> closed || isCancelled.getAsBoolean();
         try {
-            planner.plan(page, cont, isCancelled, ActionListener.wrap(result -> {
+            planner.plan(page, cont, boundCancelled, ActionListener.wrap(result -> {
                 try {
                     finishAppend(result, listener);
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
-            }, e -> {
-                Releasables.close(listingReservation);
-                failRefill(listener, e);
-            }));
+            }, e -> failRefill(listener, e)));
         } catch (Exception e) {
-            Releasables.close(listingReservation);
-            failRefill(listener, e);
+            closeAndSettleDetached(page, listener, e);
+        }
+    }
+
+    private void closeAndSettleDetached(
+        @Nullable PrefetchedPage page,
+        SubscribableListener<Void> listener,
+        @Nullable Exception syncFailure
+    ) {
+        Throwable failure = syncFailure != null ? syncFailure : this.failure;
+        Error fatal = null;
+        try {
+            disposePrefetched(page, false);
+        } catch (Throwable closeErr) {
+            if (closeErr instanceof Error err) {
+                fatal = err;
+            }
+            if (failure == null) {
+                failure = closeErr;
+            } else if (failure != closeErr) {
+                failure.addSuppressed(closeErr);
+            }
+        } finally {
+            if (failure != null) {
+                failRefill(listener, failure instanceof Exception ex ? ex : new RuntimeException(failure));
+            } else {
+                succeedRefill(listener);
+            }
+        }
+        if (fatal != null) {
+            throw fatal;
         }
     }
 
@@ -874,12 +920,21 @@ public final class ExternalSliceQueue {
             succeedRefill(listener);
             return;
         }
+        if (closed) {
+            if (failure != null) {
+                failRefill(listener, failure);
+            } else {
+                succeedRefill(listener);
+            }
+            return;
+        }
         if (loader == null) {
             failRefill(listener, new IllegalStateException("paged listing refill is not wired"));
             return;
         }
+        BooleanSupplier boundCancelled = () -> closed || isCancelled.getAsBoolean();
         try {
-            loader.load(cont, isCancelled, ActionListener.wrap(result -> {
+            loader.load(cont, boundCancelled, ActionListener.wrap(result -> {
                 try {
                     finishAppend(result, listener);
                 } catch (Exception e) {

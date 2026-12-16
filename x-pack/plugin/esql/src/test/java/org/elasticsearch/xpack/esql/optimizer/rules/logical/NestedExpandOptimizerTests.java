@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -29,8 +30,10 @@ import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.junit.Before;
 
@@ -277,6 +280,25 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(expand.column().name(), equalTo("items"));
         var local = asLimit(expand.child(), 5, false, true);
         assertThat(names(as(local.child(), ExternalRelation.class).output()), contains("items"));
+    }
+
+    /** A limit above is copied, not merged into a smaller one below: each row of that one can give several. */
+    public void testDatasetLimitOnBothSides() {
+        LogicalPlan plan = datasetPlan("FROM ds | LIMIT 1 | NESTED_EXPAND items | LIMIT 20 | KEEP items.sku");
+        var limit = asLimit(as(plan, Project.class).child(), 20, true, false);
+        var expand = as(limit.child(), DatasetNestedExpand.class);
+        assertThat(as(expand.child(), Limit.class).limit().fold(FoldContext.small()), equalTo(1));
+    }
+
+    /** The refusal of datasets is the one error shown for the command, so this asks the check itself. */
+    public void testDatasetUnboundedSortBefore() {
+        LogicalPlan plan = datasetPlan("FROM ds | SORT id | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 10");
+        Failures failures = new Failures();
+        plan.collect(OrderBy.class).getFirst().postOptimizationPlanVerification().accept(expand(plan), failures);
+        assertThat(
+            failures.toString(),
+            containsString("NESTED_EXPAND [NESTED_EXPAND items] cannot yet have an unbounded SORT [SORT id] before it")
+        );
     }
 
     /** Refused before a subquery of the query runs. */

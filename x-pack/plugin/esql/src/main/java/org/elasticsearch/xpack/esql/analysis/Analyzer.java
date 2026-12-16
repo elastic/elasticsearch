@@ -2084,7 +2084,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
             }
             if (root == null) {
-                if (expand.child().anyMatch(ExternalRelation.class::isInstance)) {
+                if (readsDataset(expand.child())) {
                     checkNotADatasetColumn(expand, childrenOutput);
                 }
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
@@ -2167,12 +2167,42 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (childrenOutput.stream().noneMatch(a -> a instanceof FieldAttribute == false && inNestedPath(a.name(), name))) {
                 return;
             }
-            String message = "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs";
-            if (childrenOutput.stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED)
-                && expand.child().anyMatch(p -> p instanceof MergePlan || p instanceof SubqueryJoin)) {
-                message += ", or it comes from a FORK, a JOIN subquery or several sources; use NESTED_EXPAND there instead";
+            if (expand.child().anyMatch(p -> p instanceof DatasetNestedExpand outer && outer.column().name().equals(name))) {
+                throw nestedExpandError(expand.target(), "NESTED_EXPAND cannot read [" + name + "]: it is already expanded");
             }
-            throw nestedExpandError(expand.target(), message);
+            throw notAListOfStructs(
+                expand,
+                lostItsField(expand.child(), name)
+                    ? ", or it comes from a FORK, a JOIN subquery or several sources; use NESTED_EXPAND there instead"
+                    : ""
+            );
+        }
+
+        /** Whether a dataset is among the sources of the plan's columns. An IN subquery only filters, so it is not one. */
+        private static boolean readsDataset(LogicalPlan plan) {
+            if (plan instanceof AbstractInSubqueryJoin in) {
+                return readsDataset(in.left());
+            }
+            return plan instanceof ExternalRelation || plan.children().stream().anyMatch(ResolveRefs::readsDataset);
+        }
+
+        /** Whether a list or map of that name went through a plan whose output does not keep its field. */
+        private static boolean lostItsField(LogicalPlan plan, String name) {
+            boolean unsupported = plan.output().stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED);
+            return plan.anyMatch(
+                p -> (p instanceof SubqueryJoin || p instanceof MergePlan && p.children().size() > 1)
+                    // A name that was changed since is only known by its type
+                    && (unsupported
+                        || p.children()
+                            .stream()
+                            .flatMap(branch -> branch.output().stream())
+                            .anyMatch(a -> a instanceof DatasetFieldAttribute && a.name().equals(name)))
+            );
+        }
+
+        private static VerificationException notAListOfStructs(NestedExpand expand, String hint) {
+            String message = "NESTED_EXPAND cannot read [" + expand.target().name() + "]: it is not a list of structs" + hint;
+            return nestedExpandError(expand.target(), message);
         }
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
@@ -2180,7 +2210,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             String name = column.name();
             DatasetField element = column.field().element();
             if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
-                throw nestedExpandError(expand.target(), "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs");
+                throw notAListOfStructs(expand, "");
             }
             // The same instance, as a rename leaves the field alone and two lists can have equal fields
             if (expand.child()

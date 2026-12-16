@@ -80,7 +80,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         failures.add(fail(this, "NESTED_EXPAND is not supported on a dataset yet: [{}]", sourceText()));
     }
 
-    /** The scan is what expands the list, so only the relation is sent to a data node. */
+    /** It is refused on the coordinator, before a plan is sent. */
     @Override
     public void writeTo(StreamOutput out) {
         throw new UnsupportedOperationException("not serialized");

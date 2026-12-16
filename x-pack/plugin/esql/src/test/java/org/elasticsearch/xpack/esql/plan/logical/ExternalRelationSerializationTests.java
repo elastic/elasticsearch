@@ -283,7 +283,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
             Map.of()
         );
 
-        TransportVersion v96 = TransportVersion.fromId(9610007); // initial_9.6.1, the 9.6 upper bound
+        TransportVersion v96 = TransportVersion.fromId(9610007); // initial_9.6.1
         for (TransportVersion version : List.of(TransportVersion.current(), v96)) {
             ExternalRelation roundTripped = copyInstance(original, version);
 

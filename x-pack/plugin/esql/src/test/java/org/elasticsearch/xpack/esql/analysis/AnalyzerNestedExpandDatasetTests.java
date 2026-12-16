@@ -52,6 +52,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
@@ -72,14 +73,14 @@ import static org.hamcrest.Matchers.startsWith;
  *     {@code codes}, a list of values; {@code grid}, a list of lists; {@code attrs}, a map; and {@code odd}, a value of type
  *     {@code unsupported}.</li>
  *     <li>{@code ds_dots}: a list of structs {@code items} that has a struct {@code a} with {@code b} and a field named {@code a.b},
- *     and a column named {@code items.sku}.</li>
+ *     and a column named {@code items.sku}; and a list {@code parts}, whose field equals that of the {@code parts} in the element.</li>
  * </ul>
  */
 public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     private static final String LOST = "it is not a list of structs, or it comes from a FORK, a JOIN subquery or several sources; "
         + "use NESTED_EXPAND there instead";
     private static final String PATH = "s3://bucket/ds.parquet";
-    private static final DatasetField PARTS = DatasetField.list("parts", true, struct(DatasetField.value("pn", KEYWORD, true)));
+    private static final DatasetField PARTS = parts();
     private static final DatasetField ITEMS = DatasetField.list(
         "items",
         true,
@@ -108,10 +109,16 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             struct(
                 struct(DatasetField.value("b", LONG, true)).withName("a"),
                 DatasetField.value("a.b", KEYWORD, true),
-                DatasetField.value("sku", KEYWORD, true)
+                DatasetField.value("sku", KEYWORD, true),
+                parts()
             )
-        )
+        ),
+        parts()
     );
+
+    private static DatasetField parts() {
+        return DatasetField.list("parts", true, struct(DatasetField.value("pn", KEYWORD, true)));
+    }
 
     public AnalyzerNestedExpandDatasetTests(VersionMode versionMode) {
         super(versionMode);
@@ -198,7 +205,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
         assertError(
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items",
-            equalTo("1:47: NESTED_EXPAND cannot read [items]: it is not a list of structs")
+            equalTo("1:47: NESTED_EXPAND cannot read [items]: it is already expanded")
         );
     }
 
@@ -211,6 +218,15 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items.sku",
             equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
+        );
+        // A column that is not a field of the index is not the dataset's either
+        assertError(
+            "FROM ne | WHERE id IN (FROM ds | KEEP id) | EVAL x = 1 | NESTED_EXPAND x",
+            equalTo("1:72: NESTED_EXPAND requires a mapped nested field, not [x]")
+        );
+        assertError(
+            "FROM ne | WHERE id IN (FROM ds | KEEP id) | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND id",
+            equalTo("1:102: NESTED_EXPAND requires a mapped nested field, not [id]")
         );
     }
 
@@ -269,8 +285,8 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** An element column replaces a column that has its name already, as any column a command adds does. */
     public void testElementColumnReplacesAColumnOfItsName() {
         LogicalPlan plan = analyze("FROM ds_dots | NESTED_EXPAND items");
-        assertThat(names(plan.output()), contains("items.a.b", "items.sku"));
-        assertThat(plan.output().get(1).dataType(), equalTo(KEYWORD));
+        assertThat(names(plan.output()), contains("parts", "items.a.b", "items.parts", "items.sku"));
+        assertThat(plan.output().getLast().dataType(), equalTo(KEYWORD));
 
         assertThat(
             analyze("FROM ds | EVAL items.sku = 1 | NESTED_EXPAND items | KEEP items.sku").output().getFirst().dataType(),
@@ -285,7 +301,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** Two fields of the elements that go by one name stop only a query that uses the name. */
     public void testTwoElementFieldsOfOneName() {
         LogicalPlan plan = analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.a.b, items.sku");
-        assertThat(expand(plan).paths(), contains("a.b", "sku"));
+        assertThat(expand(plan).paths(), contains("a.b", "parts", "sku"));
         assertThat(types(plan.output()), contains(UNSUPPORTED, KEYWORD));
         assertError(
             "FROM ds_dots | NESTED_EXPAND items | WHERE items.a.b == \"x\"",
@@ -300,6 +316,12 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(names(events.expanded()), contains("events.start"));
         assertThat(expand(events.child()).column().name(), equalTo("items"));
         AnalyzerNestedExpandTests.assertConsistent(plan);
+    }
+
+    /** A list in the element that looks the same does not make this one a second level. */
+    public void testTwoListsWithEqualFields() {
+        DatasetNestedExpand parts = expand(analyze("FROM ds_dots | NESTED_EXPAND items | NESTED_EXPAND parts"));
+        assertThat(names(parts.expanded()), contains("parts.pn"));
     }
 
     /** The list keeps the name it has in the element, whatever the column is called, and as for an index it is not expanded. */
@@ -333,7 +355,9 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         for (String query : List.of(
             "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items",
             "FROM ds, (FROM ds | WHERE id == \"1\") | NESTED_EXPAND items",
-            "FROM ds, (FROM ds_dots) | NESTED_EXPAND items"
+            "FROM ds, (FROM ds_dots) | NESTED_EXPAND items",
+            // The merged column has the type of the branch whose column is supported
+            "FROM ds, (FROM ds | EVAL items = \"x\") | NESTED_EXPAND items"
         )) {
             assertError(query, equalTo("1:" + (query.lastIndexOf("items") + 1) + ": NESTED_EXPAND cannot read [items]: " + LOST));
         }
@@ -358,6 +382,12 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(plan.collect(BranchPlan.class).getFirst().children().size(), equalTo(1));
         assertThat(expand(plan).column().field(), sameInstance(ITEMS));
         AnalyzerNestedExpandTests.assertConsistentOnceAligned(plan);
+
+        Exception e = expectThrows(
+            VerificationException.class,
+            () -> analyze(nestedAnalyzer().unmappedResolution(UnmappedResolution.NULLIFY), "FROM v | NESTED_EXPAND odd")
+        );
+        assertThat(e.getMessage(), endsWith("NESTED_EXPAND cannot read [odd]: it is not a list of structs"));
     }
 
     public void testInABranch() {

@@ -5844,7 +5844,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("age", DataType.INTEGER, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, ExternalSchema.EMPTY);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, Set.of());
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5860,7 +5860,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, ExternalSchema.EMPTY);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, Set.of());
         assertEquals(List.of("name", "city"), result);
     }
 
@@ -5872,12 +5872,14 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         ExternalSchema query = new ExternalSchema(
             List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("x", DataType.UNSUPPORTED, true))
         );
+        Set<String> unsupported = AsyncExternalSourceOperatorFactory.unsupportedColumns(query);
+        assertEquals(Set.of("x"), unsupported);
         List<DatasetField> typed = List.of(datasetColumn("x", DataType.LONG, true), datasetColumn("id", DataType.LONG, true));
-        assertEquals(List.of("id"), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), typed, query));
-        assertEquals(List.of(), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("x"), typed, query));
+        assertEquals(List.of("id"), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), typed, unsupported));
+        assertEquals(List.of(), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("x"), typed, unsupported));
         assertEquals(
             List.of("id", "x"),
-            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), query.attributes(), query)
+            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), query.attributes(), unsupported)
         );
     }
 
@@ -5887,7 +5889,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, ExternalSchema.EMPTY));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, Set.of()));
     }
 
     /**
@@ -5901,7 +5903,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, ExternalSchema.EMPTY);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, Set.of());
         assertEquals(List.of("name", "age", "city"), result);
     }
 

@@ -114,6 +114,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     public void testIntoWritesNoCollectionColumn() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | INTO dst");
         List<Attribute> written = new ArrayList<>();
         plan.forEachDown(Into.class, into -> written.addAll(into.child().output()));

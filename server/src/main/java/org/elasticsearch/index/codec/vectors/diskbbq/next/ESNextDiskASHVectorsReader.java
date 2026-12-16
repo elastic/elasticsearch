@@ -38,7 +38,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIterator;
 import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
-import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
 import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.QueryTransformCache;
@@ -48,6 +47,8 @@ import java.io.UncheckedIOException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+
+import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 
 /**
  * ASH-specific implementation of {@link IVFVectorsReader}. Scores posting lists using
@@ -129,17 +130,12 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
         return size;
     }
 
-    CentroidIterator getPostingListPrefetchIterator(CentroidIterator centroidIterator, IndexInput postingListSlice) throws IOException {
-        return new PrefetchingCentroidIterator(centroidIterator, postingListSlice);
-    }
-
     @Override
     public CentroidIterator getCentroidIterator(
         FieldInfo fieldInfo,
         int numCentroids,
         IndexInput centroids,
         QueryTarget queryTarget,
-        IndexInput postingListSlice,
         AcceptDocs acceptDocs,
         float approximateCost,
         KnnVectorValues values,
@@ -170,7 +166,7 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
                 false // ASH only supports float centroids
             ).getIterator();
         };
-        return getPostingListPrefetchIterator(iterator, postingListSlice);
+        return iterator;
     }
 
     @Override
@@ -307,6 +303,20 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
     /** Returns the number of slices recorded for the given field in this segment, for tests. */
     int getNumSlicesForTest(FieldInfo fieldInfo) {
         return fields.get(fieldInfo.number).numSlices();
+    }
+
+    @Override
+    protected PostingListBounds postingListBounds(FieldInfo fieldInfo, ASHFieldEntry entry) throws IOException {
+        // as its posting visitor reads a list: the size and the centroid ordinal (vints), the centroid's float norm and the doc
+        // id encoding (a byte), then blocks of entries, an entry being the code of the projected vector and its corrections.
+        // Flushed sliced segments (numSlices == 0) omit doc ids and hold only one posting list, so they are never split.
+        assert entry.numSlices != 0 || entry.numCentroids() <= 1 : "flushed sliced segments hold at most one posting list";
+        int nDims = getQueryProjection(fieldInfo).nDims();
+        return PostingListBounds.withDocIdBlocks(
+            entry.ashBitsPerDim() * ((nDims + 7) >>> 3) + AshPostingsVisitor.CORRECTION_BYTES,
+            2 * PostingListBounds.MAX_VINT_BYTES + Float.BYTES + Byte.BYTES,
+            BULK_SIZE
+        );
     }
 
     @Override

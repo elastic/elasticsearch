@@ -57,14 +57,14 @@ final class ArrowDocsSupport {
             if (mayBeMultivalued(type, formatter)) {
                 reference.append(":::::{tab-set}\n\n");
                 reference.append("::::{tab-item} Single value\n\n");
-                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", false));
+                appendSchema(reference, schemaId(type, "single"), ArrowResponse.arrowField(formatter, "value", false));
                 reference.append("::::\n\n");
                 reference.append("::::{tab-item} Multivalue\n\n");
-                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", true));
+                appendSchema(reference, schemaId(type, "multivalue"), ArrowResponse.arrowField(formatter, "value", true));
                 reference.append("::::\n\n");
                 reference.append(":::::\n\n");
             } else {
-                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", formatter.alwaysList()));
+                appendSchema(reference, schemaId(type, null), ArrowResponse.arrowField(formatter, "value", formatter.alwaysList()));
             }
             reference.append("::::::\n\n");
         }
@@ -115,10 +115,15 @@ final class ArrowDocsSupport {
         };
     }
 
-    private static void appendSchema(StringBuilder reference, Field field) {
-        reference.append(":::{schema} arrow\n\n```json\n");
+    private static void appendSchema(StringBuilder reference, String id, Field field) {
+        reference.append(":::{schema} arrow-json\n:id: ").append(id).append("\n```json\n");
         reference.append(schemaJson(field));
         reference.append("\n```\n:::\n\n");
+    }
+
+    private static String schemaId(DataType type, String variant) {
+        var name = type.outputType().replace('_', '-').replaceAll("^-+", "");
+        return variant == null ? "esql-arrow-schema-" + name : "esql-arrow-schema-" + name + "-" + variant;
     }
 
     static String schemaJson(Field field) {

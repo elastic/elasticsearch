@@ -46,8 +46,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-source-single
 ```json
 {
   "fields" : [ {
@@ -76,8 +76,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-source-multivalue
 ```json
 {
   "fields" : [ {
@@ -125,8 +125,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-tsid-single
 ```json
 {
   "fields" : [ {
@@ -149,8 +149,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-tsid-multivalue
 ```json
 {
   "fields" : [ {
@@ -188,8 +188,8 @@
 
 ::::::{dropdown} aggregate_metric_double
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-aggregate-metric-double
 ```json
 {
   "fields" : [ {
@@ -249,8 +249,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-boolean-single
 ```json
 {
   "fields" : [ {
@@ -273,8 +273,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-boolean-multivalue
 ```json
 {
   "fields" : [ {
@@ -316,8 +316,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-cartesian-point-single
 ```json
 {
   "fields" : [ {
@@ -343,8 +343,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-cartesian-point-multivalue
 ```json
 {
   "fields" : [ {
@@ -389,8 +389,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-cartesian-shape-single
 ```json
 {
   "fields" : [ {
@@ -416,8 +416,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-cartesian-shape-multivalue
 ```json
 {
   "fields" : [ {
@@ -462,8 +462,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-counter-double-single
 ```json
 {
   "fields" : [ {
@@ -487,8 +487,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-counter-double-multivalue
 ```json
 {
   "fields" : [ {
@@ -531,8 +531,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-counter-integer-single
 ```json
 {
   "fields" : [ {
@@ -557,8 +557,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-counter-integer-multivalue
 ```json
 {
   "fields" : [ {
@@ -602,8 +602,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-counter-long-single
 ```json
 {
   "fields" : [ {
@@ -628,8 +628,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-counter-long-multivalue
 ```json
 {
   "fields" : [ {
@@ -673,8 +673,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-date-single
 ```json
 {
   "fields" : [ {
@@ -699,8 +699,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-date-multivalue
 ```json
 {
   "fields" : [ {
@@ -744,8 +744,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-date-nanos-single
 ```json
 {
   "fields" : [ {
@@ -770,8 +770,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-date-nanos-multivalue
 ```json
 {
   "fields" : [ {
@@ -815,8 +815,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-date-range-single
 ```json
 {
   "fields" : [ {
@@ -857,8 +857,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-date-range-multivalue
 ```json
 {
   "fields" : [ {
@@ -914,8 +914,8 @@
 
 ::::::{dropdown} dense_vector
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-dense-vector
 ```json
 {
   "fields" : [ {
@@ -954,8 +954,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-double-single
 ```json
 {
   "fields" : [ {
@@ -979,8 +979,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-double-multivalue
 ```json
 {
   "fields" : [ {
@@ -1023,8 +1023,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-double-range-single
 ```json
 {
   "fields" : [ {
@@ -1063,8 +1063,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-double-range-multivalue
 ```json
 {
   "fields" : [ {
@@ -1122,8 +1122,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-exponential-histogram-single
 ```json
 {
   "fields" : [ {
@@ -1281,8 +1281,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-exponential-histogram-multivalue
 ```json
 {
   "fields" : [ {
@@ -1459,8 +1459,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-flattened-single
 ```json
 {
   "fields" : [ {
@@ -1489,8 +1489,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-flattened-multivalue
 ```json
 {
   "fields" : [ {
@@ -1538,8 +1538,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geo-point-single
 ```json
 {
   "fields" : [ {
@@ -1568,8 +1568,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geo-point-multivalue
 ```json
 {
   "fields" : [ {
@@ -1617,8 +1617,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geo-shape-single
 ```json
 {
   "fields" : [ {
@@ -1647,8 +1647,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geo-shape-multivalue
 ```json
 {
   "fields" : [ {
@@ -1696,8 +1696,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geohash-single
 ```json
 {
   "fields" : [ {
@@ -1722,8 +1722,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geohash-multivalue
 ```json
 {
   "fields" : [ {
@@ -1767,8 +1767,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geohex-single
 ```json
 {
   "fields" : [ {
@@ -1793,8 +1793,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geohex-multivalue
 ```json
 {
   "fields" : [ {
@@ -1838,8 +1838,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geotile-single
 ```json
 {
   "fields" : [ {
@@ -1889,8 +1889,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-geotile-multivalue
 ```json
 {
   "fields" : [ {
@@ -1959,8 +1959,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-histogram-single
 ```json
 {
   "fields" : [ {
@@ -2014,8 +2014,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-histogram-multivalue
 ```json
 {
   "fields" : [ {
@@ -2088,8 +2088,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-integer-single
 ```json
 {
   "fields" : [ {
@@ -2114,8 +2114,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-integer-multivalue
 ```json
 {
   "fields" : [ {
@@ -2159,8 +2159,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-ip-single
 ```json
 {
   "fields" : [ {
@@ -2183,8 +2183,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-ip-multivalue
 ```json
 {
   "fields" : [ {
@@ -2226,8 +2226,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-keyword-single
 ```json
 {
   "fields" : [ {
@@ -2250,8 +2250,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-keyword-multivalue
 ```json
 {
   "fields" : [ {
@@ -2293,8 +2293,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-long-single
 ```json
 {
   "fields" : [ {
@@ -2319,8 +2319,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-long-multivalue
 ```json
 {
   "fields" : [ {
@@ -2360,8 +2360,8 @@
 
 ::::::{dropdown} null
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-null
 ```json
 {
   "fields" : [ {
@@ -2384,8 +2384,8 @@
 
 ::::::{dropdown} tdigest
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-tdigest
 ```json
 {
   "fields" : [ {
@@ -2467,8 +2467,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-text-single
 ```json
 {
   "fields" : [ {
@@ -2491,8 +2491,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-text-multivalue
 ```json
 {
   "fields" : [ {
@@ -2534,8 +2534,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-unsigned-long-single
 ```json
 {
   "fields" : [ {
@@ -2560,8 +2560,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-unsigned-long-multivalue
 ```json
 {
   "fields" : [ {
@@ -2601,8 +2601,8 @@
 
 ::::::{dropdown} unsupported
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-unsupported
 ```json
 {
   "fields" : [ {
@@ -2629,8 +2629,8 @@
 
 ::::{tab-item} Single value
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-version-single
 ```json
 {
   "fields" : [ {
@@ -2653,8 +2653,8 @@
 
 ::::{tab-item} Multivalue
 
-:::{schema} arrow
-
+:::{schema} arrow-json
+:id: esql-arrow-schema-version-multivalue
 ```json
 {
   "fields" : [ {

@@ -272,12 +272,16 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         // A row group of one byte holds as few rows as the writer allows; the other holds the whole file.
         int rowGroupSize = randomFrom(1, 1 << 20);
         String field = String.format(Locale.ROOT, column.schema, inStruct ? "x" : NAME);
-        String schema = "message m { required int64 id; "
+        String schema = "message m { required int64 id; required int64 a; required int64 b; required int64 c; "
             + (inStruct ? "optional group s { " + field + " }" : field + (hasS ? " optional int64 s;" : ""))
             + " }";
         logger.info("[{}] has schema [{}], nulls [{}], row group size [{}]", file, schema, nulls, rowGroupSize);
         writeParquet(file, schema, ROWS_PER_FILE, rowGroupSize, (g, i) -> {
-            g.add("id", firstId + i);
+            long id = firstId + i;
+            g.add("id", id);
+            g.add("a", id + 1);
+            g.add("b", id + 2);
+            g.add("c", id + 3);
             if (hasS) {
                 g.add("s", (long) i);
             }
@@ -339,6 +343,16 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
 
         Map<String, List<List<Object>>> expected = new LinkedHashMap<>();
         expected.put("SORT id | KEEP id, {x}", rows.stream().map(r -> row(r.id, r.x)).toList());
+        // A file can have no other column the query asks for.
+        expected.put("KEEP {x} | STATS n = COUNT(*)", List.of(row((long) rows.size())));
+        // Enough columns beside the sort key to be read after the sort has chosen its rows. That read gives null for a number
+        // the files' merged type has as a string.
+        if (type.equals("keyword") == false) {
+            expected.put(
+                "SORT id DESC | LIMIT 5 | KEEP id, {x}, a, b, c",
+                rows.reversed().stream().limit(5).map(r -> row(r.id, r.x, r.id + 1, r.id + 2, r.id + 3)).toList()
+            );
+        }
         expected.put("STATS c = COUNT({x})", List.of(row(values)));
         expected.put("STATS c = COUNT({x}), n = COUNT(*), m = MAX(id)", List.of(row(values, (long) rows.size(), 105L)));
         expected.put(

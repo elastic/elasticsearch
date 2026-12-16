@@ -6896,51 +6896,49 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
-     * Files that disagree on what {@code x} is make it unsupported. The split of the file that has it as a number says the file
-     * lacks it, so a node of any version reads it as null and counts none of its values.
+     * Files that disagree on what {@code x} is make it unsupported. The split of the file that has it as a number says it is
+     * unsupported there too, so a node of any version reads it as null and counts none of its values.
      */
-    public void testSplitLeavesOutATypedColumnTheQueryHasAsUnsupported() {
+    public void testSplitHasAColumnAsTheQueryHasItWhenUnsupported() {
         DatasetField id = datasetColumn("id", DataType.LONG, false);
+        DatasetField unsupported = datasetColumn("x", DataType.UNSUPPORTED, true);
         DatasetField name = datasetColumn("name", DataType.KEYWORD, false);
-        ExternalSchema unified = new ExternalSchema(List.of(id, datasetColumn("x", DataType.UNSUPPORTED, true), name));
-        ExternalSchema file = new ExternalSchema(List.of(id, datasetColumn("x", DataType.LONG, true), name));
-
-        FileSplit fromRange = splitOf(unified, file, null, harvestStatsOf("id", "x", "name"));
-        FileSplit fromResolution = splitOf(
-            unified,
-            file,
-            statsWithColumns(3L, 1, Map.of("id", columnStats(1L, 9L, 3L), "x", columnStats(1L, 9L, 3L), "name", columnStats("a", "b", 3L))),
-            Map.of()
+        ExternalSchema unified = new ExternalSchema(List.of(id, unsupported, name));
+        SourceStatistics resolved = statsWithColumns(
+            3L,
+            1,
+            Map.of("id", columnStats(1L, 9L, 3L), "x", columnStats(1L, 9L, 3L), "name", columnStats("a", "b", 3L))
         );
 
-        for (FileSplit split : List.of(fromRange, fromResolution)) {
-            assertEquals(List.of(id, name), split.readSchema());
-            assertEquals(new ColumnMapping(new int[] { 0, -1, 1 }, null), split.columnMapping());
-            SplitStats stats = split.splitStats();
-            assertEquals(3L, stats.rowCount());
-            assertFalse(stats.hasColumn("x"));
-            assertEquals(3L, stats.columnNullCount("x"));
-            assertTrue(stats.hasColumn("id"));
-            assertTrue(stats.hasColumn("name"));
+        for (DataType inFile : List.of(DataType.LONG, DataType.UNSUPPORTED)) {
+            ExternalSchema file = new ExternalSchema(List.of(id, datasetColumn("x", inFile, true), name));
+            for (FileSplit split : List.of(
+                splitOf(unified, file, null, new SplitRange(100, 500, harvestStatsOf("id", "x", "name"))),
+                splitOf(unified, file, resolved, new SplitRange(100, 500, Map.of()))
+            )) {
+                assertEquals(unified.attributes(), split.readSchema());
+                SplitStats stats = split.splitStats();
+                assertEquals(3L, stats.rowCount());
+                assertEquals(3L, stats.columnNullCount("x"));
+                assertTrue(stats.hasColumn("id"));
+                assertTrue(stats.hasColumn("name"));
+            }
         }
     }
 
-    public void testSplitKeepsAColumnUnsupportedInTheFileToo() {
+    /** A column the file lacks, or has no counts for, leaves nothing to remove, so the footer's statistics are shared. */
+    public void testSplitSharesStatisticsWithoutCountsOfAnUnsupportedColumn() {
         DatasetField id = datasetColumn("id", DataType.LONG, false);
-        ExternalSchema schema = new ExternalSchema(List.of(id, datasetColumn("x", DataType.UNSUPPORTED, true)));
+        DatasetField unsupported = datasetColumn("x", DataType.UNSUPPORTED, true);
+        ExternalSchema unified = new ExternalSchema(List.of(id, unsupported));
+        Map<String, Object> sizeOnly = harvestStatsOf("id");
+        sizeOnly.put(SourceStatisticsSerializer.columnSizeBytesKey("x"), 24L);
 
-        FileSplit split = splitOf(schema, schema, null, harvestStatsOf("id", "x"));
-
-        assertEquals(schema.attributes(), split.readSchema());
-        assertTrue(split.splitStats().hasColumn("x"));
-    }
-
-    /** A split without a read schema leaves the reader to find its own, so the only column of a file stays in it. */
-    public void testSplitKeepsTheOnlyColumnOfAFile() {
-        ExternalSchema file = new ExternalSchema(List.of(datasetColumn("x", DataType.LONG, true)));
-        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.UNSUPPORTED, true)));
-
-        assertEquals(file.attributes(), splitOf(unified, file, null, harvestStatsOf("x")).readSchema());
+        for (Map<String, Object> raw : List.of(harvestStatsOf("id"), sizeOnly)) {
+            ExternalSchema file = raw == sizeOnly ? unified : new ExternalSchema(List.of(id));
+            SplitStats built = SplitStats.of(raw);
+            assertSame(built, splitOf(unified, file, null, new SplitRange(100, 500, raw).withSplitStats(built)).splitStats());
+        }
     }
 
     private static Map<String, Object> harvestStatsOf(String... columns) {
@@ -6954,15 +6952,15 @@ public class FileSplitProviderTests extends ESTestCase {
         return stats;
     }
 
-    /** The one split of a file, with {@code resolved} statistics from resolution or {@code range} ones from its footer. */
-    private static FileSplit splitOf(ExternalSchema unified, ExternalSchema file, SourceStatistics resolved, Map<String, Object> range) {
+    /** The one split of a file, with {@code resolved} statistics from resolution or those of {@code range} from its footer. */
+    private static FileSplit splitOf(ExternalSchema unified, ExternalSchema file, SourceStatistics resolved, SplitRange range) {
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/a.parquet"), 2000, Instant.EPOCH);
         ColumnMapping mapping = SchemaReconciliation.computeMapping(unified.attributes(), file.attributes());
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             null,
             GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
             Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(file, mapping, resolved)),
-            Map.of(),
+            Map.of("schema_resolution", "union_by_name"),
             PartitionMetadata.EMPTY,
             List.of(),
             unified,
@@ -6971,8 +6969,7 @@ public class FileSplitProviderTests extends ESTestCase {
             () -> false,
             DeclaredReadSpec.NONE
         );
-        List<ExternalSplit> splits = splitterFor(createMockRangeReader(List.of(new SplitRange(100, 500, range)))).discoverSplits(ctx)
-            .splits();
+        List<ExternalSplit> splits = splitterFor(createMockRangeReader(List.of(range))).discoverSplits(ctx).splits();
         assertEquals(1, splits.size());
         return (FileSplit) splits.get(0);
     }

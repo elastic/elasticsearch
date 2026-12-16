@@ -22,6 +22,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -47,6 +49,9 @@ import static org.hamcrest.Matchers.containsString;
  * {@code !} marks a field that is never null.
  */
 public class ParquetSchemaMergeTests extends ESTestCase {
+
+    /** One directory for all the files: every case writes several, and a test can only make so many directories. */
+    private static Path directory;
 
     private final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
         .breaker(NoopCircuitBreaker.INSTANCE)
@@ -268,6 +273,16 @@ public class ParquetSchemaMergeTests extends ESTestCase {
         a: bson | a: bson | a: int => [3]: column [a] is [integer], in [1] it is [unsupported]
         """;
 
+    @BeforeClass
+    public static void createDirectory() {
+        directory = createTempDir();
+    }
+
+    @AfterClass
+    public static void forgetDirectory() {
+        directory = null;
+    }
+
     public void testMerges() throws Exception {
         forEachCase(MERGES, (files, expected) -> {
             List<String> warnings = new ArrayList<>();
@@ -350,15 +365,17 @@ public class ParquetSchemaMergeTests extends ESTestCase {
     private Map<StoragePath, SourceMetadata> read(List<String> files) throws IOException {
         Map<StoragePath, SourceMetadata> read = new LinkedHashMap<>();
         for (String file : files) {
-            Path path = createTempDir().resolve("f.parquet");
+            Path path = directory.resolve("f.parquet");
             MessageType schema = MessageTypeParser.parseMessageType("message m {" + new Notation(file).fields() + "}");
             ExampleParquetWriter.builder(new LocalOutputFile(path))
                 .withConf(new PlainParquetConfiguration())
                 .withType(schema)
                 .build()
                 .close();
+            byte[] data = Files.readAllBytes(path);
+            Files.delete(path);
             StoragePath name = StoragePath.of("memory://d/" + (read.size() + 1));
-            read.put(name, new ParquetFormatReader(blockFactory).metadata(object(name, path.toString(), Files.readAllBytes(path))));
+            read.put(name, new ParquetFormatReader(blockFactory).metadata(object(name, file, data)));
         }
         return read;
     }

@@ -591,7 +591,9 @@ public class IncrementalBulkService {
 
         public void lastItems(List<DocWriteRequest<?>> items, Releasable releasable, ActionListener<BulkResponse> listener) {
             assert bulkInProgress == false;
-            // released by completing the listener, see errorResponse and combinedResponse
+            // Released when the listener is completed: by errorResponse on a global failure, and otherwise by the combined response,
+            // which takes it over and holds it until its own last reference is released. A listener that holds on to the response for
+            // longer than its call, such as one that writes it to a REST channel, must therefore acquire its own reference.
             bulkResponseBuilder.incRef();
             ActionListener<BulkResponse> finalListener = ActionListener.runBefore(listener, () -> {
                 cancelTimeout();
@@ -618,7 +620,7 @@ public class IncrementalBulkService {
                         @Override
                         public void onResponse(BulkResponse bulkResponse) {
                             handleBulkSuccess(bulkResponse);
-                            combinedResponse(finalListener);
+                            ActionListener.respondAndRelease(finalListener, bulkResponseBuilder.build());
                         }
 
                         @Override
@@ -667,18 +669,8 @@ public class IncrementalBulkService {
                 bulkResponseBuilder.decRef();
                 listener.onFailure(bulkActionLevelFailure);
             } else {
-                combinedResponse(listener);
+                ActionListener.respondAndRelease(listener, bulkResponseBuilder.build());
             }
-        }
-
-        /**
-         * Completes the listener with the combination of the responses to all the sub-requests. The combined response takes over the
-         * reference to the responses that {@link #lastItems} acquired, which keeps the indexing pressure that accounts for its
-         * serialized failure causes until its last reference is released, so a listener that holds on to the response for longer than
-         * this call, such as one that writes it to a REST channel, must acquire its own reference.
-         */
-        private void combinedResponse(ActionListener<BulkResponse> listener) {
-            ActionListener.respondAndRelease(listener, bulkResponseBuilder.build());
         }
 
         private void handleBulkSuccess(BulkResponse bulkResponse) {

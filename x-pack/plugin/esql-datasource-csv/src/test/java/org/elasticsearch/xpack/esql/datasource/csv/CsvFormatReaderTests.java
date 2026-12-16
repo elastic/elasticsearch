@@ -7473,10 +7473,19 @@ public class CsvFormatReaderTests extends ESTestCase {
         }
     }
 
-    /** A control-character delimiter is configured text, not binary; the object is still refused when it is binary. */
+    /** A control-character delimiter is configured text, not binary; a binary object is still refused with it. */
     public void testControlCharacterDelimiterIsNotRejectedAsNotCsv() throws Exception {
         CsvFormatReader hive = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("delimiter", "\u0001"));
         assertEquals(2, hive.metadata(createStorageObject("a\u0001b\n1\u00012\n")).schema().size());
+        byte[] withNul = { 'a', 0x01, 'b', '\n', '1', 0x00, '2', '\n' };
+        ExternalClientException nul = expectThrows(ExternalClientException.class, () -> hive.metadata(createStorageObject(withNul)));
+        assertThat(nul.getMessage(), containsString("is not a CSV file"));
+        byte[] hiveComplexTypes = "a\u0001b\n\u0002\u0003\u0002\u0003\u0001\u0002\u0003\u0002\u0003\n".getBytes(StandardCharsets.UTF_8);
+        ExternalClientException heavy = expectThrows(
+            ExternalClientException.class,
+            () -> hive.metadata(createStorageObject(hiveComplexTypes))
+        );
+        assertThat(heavy.getMessage(), containsString("is not a CSV file"));
     }
 
     /** The header columns handed to every split come from the same bytes, so they are checked as well. */
@@ -7487,20 +7496,25 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("is not a CSV file"));
     }
 
-    /** A split that does not own the start of the object is not checked: it can begin inside a multi-byte sequence. */
+    /**
+     * A split that does not own the start of the object is not checked: it can begin inside a multi-byte sequence. The
+     * bytes are ones the check refuses, so the read only gets as far as a page if the check is skipped.
+     */
     public void testLaterSplitIsNotCheckedForText() throws Exception {
-        byte[] midFile = { (byte) 0xa9, ',', 'x', '\n', '1', ',', '2', '\n' };
+        byte[] png = { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, ',', 0x01, '\n' };
         List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, true), datasetColumn("b", DataType.KEYWORD, true));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "error_mode", "skip_row")
         );
         try (
             CloseableIterator<Page> it = reader.read(
-                createStorageObject(midFile),
+                createStorageObject(png),
                 FormatReadContext.builder().firstSplit(false).recordAligned(true).batchSize(10).readSchema(readSchema).build()
             )
         ) {
-            assertNotNull(it);
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
         }
     }
 

@@ -213,6 +213,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         int rowLimit,
         BlockFactory blockFactory,
         boolean skipFirstLine,
+        boolean firstSplit,
         boolean trimLastPartialLine,
         List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
@@ -261,17 +262,13 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             ? new StripeStatsHarvester(this.statsStripeSize, statsFileFinal, statsStripeSink, statsMaxExtremumBytes)
             : null;
         InputStream inputStream = object.newStream();
-        if (splitStartByte == 0L) {
+        if (firstSplit) {
             // The split that owns the object's first bytes learns that it is not text, which a declared-mapping read,
             // never having sampled the body, would otherwise not. Later splits can start inside a multi-byte sequence.
             try {
                 inputStream = TextObjectCheck.require(inputStream, StandardCharsets.UTF_8, object.path(), "NDJSON");
             } catch (IOException | RuntimeException e) {
-                try {
-                    inputStream.close();
-                } catch (IOException suppressed) {
-                    e.addSuppressed(suppressed);
-                }
+                IOUtils.close(e, inputStream);
                 throw e;
             }
         }

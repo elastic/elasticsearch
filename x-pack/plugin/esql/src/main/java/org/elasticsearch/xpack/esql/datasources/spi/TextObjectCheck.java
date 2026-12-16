@@ -14,6 +14,7 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
 import java.nio.charset.CodingErrorAction;
 import java.util.Arrays;
 
@@ -26,11 +27,14 @@ import java.util.Arrays;
  * the reader is to establish that the object is of its format, and to report the object rather than the data when it is not.
  * <p>
  * Decodability alone is not the test: ISO-8859-1 decodes every byte and a zero-filled object decodes as UTF-8. So a leading
- * window is decoded with the reader's own charset, whatever {@link Charset#forName} accepted, and is refused when
- * more than a small share of it (one character in sixteen) is malformed or unmappable input, or when the text holds a
- * C0 control character other than the ones text uses (tab, line feed, vertical tab, form feed, carriage return, escape).
- * C1 controls are accepted: Windows-1252 text labelled ISO-8859-1 is common and must keep working. A multi-byte character
- * cut by the end of the window is not an error.
+ * window is decoded with the reader's own charset, whatever {@link Charset#forName} accepted. A NUL character refuses the
+ * object outright: no text format holds one, and it is what a file in a 16 or 32 bit encoding looks like when read in the
+ * wrong one. Otherwise the object is refused when more than a small share of the window (at least two, and more than one
+ * character in sixteen) is bytes the decoder rejects or C0 control characters other than the ones text uses (tab, line
+ * feed, vertical tab, form feed, carriage return, escape), so that a stray byte or a stray control character in an otherwise
+ * textual file is still read. A U+FFFD that the file really holds is text, not a decoding error. C1 controls are accepted:
+ * Windows-1252 text labelled ISO-8859-1 is common and must keep working. A multi-byte character cut by the end of the
+ * window is not an error.
  * <p>
  * The failure is a property of the object, not of a row, so it is an {@link ExternalClientException} raised outside the
  * error policy: {@code error_mode} and the error budget never see it.
@@ -40,42 +44,32 @@ public final class TextObjectCheck {
     /** The most leading bytes inspected. */
     public static final int PROBE_BYTES = 4096;
 
-    /** More than one decoded character in this many replaced for malformed input means the object is not text. */
-    private static final int MAX_REPLACED_DENOMINATOR = 16;
+    /** More than one character in this many being undecodable or a control character means the object is not text. */
+    private static final int MAX_BAD_DENOMINATOR = 16;
 
-    /** A lone malformed byte is never enough: a short Latin-1 file read as UTF-8 has one and is still text. */
-    private static final int MIN_REPLACED = 2;
+    /** A lone bad character is never enough: a short Latin-1 file read as UTF-8 has one and is still text. */
+    private static final int MIN_BAD = 2;
 
     private static final byte[] NO_BYTES = new byte[0];
 
     private TextObjectCheck() {}
 
-    /**
-     * Inspects the first bytes of {@code in}, up to {@link #PROBE_BYTES} and no more than one read returns, and returns a
-     * stream that yields the same bytes from the start: {@code in} itself when it supports mark and reset (so a reader
-     * that recognises its concrete type keeps its fast path), else a wrapper. Does not close {@code in} on failure:
-     * whoever owns it decides whether to drain or abort it.
-     *
-     * @param formatLabel the format the object was read as, e.g. {@code CSV}, {@code TSV} or {@code NDJSON}
-     * @throws ExternalClientException if the leading bytes are not text in {@code encoding}
-     */
+    /** As {@link #require(InputStream, Charset, StoragePath, String, long, String)}, with the whole probe and no extra controls. */
     public static InputStream require(InputStream in, Charset encoding, StoragePath path, String formatLabel) throws IOException {
         return require(in, encoding, path, formatLabel, PROBE_BYTES, "");
     }
 
     /**
-     * As {@link #require(InputStream, Charset, StoragePath, String)}, inspecting at most {@code maxProbeBytes}, so a stream
-     * that is a bounded sample is not read past its budget.
-     */
-    public static InputStream require(InputStream in, Charset encoding, StoragePath path, String formatLabel, long maxProbeBytes)
-        throws IOException {
-        return require(in, encoding, path, formatLabel, maxProbeBytes, "");
-    }
-
-    /**
-     * As above, also accepting the control characters in {@code allowedControls}: a delimiter, quote or escape character
-     * the user configured, such as {@code \u0001} (the Hive default) or the ASCII unit separator, is part of the text.
-     * NUL is never accepted, whatever is passed.
+     * Inspects the first bytes of {@code in}, up to {@code maxProbeBytes} (at most {@link #PROBE_BYTES}, and no more than one
+     * read returns, so a stream that is a bounded sample is not read past its budget), and returns a stream that yields the
+     * same bytes from the start: {@code in} itself when it supports mark and reset (so a reader that recognises its concrete
+     * type keeps its fast path), else a wrapper. Does not close {@code in} on failure: whoever owns it decides whether to
+     * drain or abort it.
+     *
+     * @param formatLabel     the format the object was read as, e.g. {@code CSV}, {@code TSV} or {@code NDJSON}
+     * @param allowedControls control characters that are part of the text, such as a delimiter, quote or escape character the
+     *                        user configured ({@code \u0001}, the Hive default, or the ASCII unit separator); never NUL
+     * @throws ExternalClientException if the leading bytes are not text in {@code encoding}
      */
     public static InputStream require(
         InputStream in,
@@ -204,36 +198,40 @@ public final class TextObjectCheck {
     }
 
     /** {@code null} when {@code bytes} are text in {@code encoding}, else why not. Package-visible for testing. */
-    static String problem(byte[] bytes, Charset encoding) {
-        return problem(bytes, encoding, "");
-    }
-
     static String problem(byte[] bytes, Charset encoding, String allowedControls) {
         if (bytes.length == 0) {
             return null;
         }
         CharsetDecoder decoder = encoding.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPLACE)
-            .onUnmappableCharacter(CodingErrorAction.REPLACE);
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        ByteBuffer in = ByteBuffer.wrap(bytes);
         CharBuffer chars = CharBuffer.allocate((int) Math.ceil(bytes.length * (double) decoder.maxCharsPerByte()) + 1);
-        // Not the end of input: a character cut at the end of the window is incomplete, not malformed.
-        decoder.decode(ByteBuffer.wrap(bytes), chars, false);
+        int undecodable = 0;
+        CoderResult result;
+        // Not the end of input: a character cut at the end of the window is incomplete, not malformed. Each rejected
+        // sequence is counted and stepped over, so a U+FFFD the file really holds is not mistaken for one.
+        while ((result = decoder.decode(in, chars, false)).isError()) {
+            undecodable++;
+            in.position(in.position() + result.length());
+        }
         chars.flip();
-        int total = chars.remaining();
-        int replaced = 0;
+        int total = chars.remaining() + undecodable;
+        int bad = undecodable;
         while (chars.hasRemaining()) {
             char c = chars.get();
-            if (c < 0x20 && isTextControl(c) == false && (c == 0 || allowedControls.indexOf(c) < 0)) {
-                return "its first bytes hold control characters that text does not use";
+            if (c == 0) {
+                return "its first bytes hold NUL characters; if the text is in a 16 or 32 bit encoding such as UTF-16, "
+                    + "set the [encoding] option";
             }
-            if (c == '\uFFFD') {
-                replaced++;
+            if (c < 0x20 && isTextControl(c) == false && allowedControls.indexOf(c) < 0) {
+                bad++;
             }
         }
-        // A stray byte of another encoding in an otherwise textual file is the file's business, and the read replaces it.
-        // An object that mostly fails to decode is not text in this encoding.
-        if (replaced >= MIN_REPLACED && replaced * MAX_REPLACED_DENOMINATOR > total) {
-            return "its first bytes are not valid text in encoding ["
+        // A stray byte of another encoding, or a stray control character, in an otherwise textual file is the file's
+        // business, and the read goes on. An object that is mostly not text in this encoding is not text.
+        if (bad >= MIN_BAD && bad * MAX_BAD_DENOMINATOR > total) {
+            return "its first bytes are mostly not text in encoding ["
                 + encoding.name()
                 + "]; if the text is in another encoding, set the [encoding] option";
         }

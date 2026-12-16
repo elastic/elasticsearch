@@ -24,6 +24,14 @@ public class TextObjectCheckTests extends ESTestCase {
 
     private static final StoragePath PATH = StoragePath.of("s3://bucket/data/typed.csv");
 
+    private static String problem(byte[] bytes, Charset encoding) {
+        return TextObjectCheck.problem(bytes, encoding, "");
+    }
+
+    private static String problem(byte[] bytes, Charset encoding, String allowedControls) {
+        return TextObjectCheck.problem(bytes, encoding, allowedControls);
+    }
+
     public void testBinaryFixturesAreNotText() {
         byte[][] fixtures = {
             { 0x1f, (byte) 0x8b, 0x08, 0x00, ':', (byte) 0xff, (byte) 0xfe, '\n' },
@@ -32,17 +40,17 @@ public class TextObjectCheckTests extends ESTestCase {
             new byte[4096] };
         for (byte[] bytes : fixtures) {
             for (Charset charset : new Charset[] { StandardCharsets.UTF_8, StandardCharsets.ISO_8859_1 }) {
-                assertNotNull(TextObjectCheck.problem(bytes, charset));
+                assertNotNull(problem(bytes, charset));
             }
         }
     }
 
     public void testZeroFilledUtf16IsNotText() {
-        assertNotNull(TextObjectCheck.problem(new byte[4096], StandardCharsets.UTF_16LE));
+        assertNotNull(problem(new byte[4096], StandardCharsets.UTF_16LE));
     }
 
     public void testInvalidUtf8IsNotText() {
-        assertNotNull(TextObjectCheck.problem(new byte[] { 'a', (byte) 0xff, (byte) 0xfe }, StandardCharsets.UTF_8));
+        assertNotNull(problem(new byte[] { 'a', (byte) 0xff, (byte) 0xfe }, StandardCharsets.UTF_8));
     }
 
     public void testStrayMalformedByteInTextIsText() {
@@ -51,21 +59,21 @@ public class TextObjectCheckTests extends ESTestCase {
         System.arraycopy(bytes, 0, withStray, 0, bytes.length);
         withStray[bytes.length] = (byte) 0xE9;
         withStray[bytes.length + 1] = '\n';
-        assertNull(TextObjectCheck.problem(withStray, StandardCharsets.UTF_8));
+        assertNull(problem(withStray, StandardCharsets.UTF_8));
     }
 
     public void testTextIsText() {
         for (Charset charset : new Charset[] { StandardCharsets.UTF_8, StandardCharsets.UTF_16, StandardCharsets.UTF_16LE }) {
-            assertNull(TextObjectCheck.problem("a,b\r\né\t1\f\n".getBytes(charset), charset));
+            assertNull(problem("a,b\r\né\t1\f\n".getBytes(charset), charset));
         }
-        assertNull(TextObjectCheck.problem(new byte[0], StandardCharsets.UTF_8));
+        assertNull(problem(new byte[0], StandardCharsets.UTF_8));
         // Windows-1252 text read as ISO-8859-1 holds C1 characters and is still text.
-        assertNull(TextObjectCheck.problem(new byte[] { (byte) 0x93, 'x', (byte) 0x94 }, StandardCharsets.ISO_8859_1));
+        assertNull(problem(new byte[] { (byte) 0x93, 'x', (byte) 0x94 }, StandardCharsets.ISO_8859_1));
     }
 
     public void testCharacterCutAtTheEndOfTheWindowIsText() {
         byte[] euro = "€".getBytes(StandardCharsets.UTF_8);
-        assertNull(TextObjectCheck.problem(new byte[] { 'a', euro[0], euro[1] }, StandardCharsets.UTF_8));
+        assertNull(problem(new byte[] { 'a', euro[0], euro[1] }, StandardCharsets.UTF_8));
     }
 
     public void testEveryCharsetAcceptsItsOwnPlainText() {
@@ -74,7 +82,7 @@ public class TextObjectCheckTests extends ESTestCase {
                 continue;
             }
             byte[] bytes = "a,b\n1,2\n".getBytes(charset);
-            assertNull(charset.name(), TextObjectCheck.problem(bytes, charset));
+            assertNull(charset.name(), problem(bytes, charset));
         }
     }
 
@@ -150,6 +158,28 @@ public class TextObjectCheckTests extends ESTestCase {
         }
     }
 
+    /** A U+FFFD the file really holds is valid text, not a decoding error. */
+    public void testLiteralReplacementCharacterIsText() {
+        assertNull(problem("name\n\uFFFD\uFFFD\n".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+        assertNull(problem("{\"a\":\"\uFFFD\uFFFD\"}\n".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+    }
+
+    /** A stray control character is tolerated like a stray malformed byte; NUL and control-heavy objects are not. */
+    public void testStrayControlCharactersAreToleratedButNulIsNot() {
+        String body = "id,name\n1,alpha\n2,bravo\n3,charlie\n4,delta\n5,echo\n6,foxtrot\n7,golf\n8,hotel\n";
+        assertNull(problem((body + "\u001a").getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+        assertNull(problem((body.replace("echo", "ec\u0007ho")).getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+        assertNotNull(problem(body.replace("echo", "ec\u0000ho").getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+        assertNotNull(problem("\u0002\u0003\u0002\u0003\u0002\u0003".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8, "\u0001"));
+    }
+
+    /** UTF-16 read as UTF-8 is full of NULs, and the user is told which option fixes it. */
+    public void testUtf16ReadAsUtf8NamesTheEncodingOption() {
+        String problem = problem("a,b\n1,2\n".getBytes(StandardCharsets.UTF_16LE), StandardCharsets.UTF_8);
+        assertNotNull(problem);
+        assertThat(problem, containsString("[encoding]"));
+    }
+
     /** A bounded sample is not read past its budget. */
     public void testProbeIsCappedAtTheBudget() throws IOException {
         byte[] bytes = new byte[1000];
@@ -165,21 +195,21 @@ public class TextObjectCheckTests extends ESTestCase {
                 return n;
             }
         };
-        TextObjectCheck.require(counting, StandardCharsets.UTF_8, PATH, "CSV", 64);
+        TextObjectCheck.require(counting, StandardCharsets.UTF_8, PATH, "CSV", 64, "");
         assertEquals(64, consumed.get());
     }
 
     /** A delimiter that is a control character (Hive's {@code \u0001}, the unit separator) is part of the text; NUL never is. */
     public void testConfiguredControlCharacterIsText() {
         byte[] bytes = "a\u0001b\n1\u00012\n".getBytes(StandardCharsets.UTF_8);
-        assertNotNull(TextObjectCheck.problem(bytes, StandardCharsets.UTF_8));
-        assertNull(TextObjectCheck.problem(bytes, StandardCharsets.UTF_8, "\u0001"));
-        assertNotNull(TextObjectCheck.problem(new byte[4096], StandardCharsets.UTF_8, "\u0000"));
+        assertNotNull(problem(bytes, StandardCharsets.UTF_8));
+        assertNull(problem(bytes, StandardCharsets.UTF_8, "\u0001"));
+        assertNotNull(problem(new byte[4096], StandardCharsets.UTF_8, "\u0000"));
     }
 
     /** One malformed byte in a short legacy-encoded file is not enough to call it binary. */
     public void testShortLatin1FileReadAsUtf8IsText() {
-        assertNull(TextObjectCheck.problem("id,name\n1,Jos\u00e9\n".getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8));
+        assertNull(problem("id,name\n1,Jos\u00e9\n".getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8));
     }
 
     private static InputStream unmarkable(byte[] bytes) {

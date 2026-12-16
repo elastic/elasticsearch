@@ -395,6 +395,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         List<DatasetField> attributes,
         StorageObject object,
         boolean skipFirstLine,
+        boolean firstSplit,
         Consumer<String> warningSink,
         int maxRecordBytes
     ) throws IOException {
@@ -409,7 +410,9 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         boolean drain = false;
         try {
             CountingInputStream counted = new CountingInputStream(
-                skipFirstLine ? stream : TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes)
+                firstSplit
+                    ? TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "")
+                    : stream
             );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
@@ -643,7 +646,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         boolean drain = false;
         try {
             CountingInputStream counted = new CountingInputStream(
-                TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes)
+                TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "")
             );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
@@ -799,7 +802,14 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         // that contract and re-reads the file on every chunk. Whoever owns the file's leading bytes resolves
         // any facts the projection does not carry before the read starts.
         List<DatasetField> effectiveSchema = context.readSchema() == null
-            ? inferSchemaIfNeeded(resolvedSchema, object, skipFirstLine, context.informationalWarningSink(), context.maxRecordBytes())
+            ? inferSchemaIfNeeded(
+                resolvedSchema,
+                object,
+                skipFirstLine,
+                context.firstSplit(),
+                context.informationalWarningSink(),
+                context.maxRecordBytes()
+            )
             : mergeBoundWithProjection(context.readSchema(), resolvedSchema);
         // Whole-file read: first + last split, no parallel slicing. See CsvFormatReader.read for the
         // rationale. mtime is pinned here at open-time so a mid-scan file replacement cannot pair a
@@ -838,6 +848,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             context.rowLimit(),
             blockFactory,
             skipFirstLine,
+            context.firstSplit(),
             trimLastPartialLine,
             effectiveSchema,
             errorPolicy,

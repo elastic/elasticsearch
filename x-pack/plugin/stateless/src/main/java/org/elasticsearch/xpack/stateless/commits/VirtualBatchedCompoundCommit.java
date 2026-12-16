@@ -256,7 +256,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             final var indexDirectory = unwrapIndexDirectory(directory);
             localFileRefs = indexDirectory == null
                 ? List.of()
-                : slices.readers()
+                : slices.providers()
                     .stream()
                     .filter(r -> r instanceof FileSliceReader)
                     .map(r -> indexDirectory.tryAcquireLocalFileRef(((FileSliceReader) r).filename()))
@@ -660,7 +660,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         }
 
         // Group the internal data readers by class
-        final Map<Class<?>, List<BlobSliceInputStreamProvider>> internalDataReaderGroups = slices.readers()
+        final Map<Class<?>, List<BlobSliceInputStreamProvider>> internalDataReaderGroups = slices.providers()
             .stream()
             .collect(groupingBy(internalHeaderOrFile -> internalHeaderOrFile.getClass()));
         assert internalDataReaderGroups.get(InternalHeaderReader.class).size() == pendingCompoundCommits.size()

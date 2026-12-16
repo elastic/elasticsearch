@@ -155,8 +155,8 @@ public class BlobSlicesTests extends ESTestCase {
         final var blob = randomBlob(randomBoolean());
 
         assertThat(blob.slices().length(), equalTo((long) blob.length()));
-        assertThat(List.copyOf(blob.slices().readers()), equalTo(List.copyOf(blob.fakeSlices())));
-        expectThrows(UnsupportedOperationException.class, () -> blob.slices().readers().clear());
+        assertThat(List.copyOf(blob.slices().providers()), equalTo(List.copyOf(blob.fakeSlices())));
+        expectThrows(UnsupportedOperationException.class, () -> blob.slices().providers().clear());
     }
 
     public void testWholeStreamIsTheBlobWhetherOrNotItIsFrozen() throws IOException {
@@ -267,13 +267,13 @@ public class BlobSlicesTests extends ESTestCase {
         assertThat(first.streamsClosed.get(), equalTo(1));
     }
 
-    public void testWrappedReaderIsUsedEachTimeASliceIsOpened() throws IOException {
+    public void testWrappedProviderIsUsedEachTimeASliceIsOpened() throws IOException {
         final var wrapped = new AtomicInteger();
-        final UnaryOperator<BlobSliceInputStreamProvider> readerWrapper = reader -> {
+        final UnaryOperator<BlobSliceInputStreamProvider> providerWrapper = provider -> {
             wrapped.incrementAndGet();
-            return reader;
+            return provider;
         };
-        final var blob = randomBlob(new BlobSlices(readerWrapper), true, 2, 1);
+        final var blob = randomBlob(new BlobSlices(providerWrapper), true, 2, 1);
 
         try (var stream = blob.slices().openStream()) {
             stream.mark(Integer.MAX_VALUE);

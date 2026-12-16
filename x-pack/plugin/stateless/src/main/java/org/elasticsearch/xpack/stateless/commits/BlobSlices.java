@@ -34,19 +34,19 @@ import static org.elasticsearch.common.io.Streams.limitStream;
 /// appended so far. [#openRange] needs it frozen.
 final class BlobSlices {
 
-    private final NavigableMap<Long, BlobSliceInputStreamProvider> readersByOffset = new ConcurrentSkipListMap<>();
+    private final NavigableMap<Long, BlobSliceInputStreamProvider> providersByOffset = new ConcurrentSkipListMap<>();
     private final AtomicLong length = new AtomicLong();
-    private final UnaryOperator<BlobSliceInputStreamProvider> readerWrapper;
+    private final UnaryOperator<BlobSliceInputStreamProvider> providerWrapper;
     private volatile boolean frozen;
 
     BlobSlices() {
         this(UnaryOperator.identity());
     }
 
-    /// @param readerWrapper applied to the reader of a slice each time [#openStream] or [#openRange] opens it, to change how its stream is
-    ///                      opened. [#writeRange] reads the slices as they are.
-    BlobSlices(UnaryOperator<BlobSliceInputStreamProvider> readerWrapper) {
-        this.readerWrapper = Objects.requireNonNull(readerWrapper);
+    /// @param providerWrapper applied to the provider of a slice each time [#openStream] or [#openRange] opens it, to change how its
+    ///                        stream is opened. [#writeRange] reads the slices as they are.
+    BlobSlices(UnaryOperator<BlobSliceInputStreamProvider> providerWrapper) {
+        this.providerWrapper = Objects.requireNonNull(providerWrapper);
     }
 
     /// Appends a slice at the end of the blob, which is as long as its slices.
@@ -58,15 +58,15 @@ final class BlobSlices {
         }
         assert reader.length() > 0 : "empty slice";
         final long offset = length.get();
-        assert readersByOffset.isEmpty() ? offset == 0 : endOfLastSlice() == offset
+        assert providersByOffset.isEmpty() ? offset == 0 : endOfLastSlice() == offset
             : "the slice at [" + offset + "] must start where the previous one ends [" + endOfLastSlice() + "]";
-        final var previous = readersByOffset.put(offset, reader);
+        final var previous = providersByOffset.put(offset, reader);
         assert previous == null : "there is a slice at [" + offset + "] already";
         length.set(offset + reader.length());
     }
 
     private long endOfLastSlice() {
-        final var last = readersByOffset.lastEntry();
+        final var last = providersByOffset.lastEntry();
         return last == null ? 0L : last.getKey() + last.getValue().length();
     }
 
@@ -83,20 +83,20 @@ final class BlobSlices {
         return frozen;
     }
 
-    /// A read-only view of the readers of the slices, by increasing offset, which reflects the slices that are appended after it is
+    /// A read-only view of the providers of the slices, by increasing offset, which reflects the slices that are appended after it is
     /// returned.
-    Collection<BlobSliceInputStreamProvider> readers() {
-        return Collections.unmodifiableCollection(readersByOffset.values());
+    Collection<BlobSliceInputStreamProvider> providers() {
+        return Collections.unmodifiableCollection(providersByOffset.values());
     }
 
     /// A stream of the whole blob, of the slices that are appended when it is created. A slice is opened when the stream reaches it, or
     /// when the stream is reset into it.
     InputStream openStream() {
-        final List<BlobSliceInputStreamProvider> readers = List.copyOf(readersByOffset.values());
-        return new SlicedInputStream(readers.size()) {
+        final List<BlobSliceInputStreamProvider> providers = List.copyOf(providersByOffset.values());
+        return new SlicedInputStream(providers.size()) {
             @Override
             protected InputStream openSlice(int slice) throws IOException {
-                return readerWrapper.apply(readers.get(slice)).getInputStream();
+                return providerWrapper.apply(providers.get(slice)).getInputStream();
             }
         };
     }
@@ -116,7 +116,7 @@ final class BlobSlices {
             @Override
             protected InputStream openSlice(int n) throws IOException {
                 final var slice = rangeSlices.get(n);
-                return openSliceOfRange(blobLength, readerWrapper.apply(slice.getValue()), slice.getKey(), n, offset, length);
+                return openSliceOfRange(blobLength, providerWrapper.apply(slice.getValue()), slice.getKey(), n, offset, length);
             }
         }, length);
     }
@@ -138,7 +138,7 @@ final class BlobSlices {
             // not reaching the end of the file in this slice to minimize overread, so we only read skipped bytes if the end of the
             // first file in this slice is contained in the slice.
             final long chunkEnd = offset + length;
-            final Long higherKey = readersByOffset.higherKey(offset);
+            final Long higherKey = providersByOffset.higherKey(offset);
             final long fileEnd = higherKey == null ? blobLength : higherKey;
             final boolean overread = fileEnd <= chunkEnd;
             stream = overread ? reader.getInputStream() : reader.getInputStream(skipBytes, Long.MAX_VALUE);
@@ -174,12 +174,12 @@ final class BlobSlices {
     }
 
     private NavigableMap<Long, BlobSliceInputStreamProvider> slicesOf(long offset, long length) {
-        return readersByOffset.subMap(
-            readersByOffset.floorKey(offset),
+        return providersByOffset.subMap(
+            providersByOffset.floorKey(offset),
             true,
             // could have been offset + length - 1, but we avoid an `if` that we'd
             // otherwise need to avoid a NPE for the case of an empty range at offset 0.
-            readersByOffset.floorKey(offset + length),
+            providersByOffset.floorKey(offset + length),
             true
         );
     }

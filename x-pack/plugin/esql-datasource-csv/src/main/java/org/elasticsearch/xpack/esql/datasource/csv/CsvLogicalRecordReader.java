@@ -374,7 +374,10 @@ final class CsvLogicalRecordReader {
      * the direct-to-block path as on the {@code readRecord}-backed path, so the direct path can harvest
      * canonical-stripe statistics with byte-exact per-record attribution (the emit-time byte-exactness
      * tripwire safe-misses on any skew). Over-cap drains and blank/comment skips also flow through here, so
-     * the running offset stays monotonic and exact across skipped records.
+     * the running offset stays monotonic and exact across skipped records. Unlike
+     * {@link CsvRecordTooLargeException}, where the cursor is flushed before {@link #overCap} so callers
+     * can skip and resume, a fatal {@link LineSpanningRecordException} or refill {@link IOException} is
+     * treated as terminal and leaves the buffered cursor un-flushed because callers abort the read.
      *
      * @return {@code true} if a record was read, {@code false} at end of stream
      * @throws CsvRecordTooLargeException if the record exceeds the configured byte cap

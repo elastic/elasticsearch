@@ -12,7 +12,6 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -25,14 +24,14 @@ import java.util.function.Consumer;
 /**
  * Turns the rows of a read into one row per element of a list. {@link ListExpander} reads the children, one row group at a
  * time; this puts them into their columns and repeats the others, also for a row that is spread over several batches.
- * <p>
- * Closing it lets go of the current row group, and another can be started then.
  */
-final class RowExpansion implements Releasable {
+final class RowExpansion implements RowEmitter {
 
     private final ExpansionPlan plan;
     /** For each column, its position among the fields of the plan, or {@code -1} for a column outside the list. */
     private final int[] childOfColumn;
+    /** Where each row group starts in the file, to name a row in a failure. */
+    private final long[] firstRowOfRowGroup;
     private final String fileLocation;
     private final BlockFactory blockFactory;
     @Nullable
@@ -53,12 +52,14 @@ final class RowExpansion implements Releasable {
     RowExpansion(
         ExpansionPlan plan,
         List<DatasetField> columns,
+        long[] firstRowOfRowGroup,
         String fileLocation,
         BlockFactory blockFactory,
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> warningSink
     ) {
         this.plan = plan;
+        this.firstRowOfRowGroup = firstRowOfRowGroup;
         this.fileLocation = fileLocation;
         this.blockFactory = blockFactory;
         this.coercionWarnings = coercionWarnings;
@@ -71,15 +72,15 @@ final class RowExpansion implements Releasable {
         this.childOfColumn = columns.stream().mapToInt(column -> children.getOrDefault(column.name(), -1)).toArray();
     }
 
-    /** @param rowsBefore how many rows the file has before this row group */
-    void startRowGroup(PageReadStore rowGroup, int ordinal, long rowsBefore) {
+    @Override
+    public void startRowGroup(PageReadStore rowGroup, int ordinal) {
         assert expander == null : "the last row group is still open";
         rowGroupOrdinal = ordinal;
         expander = new ListExpander(
             plan,
             rowGroup::getPageReader,
             rowGroup.getRowCount(),
-            rowsBefore,
+            firstRowOfRowGroup[ordinal],
             fileLocation,
             blockFactory.breaker(),
             coercionWarnings,
@@ -88,15 +89,15 @@ final class RowExpansion implements Releasable {
         );
     }
 
-    /** Whether the row group has another batch, be it of rows or of the rest of the last one. */
-    boolean hasMore() {
+    @Override
+    public boolean owesRows() {
         return expander != null && expander.hasMore();
     }
 
-    /** Moves to the next batch, and returns how many rows to read of the other columns: 0 for more of the held one. */
-    int nextBatch(int maxEntries) {
+    @Override
+    public int nextBatch(int maxRows, long rowsLeft) {
         try {
-            boolean more = expander.nextBatch(maxEntries);
+            boolean more = expander.nextBatch(maxRows);
             assert more : "called only while the row group has rows or entries left";
             return expander.rows();
         } catch (RuntimeException e) {
@@ -104,27 +105,23 @@ final class RowExpansion implements Releasable {
         }
     }
 
-    /** Whether the batch is more of the row that the last one ended in: {@link #nextOfHeldRow} then gives all of it. */
-    boolean continuesRow() {
-        return expander.continuesRow();
-    }
-
-    Page nextOfHeldRow() {
+    @Override
+    public Page restOfLastRow() {
+        if (expander.continuesRow() == false) {
+            return null;
+        }
         Block[] blocks = heldRow;
         heldRow = null;
         try {
-            return new Page(expand(blocks, 1), blocks);
+            return emit(blocks, 1);
         } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw failure(e);
         }
     }
 
-    /**
-     * Turns the {@code rows} of a batch into one per element, in place, and returns how many those are. The caller closes
-     * {@code blocks} also when this fails.
-     */
-    int expand(Block[] blocks, int rows) {
+    @Override
+    public Page emit(Block[] blocks, int rows) {
         try (ListExpander.Expanded expanded = expander.read(blockFactory)) {
             releaseHeldRow();
             if (expanded.lastRowGoesOn()) {
@@ -141,7 +138,7 @@ final class RowExpansion implements Releasable {
                 }
                 row.close();
             }
-            return expanded.rows().length;
+            return new Page(expanded.rows().length, blocks);
         }
     }
 

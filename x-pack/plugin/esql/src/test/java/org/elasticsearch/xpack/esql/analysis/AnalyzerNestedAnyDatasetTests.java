@@ -23,6 +23,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
@@ -44,9 +46,11 @@ import org.hamcrest.Matcher;
 import org.junit.Before;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
@@ -124,6 +128,39 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(names, contains("answers.type", "answers.ttl", "answers.meta.src"));
         assertThat(types, contains(KEYWORD, LONG, KEYWORD));
         assertThat(predicate.relativePaths(), contains("type", "ttl", "meta.src"));
+    }
+
+    public void testAFieldReadTwiceIsOneInput() {
+        NestedPredicate predicate = predicate(bind("FROM dns | WHERE NESTED_ANY(answers, answers.ttl > 10 AND answers.ttl < 60)"));
+        assertThat(predicate.inputs(), hasSize(1));
+        assertThat(predicate.relativePaths(), contains("ttl"));
+        Set<NameId> ids = new HashSet<>();
+        predicate.body().forEachDown(Attribute.class, attribute -> ids.add(attribute.id()));
+        assertThat(ids, hasSize(1));
+    }
+
+    public void testInputsAreNullableWhateverTheFieldSays() {
+        DatasetField element = DatasetField.struct(
+            "e",
+            true,
+            Map.of(
+                "ttl",
+                DatasetField.value("ttl", LONG, false),
+                "meta",
+                DatasetField.struct("meta", true, Map.of("src", DatasetField.value("src", KEYWORD, false)))
+            )
+        );
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
+            project(),
+            S3_PATH,
+            List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("answers", false, element))
+        ).minimumTransportVersion(NestedPredicate.VERSION);
+        LogicalPlan plan = new UnverifiedAnalyzer(analyzer.buildContext()).bind(
+            rewrite("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60 AND answers.meta.src == \"x\")")
+        );
+        for (Attribute input : predicate(plan).inputs()) {
+            assertThat(input.name(), input.nullable(), equalTo(Nullability.TRUE));
+        }
     }
 
     public void testNegationAndOtherOperatorsAroundThePredicateBind() {

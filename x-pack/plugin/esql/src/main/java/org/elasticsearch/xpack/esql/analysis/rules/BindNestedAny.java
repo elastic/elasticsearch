@@ -410,7 +410,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private static Attribute datasetChild(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
         for (Attribute candidate : output) {
             if (candidate instanceof DatasetFieldAttribute column && attribute.name().startsWith(column.name() + ".")) {
-                return datasetChild(attribute, column, output, assigned);
+                Attribute child = datasetChild(attribute, column, output, assigned);
+                if (child != null) {
+                    return child;
+                }
             }
         }
         return null;
@@ -449,8 +452,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 new UnsupportedEsField(attribute.name(), List.of(unsupported))
             );
         }
-        Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
-        return new ReferenceAttribute(attribute.source(), null, attribute.name(), field.dataType(), nullability, null, true);
+        return new ReferenceAttribute(attribute.source(), null, attribute.name(), field.dataType(), Nullability.TRUE, null, true);
     }
 
     /** The values, lists and maps below the elements of {@code column}, by their path below an element. */
@@ -504,8 +506,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (nested.collection() != null && named == null) {
             throw error(nested, "NESTED_ANY requires a nested collection first, not [" + nested.collection().sourceText() + "]");
         }
-        Map<NameId, Attribute> attributes = new LinkedHashMap<>();
-        body.forEachDown(Attribute.class, attribute -> attributes.putIfAbsent(attribute.id(), attribute));
+        Map<String, Attribute> attributes = new LinkedHashMap<>();
+        body.forEachDown(Attribute.class, attribute -> attributes.putIfAbsent(attribute.name(), attribute));
         DatasetFieldAttribute column = named;
         List<Attribute> channels = new ArrayList<>();
         List<String> relativePaths = new ArrayList<>();
@@ -529,7 +531,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             throw error(nested, "NESTED_ANY requires a mapped nested field");
         }
         checkSearchesChildren(nested, body);
-        return new NestedPredicate(nested.source(), column.name(), body, channels, relativePaths, null, configuration);
+        Expression bound = body.transformUp(Attribute.class, attribute -> attributes.getOrDefault(attribute.name(), attribute));
+        return new NestedPredicate(nested.source(), column.name(), bound, channels, relativePaths, null, configuration);
     }
 
     /**

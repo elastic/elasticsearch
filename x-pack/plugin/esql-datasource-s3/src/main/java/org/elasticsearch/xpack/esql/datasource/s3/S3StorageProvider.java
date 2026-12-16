@@ -47,6 +47,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.workload.identity.aws.AsyncWebIdentityCredentialsProvider;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
@@ -54,11 +55,13 @@ import org.elasticsearch.xpack.esql.datasource.nettycommons.PooledRecvByteBufAll
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -77,6 +80,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.regex.Pattern;
 
 /**
  * StorageProvider implementation for S3 using AWS SDK v2.
@@ -107,6 +111,7 @@ public class S3StorageProvider implements StorageProvider {
     private static final Logger LOGGER = LogManager.getLogger(S3StorageProvider.class);
     private static final String DEFAULT_ROLE_SESSION_NAME = "elasticsearch-esql-datasource";
     private static final String DEFAULT_JWT_AUDIENCE = "sts.amazonaws.com";
+    private static final Pattern CONTINUATION_TOKEN_MESSAGE = Pattern.compile("(?i)continuation[ -]?token");
 
     private static final Duration CONNECTION_ACQUISITION_TIMEOUT = Duration.ofSeconds(60);
     /**
@@ -843,8 +848,11 @@ public class S3StorageProvider implements StorageProvider {
             requestBuilder.continuationToken(token);
         }
         try {
-            ListObjectsV2Response response = clientsFor(bucket).sync().listObjectsV2(requestBuilder.build());
+            throwIfListCancelled();
+            S3Client syncClient = clientsFor(bucket).sync();
             ExternalPlanningIo.addMetadataGet(0);
+            ListObjectsV2Response response = syncClient.listObjectsV2(requestBuilder.build());
+            throwIfListCancelled();
             if (truncatedWithoutToken(response)) {
                 throw new IOException("Failed to list objects in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE);
             }
@@ -853,14 +861,21 @@ public class S3StorageProvider implements StorageProvider {
                 entries.add(toStorageEntry(s3Object, pathPrefix));
             }
             return new ListingPage(entries, continuationTokenOf(response));
-        } catch (IOException e) {
-            throw e;
         } catch (Exception e) {
+            throwIfListCancelled();
+            if (e instanceof IOException io) {
+                throw io;
+            }
             if (allowHeal && healWrongRegion(bucket, e)) {
-                ExternalPlanningIo.addMetadataGet(0);
                 return listObjectsPage(dir, namePrefix, token, false);
             }
-            throw wrapListingFailure(dir, e);
+            throw wrapListingFailure(dir, e, token != null);
+        }
+    }
+
+    private static void throwIfListCancelled() {
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
         }
     }
 
@@ -872,14 +887,19 @@ public class S3StorageProvider implements StorageProvider {
         return keyPrefix + namePrefix;
     }
 
-    private RuntimeException wrapListingFailure(StoragePath dir, Exception e) throws IOException {
-        ExternalPlanningIo.addMetadataGet(0);
+    private RuntimeException wrapListingFailure(StoragePath dir, Exception e, boolean hasContinuationToken) throws IOException {
         if (e instanceof ExternalException runtime) {
             return runtime;
         }
         ExternalCredentialsExpiredException expired = S3FailureDetail.expired(e, "listing objects in the configured path");
         if (expired != null) {
             return expired;
+        }
+        if (hasContinuationToken && isContinuationTokenRejection(e)) {
+            throw new InvalidListingContinuationException(
+                "Continuation token rejected listing objects in the configured path: " + S3FailureDetail.of(e),
+                e
+            );
         }
         ExternalUnavailableException unavailable = mapResolveFailure(dir, e);
         if (unavailable != null) {
@@ -891,6 +911,15 @@ public class S3StorageProvider implements StorageProvider {
                 + "or use exact file paths instead of glob patterns."
             : "Failed to list objects in the configured path";
         throw new IOException(msg + ": " + S3FailureDetail.of(e) + regionHint(), e);
+    }
+
+    private static boolean isContinuationTokenRejection(Exception e) {
+        if (e instanceof S3Exception s3e && s3e.statusCode() == 400 && s3e.awsErrorDetails() != null) {
+            String code = s3e.awsErrorDetails().errorCode();
+            String msg = s3e.awsErrorDetails().errorMessage();
+            return "InvalidArgument".equals(code) && msg != null && CONTINUATION_TOKEN_MESSAGE.matcher(msg).find();
+        }
+        return false;
     }
 
     @Override
@@ -982,6 +1011,11 @@ public class S3StorageProvider implements StorageProvider {
 
     @Override
     public boolean listsInKeyOrder() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsDurableContinuation() {
         return true;
     }
 

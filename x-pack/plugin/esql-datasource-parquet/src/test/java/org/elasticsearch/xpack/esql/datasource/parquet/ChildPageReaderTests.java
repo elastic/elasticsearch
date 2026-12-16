@@ -284,6 +284,19 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /** A level the schema has no place for must not pass for one that continues a row. */
+    public void testLevelAboveTheMaximumIsRefused() {
+        int[] reps = new int[16];
+        Arrays.fill(reps, 8, 16, 2);
+        int[] defs = new int[16];
+        Arrays.fill(defs, VALUE);
+        for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
+            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", null)) {
+                assertEquals("level [2] is outside [0, 1]", expectThrows(IllegalArgumentException.class, x::readPage).getMessage());
+            }
+        }
+    }
+
     public void testReadFailureNamesTheChildAndTheFile() {
         InputStream broken = new InputStream() {
             @Override

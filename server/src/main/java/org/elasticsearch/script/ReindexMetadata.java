@@ -88,6 +88,9 @@ public class ReindexMetadata extends Metadata {
     @Override
     public Object put(String key, Object value) {
         if (ROUTING.equals(key) || SLICE.equals(key)) {
+            if (SLICE.equals(key) && value instanceof String slice) {
+                SliceIndexing.validateUserSliceValue(slice);
+            }
             final Object previous = super.put(ROUTING, value);
             super.put(SLICE, value);
             // A null value clears the routing whichever alias it is written through; no routing is never slice routing.

@@ -36,8 +36,6 @@ final class RowExpansion implements RowEmitter {
     private final BlockFactory blockFactory;
     @Nullable
     private final SkipWarnings coercionWarnings;
-    /** Shared by every row group, so that the list is named once. */
-    private final SkipWarnings nullElementWarnings;
     @Nullable
     private final Consumer<String> warningSink;
 
@@ -63,7 +61,6 @@ final class RowExpansion implements RowEmitter {
         this.fileLocation = fileLocation;
         this.blockFactory = blockFactory;
         this.coercionWarnings = coercionWarnings;
-        this.nullElementWarnings = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warningSink);
         this.warningSink = warningSink;
         Map<String, Integer> children = new HashMap<>();
         for (ExpansionPlan.Field field : plan.fields()) {
@@ -84,7 +81,6 @@ final class RowExpansion implements RowEmitter {
             fileLocation,
             blockFactory.breaker(),
             coercionWarnings,
-            nullElementWarnings,
             warningSink
         );
     }

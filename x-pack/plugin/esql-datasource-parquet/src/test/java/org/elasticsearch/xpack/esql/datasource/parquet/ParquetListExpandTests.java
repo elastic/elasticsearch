@@ -83,7 +83,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.IntFunction;
@@ -168,12 +167,14 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(reason, warnings.get(1));
     }
 
-    /** Every row group has the null elements, and the list is named once. */
-    public void testNullElementsAreWarnedAboutOnce() throws IOException {
-        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(null, new Elem(1L, "a")));
+    /** A null element is a row with null children, in every row group, and nothing warns. */
+    public void testNullElementsGiveRows() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(new Elem(1L, "a"), null, new Elem(2L, "b")));
         byte[] file = write("standard", rows, 5, 5, i -> "c");
-        assertEquals(Collections.nCopies(20, "1"), read(reader(X), storage(file), context(List.of("items.x"), 7)));
-        assertEquals(List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"), warnings);
+        List<String> perRow = List.of("c,1", "c,null", "c,2");
+        List<String> expected = Collections.nCopies(20, perRow).stream().flatMap(List::stream).toList();
+        assertEquals(expected, read(reader(X), storage(file), context(List.of("code", "items.x"), 7)));
+        assertEquals(List.of(), warnings);
     }
 
     /** A child the file's element lacks is null and warned about as a missing column is; a field nobody asked for is unread. */
@@ -252,7 +253,7 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected, read(reader, storage(file), context(List.of("outer.items.x", "tags", "outer.n"), between(2, 30))));
     }
 
-    /** Rows of only null elements, split over batches or ending at a page end: each still gives its one row, with its other columns. */
+    /** Rows of only null elements, split over batches or ending at a page end: a row for each element, with its other columns. */
     public void testRowOfNullElementsOverSeveralBatches() throws IOException {
         List<List<Elem>> rows = List.of(
             Arrays.asList(null, null),
@@ -261,16 +262,13 @@ public class ParquetListExpandTests extends ESTestCase {
             Arrays.asList(new Elem(2L, "b"), null, null)
         );
         List<String> columns = List.of("id", "items.x");
-        assertEquals(List.of("0,null", "1,1", "2,null", "3,2"), expected(rows, columns));
+        assertEquals(List.of("0,null", "0,null", "1,1", "2,null", "3,2", "3,null", "3,null"), expected(rows, columns));
         for (int pageRows : new int[] { 1, 20_000 }) {
             byte[] file = write("standard", rows, pageRows, 4, i -> "c" + i);
             for (int batchSize : new int[] { 1, 2 }) {
                 warnings.clear();
                 assertEquals(expected(rows, columns), read(reader(X), storage(file), context(columns, batchSize)));
-                assertEquals(
-                    List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"),
-                    warnings
-                );
+                assertEquals(List.of(), warnings);
             }
         }
     }
@@ -612,12 +610,10 @@ public class ParquetListExpandTests extends ESTestCase {
     private static List<String> expected(List<List<Elem>> rows, int firstId, List<String> columns) {
         List<String> out = new ArrayList<>();
         for (int i = 0; i < rows.size(); i++) {
-            List<Elem> elements = new ArrayList<>(rows.get(i) == null ? List.of() : rows.get(i));
-            elements.removeIf(Objects::isNull);
-            if (elements.isEmpty()) {
-                elements.add(new Elem(null, null));
-            }
-            for (Elem element : elements) {
+            // A null or empty list is one entry without an element, and reads like a null element.
+            List<Elem> entries = rows.get(i) == null || rows.get(i).isEmpty() ? Arrays.asList((Elem) null) : rows.get(i);
+            for (Elem entry : entries) {
+                Elem element = entry == null ? new Elem(null, null) : entry;
                 List<String> values = new ArrayList<>();
                 for (String column : columns) {
                     values.add(switch (column) {

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170332
+summary: Cache listing prefixes for paged external scans
+type: enhancement

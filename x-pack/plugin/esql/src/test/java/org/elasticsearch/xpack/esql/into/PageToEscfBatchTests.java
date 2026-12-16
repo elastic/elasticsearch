@@ -32,11 +32,13 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
@@ -337,6 +339,132 @@ public class PageToEscfBatchTests extends ComputeTestCase {
 
     public void testEmptyPage() throws IOException {
         assertThat(rows(List.of(DataType.LONG), blockFactory().newConstantNullBlock(0)), equalTo(List.of()));
+    }
+
+    /**
+     * Pages are appended one column at a time, so a value that lands in the wrong row, or a null that takes no row, would shift the
+     * rest of its column. Random pages with nulls and multi-values, appended to one batch, must come back as the rows they held.
+     */
+    public void testRandomPagesKeepTheirRows() throws IOException {
+        List<DataType> types = randomList(1, 6, () -> randomFrom(DataType.LONG, DataType.DOUBLE, DataType.BOOLEAN, DataType.KEYWORD));
+        List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
+        int skipped = randomBoolean() ? -1 : between(0, types.size() - 1);
+        List<Map<String, Object>> expected = new ArrayList<>();
+        try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
+            int pages = between(1, 4);
+            for (int p = 0; p < pages; p++) {
+                int positions = between(1, 50);
+                // What each column holds at each position: null, a value, or a list of values
+                List<List<Object>> values = new ArrayList<>();
+                Block[] blocks = new Block[types.size()];
+                for (int c = 0; c < blocks.length; c++) {
+                    values.add(randomColumn(types.get(c), positions));
+                    blocks[c] = block(types.get(c), values.get(c));
+                }
+                int[] rows = null;
+                if (randomBoolean()) {
+                    rows = new int[between(1, positions)];
+                    for (int i = 0; i < rows.length; i++) {
+                        rows[i] = between(0, positions - 1);
+                    }
+                }
+                Page page = new Page(blocks);
+                try {
+                    PageToEscfBatch.append(builder, page, names, types, skipped, rows);
+                } finally {
+                    page.releaseBlocks();
+                }
+                for (int i = 0; i < (rows == null ? positions : rows.length); i++) {
+                    Map<String, Object> row = new HashMap<>();
+                    for (int c = 0; c < blocks.length; c++) {
+                        Object value = values.get(c).get(rows == null ? i : rows[i]);
+                        if (c != skipped && value != null) {
+                            row.put(names.get(c), value);
+                        }
+                    }
+                    expected.add(row);
+                }
+            }
+            List<Map<String, Object>> actual = toMaps(builder);
+            assertThat(actual.size(), equalTo(expected.size()));
+            for (int row = 0; row < expected.size(); row++) {
+                assertThat("row " + row, withLongs(actual.get(row)), equalTo(expected.get(row)));
+            }
+        }
+    }
+
+    private static List<Object> randomColumn(DataType type, int positions) {
+        // Some columns are all null, which leaves them out of the page, and some have a value in every row
+        int nulls = randomFrom(0, 30, 100);
+        List<Object> column = new ArrayList<>(positions);
+        for (int p = 0; p < positions; p++) {
+            if (between(1, 100) <= nulls) {
+                column.add(null);
+            } else if (rarely()) {
+                column.add(randomList(2, 5, () -> randomValue(type)));
+            } else {
+                column.add(randomValue(type));
+            }
+        }
+        return column;
+    }
+
+    private static Object randomValue(DataType type) {
+        return switch (type) {
+            case LONG -> randomBoolean() ? randomLong() : (long) between(-1000, 1000);
+            case DOUBLE -> randomBoolean() ? randomDouble() : between(-1000, 1000) / 2.0;
+            case BOOLEAN -> randomBoolean();
+            case KEYWORD -> randomRealisticUnicodeOfLengthBetween(0, 20);
+            default -> throw new AssertionError(type);
+        };
+    }
+
+    private Block block(DataType type, List<Object> column) {
+        try (Block.Builder builder = PlannerUtils.toElementType(type).newBlockBuilder(column.size(), blockFactory())) {
+            for (Object value : column) {
+                if (value == null) {
+                    builder.appendNull();
+                } else if (value instanceof List<?> list) {
+                    builder.beginPositionEntry();
+                    for (Object element : list) {
+                        appendValue(builder, element);
+                    }
+                    builder.endPositionEntry();
+                } else {
+                    appendValue(builder, value);
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    private static void appendValue(Block.Builder builder, Object value) {
+        switch (value) {
+            case Long l -> ((LongBlock.Builder) builder).appendLong(l);
+            case Double d -> ((DoubleBlock.Builder) builder).appendDouble(d);
+            case Boolean b -> ((BooleanBlock.Builder) builder).appendBoolean(b);
+            case String s -> ((BytesRefBlock.Builder) builder).appendBytesRef(new BytesRef(s));
+            default -> throw new AssertionError(value);
+        }
+    }
+
+    /** JSON reads a small integer back as an {@link Integer}: makes every integer a {@link Long}, as the blocks hold them. */
+    private static Map<String, Object> withLongs(Map<String, Object> row) {
+        Map<String, Object> result = new HashMap<>();
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            Object value = entry.getValue();
+            if (value instanceof List<?> list) {
+                List<Object> elements = new ArrayList<>(list.size());
+                for (Object element : list) {
+                    elements.add(element instanceof Integer i ? Long.valueOf(i) : element);
+                }
+                value = elements;
+            } else if (value instanceof Integer i) {
+                value = Long.valueOf(i);
+            }
+            result.put(entry.getKey(), value);
+        }
+        return result;
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {

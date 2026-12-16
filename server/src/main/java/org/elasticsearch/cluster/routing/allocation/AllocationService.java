@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.AutoExpandReplicas;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type;
@@ -61,16 +62,18 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.gateway.GatewayAllocator;
 import org.elasticsearch.gateway.PriorityComparator;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 import org.elasticsearch.snapshots.SnapshotsInfoService;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -134,7 +137,6 @@ public class AllocationService {
             clusterInfoService,
             snapshotsInfoService,
             shardRoutingRoleStrategy,
-            MeterRegistry.NOOP,
             ClusterSettings.createBuiltInClusterSettings()
         );
         setExistingShardsAllocators(Collections.singletonMap(GatewayAllocator.ALLOCATOR_NAME, gatewayAllocator));
@@ -146,7 +148,6 @@ public class AllocationService {
         ClusterInfoService clusterInfoService,
         SnapshotsInfoService snapshotsInfoService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
-        MeterRegistry meterRegistry,
         ClusterSettings clusterSettings
     ) {
         this(
@@ -155,7 +156,6 @@ public class AllocationService {
             clusterInfoService,
             snapshotsInfoService,
             shardRoutingRoleStrategy,
-            meterRegistry,
             clusterSettings,
             ShardMovementListener.NOOP
         );
@@ -167,7 +167,6 @@ public class AllocationService {
         ClusterInfoService clusterInfoService,
         SnapshotsInfoService snapshotsInfoService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
-        MeterRegistry meterRegistry,
         ClusterSettings clusterSettings,
         ShardMovementListener shardMovementListener
     ) {
@@ -176,7 +175,7 @@ public class AllocationService {
         this.clusterInfoService = clusterInfoService;
         this.snapshotsInfoService = snapshotsInfoService;
         this.shardRoutingRoleStrategy = shardRoutingRoleStrategy;
-        this.shardChangesObserver = new ShardChangesObserver(meterRegistry, shardMovementListener);
+        this.shardChangesObserver = new ShardChangesObserver(shardMovementListener);
         clusterSettings.initializeAndWatch(PRESERVE_DECISION_LABELS_SETTING, value -> this.preserveDecisionLabels = value);
     }
 
@@ -450,9 +449,53 @@ public class AllocationService {
             return null;
         }
 
+        return updateNumberOfReplicas(project, projectRoutingTable, autoExpandReplicaChanges, leaving);
+    }
+
+    /**
+     * Sets the number of replicas of the given indices in one cluster state, keyed by the new number of replicas. Copies on nodes being
+     * removed go first. Indices that already have their number of replicas are skipped. Unlike a settings update, this checks neither
+     * the shard limit nor the index blocks.
+     */
+    public ClusterState updateNumberOfReplicas(ClusterState clusterState, ProjectId projectId, Map<Integer, List<String>> replicas) {
+        final ProjectMetadata project = clusterState.metadata().getProject(projectId);
+        final Set<String> seen = new HashSet<>();
+        final Map<Integer, List<String>> changes = new HashMap<>();
+        for (var entry : replicas.entrySet()) {
+            for (String name : entry.getValue()) {
+                if (seen.add(name) == false) {
+                    throw new IllegalArgumentException("index [" + name + "] is listed more than once");
+                }
+                final IndexMetadata index = project.index(name);
+                if (index == null) {
+                    throw new IndexNotFoundException(name);
+                }
+                if (index.getNumberOfReplicas() != entry.getKey()) {
+                    changes.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(name);
+                }
+            }
+        }
+        if (changes.isEmpty()) {
+            return clusterState;
+        }
+        final var tuple = updateNumberOfReplicas(
+            project,
+            clusterState.routingTable(projectId),
+            changes,
+            clusterState.metadata().nodeShutdowns()::isNodeRemovedWithoutReplacement
+        );
+        return ClusterState.builder(clusterState).putProjectMetadata(tuple.v1()).putRoutingTable(projectId, tuple.v2().build()).build();
+    }
+
+    private Tuple<ProjectMetadata.Builder, RoutingTable.Builder> updateNumberOfReplicas(
+        ProjectMetadata project,
+        RoutingTable projectRoutingTable,
+        Map<Integer, List<String>> replicas,
+        Predicate<String> leaving
+    ) {
         final RoutingTable.Builder routingTableBuilder = RoutingTable.builder(shardRoutingRoleStrategy, projectRoutingTable);
         ProjectMetadata.Builder projectBuilder = ProjectMetadata.builder(project);
-        for (Map.Entry<Integer, List<String>> entry : autoExpandReplicaChanges.entrySet()) {
+        for (Map.Entry<Integer, List<String>> entry : replicas.entrySet()) {
             final int numberOfReplicas = entry.getKey();
             final String[] indices = entry.getValue().toArray(Strings.EMPTY_ARRAY);
             // we do *not* update the in sync allocation ids as they will be removed upon the first index

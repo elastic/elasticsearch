@@ -60,6 +60,8 @@
         body:
           settings:
             number_of_shards: 1
+            # a replica may start after @timestamp is dynamically mapped, so it would sort its segments, unlike the primary
+            number_of_replicas: 0
             # make sure no relocation as we will verify segments.
             routing.rebalance.enable: "none"
   - do:

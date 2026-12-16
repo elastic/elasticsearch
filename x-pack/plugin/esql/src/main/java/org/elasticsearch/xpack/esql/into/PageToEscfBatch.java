@@ -154,9 +154,9 @@ final class PageToEscfBatch {
         Scratch scratch
     ) {
         switch (toKind(type)) {
-            case LONG -> appendLongs(batch.column(0, name), (LongBlock) block, rows, count, scratch);
-            case INT -> appendInts(batch.column(0, name), (IntBlock) block, rows, count, scratch);
-            case DOUBLE -> appendDoubles(batch.column(0, name), (DoubleBlock) block, rows, count, scratch);
+            case LONG -> appendLongs(batch.column(0, name), (LongBlock) block, rows, count);
+            case INT -> appendInts(batch.column(0, name), (IntBlock) block, rows, count);
+            case DOUBLE -> appendDoubles(batch.column(0, name), (DoubleBlock) block, rows, count);
             case DENSE_VECTOR -> appendDenseVectors(batch.column(0, name), (FloatBlock) block, rows, count, scratch);
             case BOOLEAN -> appendBooleans(batch.column(0, name), (BooleanBlock) block, rows, count);
             case UNSIGNED_LONG -> appendUnsignedLongs(batch.column(0, name), (LongBlock) block, rows, count);
@@ -202,7 +202,19 @@ final class PageToEscfBatch {
         }
     }
 
-    private static void appendLongs(EscfColumnBuilder column, LongBlock block, @Nullable int[] rows, int count, Scratch scratch) {
+    /**
+     * Whether the values of {@code block} are written to {@code column} as arrays, single values included. A column that holds
+     * both single values and arrays is a union, which the mappers of numbers do not take on the batch path, so that its rows are
+     * indexed one by one. A column of arrays only is taken. This only looks at one page, and at what the column holds from the
+     * pages before it: a batch whose first pages have no multi-value for the column and whose later pages have one is still a
+     * union.
+     */
+    private static boolean asArrays(EscfColumnBuilder column, Block block) {
+        return block.mayHaveMultivaluedFields() || column.holdsArrays();
+    }
+
+    private static void appendLongs(EscfColumnBuilder column, LongBlock block, @Nullable int[] rows, int count) {
+        boolean arrays = asArrays(column, block);
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -210,20 +222,21 @@ final class PageToEscfBatch {
                 continue;
             }
             int start = block.getFirstValueIndex(position);
-            int values = block.getValueCount(position);
-            if (values == 1) {
+            if (arrays == false) {
                 column.addLong(block.getLong(start));
                 continue;
             }
-            long[] numeric = scratch.numeric(values);
+            int values = block.getValueCount(position);
+            column.beginArray(column.nextAppendRow());
             for (int v = 0; v < values; v++) {
-                numeric[v] = block.getLong(start + v);
+                column.appendLong(block.getLong(start + v));
             }
-            column.addLongArray(numeric, values);
+            column.endArray();
         }
     }
 
-    private static void appendInts(EscfColumnBuilder column, IntBlock block, @Nullable int[] rows, int count, Scratch scratch) {
+    private static void appendInts(EscfColumnBuilder column, IntBlock block, @Nullable int[] rows, int count) {
+        boolean arrays = asArrays(column, block);
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -231,20 +244,21 @@ final class PageToEscfBatch {
                 continue;
             }
             int start = block.getFirstValueIndex(position);
-            int values = block.getValueCount(position);
-            if (values == 1) {
+            if (arrays == false) {
                 column.addLong(block.getInt(start));
                 continue;
             }
-            long[] numeric = scratch.numeric(values);
+            int values = block.getValueCount(position);
+            column.beginArray(column.nextAppendRow());
             for (int v = 0; v < values; v++) {
-                numeric[v] = block.getInt(start + v);
+                column.appendLong(block.getInt(start + v));
             }
-            column.addLongArray(numeric, values);
+            column.endArray();
         }
     }
 
-    private static void appendDoubles(EscfColumnBuilder column, DoubleBlock block, @Nullable int[] rows, int count, Scratch scratch) {
+    private static void appendDoubles(EscfColumnBuilder column, DoubleBlock block, @Nullable int[] rows, int count) {
+        boolean arrays = asArrays(column, block);
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -252,16 +266,16 @@ final class PageToEscfBatch {
                 continue;
             }
             int start = block.getFirstValueIndex(position);
-            int values = block.getValueCount(position);
-            if (values == 1) {
+            if (arrays == false) {
                 column.addDouble(block.getDouble(start));
                 continue;
             }
-            long[] numeric = scratch.numeric(values);
+            int values = block.getValueCount(position);
+            column.beginArray(column.nextAppendRow());
             for (int v = 0; v < values; v++) {
-                numeric[v] = Double.doubleToRawLongBits(block.getDouble(start + v));
+                column.appendDouble(block.getDouble(start + v));
             }
-            column.addDoubleArray(numeric, values);
+            column.endArray();
         }
     }
 

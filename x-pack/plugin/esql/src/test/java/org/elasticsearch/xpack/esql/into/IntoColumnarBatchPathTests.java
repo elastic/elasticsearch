@@ -17,8 +17,11 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramBlockBuilder;
 import org.elasticsearch.compute.data.FloatBlock;
+import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.test.BlockTestUtils;
@@ -139,6 +142,34 @@ public class IntoColumnarBatchPathTests extends AbstractShardBatchMapperResolveT
             Function<BlockFactory, Block> block = BLOCKS.get(type.type());
             assertNotNull("no block for " + type.type(), block);
             if (mapsOnTheBatchPath(type, block.apply(BLOCK_FACTORY)) == false) {
+                fallbacks.add(type.name());
+            }
+        }
+        assertThat("types that fall back to the row path", fallbacks, equalTo(List.of()));
+    }
+
+    /**
+     * A column of numbers with single values and arrays is a union, which falls back. Such numbers are written as arrays only, see
+     * {@code PageToEscfBatch#asArrays}.
+     */
+    public void testNumbersOfBothCardinalitiesAreMappedOnTheBatchPath() throws IOException {
+        Map<DataType, Function<BlockFactory, Block>> blocks = Map.of(DataType.LONG, f -> {
+            try (LongBlock.Builder b = f.newLongBlockBuilder(3)) {
+                return b.appendLong(1L).beginPositionEntry().appendLong(2L).appendLong(3L).endPositionEntry().appendNull().build();
+            }
+        }, DataType.INTEGER, f -> {
+            try (IntBlock.Builder b = f.newIntBlockBuilder(2)) {
+                return b.beginPositionEntry().appendInt(1).appendInt(2).endPositionEntry().appendInt(3).build();
+            }
+        }, DataType.DOUBLE, f -> {
+            try (DoubleBlock.Builder b = f.newDoubleBlockBuilder(2)) {
+                return b.appendDouble(1.5).beginPositionEntry().appendDouble(2.5).appendDouble(3.5).endPositionEntry().build();
+            }
+        });
+        List<String> fallbacks = new ArrayList<>();
+        for (TypeCase type : TYPES) {
+            Function<BlockFactory, Block> block = blocks.get(type.type());
+            if (block != null && mapsOnTheBatchPath(type, block.apply(BLOCK_FACTORY)) == false) {
                 fallbacks.add(type.name());
             }
         }

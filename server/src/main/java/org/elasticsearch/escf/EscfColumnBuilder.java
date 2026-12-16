@@ -109,6 +109,15 @@ public final class EscfColumnBuilder implements Releasable {
     }
 
     /**
+     * Whether the values of this column are arrays of one kind so far. A scalar that is added to such a column turns it into a
+     * {@link EscfColumnKind#UNION} under {@link CollisionPolicy#SPLIT}, so a caller that is free to write a single value either
+     * way keeps to arrays, with {@link #beginArray}.
+     */
+    public boolean holdsArrays() {
+        return current instanceof ArrayBuilder;
+    }
+
+    /**
      * Hints that this column is a scalar of {@code kind}.
      */
     public void hintScalar(byte kind) {

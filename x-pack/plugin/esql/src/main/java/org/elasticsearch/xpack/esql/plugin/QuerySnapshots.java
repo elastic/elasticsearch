@@ -27,6 +27,7 @@ import org.elasticsearch.action.support.ListenerTimeouts;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -34,6 +35,7 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
@@ -65,6 +67,14 @@ public final class QuerySnapshots {
     private QuerySnapshots() {}
 
     /**
+     * The keep-alive of the snapshot's readers, {@link #KEEP_ALIVE} unless the cluster caps keep-alives lower.
+     */
+    public static TimeValue keepAlive(ClusterSettings settings) {
+        TimeValue max = settings.get(SearchService.MAX_KEEPALIVE_SETTING);
+        return max.compareTo(KEEP_ALIVE) < 0 ? max : KEEP_ALIVE;
+    }
+
+    /**
      * Whether {@code plan} reads its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG}, the plan
      * runs in more than one execution, and every node of the query can read one.
      */
@@ -84,7 +94,8 @@ public final class QuerySnapshots {
         EsqlFlags flags,
         Configuration configuration,
         TransportVersion minimumVersion,
-        @Nullable QueryBuilder requestFilter
+        @Nullable QueryBuilder requestFilter,
+        TimeValue keepAlive
     ) {
         List<EsRelation> relations = PlannerUtils.snapshotRelations(plan);
         Set<String> indices = new TreeSet<>();
@@ -94,7 +105,7 @@ public final class QuerySnapshots {
             indices.toArray(String[]::new),
             filter,
             configuration.allowPartialResults(),
-            KEEP_ALIVE
+            keepAlive
         );
         // a slice-enabled index opens on the slices the relations read, or on every slice if one of them reads any
         if (relations.stream().anyMatch(relation -> relation.slices().isRestricted())) {

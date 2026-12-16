@@ -26,12 +26,14 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -124,6 +126,20 @@ public class QuerySnapshotTests extends ESTestCase {
         );
         TestAnalyzer analyzer = EsqlTestUtils.analyzer().addIndex(employees);
         return new TestPlannerOptimizer(EsqlTestUtils.TEST_CFG, analyzer.buildAnalyzer()).logicalPlan(query);
+    }
+
+    public void testKeepAliveWithinTheClusterLimit() {
+        assertThat(QuerySnapshots.keepAlive(clusterSettings(Settings.EMPTY)), equalTo(QuerySnapshots.KEEP_ALIVE));
+        TimeValue max = TimeValue.timeValueSeconds(between(1, 59));
+        Settings settings = Settings.builder()
+            .put(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey(), max)
+            .put(SearchService.MAX_KEEPALIVE_SETTING.getKey(), max)
+            .build();
+        assertThat(QuerySnapshots.keepAlive(clusterSettings(settings)), equalTo(max));
+    }
+
+    private static ClusterSettings clusterSettings(Settings settings) {
+        return new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
     }
 
     public void testClosesOnce() {

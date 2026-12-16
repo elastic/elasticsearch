@@ -91,6 +91,33 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * A cluster that caps keep-alives below the snapshot's default still takes one.
+     */
+    public void testKeepAliveWithinTheClusterLimit() {
+        updateClusterSettings(
+            Settings.builder()
+                .put(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey(), "15s")
+                .put(SearchService.MAX_KEEPALIVE_SETTING.getKey(), "30s")
+        );
+        AtomicInteger executions = writeBeforeSecondExecution();
+        try {
+            assertThat(
+                values("FROM " + INDEX + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"),
+                equalTo(List.of(20L, 20L))
+            );
+        } finally {
+            clearRules();
+            updateClusterSettings(
+                Settings.builder()
+                    .putNull(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey())
+                    .putNull(SearchService.MAX_KEEPALIVE_SETTING.getKey())
+            );
+        }
+        assertThat(executions.get(), equalTo(2));
+        assertNoSnapshotLeft();
+    }
+
+    /**
      * A subquery runs before the query that reads its result. Neither sees the row written in between.
      */
     public void testSubqueryReadsOneVersion() {

@@ -1139,7 +1139,14 @@ public class EsqlSession {
             execution.accept(listener);
             return;
         }
-        OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(plan, flags, configuration, minimumVersion, request.filter());
+        OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
+            plan,
+            flags,
+            configuration,
+            minimumVersion,
+            request.filter(),
+            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings())
+        );
         ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
             Exception denied = snapshot.skippedClusters().values().stream().filter(QuerySnapshots::unauthorized).findFirst().orElse(null);
             if (denied != null) {

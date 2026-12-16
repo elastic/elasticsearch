@@ -16,7 +16,9 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -622,7 +624,10 @@ public class InFlightCacheTests extends ESTestCase {
         store.put("k", "prefix:1");
         assertEquals("servable:loaded", cache.getOrLoadSync("k", k -> "servable:loaded", () -> false));
         assertEquals("servable:loaded", store.cache().getIfCompleted("k"));
-        assertEquals(0L, store.cache().stats().getHits());
+        Map<String, Object> stats = new HashMap<>();
+        store.reportInto(stats);
+        assertEquals(0L, stats.get("test.hits"));
+        assertEquals(1L, stats.get("test.misses"));
 
         store.put("k-offer", "prefix:2");
         assertTrue(cache.offerIfIdle("k-offer", "servable:offered", cache.captureGeneration("k-offer")));

@@ -33,6 +33,14 @@ import java.util.function.UnaryOperator;
  * keeping incomplete futures out of the underlying {@code Cache}. Sync and async flights stay separate so sync
  * callers never starve async continuations on a shared pool. Lock order: {@code partitions[p] -> Cache} locks;
  * loaders and listeners run outside locks.
+ * <p>
+ * {@code store}'s hit/miss counters are physical {@link org.elasticsearch.common.cache.Cache} counters and
+ * logical {@code isServable} / {@code isExpired} filtering on reads is best-effort: {@link #probeOrRegister}
+ * peeks via {@code getIfCompleted} before {@code store.get} so entries that are not servable (such as
+ * prefixes or expired promoted entries) do not count a hit or touch LRU, at the cost of that extra segment
+ * peek on normal lookups. If an entry expires (or is replaced) between the peek and {@code store.get}, the
+ * backing cache may record a physical hit and touch LRU before the second {@code isServable} check rejects it;
+ * no non-servable or expired value is ever served.
  */
 final class InFlightCache<K, V> {
     static final int NUM_PARTITIONS = 64;
@@ -49,6 +57,7 @@ final class InFlightCache<K, V> {
     private final Consumer<K> onPublish;
     private final BooleanSupplier isEnabled;
     private final Predicate<V> isServable;
+    private final Predicate<V> isExpired;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
 
@@ -62,7 +71,7 @@ final class InFlightCache<K, V> {
         UnaryOperator<ActionListener<V>> followerDecorator,
         Consumer<K> onPublish
     ) {
-        this(store, partitioner, followerDecorator, onPublish, () -> true, v -> true);
+        this(store, partitioner, followerDecorator, onPublish, () -> true, v -> true, v -> false);
     }
 
     /**
@@ -76,7 +85,7 @@ final class InFlightCache<K, V> {
         Consumer<K> onPublish,
         BooleanSupplier isEnabled
     ) {
-        this(store, partitioner, followerDecorator, onPublish, isEnabled, v -> true);
+        this(store, partitioner, followerDecorator, onPublish, isEnabled, v -> true, v -> false);
     }
 
     /**
@@ -91,12 +100,29 @@ final class InFlightCache<K, V> {
         BooleanSupplier isEnabled,
         Predicate<V> isServable
     ) {
+        this(store, partitioner, followerDecorator, onPublish, isEnabled, isServable, v -> false);
+    }
+
+    /**
+     * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
+     * {@code InFlightCache}, because eviction listeners run under {@code Cache}'s LRU lock and would invert lock order.
+     */
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        Consumer<K> onPublish,
+        BooleanSupplier isEnabled,
+        Predicate<V> isServable,
+        Predicate<V> isExpired
+    ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
         this.isEnabled = Objects.requireNonNull(isEnabled);
         this.isServable = Objects.requireNonNull(isServable);
+        this.isExpired = Objects.requireNonNull(isExpired);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
 
@@ -143,7 +169,8 @@ final class InFlightCache<K, V> {
 
     private <F> Probe<V, F> probeOrRegister(Partition<K, V> part, K key, Map<K, F> flights, Supplier<F> factory) {
         V peek = store.cache().getIfCompleted(key);
-        if (peek == null || isServable.test(peek)) {
+        boolean checkedStats = peek == null || isServable.test(peek);
+        if (checkedStats) {
             V cached = store.get(key);
             if (cached != null && isServable.test(cached)) {
                 return new Probe<>(false, cached, null, null);
@@ -155,9 +182,21 @@ final class InFlightCache<K, V> {
                 return new Probe<>(true, null, null, null);
             }
             V raced = store.cache().getIfCompleted(key);
-            return raced != null && isServable.test(raced)
-                ? new Probe<>(false, raced, null, null)
-                : new Probe<>(false, null, newFlight, flights.putIfAbsent(key, newFlight));
+            if (raced != null && isExpired.test(raced)) {
+                store.invalidate(key);
+                raced = null;
+            }
+            if (raced != null && isServable.test(raced)) {
+                return new Probe<>(false, raced, null, null);
+            }
+            if (checkedStats == false) {
+                if (raced == null) {
+                    store.get(key);
+                } else {
+                    store.recordMiss();
+                }
+            }
+            return new Probe<>(false, null, newFlight, flights.putIfAbsent(key, newFlight));
         }
     }
 

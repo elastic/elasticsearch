@@ -1274,7 +1274,7 @@ public class DocumentParserTests extends MapperServiceTestCase {
         }
     }
 
-    public void testColumnarEnabledFalseDropsDottedNotation() throws Exception {
+    public void testColumnarEnabledFalseNeverDropsDottedNotation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             DocumentMapper mapper = createMapperService(settings, mapping(b -> {
@@ -1288,15 +1288,19 @@ public class DocumentParserTests extends MapperServiceTestCase {
 
             // dotted-notation field under the disabled prefix must be dropped entirely
             ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("attributes.host", "myhost")));
-            assertTrue(doc.rootDoc().getFields("attributes.host").isEmpty());
-            assertNull(
-                "enabled:false prefix must drop the field (not store to _ignored_source)",
-                doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME)
+            assertFalse(doc.rootDoc().getFields("attributes.host").isEmpty());
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [attributes] in [%s] index mode and is ignored; the setting is removed"
+                        + " from the mapping",
+                    indexMode.getName().toLowerCase(Locale.ROOT)
+                )
             );
         }
     }
 
-    public void testColumnarEnabledFalseDropsObjectNotation() throws Exception {
+    public void testColumnarEnabledFalseNeverDropsObjectNotation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             DocumentMapper mapper = createMapperService(settings, mapping(b -> {
@@ -1312,16 +1316,20 @@ public class DocumentParserTests extends MapperServiceTestCase {
             ParsedDocument doc = mapper.parse(
                 columnarSource(b -> b.startObject("attributes").field("host", "myhost").field("region", "us-east").endObject())
             );
-            assertTrue(doc.rootDoc().getFields("attributes.host").isEmpty());
-            assertTrue(doc.rootDoc().getFields("attributes.region").isEmpty());
-            assertNull(
-                "enabled:false prefix must drop the subtree (not store to _ignored_source)",
-                doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME)
+            assertFalse(doc.rootDoc().getFields("attributes.host").isEmpty());
+            assertFalse(doc.rootDoc().getFields("attributes.region").isEmpty());
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [attributes] in [%s] index mode and is ignored; the setting is removed"
+                        + " from the mapping",
+                    indexMode.getName().toLowerCase(Locale.ROOT)
+                )
             );
         }
     }
 
-    public void testColumnarEnabledFalseDropsAllSubfields() throws Exception {
+    public void testColumnarEnabledFalseNeverDropsAnySubfields() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             // Even with a declared host:keyword child, no leaf mapper is created and no field is indexed.
@@ -1339,9 +1347,17 @@ public class DocumentParserTests extends MapperServiceTestCase {
 
             // Declared field under enabled:false must also be dropped — the entire subtree is disabled.
             ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("attributes.host", "myhost")));
-            assertTrue(
-                "all fields under enabled:false must be dropped, even explicitly mapped ones",
+            assertFalse(
+                "all fields under enabled:false aren't dropped, even explicitly mapped ones",
                 doc.rootDoc().getFields("attributes.host").isEmpty()
+            );
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [attributes] in [%s] index mode and is ignored; the setting is removed"
+                        + " from the mapping",
+                    indexMode.getName().toLowerCase(Locale.ROOT)
+                )
             );
         }
     }

@@ -338,24 +338,18 @@ public abstract class EscfColumn implements SliceableColumn {
      * all-present), preserving the invariant that a {@code null} validity means every document is present.
      */
     public static FixedBitSet windowValidity(FixedBitSet src, int base, int count) {
-        if (src == null) {
+        if (src == null || count == 0) {
             return null;
         }
-        FixedBitSet out = null;
-        for (int i = 0; i < count; i++) {
-            if (src.get(base + i)) {
-                if (out != null) {
-                    out.set(i);
-                }
-            } else {
-                if (out == null) {
-                    out = new FixedBitSet(count);
-                    out.set(0, i); // backfill all prior docs in the window as present
-                }
-                // leave bit[i] clear — this doc is absent
-            }
+        // Bits of the window past the end of src read as clear (absent).
+        int end = Math.min(base + count, src.length());
+        if (end - base == count && src.nextClearBit(base, end) >= end) {
+            return null;
         }
-        return out;
+        if (base >= end) {
+            return new FixedBitSet(count);
+        }
+        return copyWindow(src, base, count, end, 0);
     }
 
     /**
@@ -377,11 +371,19 @@ public abstract class EscfColumn implements SliceableColumn {
         if (first >= end) {
             return null;
         }
+        // Words of the window before the one holding its first set bit are all zero, so copying starts there.
+        return copyWindow(src, base, count, end, (first - base) >>> 6);
+    }
+
+    /**
+     * Copies bits {@code [base, end)} of {@code src} into a new {@code count}-bit set, re-indexed to start at zero, starting
+     * at word {@code fromWord} of the window; earlier words, and the bits from {@code end - base} on, are left clear.
+     * Requires {@code base < end <= min(base + count, src.length())}.
+     */
+    private static FixedBitSet copyWindow(FixedBitSet src, int base, int count, int end, int fromWord) {
         long[] srcWords = src.getBits();
         long[] words = new long[FixedBitSet.bits2words(count)];
         int srcBaseWord = base >>> 6;
-        // Words of the window before the one holding its first set bit are all zero, so copying starts there.
-        int fromWord = (first - base) >>> 6;
         int toWord = (end - base - 1) >>> 6;
         int shift = base & 63;
         if (shift == 0) {

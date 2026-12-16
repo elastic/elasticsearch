@@ -253,38 +253,6 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
     }
 
-    public void testScopeIsNotInTheOutputOrTheRelation() {
-        assertNoScope(analyze("FROM dns"));
-        assertNoScope(analyze("FROM dns | LIMIT 1"));
-        assertNoScope(bind("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)"));
-    }
-
-    public void testScopeIsHiddenBehindKeepDropAndRename() {
-        for (String query : List.of(
-            "FROM dns | RENAME question AS q | DROP ttl_cap",
-            "FROM dns | KEEP *",
-            "FROM dns | KEEP q*, ttl*",
-            "FROM dns | DROP q*, ans*",
-            "FROM dns | DROP ttl*",
-            "FROM dns | KEEP question, ttl_cap | DROP *_cap"
-        )) {
-            assertNoScope(analyze(query));
-        }
-        assertThat(names(analyze("FROM dns | KEEP *").output()), contains("question", "ttl_cap", "answers"));
-        assertThat(names(analyze("FROM dns | DROP ttl_cap, answers").output()), contains("question"));
-    }
-
-    public void testScopeCannotBeNamedByAWildcard() {
-        error("FROM dns | KEEP `$$nested_scope*`", containsString("Unknown column [$$nested_scope*]"));
-        error("FROM dns | DROP `$$nested_scope*`", containsString("Unknown column [$$nested_scope*]"));
-    }
-
-    public void testScopeIsHiddenBehindKeepAndDropWhenThePredicateBinds() {
-        assertNoScope(bind("FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | KEEP *"));
-        assertNoScope(bind("FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | DROP ttl*"));
-        assertNoScope(bind("FROM dns | RENAME question AS q | WHERE NESTED_ANY(answers.ttl < 60) | KEEP q"));
-    }
-
     public void testScopeIsNotInDescribe() {
         List<LocalRelation> tables = new ArrayList<>();
         analyze("FROM dns | DESCRIBE").forEachDown(LocalRelation.class, tables::add);

@@ -4471,6 +4471,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
             }
         }
+        String[] listInFile = ExpansionPlan.find(fileSchema, list, ExpansionPlan::isListOfStructs);
+        if (listInFile != null && pushedFilter instanceof FilterCompat.FilterPredicateCompat parquetFilter) {
+            for (ColumnPath column : FilterColumns.of(parquetFilter.getFilterPredicate())) {
+                String[] path = column.toArray();
+                if (path.length > listInFile.length && Arrays.equals(path, 0, listInFile.length, listInFile, 0, listInFile.length)) {
+                    throw new IllegalStateException(
+                        "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands it"
+                    );
+                }
+            }
+        }
         if (dynamicThreshold != null) {
             String name = dynamicThreshold.columnName();
             if (isExpanded(name) || ExpansionPlan.isChildInFile(fileSchema, list, name)) {

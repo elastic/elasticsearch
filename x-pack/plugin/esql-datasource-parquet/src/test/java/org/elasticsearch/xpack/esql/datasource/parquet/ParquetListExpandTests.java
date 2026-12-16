@@ -909,6 +909,14 @@ public class ParquetListExpandTests extends ESTestCase {
             }
         }
 
+        // A filter in Parquet's own form names the child by its path in the file.
+        FilterCompat.Filter raw = FilterCompat.get(FilterApi.eq(FilterApi.longColumn("items.list.element.x"), 3L));
+        IllegalStateException onChild = expectThrows(
+            IllegalStateException.class,
+            () -> reader(X).withPushedFilter(raw).read(storage(file), context(List.of("id", "items.x"), 4))
+        );
+        assertEquals("a filter on [items.list.element.x] cannot be pushed to a read that expands it", onChild.getMessage());
+
         // The second child is not asked for.
         for (String name : List.of("items", "items.x", "items.s")) {
             SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
@@ -994,6 +1002,22 @@ public class ParquetListExpandTests extends ESTestCase {
             .filter(f -> f.name().equals("items"))
             .findFirst()
             .orElseThrow();
+    }
+
+    /** A field of the element that the read names but the request does not produce reads as null, once per element. */
+    public void testFieldOfTheElementThatIsNotRequestedReadsAsNull() throws IOException {
+        List<List<Elem>> rows = randomRows(40, true);
+        byte[] file = write(randomFrom(ENCODINGS), rows, 10, 20, i -> "c" + i);
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("items.x", DataType.LONG, true),
+            DatasetField.value("items.s", DataType.UNSUPPORTED, true)
+        );
+        List<String> columns = List.of("id", "items.x", "items.s");
+        List<String> expected = expected(rows, List.of("id", "items.x"), i -> true).stream().map(r -> r + ",null").toList();
+        FormatReadContext ctx = contextBuilder(columns, 7).readSchema(schema).build();
+        assertEquals(expected, read(reader(X), storage(file), ctx));
+        assertEquals(List.of(), warnings);
     }
 
     private ParquetFormatReader reader(DatasetField... children) {

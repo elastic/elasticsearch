@@ -26,6 +26,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 
 /**
  * Reads the children of an expanded list in one row group: one output row per entry of the list. An entry is an element, null
@@ -165,12 +166,16 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * A child whose values may fail to convert, in a read that drops their elements. It converts only the kept entries, so that
-     * a value in another row neither warns nor fails.
+     * A child whose values may fail to convert. It converts after the values are read and checked against the elements that
+     * are missing, so that a conversion cannot turn a value of a damaged file into a null, and only the kept entries, so that a
+     * value in another row neither warns nor fails.
      */
     private final class ConvertedChild extends Child {
         private final ColumnInfo info;
         private final SkipWarnings coercion;
+        /** Told the position of each value that could not be converted, when the read drops their elements. */
+        @Nullable
+        private final IntConsumer failedPositions;
 
         ConvertedChild(
             int slot,
@@ -178,11 +183,13 @@ final class ListExpander implements Releasable {
             ChildPageReader pages,
             ColumnInfo info,
             SkipWarnings coercion,
-            @Nullable Consumer<String> sink
+            @Nullable Consumer<String> sink,
+            @Nullable IntConsumer failedPositions
         ) {
             super(slot, name, pages, info.fileTyped(), coercion, sink);
             this.info = info;
             this.coercion = coercion;
+            this.failedPositions = failedPositions;
         }
 
         @Override
@@ -198,7 +205,7 @@ final class ListExpander implements Releasable {
                         blockFactory,
                         name,
                         coercion,
-                        failed::set
+                        failedPositions
                     );
             }
         }
@@ -300,8 +307,9 @@ final class ListExpander implements Releasable {
                     isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
                 boolean mayFail = ParquetColumnDecoding.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
-                Child child = dropsFailed && mayFail
-                    ? new ConvertedChild(slot, field.name(), leafPages, info, coercionWarnings, informationalWarningSink)
+                IntConsumer failedPositions = dropsFailed ? failed::set : null;
+                Child child = mayFail
+                    ? new ConvertedChild(slot, field.name(), leafPages, info, coercionWarnings, informationalWarningSink, failedPositions)
                     : new Child(slot, field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
                 children.add(child);
                 leaves.add(child);

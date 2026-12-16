@@ -310,9 +310,9 @@ public class ListExpanderTests extends ListReadTestCase {
         assertThat(e.getMessage(), containsString("definition levels of [items.y]: level [5] is outside [0, 4]"));
     }
 
-    /** The same when the value cannot be converted and the read drops such elements: the file is still malformed. */
+    /** The same when the value cannot be converted, whether the read drops such elements or nulls them: the file is malformed. */
     public void testUnconvertibleValueWhereTheReferenceHasNoElementFails() {
-        dropsFailed = true;
+        dropsFailed = randomBoolean();
         coercionWarnings = new SkipWarnings("conversion", warnings::add);
         MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x; optional int64 y;"));
         ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.UNSIGNED_LONG)), FILE)
@@ -482,6 +482,36 @@ public class ListExpanderTests extends ListReadTestCase {
             try {
                 List<DatasetField> read = List.of(value("sku", DataType.KEYWORD), value("qty", DataType.LONG));
                 assertEquals(6000, onRowGroup(file, factory, read, e -> drain(e, 500, r -> true, factory)).size());
+                succeeded = true;
+            } catch (CircuitBreakingException e) {
+                tripped++;
+            }
+            assertEquals("limit " + limit, 0, limited.getUsed());
+            if (succeeded) {
+                break;
+            }
+        }
+        assertTrue("several limits must trip, tripped " + tripped, tripped >= 5);
+    }
+
+    /** The same while elements are dropped for a value that cannot be converted, which copies the kept ones. */
+    public void testBreakerTripWhileDroppingElements() throws IOException {
+        dropsFailed = true;
+        Object[] rows = new Object[2000];
+        for (int r = 0; r < rows.length; r++) {
+            rows[r] = List.of(Map.of("qty", 5L), Map.of("qty", -1L), Map.of("qty", 7L));
+        }
+        File file = file("optional int64 qty;", rows);
+        int tripped = 0;
+        for (long limit = 64; true; limit += limit / 4) {
+            assertTrue("the read must succeed under 64mb", limit < ByteSizeValue.ofMb(64).getBytes());
+            CircuitBreaker limited = new LimitedBreaker("limited", ByteSizeValue.ofBytes(limit));
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build();
+            coercionWarnings = new SkipWarnings("conversion", warnings::add);
+            boolean succeeded = false;
+            try {
+                List<DatasetField> read = List.of(value("qty", DataType.UNSIGNED_LONG));
+                assertEquals(4000, onRowGroup(file, factory, read, e -> drain(e, 500, r -> true, factory)).size());
                 succeeded = true;
             } catch (CircuitBreakingException e) {
                 tripped++;

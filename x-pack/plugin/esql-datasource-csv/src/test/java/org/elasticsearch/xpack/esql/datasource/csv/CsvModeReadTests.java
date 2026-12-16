@@ -1104,6 +1104,8 @@ public class CsvModeReadTests extends ESTestCase {
         return rows;
     }
 
+    private record OverCapCase(String name, String csv, boolean escape) {}
+
     /**
      * Trips the record cap exactly on each lookahead branch (doubled quote, escaped follower inside and
      * outside quotes, and LF in CRLF) on the direct-block path, pinning {@code fail_fast} error and
@@ -1120,28 +1122,30 @@ public class CsvModeReadTests extends ESTestCase {
             .fileHeaderColumns(List.of("a", "b"))
             .maxRecordBytes(cap)
             .build();
-        List<String> cases = List.of(
-            "a,b\n\"" + "x".repeat(18) + "\"\"zz\",2\nu,v\n", // doubled quote
-            "a,b\n\"" + "x".repeat(18) + "\\azz\",2\nu,v\n", // escaped inside quotes
-            "a,b\n" + "x".repeat(19) + "\\azz,2\nu,v\n", // escaped outside quotes
-            "a,b\r\n" + "x".repeat(17) + ",2\r\nu,v\r\n" // LF after CR (17 + ",2" + '\r' = 20, '\n' = 21)
+        List<OverCapCase> cases = List.of(
+            new OverCapCase("doubled quote", "a,b\n\"" + "x".repeat(18) + "\"\"zz\",2\nu,v\n", false),
+            new OverCapCase("escaped inside quotes", "a,b\n\"" + "x".repeat(18) + "\\azz\",2\nu,v\n", true),
+            new OverCapCase("escaped outside quotes", "a,b\n" + "x".repeat(19) + "\\azz,2\nu,v\n", true),
+            new OverCapCase("LF after CR", "a,b\r\n" + "x".repeat(17) + ",2\r\nu,v\r\n", false)
         );
-        for (int i = 0; i < cases.size(); i++) {
-            String csv = cases.get(i);
-            Map<String, Object> strictConfig = i == 1 || i == 2
+        for (OverCapCase tc : cases) {
+            Map<String, Object> strictConfig = tc.escape()
                 ? Map.of("escape", "\\", "error_mode", "fail_fast")
                 : Map.of("error_mode", "fail_fast");
             CsvFormatReader strictReader = csvReader(strictConfig).withDirectBlockEnabled(true).withSchema(TWO_KEYWORDS);
-            Exception ex = expectThrows(ExternalClientException.class, () -> drain(strictReader, bytes(csv), context));
-            assertThat(ex.getCause(), instanceOf(CsvRecordTooLargeException.class));
+            Exception ex = expectThrows(ExternalClientException.class, tc.name(), () -> drain(strictReader, bytes(tc.csv()), context));
+            assertThat(tc.name(), ex.getCause(), instanceOf(CsvRecordTooLargeException.class));
 
-            Map<String, Object> lenientConfig = i == 1 || i == 2
+            Map<String, Object> lenientConfig = tc.escape()
                 ? Map.of("escape", "\\", "error_mode", "skip_row")
                 : Map.of("error_mode", "skip_row");
             CsvFormatReader lenientReader = csvReader(lenientConfig).withDirectBlockEnabled(true).withSchema(TWO_KEYWORDS);
-            assertEquals(List.of(List.of("u", "v")), readAll(lenientReader, bytes(csv), context));
+            assertEquals(tc.name(), List.of(List.of("u", "v")), readAll(lenientReader, bytes(tc.csv()), context));
             List<String> warnings = drainWarnings();
-            assertTrue("expected skip_row warning, got: " + warnings, warnings.stream().anyMatch(w -> w.contains("record exceeds [20b]")));
+            assertTrue(
+                tc.name() + ": expected skip_row warning, got: " + warnings,
+                warnings.stream().anyMatch(w -> w.contains("record exceeds [20b]"))
+            );
         }
     }
 

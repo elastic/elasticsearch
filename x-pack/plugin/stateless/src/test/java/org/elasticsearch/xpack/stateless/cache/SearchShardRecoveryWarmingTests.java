@@ -761,7 +761,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             PlainActionFuture<Void> resume = new PlainActionFuture<>();
             var warmingListener = service.searchRecoveryWarmingListener(
                 new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
-                UNUSED_CLUSTER_STATE_SUPPLIER,
+                () -> null,
                 indexShard,
                 mockDirectory(),
                 randomNonNegativeLong(),

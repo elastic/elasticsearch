@@ -665,10 +665,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         // Recorded first, for the drivers that are not created yet
         stoppedSinks.putIfAbsent(exchangeId, false);
         List<BooleanSupplier> hooks = sinkStopHooks.get(exchangeId);
-        if (hooks != null && runStopHooks(hooks)) {
+        boolean stoppedNow = hooks != null && runStopHooks(hooks);
+        if (stoppedNow) {
             stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
         }
-        boolean stopped = stoppedSinks.getOrDefault(exchangeId, false);
+        // What the hooks said counts on its own: the driver that was stopped can finish its sink before the record is read back
+        boolean stopped = stoppedNow || stoppedSinks.getOrDefault(exchangeId, false);
         if (sinks.containsKey(exchangeId) == false) {
             // The sink finished in between, and its exchange was removed before this recorded the stop
             stoppedSinks.remove(exchangeId);

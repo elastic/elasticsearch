@@ -1156,6 +1156,30 @@ public class ExchangeServiceTests extends ESTestCase {
         }
     }
 
+    /** A driver that is stopped can finish its sink at once, which removes what the exchange recorded of the stop. */
+    public void testStopInputsSaysThatADriverWasStoppedWhenItsSinkFinishesRightAway() {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        try (exchange0; exchange1; node0; node1) {
+            String exchangeId = "exchange-" + randomAlphaOfLength(8);
+            Task task = new Task(1, "", "", "", null, Collections.emptyMap());
+            exchange1.createSinkHandler(exchangeId, randomExchangeBuffer());
+            exchange1.addSinkStopHooks(exchangeId, List.of(() -> {
+                exchange1.finishSinkHandler(exchangeId, new RuntimeException("done"));
+                return true;
+            }));
+            RemoteSink remoteSink = exchange0.newRemoteSink(task, exchangeId, node0, node0.getConnection(node1.getLocalNode()));
+            assertTrue(stopInputs(remoteSink));
+            assertTrue(exchange1.isEmpty());
+            assertFalse("nothing is left of the exchange to answer for", stopInputs(remoteSink));
+        }
+    }
+
     public void testStopInputsStopsADriverThroughItsHook() throws Exception {
         MockTransportService node0 = newTransportService();
         ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());

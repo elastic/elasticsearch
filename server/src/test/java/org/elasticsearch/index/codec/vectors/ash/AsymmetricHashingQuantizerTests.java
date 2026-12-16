@@ -13,12 +13,7 @@ import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
-import org.elasticsearch.indices.breaker.BreakerSettings;
-import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
-import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.AfterClass;
@@ -1686,27 +1681,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         return Math.fma(dot, scale, queryDotCentroid + offset);
     }
 
-    /** A segment build breaker that refuses reservations over {@code limitBytes}. */
-    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
-
-    static CircuitBreaker segmentBuildBreaker(long limitBytes) {
-        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
-        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
-        BreakerSettings breakerSettings = new BreakerSettings(
-            SEGMENT_BUILD_BREAKER_NAME,
-            limitBytes,
-            1.0,
-            CircuitBreaker.Type.MEMORY,
-            CircuitBreaker.Durability.TRANSIENT
-        );
-        return new HierarchyCircuitBreakerService(
-            CircuitBreakerMetrics.NOOP,
-            settings,
-            List.of(breakerSettings),
-            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
-    }
-
     /** As {@link #reuseTestQuantizer}, with training memory reserved on {@code breaker}. */
     private AsymmetricHashingQuantizer breakerTestQuantizer(CircuitBreaker breaker) {
         return new AsymmetricHashingQuantizer(
@@ -1744,13 +1718,13 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         int nDims = reuseTestQuantizer().nDims(dim);
         long needed = AsymmetricHashingQuantizer.trainingBytes(vectors.length, dim, nDims, Math.min(dim * 10, vectors.length), 0);
 
-        CircuitBreaker enough = segmentBuildBreaker(needed);
+        CircuitBreaker enough = VectorTestUtils.segmentBuildBreaker(needed);
         var trained = breakerTestQuantizer(enough).train(ord -> vectors[ord], vectors.length, dim, ord -> centroid);
         assertThat(trained.learned(), is(true));
         assertThat(enough.getUsed(), equalTo(0L));
         assertThat(enough.getTrippedCount(), equalTo(0L));
 
-        CircuitBreaker notEnough = segmentBuildBreaker(needed - 1);
+        CircuitBreaker notEnough = VectorTestUtils.segmentBuildBreaker(needed - 1);
         expectThrows(
             CircuitBreakingException.class,
             () -> breakerTestQuantizer(notEnough).train(ord -> vectors[ord], vectors.length, dim, ord -> centroid)
@@ -1763,7 +1737,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         int dim = 32;
         float[] centroid = new float[dim];
         // never more than a byte: anything reserved is refused
-        CircuitBreaker breaker = segmentBuildBreaker(1);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1);
         AsymmetricHashingQuantizer quantizer = breakerTestQuantizer(breaker);
         int tooFew = 2 * quantizer.nDims(dim) - 1;
         float[][] vectors = VectorTestUtils.plantedVectors(random(), dim, 4, tooFew, VectorTestUtils.plantedSubspace(random(), dim, 4));
@@ -1785,7 +1759,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat(candidate.learned(), is(true));
         float[][] merged = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
 
-        CircuitBreaker enough = segmentBuildBreaker(1024L * 1024 * 1024);
+        CircuitBreaker enough = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         AsymmetricHashingQuantizer unrestricted = breakerTestQuantizer(enough);
         unrestricted.reuseIfFits(
             ord -> merged[ord],
@@ -1814,7 +1788,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat(enough.getUsed(), equalTo(0L));
         assertThat(enough.getTrippedCount(), equalTo(0L));
 
-        CircuitBreaker refusing = segmentBuildBreaker(1);
+        CircuitBreaker refusing = VectorTestUtils.segmentBuildBreaker(1);
         AsymmetricHashingQuantizer restricted = breakerTestQuantizer(refusing);
         expectThrows(
             CircuitBreakingException.class,
@@ -1868,7 +1842,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat("the fit check is cheaper than training", fitCheck, lessThan(training));
 
         // room for the fit check but not for learning a replacement: the check's reservation is released before training
-        CircuitBreaker breaker = segmentBuildBreaker(training - 1);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(training - 1);
         expectThrows(
             CircuitBreakingException.class,
             () -> breakerTestQuantizer(breaker).useSharedIfFits(

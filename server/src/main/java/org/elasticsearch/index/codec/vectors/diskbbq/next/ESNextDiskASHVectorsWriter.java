@@ -30,6 +30,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
@@ -342,6 +343,14 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
                 .learnedFromSecondMoment(sum.secondMoment(), sum.sampleSize(), originalDim);
             // another flush or merge may have shared a W while this one learned
             return Optional.of(projectionRegistry.offer(field, learned, sharedSampleSize(config, originalDim)));
+        } catch (CircuitBreakingException e) {
+            logger.warn(
+                "ASH shared W learning from [{}] summed vectors of field [{}] refused by circuit breaker [{}], falling back",
+                sum.sampleSize(),
+                field,
+                segmentBuildBreaker.getName()
+            );
+            return Optional.empty();
         } catch (Exception e) {
             // best-effort: this merge falls back to its usual choice, and later merges share a W as before
             logger.warn(() -> Strings.format("failed to learn a shared W from [%d] summed vectors of [%s]", sum.sampleSize(), field), e);

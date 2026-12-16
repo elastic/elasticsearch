@@ -172,13 +172,14 @@ final class AshProjectionRegistry implements ShardCodecState {
     }
 
     /**
-     * Makes the sum {@code accumulator} completed the field's pending sum, and removes the accumulator, unless it is no
-     * longer the field's, as when a W was shared or the transient state released meanwhile, or a W was shared meanwhile;
-     * otherwise drops the sum.
+     * Makes the sum {@code accumulator} completed the field's pending sum and removes the accumulator, atomically with
+     * {@link #accumulator}. Drops the sum if {@code accumulator} is no longer the field's (released, or a W was shared), or
+     * if a W is shared meanwhile.
      */
     void completed(String field, SecondMomentAccumulator accumulator, PendingSum pending) {
+        // set inside computeIfPresent, as checking the accumulator and handing its sum off must be atomic with accumulator()
         boolean[] handedOff = new boolean[1];
-        // the sum is pending before the accumulator is removed, atomically with accumulator(), so no flush starts another
+        // the sum is pending before the accumulator is removed, so no flush starts another
         accumulators.computeIfPresent(field, (f, current) -> {
             if (current != accumulator) {
                 return current;
@@ -249,7 +250,8 @@ final class AshProjectionRegistry implements ShardCodecState {
     /**
      * Discards the fields' accumulators and pending sums, releasing their reservations, and keeps their shared W. A sum a
      * merge took is released by the merge; a batch building is released when its build ends; and the flushes of a field
-     * without a shared W start a new accumulator.
+     * without a shared W start a new accumulator. Best effort: a sum completing concurrently may survive it; a merge or
+     * close still releases it.
      */
     @Override
     public void releaseTransientState() {

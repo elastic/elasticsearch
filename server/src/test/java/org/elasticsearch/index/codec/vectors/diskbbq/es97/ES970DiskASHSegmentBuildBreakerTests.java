@@ -24,8 +24,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
@@ -34,9 +32,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
-import org.elasticsearch.indices.breaker.BreakerSettings;
-import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
-import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
 import org.elasticsearch.search.vectors.QueryTransformCache;
 import org.elasticsearch.test.ESTestCase;
@@ -67,34 +62,14 @@ public class ES970DiskASHSegmentBuildBreakerTests extends ESTestCase {
     // enough vectors for a flush to learn a projection that the shard may share: the default training factor times DIMS
     private static final int SHAREABLE_SAMPLE = IvfSegmentConfig.AshConfig.DEFAULT_FLUSH_TRAINING_FACTOR * DIMS;
 
-    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
-
-    private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
-        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
-        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
-        BreakerSettings breakerSettings = new BreakerSettings(
-            SEGMENT_BUILD_BREAKER_NAME,
-            limitBytes,
-            1.0,
-            CircuitBreaker.Type.MEMORY,
-            CircuitBreaker.Durability.TRANSIENT
-        );
-        return new HierarchyCircuitBreakerService(
-            CircuitBreakerMetrics.NOOP,
-            settings,
-            List.of(breakerSettings),
-            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
-    }
-
     /** A breaker with room for any training of these tests' segments. */
     private static CircuitBreaker roomyBreaker() {
-        return segmentBuildBreaker(1024L * 1024 * 1024);
+        return VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
     }
 
     /** A breaker that refuses any reservation. */
     private static CircuitBreaker breakerSaysNo() {
-        return segmentBuildBreaker(1);
+        return VectorTestUtils.segmentBuildBreaker(1);
     }
 
     private static IndexWriterConfig writerConfig(CircuitBreaker breaker) {

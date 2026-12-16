@@ -503,7 +503,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
      */
     public void testReservesWhatItHolds() {
         AsymmetricHashingQuantizer quantizer = quantizer();
-        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         List<Completed> completed = new ArrayList<>();
         int required = randomIntBetween(BATCH_ROWS, 4 * BUFFER_ROWS);
         SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, required, completed::add, breaker);
@@ -540,9 +540,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     public void testRefusedReservationReleasesEverything() {
         AsymmetricHashingQuantizer quantizer = quantizer();
         // less than a first batch building needs, so a reservation is refused before the sample completes
-        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(
-            randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS))
-        );
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS)));
         List<Completed> completed = new ArrayList<>();
         SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, 4 * BUFFER_ROWS, completed::add, breaker);
         boolean refused = false;
@@ -579,7 +577,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         Flush flush = Flush.planted(planted, learns ? randomIntBetween(2 * nDims, MAX_FLUSH_ROWS) : randomIntBetween(1, 2 * nDims - 1));
         // more than half the breaker used by others, leaving room for the flush's own training
         long limit = 64L * 1024 * 1024;
-        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(limit);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(limit);
         long others = randomLongBetween(limit / 2 + 1, limit / 2 + 1024 * 1024);
         breaker.addEstimateBytesAndMaybeBreak(others, "others");
         AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
@@ -621,7 +619,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         int grown = Math.min(BUFFER_ROWS, Math.max(first + second, 2 * first));
         boolean batch = randomBoolean();
         // half the limit fits the buffer, with the old one held while it grows, but not the sum on top of it
-        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(
             batch ? 2 * (bufferBytes(first) + bufferBytes(grown)) : 2 * SUM_BYTES - 2
         );
         SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, first + second, sum -> fail("handed off"), breaker);

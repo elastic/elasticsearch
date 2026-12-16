@@ -15,6 +15,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
@@ -46,7 +47,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
     private static final int N_DIMS = 4;
     private static final int FULL_SAMPLE = 100;
 
-    /** A registry of its own: the directory is not a shard's, see {@link AshProjectionRegistry#of}. */
+    /** The registry of a shard of its own, see {@link AshProjectionRegistry#of}. */
     private static AshProjectionRegistry registry() {
         return AshProjectionRegistry.of(ShardCodecStateDirectory.wrap(new ByteBuffersDirectory()));
     }
@@ -196,7 +197,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
      * pending first or completed after.
      */
     public void testPendingSumIsReleasedOnceDropped() {
-        CircuitBreaker breaker = ESNextDiskASHSegmentBuildBreakerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         AshProjectionRegistry registry = registry();
         AshProjectionRegistry.PendingSum pending = pendingSum(breaker);
         long bytes = breaker.getUsed();
@@ -218,7 +219,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
 
     /** Flushes asking for an accumulator while its sum completes get it or none, never a second one with its own sum. */
     public void testNoSecondAccumulatorWhileASumCompletes() {
-        CircuitBreaker breaker = ESNextDiskASHSegmentBuildBreakerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         AshProjectionRegistry registry = registry();
         for (int round = 0; round < 20; round++) {
             SecondMomentAccumulator first = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, breaker).orElseThrow();
@@ -334,7 +335,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
      * W; a sum a merge took stays reserved until the merge closes it, and fields without a W start new accumulators.
      */
     public void testReleasingTransientStateKeepsOnlySharedProjections() {
-        CircuitBreaker breaker = ESNextDiskASHSegmentBuildBreakerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         AshProjectionRegistry registry = registry();
         complete(registry, pendingSum(breaker));
         boolean taken = randomBoolean();

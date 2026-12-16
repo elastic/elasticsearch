@@ -5971,7 +5971,19 @@ public class ExternalSourceResolver {
         // union-by-name a single file's inferred type can differ from the unified one).
         boolean fileTyped = FILE_TYPED_FORMATS.contains(inferred.sourceType());
         if (fileTyped) {
-            rejectUncoercibleFileTypedRetypes(inferred.schema(), inferred.sourceType(), declaredMapping);
+            Map<String, DataType> unifiedTypes = attributesToTypeMap(inferred.schema());
+            // Unsupported in the unified schema but not in every file: the files disagree, so each is left to the per-file
+            // check or its reader, as any other disagreement is.
+            if (unifiedTypes.containsValue(DataType.UNSUPPORTED)) {
+                for (SchemaReconciliation.FileSchemaInfo info : resolved.schemaMap().values()) {
+                    for (DatasetField column : info.fileSchema().attributes()) {
+                        if (column.dataType() != DataType.UNSUPPORTED) {
+                            unifiedTypes.remove(column.name(), DataType.UNSUPPORTED);
+                        }
+                    }
+                }
+            }
+            rejectUncoercibleFileTypedRetypes(unifiedTypes, inferred.sourceType(), declaredMapping, null);
         }
         DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(inferred.config()));
         DeclaredSchemaResolver.Overlaid unified = DeclaredSchemaResolver.overlayNonStrict(inferred.schema(), declaredMapping, false);

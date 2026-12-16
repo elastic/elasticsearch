@@ -11,6 +11,7 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
@@ -58,7 +59,8 @@ public class PlainValuesTests extends ESTestCase {
 
     public void testTheChunkOwningEachSlotIsTheOneTheChunkWriterIsFilling() throws IOException {
         final String[] values = { "aaaa", "bbbbbbbbbb", "cc", "dddddddd", "eeeeeeeeee", "", null, "ffffffffff", "ffffffffff", "g" };
-        final int[] expected = { 0, 0, 1, 1, 2, 3, 3, 3, 4, 4 };
+        // A value that does not fit in what is left of the chunk starts the next one.
+        final int[] expected = { 0, 1, 2, 2, 3, 4, 4, 4, 5, 5 };
         final int[] actual = new int[values.length];
         final int chunks = writeChunks(values.length, new ChunkBounds(10, Integer.MAX_VALUE), 128, 128, (writer, slot) -> {
             if (values[slot] == null) {
@@ -69,12 +71,12 @@ public class PlainValuesTests extends ESTestCase {
             actual[slot] = writer.ownerChunk();
         });
         assertArrayEquals(expected, actual);
-        assertEquals(5, chunks);
+        assertEquals(6, chunks);
     }
 
     public void testASlotAfterAnExactFillIsOwnedByTheNextChunk() throws IOException {
         final String[] values = { "aaaaaaaaaa", null, "bbb", "cccccccccccccccccccccccccccccc", "d" };
-        final int[] expected = { 0, 1, 1, 1, 4 };
+        final int[] expected = { 0, 1, 1, 2, 5 };
         final int[] actual = new int[values.length];
         writeChunks(values.length, new ChunkBounds(10, Integer.MAX_VALUE), 128, 128, (writer, slot) -> {
             if (values[slot] == null) {
@@ -146,6 +148,7 @@ public class PlainValuesTests extends ESTestCase {
                 numValues,
                 -1,
                 out.outputs(),
+                BlockWindows.NONE,
                 true
             );
             for (int slot = 0; slot < numValues; slot++) {
@@ -208,6 +211,7 @@ public class PlainValuesTests extends ESTestCase {
                         values.size(),
                         -1,
                         out.outputs(),
+                        BlockWindows.NONE,
                         false
                     );
                     final PiecewiseValue piecewise = new PiecewiseValue();
@@ -281,6 +285,7 @@ public class PlainValuesTests extends ESTestCase {
                     values.size(),
                     -1,
                     out.outputs(),
+                    BlockWindows.NONE,
                     false
                 );
                 for (BytesRef value : values) {
@@ -377,6 +382,7 @@ public class PlainValuesTests extends ESTestCase {
                     values.size(),
                     constantLength,
                     out.outputs(),
+                    BlockWindows.NONE,
                     false
                 );
                 long runs = 0;

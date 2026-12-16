@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169995
+pr: 170228
+summary: Compare driver status times without overflow
+type: bug

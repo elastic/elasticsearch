@@ -46,6 +46,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -2305,7 +2306,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     if (isAsh) {
                         if (IvfSegmentConfig.AshConfig.isValidBitsPerDim(quantizeBits) == false) {
                             throw new IllegalArgumentException(
-                                "'bits' must be 1, 2, 3, 4 for ASH quantization, got: " + quantizeBits + " for field [" + fieldName + "]"
+                                "'bits' must be one of "
+                                    + IvfSegmentConfig.AshConfig.supportedBitsPerDim()
+                                    + " for ASH quantization, got: "
+                                    + quantizeBits
+                                    + " for field ["
+                                    + fieldName
+                                    + "]"
                             );
                         }
                     } else {
@@ -3245,7 +3252,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         sliceField,
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge
+                        onDiskMerge,
+                        NoopCircuitBreaker.INSTANCE
                     );
                 }
                 IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
@@ -3282,7 +3290,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         sliceField,
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge
+                        onDiskMerge,
+                        NoopCircuitBreaker.INSTANCE
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()
@@ -3508,7 +3517,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
          */
         public AshConfigResolver ashConfigResolver() {
             assert usesAshFormat();
-            return AshConfigResolver.dimsDerived(bits, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+            return AshConfigResolver.dimsDerived(bits);
         }
 
         public QuantizationType getQuantizationType() {
@@ -4860,7 +4869,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 case BYTE, FLOAT -> defaultFormat;
                 case BIT, BFLOAT16 -> new ES93HnswVectorsFormat(
                     DEFAULT_MAX_CONN,
-                    DEFAULT_MAX_CONN,
+                    Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
                     elementType,
                     maxMergingWorkers,
                     mergingExecutorService,

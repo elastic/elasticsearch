@@ -92,6 +92,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
@@ -1487,7 +1488,7 @@ public class ExternalSourceResolver {
                 });
                 pendingMetadataWarnings.addAll(schemaEntry.warnings());
                 harvestedStatistics = computedStatistics[0];
-                List<DatasetField> schema = schemaEntry.toAttributes();
+                List<DatasetField> schema = schemaEntry.schema();
                 // The measurements are their own store, so a warm hit here has to ask for them: this is the
                 // path a single-file dataset takes, and the schema record carries no harvest. On a cold resolve
                 // the loader above ran and harvestedStatistics holds what it measured, so the lookup misses and
@@ -1522,7 +1523,7 @@ public class ExternalSourceResolver {
             // Capture the raw file schema: schemaMap describes the physical schema each reader actually
             // sees, not the user-facing projection. Partition columns are path-derived (injected by
             // VirtualColumnIterator at read time), so they are never part of the physical read schema.
-            // _file.* columns are request-driven. See ResolveExternalRelations.
+            // _file.* columns are request-driven. See Analyzer.ResolveExternalRelations.
             List<DatasetField> physicalSchema = extMetadata.schema();
             SourceStatistics fileStats = SourceStatisticsSerializer.fromSource(extMetadata);
             List<DatasetField> dataOnlySchema = physicalSchema;
@@ -1805,7 +1806,8 @@ public class ExternalSourceResolver {
                 RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
                     attributesToTypeMap(base.schema()),
                     implicitNulls,
-                    declaredTypeColumns
+                    declaredTypeColumns,
+                    supportsDeclaredCoercion(base.sourceType())
                 );
                 ActionListener<Map<String, Object>> statsListener = ActionListener.wrap(aggregatedStats -> {
                     try {
@@ -1848,7 +1850,7 @@ public class ExternalSourceResolver {
                                 false
                             );
                             Map<String, Object> boundStats = cachedStatistics(anchorSchemaKey, anchorEntry, boundReadConfig);
-                            gatherAnchor = buildMetadataFromCache(anchorEntry, anchorEntry.toAttributes(), config, boundStats, null);
+                            gatherAnchor = buildMetadataFromCache(anchorEntry, anchorEntry.schema(), config, boundStats, null);
                         }
                     }
                     readAndAggregateAllFileStatsWithCache(
@@ -2124,12 +2126,12 @@ public class ExternalSourceResolver {
     @Nullable
     private static Map<String, DataType> inferredTypesFromCache(@Nullable CachedFile cached) {
         SchemaCacheEntry entry = cached == null ? null : cached.record();
-        if (entry == null || entry.columnNames().length == 0) {
+        if (entry == null || entry.schema().isEmpty()) {
             return null;
         }
-        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(entry.columnNames().length);
-        for (int i = 0; i < entry.columnNames().length; i++) {
-            types.put(entry.columnNames()[i], entry.columnTypes()[i]);
+        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(entry.schema().size());
+        for (DatasetField field : entry.schema()) {
+            types.put(field.name(), field.dataType());
         }
         return types;
     }
@@ -2584,7 +2586,7 @@ public class ExternalSourceResolver {
         if (FILE_TYPED_FORMATS.contains(entry.sourceType())) {
             return entry;
         }
-        String readConfig = ReadConfigFingerprint.of(entry.toAttributes(), DeclaredReadSpec.NONE);
+        String readConfig = ReadConfigFingerprint.of(entry.schema(), DeclaredReadSpec.NONE);
         if (ReadConfigFingerprint.UNKNOWN.equals(readConfig)) {
             return entry;
         }
@@ -2945,10 +2947,12 @@ public class ExternalSourceResolver {
         boolean implicitNulls = foldsAbsentColumnAsImplicitNull(formatForStats);
         RunningFileStatsFold fold = RunningFileStatsFold.reconciliation(implicitNulls);
         DatasetAggregatePrefetch datasetPrefetch = prefetchDatasetAggregate(fileList, storageIdentity, secretIdentity, config, cacheable);
-        // Each file's private toAttributes() list stays reachable until gatherPerFile's completion drops
-        // its list. That is after this listener returns, so overlay and the next path's listing still run
-        // under the charge. queryHeld keeps the listing credit and the unique-schema overflow until query
-        // close. Stats gathers, first-file-wins, and declared strict do not open a run.
+        // Each file's schema list is charged on this run, as if private, until gatherPerFile's completion
+        // drops it; on a schema-cache hit the list is the cache entry's shared list, which the cache keeps
+        // reachable after that. The completion runs after this listener returns, so overlay and the next
+        // path's listing still run under the charge. queryHeld keeps the listing credit and the
+        // unique-schema overflow until query close. Stats gathers, first-file-wins, and declared strict do
+        // not open a run.
         ExternalPlanningReservation.Run privateLists = planningReservation == null ? null : planningReservation.openRun();
         ActionListener<Map<StoragePath, SourceMetadata>> metadataListener = new ActionListener<>() {
             @Override
@@ -3060,7 +3064,7 @@ public class ExternalSourceResolver {
                 } catch (Exception e) {
                     failure = e;
                 }
-                // The private lists are still on the gather frame that called us. That frame closes the run
+                // The schema lists are still on the gather frame that called us. That frame closes the run
                 // after we return, once overlay and the next path's listing have finished.
                 if (failure != null) {
                     listener.onFailure(failure);
@@ -3102,8 +3106,9 @@ public class ExternalSourceResolver {
 
     /**
      * Estimated heap one file's metadata keeps reachable in {@link #gatherPerFile}'s results array until the gather
-     * completes. Not a measured deep size. Counts the shell and location, the private schema list when
-     * {@code chargeSchema} (the reconcile path charges it on its own run), the config map's entries, harvested
+     * completes. Not a measured deep size. Counts the shell and location, the schema list when {@code chargeSchema}
+     * (the reconcile path charges it on its own run) as if private even when it is a schema cache entry's shared
+     * list, the config map's entries, harvested
      * {@link SourceStatistics} (never shared from the schema cache), and the source-metadata map unless it is the
      * schema cache entry's own map.
      *
@@ -3314,8 +3319,9 @@ public class ExternalSourceResolver {
      * <p>
      * When a {@link #planningReservation} is set, the method opens a {@link ExternalPlanningReservation.Run} and charges
      * {@link #gatheredFileBytes} per resolved file to the circuit breaker, so concurrent gather fan-outs from different
-     * queries are visible to the shared breaker. On the stats path that includes each file's private schema list, which
-     * the reconcile path charges on {@code privateLists} instead. The run is released in {@code onCompletion} after the
+     * queries are visible to the shared breaker. On the stats path that includes each file's schema list, charged as if
+     * private even when it is a schema cache entry's shared list, which the reconcile path charges on
+     * {@code privateLists} instead. The run is released in {@code onCompletion} after the
      * results array is nulled out.
      */
     private void gatherPerFile(
@@ -3419,12 +3425,12 @@ public class ExternalSourceResolver {
                     // keeping first-miss sizing avoids letting a wide anchor suppress caching narrower siblings.
                     admission.tryAdmit(anchorEstimatedBytes);
                 }
-                // Fold and slim the original metadata so its private schema list stays reachable for the
-                // planning charge. The canonical wrapper is applied after and forwards the rest.
+                // Fold and slim the original metadata, which keeps its schema list reachable while the planning
+                // charge covers it. The canonical wrapper is applied after and forwards the rest.
                 SourceMetadata stored = fold != null && fileCount > 1 ? RunningFileStatsFold.slim(meta) : meta;
                 if (resultsRun != null) {
                     // Charge what the results array retains: the slimmed record when folding, before the
-                    // canonical wrapper hides the private schema list.
+                    // canonical wrapper hides the file's schema list.
                     resultsRun.charge(gatheredFileBytes(stored, privateLists == null));
                     if (gatherResultsRunProbe != null) {
                         gatherResultsRunProbe.accept(resultsRun);
@@ -3483,7 +3489,7 @@ public class ExternalSourceResolver {
             }
         }, metadataReadConcurrency, () -> {
             // This frame owns the file list. Closing earlier, in the reconcile listener, releases the run
-            // while this frame and readAllFileMetadata's map still hold every private list — and while
+            // while this frame and readAllFileMetadata's map still hold every file's schema list — and while
             // overlay and the next path's listing are still running on this stack.
             List<SourceMetadata> out = null;
             try {
@@ -3514,7 +3520,8 @@ public class ExternalSourceResolver {
 
     /**
      * Replaces {@code metadata.schema()} with the canonical list and forwards the rest. The wrapper still
-     * references {@code metadata}, so that file's private attribute list stays reachable until the wrapper is dropped.
+     * references {@code metadata}, so that file's schema list stays reachable until the wrapper is
+     * dropped, and on a schema-cache hit for as long as the cache entry is.
      */
     private static ExternalSourceMetadata withCanonicalSchema(SourceMetadata metadata, List<DatasetField> schema) {
         return new ExternalSourceMetadata() {
@@ -3647,7 +3654,7 @@ public class ExternalSourceResolver {
             pendingMetadataWarnings.addAll(cached.warnings());
             // Served with no statistics when nothing has been harvested under that read yet: a correct schema
             // answer, and the aggregate above it re-scans rather than folding numbers nobody measured.
-            listener.onResponse(buildMetadataFromCache(cached, cached.toAttributes(), config, statistics, null));
+            listener.onResponse(buildMetadataFromCache(cached, cached.schema(), config, statistics, null));
             return;
         }
         resolveSingleSourceAsync(filePath.toString(), readHint, config, listener.map(meta -> {
@@ -3655,7 +3662,7 @@ public class ExternalSourceResolver {
             if (admission == null || admission.tryAdmit(entry)) {
                 cacheService.putSchema(schemaKey, entry);
             }
-            return buildMetadataFromCache(entry, entry.toAttributes(), config, meta.statistics().orElse(null));
+            return buildMetadataFromCache(entry, entry.schema(), config, meta.statistics().orElse(null));
         }));
     }
 
@@ -3909,7 +3916,8 @@ public class ExternalSourceResolver {
         RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
             attributesToTypeMap(allMetadata.get(0).schema()),
             implicitNullsForAbsentColumn,
-            declaredTypeColumns
+            declaredTypeColumns,
+            DeclaredTypeCoercions::supports
         );
         for (int i = 0; i < allMetadata.size(); i++) {
             fold.accept(i, allMetadata.get(i));
@@ -3951,7 +3959,8 @@ public class ExternalSourceResolver {
                     implicitNullsForAbsentColumn,
                     declaredColumns,
                     invalidCountColumns,
-                    unsignedForeignDomainColumns
+                    unsignedForeignDomainColumns,
+                    DeclaredTypeCoercions::supports
                 );
             }
             perFileFlatStats.add(flat);
@@ -3980,12 +3989,19 @@ public class ExternalSourceResolver {
         @Nullable Map<String, DataType> fileTypes,
         @Nullable Map<String, DataType> plannerTypes,
         boolean implicitNullsForAbsentColumn,
-        Set<String> declaredTypeColumns
+        Set<String> declaredTypeColumns,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         if (harvest == null || harvest.isEmpty()) {
             return harvest;
         }
-        AnchorAlignment alignment = classifyAnchorAlignment(fileTypes, plannerTypes, implicitNullsForAbsentColumn, declaredTypeColumns);
+        AnchorAlignment alignment = classifyAnchorAlignment(
+            fileTypes,
+            plannerTypes,
+            implicitNullsForAbsentColumn,
+            declaredTypeColumns,
+            coercionSupport
+        );
         if (alignment == null) {
             return harvest;
         }
@@ -4013,7 +4029,8 @@ public class ExternalSourceResolver {
         @Nullable Map<String, DataType> fileTypes,
         @Nullable Map<String, DataType> plannerTypes,
         boolean implicitNullsForAbsentColumn,
-        @Nullable Set<String> declaredTypeColumns
+        @Nullable Set<String> declaredTypeColumns,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         if (fileTypes == null || fileTypes.isEmpty() || plannerTypes == null || plannerTypes.isEmpty()) {
             return null;
@@ -4026,7 +4043,7 @@ public class ExternalSourceResolver {
             DataType plannerType = plannerTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(plannerType, fileType)) {
-                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, plannerType)) {
+                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, plannerType, coercionSupport)) {
                     continue;
                 }
                 if (implicitNullsForAbsentColumn) {
@@ -4078,8 +4095,14 @@ public class ExternalSourceResolver {
         return fileType == DataType.UNSIGNED_LONG && anchorType != null && anchorType != DataType.UNSIGNED_LONG;
     }
 
-    private static boolean declaredCoercible(Set<String> declaredTypeColumns, String name, DataType fileType, DataType plannerType) {
-        return declaredTypeColumns.contains(name) && DeclaredTypeCoercions.supports(fileType, plannerType);
+    private static boolean declaredCoercible(
+        Set<String> declaredTypeColumns,
+        String name,
+        DataType fileType,
+        DataType plannerType,
+        BiPredicate<DataType, DataType> coercionSupport
+    ) {
+        return declaredTypeColumns.contains(name) && coercionSupport.test(fileType, plannerType);
     }
 
     /**
@@ -4094,7 +4117,8 @@ public class ExternalSourceResolver {
         boolean implicitNullsForAbsentColumn,
         Set<String> declaredColumns,
         Set<String> invalidCountColumns,
-        Set<String> unsignedForeignDomainColumns
+        Set<String> unsignedForeignDomainColumns,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         List<String> rewriteColumns = null;
         List<String> encodeColumns = null;
@@ -4102,7 +4126,7 @@ public class ExternalSourceResolver {
             DataType anchorType = anchorTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(anchorType, fileType)) {
-                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, anchorType)) {
+                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, anchorType, coercionSupport)) {
                     // The scan still coerces this column per value, so its harvest describes neither an
                     // all-null read nor the coerced one: drop extrema and counts after the merge.
                     invalidCountColumns.add(entry.getKey());
@@ -5771,14 +5795,21 @@ public class ExternalSourceResolver {
         return probeConfig;
     }
 
+    /** Returns the per-format read-time coercion predicate, falling back to {@link DeclaredTypeCoercions#supports}. */
+    private BiPredicate<DataType, DataType> supportsDeclaredCoercion(@Nullable String sourceType) {
+        FormatReader reader = sourceType == null ? null : dataSourceModule.formatReaderRegistry().findByName(sourceType);
+        return DeclaredTypeCoercions.coercionSupport(reader);
+    }
+
     /**
      * For a file-typed format, every declared column's type must either equal the reconciled (inferred) type of the
      * physical column it reads, or be a type the reader can coerce it into at decode time
-     * ({@link DeclaredTypeCoercions#supports} — the field mappers' bulk-ingest coercion set: e.g. a {@code long}
-     * column declared {@code double}, a string column declared {@code long}/{@code ip}, a string column declared
-     * {@code datetime} parsed with the column's declared {@code format}). The rare pair even ingest cannot coerce
-     * (e.g. a timestamp column declared {@code ip}) would surface as an internal block type mismatch deep in the
-     * engine or as silent nulls; reject it here, at resolution, with an actionable message instead.
+     * ({@link FormatReader#supportsDeclaredCoercion}, defaulting to {@link DeclaredTypeCoercions#supports} — the
+     * field mappers' bulk-ingest coercion set: e.g. a {@code long} column declared {@code double}, a string column
+     * declared {@code long}/{@code ip}, a string column declared {@code datetime} parsed with the column's declared
+     * {@code format}). The rare pair even the reader cannot coerce (e.g. a timestamp column declared {@code ip})
+     * would surface as an internal block type mismatch deep in the engine or as silent nulls; reject it here, at
+     * resolution, with an actionable message instead.
      * <p>
      * The same walk polices a declared date {@code format}: on a file-typed format it takes effect either as the
      * string&rarr;date parse pattern or as the epoch unit / parse dialect of a numeric column ({@code epoch_second} on
@@ -5788,11 +5819,7 @@ public class ExternalSourceResolver {
      * identity coercion — is caught here. (On text formats the format is always honored — the parse IS the coercion —
      * so text never reaches this check.)
      */
-    private static void rejectUncoercibleFileTypedRetypes(
-        List<DatasetField> inferredSchema,
-        String sourceType,
-        DatasetMapping declaredMapping
-    ) {
+    private void rejectUncoercibleFileTypedRetypes(List<DatasetField> inferredSchema, String sourceType, DatasetMapping declaredMapping) {
         rejectUncoercibleFileTypedRetypes(attributesToTypeMap(inferredSchema), sourceType, declaredMapping, null);
     }
 
@@ -5802,13 +5829,14 @@ public class ExternalSourceResolver {
      * @param fileName the one file these types are from, named in the message; {@code null} when they are a
      *                 schema's rather than one file's
      */
-    private static void rejectUncoercibleFileTypedRetypes(
+    private void rejectUncoercibleFileTypedRetypes(
         Map<String, DataType> inferredTypes,
         String sourceType,
         DatasetMapping declaredMapping,
         @Nullable String fileName
     ) {
         boolean coercing = COERCING_FILE_TYPED_FORMATS.contains(sourceType);
+        BiPredicate<DataType, DataType> coercionSupport = coercing ? supportsDeclaredCoercion(sourceType) : null;
         for (Map.Entry<String, DatasetFieldMapping> e : declaredMapping.mappings().properties().entrySet()) {
             String physical = e.getValue().path() != null ? e.getValue().path() : e.getKey();
             DataType inferredType = inferredTypes.get(physical);
@@ -5818,7 +5846,7 @@ public class ExternalSourceResolver {
             // Through the resolver, not DataType.fromNameOrAlias: a stored `text` reads as keyword, so it is the
             // keyword pair that has to be coercible here.
             DataType declaredType = DeclaredSchemaResolver.declaredTypeAsRead(e.getValue().type());
-            boolean coercible = coercing ? DeclaredTypeCoercions.supports(inferredType, declaredType) : declaredType == inferredType;
+            boolean coercible = coercing ? coercionSupport.test(inferredType, declaredType) : declaredType == inferredType;
             if (coercible == false) {
                 if (fileName != null) {
                     // An IllegalArgumentException, not the readers' InvalidArgumentException: resolution reports only
@@ -5966,7 +5994,19 @@ public class ExternalSourceResolver {
         // union-by-name a single file's inferred type can differ from the unified one).
         boolean fileTyped = FILE_TYPED_FORMATS.contains(inferred.sourceType());
         if (fileTyped) {
-            rejectUncoercibleFileTypedRetypes(inferred.schema(), inferred.sourceType(), declaredMapping);
+            Map<String, DataType> unifiedTypes = attributesToTypeMap(inferred.schema());
+            // Unsupported in the unified schema but not in every file: the files disagree, so each is left to the per-file
+            // check or its reader, as any other disagreement is.
+            if (unifiedTypes.containsValue(DataType.UNSUPPORTED)) {
+                for (SchemaReconciliation.FileSchemaInfo info : resolved.schemaMap().values()) {
+                    for (DatasetField column : info.fileSchema().attributes()) {
+                        if (column.dataType() != DataType.UNSUPPORTED) {
+                            unifiedTypes.remove(column.name(), DataType.UNSUPPORTED);
+                        }
+                    }
+                }
+            }
+            rejectUncoercibleFileTypedRetypes(unifiedTypes, inferred.sourceType(), declaredMapping, null);
         }
         DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(inferred.config()));
         DeclaredSchemaResolver.Overlaid unified = DeclaredSchemaResolver.overlayNonStrict(inferred.schema(), declaredMapping, false);
@@ -6258,13 +6298,7 @@ public class ExternalSourceResolver {
         // The measurements are a separate store now, so a single-file resolve has to ask for them: the schema
         // record carries none. Addressed by the read this record was resolved under, which for a single file
         // IS the read the query performs - there is no anchor to bind a different one.
-        return buildMetadataFromCache(
-            entry,
-            entry.toAttributes(),
-            config,
-            cachedStatistics(schemaKey, entry, readConfigStampOf(entry)),
-            null
-        );
+        return buildMetadataFromCache(entry, entry.schema(), config, cachedStatistics(schemaKey, entry, readConfigStampOf(entry)), null);
     }
 
     private ExternalSourceMetadata wrapAsExternalSourceMetadata(

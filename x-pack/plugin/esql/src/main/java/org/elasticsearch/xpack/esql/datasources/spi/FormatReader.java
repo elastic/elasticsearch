@@ -12,6 +12,8 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 
 import java.io.Closeable;
@@ -257,6 +259,15 @@ public interface FormatReader extends Closeable {
      *         is not applicable (unrecognized type, or already clear when {@code null})
      */
     default FormatReader withPushedFilter(Object pushedFilter) {
+        return this;
+    }
+
+    /**
+     * Returns a format reader configured with optional metadata-only pruning conditions.
+     * Conditions are opportunistic and safely ignorable; readers that do not implement metadata
+     * pruning return {@code this}.
+     */
+    default FormatReader withPruningConditions(List<Expression> pruningConditions) {
         return this;
     }
 
@@ -587,6 +598,18 @@ public interface FormatReader extends Closeable {
      * the lazily created singleton. Default is a no-op; Parquet forwards it to the byte watermark.
      */
     default void bindAdmissionTracker(AdmissionTracker tracker) {}
+
+    /**
+     * Whether this reader supports coercing a column stored as {@code from} into an explicitly
+     * declared target type {@code to} at read time. Defaults to {@link DeclaredTypeCoercions#supports};
+     * formats with a format-specific read-time coercion beyond the shared ingest set override this
+     * without widening {@link DeclaredTypeCoercions#supports} for other formats or mapper parity
+     * (e.g., Parquet {@code UINT_32} widens to {@code LONG} and may carry IPv4 addresses, whereas
+     * ingest mappers and ORC signed {@code bigint -> ip} remain rejected).
+     */
+    default boolean supportsDeclaredCoercion(DataType from, DataType to) {
+        return DeclaredTypeCoercions.supports(from, to);
+    }
 
     /**
      * Returns this reader's {@link RowPositionStrategy} — the dispatcher applies it polymorphically

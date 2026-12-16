@@ -1772,4 +1772,39 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
         assertThat(e.getMessage(), containsString("per-file read schemas"));
     }
+
+    /**
+     * Merging a dataset's files looks at each column's name and type, as before, so files that hold lists and maps merge
+     * into the columns they always merged into: one unsupported column for each.
+     */
+    public void testUnionOfFilesWithListsAndMapsHasTheColumnsItAlwaysHad() {
+        DatasetField list = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("a", DatasetField.value("a", DataType.LONG, true)))
+        );
+        DatasetField otherList = DatasetField.list("items", true, DatasetField.value("e", DataType.KEYWORD, true));
+        DatasetField map = DatasetField.map(
+            "attrs",
+            true,
+            DatasetField.value("k", DataType.KEYWORD, true),
+            DatasetField.value("v", DataType.LONG, true)
+        );
+        Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+        metadata.put(StoragePath.of("s3://b/a.parquet"), meta(List.of(DatasetField.value("id", DataType.INTEGER, false), list, map)));
+        metadata.put(StoragePath.of("s3://b/b.parquet"), meta(List.of(DatasetField.value("id", DataType.LONG, false), otherList)));
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        assertEquals(
+            new ExternalSchema(
+                List.of(
+                    DatasetField.value("id", DataType.LONG, false),
+                    DatasetField.value("items", DataType.UNSUPPORTED, true),
+                    DatasetField.value("attrs", DataType.UNSUPPORTED, true)
+                )
+            ),
+            result.unifiedSchema()
+        );
+    }
 }

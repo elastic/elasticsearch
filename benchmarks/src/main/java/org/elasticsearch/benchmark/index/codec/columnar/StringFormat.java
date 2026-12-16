@@ -162,6 +162,10 @@ public enum StringFormat {
         // any merge measured afterwards describing something else entirely.
         iwc.setMergePolicy(merge ? new LogByteSizeMergePolicy() : NoMergePolicy.INSTANCE);
         iwc.getMergePolicy().setNoCFSRatio(0.0);
+        // Only the explicit flushes below may end a segment. The default RAM buffer flushes on its own, which
+        // cuts the segments at other places than the ones asked for.
+        iwc.setMaxBufferedDocs(Integer.MAX_VALUE);
+        iwc.setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         try (IndexWriter writer = new IndexWriter(directory, iwc)) {
             for (int i = 0; i < values.length; i++) {
                 writer.addDocument(document(values[i]));
@@ -214,6 +218,17 @@ public enum StringFormat {
     static int segmentCount(Directory directory) throws IOException {
         try (DirectoryReader reader = DirectoryReader.open(directory)) {
             return reader.leaves().size();
+        }
+    }
+
+    /** The number of documents of each segment in the directory, in order. */
+    static int[] segmentDocs(Directory directory) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(directory)) {
+            final int[] docs = new int[reader.leaves().size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = reader.leaves().get(i).reader().maxDoc();
+            }
+            return docs;
         }
     }
 

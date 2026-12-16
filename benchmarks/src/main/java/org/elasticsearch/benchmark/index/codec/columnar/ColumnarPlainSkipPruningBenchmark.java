@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -53,10 +54,12 @@ import java.util.stream.Stream;
  *
  * <p>The column holds {@value #GROUPS} groups of {@value #GROUP_DOCS} documents, in random order. Every value of a group
  * starts with the number of the group, and a group fills whole chunks. A query that asks for values of
- * {@code keptPercent} of the groups can rule out every chunk of the others.
+ * {@code keptPercent} of the groups can rule out every chunk of the others, and no chunk of the groups it asks for.
+ * The terms are taken from the middle of each kept group, so that the bounds of each of its chunks contain one.
  *
  * <p>It compares the same column written with and without bounds ({@code bounds}). With {@code keptPercent} 100 the
- * bounds rule out nothing, so the difference is what a query pays for bounds that do not help. {@link #count} times the
+ * bounds rule out nothing, which {@code PlainSkipPruningBenchmarkTests} checks for every query and chunk size, so the
+ * difference is what a query pays for bounds that do not help. {@link #count} times the
  * whole query and {@link #firstMatch} the work before the first match.
  */
 @BenchmarkMode(Mode.AverageTime)
@@ -93,10 +96,10 @@ public class ColumnarPlainSkipPruningBenchmark {
     private Directory directory;
     private DirectoryReader directoryReader;
     private StringFormat.Column column;
-    private StringColumnReader reader;
+    StringColumnReader reader;
 
-    private NavigableSet<BytesRef> terms;
-    private Set<BytesRef> membership;
+    NavigableSet<BytesRef> terms;
+    Set<BytesRef> membership;
     private BytesRef lower;
     private BytesRef upper;
     private BytesRef prefix;
@@ -131,15 +134,29 @@ public class ColumnarPlainSkipPruningBenchmark {
         return "k" + Integer.toBinaryString(GROUPS + group).substring(1);
     }
 
+    /**
+     * {@code count} terms spread over the first {@code kept} groups, each at the middle of its share of the group's
+     * values in order. A chunk of a kept group holds values from across the group, so its bounds contain one of
+     * the terms of its group and no chunk of a kept group can be ruled out.
+     */
+    static NavigableSet<BytesRef> termsOfKeptGroups(BytesRef[][] byGroup, int count, int kept) {
+        final NavigableSet<BytesRef> terms = new TreeSet<>();
+        for (int group = 0; group < kept; group++) {
+            final int share = count / kept + (group < count % kept ? 1 : 0);
+            final BytesRef[] ordered = byGroup[group].clone();
+            Arrays.sort(ordered);
+            for (int i = 0; i < share; i++) {
+                terms.add(ordered[(int) ((2L * i + 1) * ordered.length / (2L * share))]);
+            }
+        }
+        return terms;
+    }
+
     private void buildQuery(BytesRef[][] byGroup, Random random) {
         final int kept = Math.max(1, Math.round(GROUPS * keptPercent / 100f));
         switch (query) {
             case "TERMS_64", "TERMS_512" -> {
-                final int count = Integer.parseInt(query.substring("TERMS_".length()));
-                terms = new TreeSet<>();
-                for (int i = 0; terms.size() < count; i++) {
-                    terms.add(byGroup[i % kept][random.nextInt(GROUP_DOCS)]);
-                }
+                terms = termsOfKeptGroups(byGroup, Integer.parseInt(query.substring("TERMS_".length())), kept);
                 membership = Set.copyOf(terms);
             }
             case "RANGE" -> {
@@ -168,13 +185,15 @@ public class ColumnarPlainSkipPruningBenchmark {
     /** Building the iterator and finding the first match, which holds the work done before any result. */
     @Benchmark
     public int firstMatch() throws IOException {
-        final DocIdSetIterator matches;
+        return matches().nextDoc();
+    }
+
+    /** The documents the query asks the reader for, before any of them is read. */
+    DocIdSetIterator matches() throws IOException {
         if (terms != null) {
-            matches = reader.matchAnyOf(terms, membership);
-        } else {
-            matches = prefix != null ? reader.matchPrefix(prefix) : reader.matchRange(lower, true, upper, true);
+            return reader.matchAnyOf(terms, membership);
         }
-        return matches.nextDoc();
+        return prefix != null ? reader.matchPrefix(prefix) : reader.matchRange(lower, true, upper, true);
     }
 
     @TearDown(Level.Trial)

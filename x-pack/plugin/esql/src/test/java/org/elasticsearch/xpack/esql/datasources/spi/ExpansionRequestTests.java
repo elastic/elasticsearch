@@ -101,6 +101,15 @@ public class ExpansionRequestTests extends ESTestCase {
         assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.parts.qty]", e.getMessage());
     }
 
+    /** The same for the name of a list inside the list inside the element. */
+    public void testInnerListWithThePathOfAnOuterFieldIsRefused() {
+        DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("b", b)));
+        DatasetField column = listOf(Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.a.b]", e.getMessage());
+    }
+
     private static DatasetField listOf(Map<String, DatasetField> children) {
         return DatasetField.list("orders.items", true, DatasetField.struct("element", true, children));
     }

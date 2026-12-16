@@ -207,6 +207,11 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items",
             equalTo("1:47: NESTED_EXPAND cannot read [items]: it is already expanded")
         );
+        // Another column has the name since
+        assertError(
+            "FROM ds | NESTED_EXPAND items | EVAL items = 1 | NESTED_EXPAND items",
+            equalTo("1:64: NESTED_EXPAND cannot read [items]: it is not a list of structs")
+        );
     }
 
     /** A dataset elsewhere in the query does not change what is said about an index's field. */

@@ -2167,7 +2167,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (childrenOutput.stream().noneMatch(a -> a instanceof FieldAttribute == false && inNestedPath(a.name(), name))) {
                 return;
             }
-            if (expand.child().anyMatch(p -> p instanceof DatasetNestedExpand outer && outer.column().name().equals(name))) {
+            if (childrenOutput.stream().noneMatch(a -> a.name().equals(name))
+                && expand.child().anyMatch(p -> p instanceof DatasetNestedExpand outer && outer.column().name().equals(name))) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND cannot read [" + name + "]: it is already expanded");
             }
             throw notAListOfStructs(

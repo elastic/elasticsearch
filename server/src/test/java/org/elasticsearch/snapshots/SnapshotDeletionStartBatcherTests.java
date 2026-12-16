@@ -348,7 +348,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         @Override
         public boolean isReadOnly() {
-            throw new AssertionError("should not be called");
+            return RepositoriesService.isReadOnly(metadata.settings());
         }
 
         @Override
@@ -1252,7 +1252,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         assertTrue(deleteAllFuture.isSuccess());
     }
 
-    public void testPermitsNoOpDeleteOnReadOnlyRepository() {
+    public void testRejectsNoOpDeleteOnReadOnlyRepository() {
         updateClusterState(currentState -> {
             final var projectMetadata = currentState.projectState(ProjectId.DEFAULT).metadata();
             final var oldRepoMetadata = RepositoriesMetadata.get(projectMetadata).repository(repoName);
@@ -1271,7 +1271,8 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         deterministicTaskQueue.runAllTasksInTimeOrder();
 
-        assertTrue(deleteFuture.isSuccess());
+        final var failure = asInstanceOf(IllegalArgumentException.class, safeAwaitFailure(deleteFuture));
+        assertEquals("[" + repoName + "] repository is readonly", failure.getMessage());
         assertTrue(snapshotEndNotifications.isEmpty());
         assertTrue(snapshotAbortNotifications.isEmpty());
         assertTrue(startedDeletions.isEmpty());

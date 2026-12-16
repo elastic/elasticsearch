@@ -49,6 +49,7 @@ import static org.elasticsearch.xpack.esql.session.IndexResolver.ALL_FIELDS;
 import static org.elasticsearch.xpack.esql.session.IndexResolver.INDEX_METADATA_FIELD;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 
 public class FieldNameUtilsTests extends ESTestCase {
@@ -88,6 +89,34 @@ public class FieldNameUtilsTests extends ESTestCase {
 
     public void testBasicEvalAndDrop() {
         assertFieldNames("from test | eval x = 1 | drop x", ALL_FIELDS);
+    }
+
+    public void testNestedPredicateAsksForItsFieldsAndTheParentFields() {
+        String query = "from test | where nested_any(items.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "items.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateIsRecognizedInAnyCase() {
+        String query = "from test | where NESTED_ANY(items.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "items.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateOverACollectionAsksForTheCollection() {
+        String query = "from test | where nested_any(items, true) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
+        assertThat(nestedScope("from test | where id > 1 | keep id"), is(false));
+    }
+
+    public void testNestedWithoutNarrowingAsksForAllFields() {
+        String query = "from test | where nested_any(items.price > 1)";
+        assertFieldNames(query, ALL_FIELDS);
+        assertThat(nestedScope(query), is(true));
     }
 
     public void testSimple1() {
@@ -2202,6 +2231,33 @@ public class FieldNameUtilsTests extends ESTestCase {
                 | DROP *e, client_ip""",
             Set.of("_index", "client_ip", "client_ip.*", "message", "message.*", "@timestamp", "@timestamp.*", "*e*", "*e", "*e.*"),
             Set.of("clientips_lookup", "message_types_lookup")
+        );
+    }
+
+    /**
+     * A FORK branch whose only reference is its own {@code METADATA} name still counts as referencing something, so the query does
+     * not ask for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadata() {
+        assertFieldNames("FROM employees METADATA _index | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", INDEX_METADATA_FIELD);
+    }
+
+    /**
+     * A {@code METADATA} pattern or unknown name is not a reference: a FORK branch whose only "reference" it would be still asks
+     * for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames("FROM employees METADATA _ind* | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+        assertFieldNames("FROM employees METADATA _bogus | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+    }
+
+    /**
+     * The same for subquery branches whose only {@code METADATA} names are a pattern and an unknown name.
+     */
+    public void testSubqueryBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames(
+            "FROM (FROM employees METADATA _ind* | STATS c = COUNT(*)), (FROM employees METADATA _bogus | STATS d = COUNT(*))",
+            ALL_FIELDS
         );
     }
 
@@ -4937,10 +4993,15 @@ public class FieldNameUtilsTests extends ESTestCase {
     }
 
     private void assertParentPaths(String query, Set<String> expected) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields);
         assertThat("Parent paths", preAnalysisResult.parentPaths(), equalTo(expected));
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
+    }
+
+    private boolean nestedScope(String query) {
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
+        return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields).nestedScope();
     }
 
     private void assertFieldNames(String query, Set<String> expected) {
@@ -4952,7 +5013,7 @@ public class FieldNameUtilsTests extends ESTestCase {
     }
 
     private void assertFieldNames(String query, boolean hasEnriches, Set<String> expected, Set<String> wildCardIndices) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, hasEnriches, includePrefixFields);
         assertThat("Query-wide field names", preAnalysisResult.fieldNames(), equalTo(expected));
         assertThat("Lookup Indices that expect wildcard lookups", preAnalysisResult.wildcardJoinIndices(), equalTo(wildCardIndices));

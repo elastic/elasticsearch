@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168614
+summary: "ESQL:DS: Probe parquet dictionaries only when they can drop a row group"
+type: enhancement

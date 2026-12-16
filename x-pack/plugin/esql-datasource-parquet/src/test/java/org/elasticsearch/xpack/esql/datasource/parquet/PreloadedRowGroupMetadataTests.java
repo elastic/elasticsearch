@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -495,6 +496,15 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             Set.of()
         );
         assertTrue("explicit dictionary_page_offset belongs in the first batch, not the omitted pass", explicitOffset.isEmpty());
+
+        List<CoalescedRangeReader.ByteRange> maskedOff = PreloadedRowGroupMetadata.omittedDictionaryRanges(
+            List.of(block),
+            Set.of("min_fl"),
+            new boolean[] { false },
+            indexes,
+            Set.of()
+        );
+        assertTrue("a false dictUseful bit must skip the omitted-dictionary GET for that row group", maskedOff.isEmpty());
     }
 
     /**
@@ -720,7 +730,9 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         MessageType schema = threeColumnInt64Schema();
         // Unique uncompressed values so the object exceeds DEFAULT_WINDOW_SIZE. Dictionary-encoded
         // low-cardinality files fit in the window; one GET of [0, length) then overlaps page indexes
-        // and looks like a dedicated index fetch.
+        // and looks like a dedicated index fetch. Cold sync footer loading also reads a single
+        // FOOTER_TAIL_PREFETCH_BYTES suffix [length - FOOTER_TAIL_PREFETCH_BYTES, length), which
+        // overlaps page indexes adjacent to the footer, so exclude that exact EOF tail GET below.
         int rows = 200_000;
         byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, rows);
         assertTrue(
@@ -740,8 +752,14 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             assertTrue("Test file must contain page indexes for the gating assertion to be meaningful", indexRanges.length > 0);
         }
 
+        long expectedTailStart = Math.max(0L, (long) parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES);
+        AtomicInteger footerTailReads = new AtomicInteger();
         AtomicInteger indexRangeReads = new AtomicInteger();
         StorageObject countingStorage = createRangeReadCountingStorageObject(parquetData, (pos, len) -> {
+            if (pos == expectedTailStart && pos + len == parquetData.length) {
+                footerTailReads.incrementAndGet();
+                return;
+            }
             for (long[] r : indexRanges) {
                 if (pos < r[1] && pos + len > r[0]) {
                     indexRangeReads.incrementAndGet();
@@ -750,7 +768,9 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             }
         });
 
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true);
+        // Use NO_FOOTER_BYTE_CACHE so the cold footer tail read cannot satisfy a regressive
+        // OffsetIndex preload from FooterByteCache without a storage GET.
+        ParquetFormatReader reader = new ParquetFormatReader(NO_FOOTER_BYTE_CACHE, blockFactory);
         int totalRows = 0;
         try (CloseableIterator<Page> iterator = reader.read(countingStorage, FormatReadContext.of(List.of("a", "b", "c"), 1024))) {
             while (iterator.hasNext()) {
@@ -761,6 +781,7 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         }
 
         assertEquals("Full scan must return every row", rows, totalRows);
+        assertEquals("Cold sync footer load must issue a single tail GET", 1, footerTailReads.get());
         assertEquals("Optimized full-scan read must not fetch any page-index byte ranges", 0, indexRangeReads.get());
     }
 
@@ -878,6 +899,138 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
                 assertTrue("Offset index for projected column c must be preloaded", anyOffsetIndexForC);
             }
         }
+    }
+
+    /**
+     * Row groups STATISTICS already dropped must not contribute ColumnIndex or OffsetIndex ranges,
+     * and a mask that drops every group must fetch nothing.
+     */
+    public void testDroppedRowGroupsGetNoPageIndexes() throws IOException {
+        MessageType schema = threeColumnInt64Schema();
+        byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, 65_536);
+        StorageObject storage = createRangeReadStorageObject(parquetData);
+
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(new ParquetStorageObjectAdapter(storage, footerByteCache, breaker), options)
+        ) {
+            assertHasPageIndexReferences(reader, "a", "b", "c");
+            int rgCount = reader.getRowGroups().size();
+            assertTrue("the file must have several row groups, got " + rgCount, rgCount > 1);
+
+            boolean[] firstOnly = new boolean[rgCount];
+            firstOnly[0] = true;
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, firstOnly)) {
+                assertNotNull("surviving group keeps its column index", metadata.getColumnIndex(0, "a"));
+                assertNotNull("surviving group keeps its offset index", metadata.getOffsetIndex(0, "a"));
+                for (int rg = 1; rg < rgCount; rg++) {
+                    assertNull("dropped group [" + rg + "] must not fetch its column index", metadata.getColumnIndex(rg, "a"));
+                    assertNull("dropped group [" + rg + "] must not fetch its offset index", metadata.getOffsetIndex(rg, "a"));
+                }
+            }
+
+            boolean[] alternating = new boolean[rgCount];
+            for (int rg = 0; rg < rgCount; rg += 2) {
+                alternating[rg] = true;
+            }
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, alternating)) {
+                for (int rg = 0; rg < rgCount; rg++) {
+                    boolean survives = alternating[rg];
+                    assertEquals("column index of group [" + rg + "]", survives, metadata.getColumnIndex(rg, "a") != null);
+                    assertEquals("offset index of group [" + rg + "]", survives, metadata.getOffsetIndex(rg, "a") != null);
+                }
+            }
+
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, new boolean[rgCount])) {
+                assertFalse("no group survives, so no column index is fetched", metadata.hasColumnIndexes());
+                for (int rg = 0; rg < rgCount; rg++) {
+                    assertNull(metadata.getOffsetIndex(rg, "a"));
+                }
+            }
+        }
+    }
+
+    /**
+     * The sequential fallback (no storage object) must honour the survivor mask too.
+     */
+    public void testSequentialFallbackSkipsDroppedRowGroups() throws IOException {
+        MessageType schema = threeColumnInt64Schema();
+        byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, 65_536);
+        StorageObject storage = createRangeReadStorageObject(parquetData);
+
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(new ParquetStorageObjectAdapter(storage, footerByteCache, breaker), options)
+        ) {
+            int rgCount = reader.getRowGroups().size();
+            assertTrue("the file must have several row groups, got " + rgCount, rgCount > 1);
+            boolean[] alternating = new boolean[rgCount];
+            for (int rg = 0; rg < rgCount; rg += 2) {
+                alternating[rg] = true;
+            }
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, null, alternating)) {
+                for (int rg = 0; rg < rgCount; rg++) {
+                    boolean survives = alternating[rg];
+                    assertEquals("column index of group [" + rg + "]", survives, metadata.getColumnIndex(rg, "a") != null);
+                    assertEquals("offset index of group [" + rg + "]", survives, metadata.getOffsetIndex(rg, "a") != null);
+                }
+            }
+        }
+    }
+
+    /**
+     * The OffsetIndex row-group limit counts absolute row group positions, so dropping the first
+     * group must not shift a later survivor into the limit.
+     */
+    public void testSurvivorMaskKeepsOffsetIndexRowGroupLimit() throws IOException {
+        MessageType schema = threeColumnInt64Schema();
+        byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, 65_536);
+        StorageObject storage = createRangeReadStorageObject(parquetData);
+
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(new ParquetStorageObjectAdapter(storage, footerByteCache, breaker), options)
+        ) {
+            int rgCount = reader.getRowGroups().size();
+            assertTrue("the file must have several row groups, got " + rgCount, rgCount > 1);
+            boolean[] secondOnly = new boolean[rgCount];
+            secondOnly[1] = true;
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, secondOnly, 1)) {
+                assertNull("dropped group keeps no column index", metadata.getColumnIndex(0, "a"));
+                assertNull("dropped group keeps no offset index", metadata.getOffsetIndex(0, "a"));
+                assertNotNull("survivor keeps its column index", metadata.getColumnIndex(1, "a"));
+                assertNull("survivor past the limit has no offset index", metadata.getOffsetIndex(1, "a"));
+            }
+        }
+    }
+
+    private PreloadedRowGroupMetadata preloadForSurvivors(ParquetFileReader reader, StorageObject storage, boolean[] survivors) {
+        return preloadForSurvivors(reader, storage, survivors, Integer.MAX_VALUE);
+    }
+
+    private PreloadedRowGroupMetadata preloadForSurvivors(
+        ParquetFileReader reader,
+        StorageObject storage,
+        boolean[] survivors,
+        int offsetIndexRowGroupLimit
+    ) {
+        return PreloadedRowGroupMetadata.preload(
+            reader,
+            storage,
+            Set.of("a"),
+            Set.of("a"),
+            Set.of("a"),
+            offsetIndexRowGroupLimit,
+            breaker,
+            null,
+            null,
+            QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
+            1,
+            null,
+            null,
+            null,
+            survivors
+        );
     }
 
     /**

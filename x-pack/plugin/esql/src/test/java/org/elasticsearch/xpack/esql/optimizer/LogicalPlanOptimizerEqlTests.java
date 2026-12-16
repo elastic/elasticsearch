@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitIntoEqlRelation;
@@ -20,6 +21,8 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.optimizer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -129,12 +132,66 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
         assertThat("_id must survive limit pushdown as a metadata column", id, instanceOf(MetadataAttribute.class));
     }
 
-    private static void assertPushedLimit(String query, Integer expected) {
+    public void testEvalAndWhereKeepWhatTheyRead() {
+        String query = "EQL eql_test \"process where true\" | WHERE name == \"x\" | EVAL next = pid + 1 | KEEP next";
+        assertThat(outputNames(relation(query)), containsInAnyOrder("name", "pid"));
+    }
+
+    public void testUnusedMetadataIsPruned() {
+        String query = "EQL eql_test \"process where true\" METADATA _id, _source | KEEP _id, pid";
+        assertThat(outputNames(relation(query)), containsInAnyOrder("pid", "_id"));
+    }
+
+    public void testUsedMetadataSourceIsKept() {
+        String query = "EQL eql_test \"process where true\" METADATA _source | KEEP _source";
+        Attribute source = relation(query).output().getFirst();
+        assertThat(source.name(), equalTo("_source"));
+        assertThat(source, instanceOf(MetadataAttribute.class));
+    }
+
+    public void testSequenceDropsUnusedSyntheticColumns() {
+        String query = "EQL eql_test \"sequence [process where true] [network where true]\" | KEEP _sequence, pid";
+        assertThat(outputNames(relation(query)), containsInAnyOrder("_sequence", "pid"));
+    }
+
+    public void testNothingUsedKeepsTheNoFieldsPlaceholder() {
+        assertThat(relation("EQL eql_test \"process where true\" | STATS c = COUNT(*)").output(), equalTo(Analyzer.NO_FIELDS));
+        assertThat(relation("EQL eql_test \"process where true\" | EVAL x = 1 | KEEP x").output(), equalTo(Analyzer.NO_FIELDS));
+    }
+
+    public void testInlineStatsKeepsWhatItsAggregateReads() {
+        String query = "EQL eql_test \"process where true\" | INLINE STATS c = COUNT(*) BY name | KEEP c";
+        assertThat(outputNames(relation(query)), contains("name"));
+    }
+
+    public void testEachForkBranchIsPrunedOnItsOwn() {
+        List<EqlRelation> relations = relations("EQL eql_test \"process where true\" | FORK (KEEP pid) (STATS c = COUNT(*))");
+        assertThat(relations, hasSize(2));
+        assertThat(
+            relations.stream().map(LogicalPlanOptimizerEqlTests::outputNames).toList(),
+            containsInAnyOrder(List.of("pid"), List.of(Analyzer.NO_FIELDS.getFirst().name()))
+        );
+    }
+
+    private static List<EqlRelation> relations(String query) {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan optimized = optimizer().addIndex("eql_test", "mapping-eql_test.json").coordinatorPlan(query);
         List<EqlRelation> leaves = new ArrayList<>();
         optimized.forEachDown(EqlRelation.class, leaves::add);
+        return leaves;
+    }
+
+    private static EqlRelation relation(String query) {
+        List<EqlRelation> leaves = relations(query);
         assertThat(leaves, hasSize(1));
-        assertThat(leaves.get(0).pushedLimit(), expected == null ? nullValue() : equalTo(expected));
+        return leaves.get(0);
+    }
+
+    private static List<String> outputNames(EqlRelation relation) {
+        return relation.output().stream().map(Attribute::name).toList();
+    }
+
+    private static void assertPushedLimit(String query, Integer expected) {
+        assertThat(relation(query).pushedLimit(), expected == null ? nullValue() : equalTo(expected));
     }
 }

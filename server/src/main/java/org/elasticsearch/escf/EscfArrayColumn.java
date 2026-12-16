@@ -84,6 +84,25 @@ final class EscfArrayColumn extends EscfColumn {
     }
 
     @Override
+    public float[] numericArrayAsFloats(int row, int length) {
+        int elemFrom = intAt(rowOffsets, row);
+        if (intAt(rowOffsets, row + 1) - elemFrom != length) {
+            return null;
+        }
+        if (child instanceof EscfFloatColumn floats) {
+            float[] values = new float[length];
+            floats.readFloats(elemFrom, values);
+            return values;
+        }
+        if (child instanceof AbstractFixed64Column numbers) {
+            float[] values = new float[length];
+            numbers.readFloats(elemFrom, values);
+            return values;
+        }
+        return null;
+    }
+
+    @Override
     public int sizeInBytes(int row) {
         return isAbsent(row) ? 0 : elementsSizeInBytes(child.kind(), intAt(rowOffsets, row), intAt(rowOffsets, row + 1));
     }
@@ -138,7 +157,7 @@ final class EscfArrayColumn extends EscfColumn {
                 }
                 yield size;
             }
-            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> (elemTo - elemFrom) * model.numberBytes();
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * model.numberBytes();
             // Any other kind is promoted to a union
             default -> throw new IllegalStateException("unexpected array child kind [" + EscfColumnKind.name(childKind) + "]");
         };
@@ -156,7 +175,9 @@ final class EscfArrayColumn extends EscfColumn {
     private int elementsSizeInBytes(byte childKind, int elemFrom, int elemTo) {
         return switch (childKind) {
             case EscfColumnKind.STRING -> ((AbstractVarColumn) child).valueLength(elemFrom, elemTo);
-            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> (elemTo - elemFrom) * Long.BYTES;
+            // A FLOAT child counts 8 bytes per element as well, as these elements did when they were stored as DOUBLEs, so
+            // that the size does not depend on how the batch stores them.
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * Long.BYTES;
             case EscfColumnKind.BINARY -> 0;
             default -> {
                 int size = 0;

@@ -14,26 +14,26 @@ import java.time.Clock;
 
 /**
  * One factory method per piece of the collector, so that the changes that implement the pieces in parallel each replace the body
- * of one method and do not conflict. Until then every method returns the no-op or simple implementation: nothing is reported.
+ * of one method and do not conflict. Until a piece is implemented its method returns the no-op or simple implementation.
  */
 public final class UsageComponents {
 
     private UsageComponents() {}
 
-    public static UsageAccumulator newAccumulator(UsageReportingSettings settings) {
-        return NoopUsageAccumulator.INSTANCE;
+    public static UsageAccumulator newAccumulator(UsageReportingSettings settings, UsageReportingMetrics metrics) {
+        return new AtomicUsageAccumulator(metrics);
     }
 
     public static UsageRecordBuilder newRecordBuilder(UsageReportingSettings settings) {
-        return NoopUsageRecordBuilder.INSTANCE;
+        return new HostedUsageRecordBuilder();
     }
 
-    public static PendingStore newPendingStore(UsageReportingSettings settings) {
-        return new UnboundedPendingStore();
+    public static PendingStore newPendingStore(UsageReportingSettings settings, UsageReportingMetrics metrics) {
+        return new BoundedPendingStore(settings.pendingMax(), metrics);
     }
 
-    public static UsagePublisher newPublisher(UsageReportingSettings settings, SslProfile sslProfile) {
-        return NoopUsagePublisher.INSTANCE;
+    public static UsagePublisher newPublisher(UsageReportingSettings settings, SslProfile sslProfile, UsageReportingMetrics metrics) {
+        return new HttpUsagePublisher(settings, sslProfile, metrics);
     }
 
     public static UsageReporter newReporter(
@@ -44,8 +44,9 @@ public final class UsageComponents {
         UsagePublisher publisher,
         SourceIdentity identity,
         ThreadPool threadPool,
-        Clock clock
+        Clock clock,
+        UsageReportingMetrics metrics
     ) {
-        return NoopUsageReporter.INSTANCE;
+        return new ScheduledUsageReporter(settings, accumulator, builder, store, publisher, identity, threadPool, clock, metrics);
     }
 }

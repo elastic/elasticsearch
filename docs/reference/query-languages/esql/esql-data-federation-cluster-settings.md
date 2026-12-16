@@ -1,6 +1,6 @@
 ---
 navigation_title: "Cluster settings"
-description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, control request concurrency, and adjust file discovery and caching."
+description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, cap query CPU time, control request concurrency, and adjust file discovery and caching."
 applies_to:
   stack: preview 9.6+, experimental =9.5
   serverless: unavailable
@@ -10,7 +10,7 @@ products:
 
 # Configure cluster settings for {{esql}} Data Federation
 
-Use these cluster settings to configure {{esql}} Data Federation, including its limits, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
+Use these cluster settings to configure {{esql}} Data Federation, including its limits, the CPU time of a query, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
 
 Each setting is labeled Static or Dynamic. You can update a dynamic setting on a running cluster. A static setting takes effect after a node restart.
 
@@ -99,6 +99,22 @@ $$$esql-external-admission-rescue-enabled$$$
     - **Default:** `true`
     - **Valid values:** `true`, `false`
 
+$$$esql-external-admission-data-node-enabled$$$
+
+`esql.external.admission.data_node.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Enables memory admission on data nodes for distributed external scans when `search.max_in_flight_query_memory` is configured. Before opening readers, the data node estimates reader memory and waits in FIFO order if node query memory would exceed the limit. Has no effect when `search.max_in_flight_query_memory` is unset (`-1`).
+
+    - **Default:** `false`
+    - **Valid values:** `true`, `false`
+
+$$$esql-external-admission-data-node-timeout$$$
+
+`esql.external.admission.data_node.timeout` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum time a distributed external scan waits on a data node for memory admission before failing with an HTTP 429 error. Applies only when `esql.external.admission.data_node.enabled` is `true` and `search.max_in_flight_query_memory` is configured.
+
+    - **Default:** `60s`
+    - **Valid values:** A time value greater than or equal to `0` (`0s` fails immediately if admission cannot be granted right away)
+
 ## Glob and file-discovery limits
 
 These settings limit how many files and objects glob patterns can discover. Not all caps behave the same way when exceeded. Some abort the query, while others fall back to a slower discovery path.
@@ -106,7 +122,7 @@ These settings limit how many files and objects glob patterns can discover. Not 
 $$$esql-external-max-listed-objects$$$
 
 `esql.external.max_listed_objects` {applies_to}`stack: preview 9.6+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Hard cap on objects visited while listing a glob, including keys that don't match the pattern and keys dropped by exclusion. Applied independently to each glob listing. A comma-separated resource of N globs therefore does N listings, and a rewrite-empty fallback can list the same glob again. The kept-files cap (`esql.external.max_discovered_files`) is shared across that list.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Hard cap on objects visited while listing a glob, including keys that don't match the pattern and keys dropped by exclusion. Applied independently to each glob listing. A comma-separated resource of N globs therefore does N listings, and a rewrite-empty fallback can list the same glob again. A `_file.*` LIKE does not shrink this count. The kept-files cap (`esql.external.max_discovered_files`) is shared across that list.
 
     - **Default:** `10000000`
     - **Valid values:** `1` to `100000000`
@@ -114,7 +130,7 @@ $$$esql-external-max-listed-objects$$$
 $$$esql-external-max-discovered-files$$$
 
 `esql.external.max_discovered_files`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Hard cap on files kept after listing filters (`_file.*`) during glob expansion before the query aborts. Protects against degenerate globs. An explicit value overrides the formula and is not clipped by heap. Planning memory for kept files is charged to the request circuit breaker, which remains the backstop if the cap is raised beyond what the node can hold.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Hard cap on files kept after listing filters during glob expansion before the query aborts. The cap counts files that survive partition value filters, case-sensitive `_file.*` LIKE, and closed-range folder filters, not every listed key. Protects against degenerate globs. An explicit value overrides the formula and is not clipped by heap. Planning memory for kept files is charged to the request circuit breaker, which remains the backstop if the cap is raised beyond what the node can hold. Refer to [Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
 
     - **Default:** 15% of the node's max heap at startup divided by about 1180 bytes per kept file, minimum `25000` and maximum `10000000`
     - **Valid values:** `1` to `10000000`
@@ -126,6 +142,14 @@ $$$esql-external-max-glob-expansion$$$
 
     - **Default:** `100`
     - **Valid values:** `1` to `10000`
+
+$$$esql-external-max-directory-listings$$$
+
+`esql.external.max_directory_listings` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Ceiling on directory listings (`listChildren`) issued during one partition-pruning walk. When the walk would exceed this, it stops descending and either finishes surviving folders or falls back to a flat listing of the prefix. Finish `listObjects` pages are not counted. Comma-separated resources share this ceiling. Raise this so a wide Hive tree (many unfiltered prefixes above a time partition) can complete the walk instead of flattening the whole prefix.
+
+    - **Default:** `3000`
+    - **Valid values:** `1` to `1000000`
 
 ## Read safety
 
@@ -157,6 +181,33 @@ $$$esql-external-schema-max-fields$$$
 
     The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. Parquet files wider than 100,000 columns can still be refused, because the planner reads a footer at that limit to check the declared types. With `dynamic: true`, each file's inferred schema is held to the limit as well.
 
+## Query CPU limit
+
+This setting limits how much CPU time a single query over an external source can use.
+
+$$$esql-external-max-query-cpu-time$$$
+
+`esql.external.max_query_cpu_time` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum CPU time of one query that reads an external source. The limit counts all the CPU time that the query is billed for, across every node: planning, split discovery, query execution, and reading data. A query that exceeds the limit is cancelled and isn't billed. The error names this setting and the limit. Enforcement is best effort, so a query can run past the limit before {{es}} notices.
+
+    - **Default:** `-1`
+    - **Valid values:** A time value, such as `120s`. `-1` and `0` mean no limit.
+
+$$$esql-external-max-query-cpu-time-enforcement$$$
+
+:::{dropdown} How the limit is enforced
+{{es}} enforces the limit from measured CPU time only, which is never more than the CPU time spent. A query that stays under the limit is never cancelled. {{es}} checks the limit in three places:
+
+- After planning. A query whose planning alone exceeds the limit fails before it reads anything.
+- On each data node, while it reads. The node uses the value of the setting on that node, and fails its part of the query when its own CPU time alone exceeds the limit.
+- On the coordinating node. It adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
+
+The CPU time of the sub-plans of a query, such as those of `INLINE STATS` or `FORK`, counts toward the limit once the sub-plan runs on the coordinating node or reads an external source, including sub-plans that have finished. Sub-plans that read indices on data nodes aren't added. The step that merges the results of the sub-plans is checked against the CPU time of those sub-plans plus its own, and once it has finished, its CPU time counts toward the limit for the steps that run after it.
+
+{{es}} checks CPU time once per second, so a query that runs for less than a second can complete without being checked. A query that runs on many threads can exceed the limit by the CPU time that all of those threads spend in that second. A node whose operating system doesn't provide thread CPU time measures nothing, so the limit doesn't apply on that node. For testing, the `status_interval` query pragma shortens the check interval. While a limit is set, a longer value is ignored.
+
+:::
+
 ## Authentication
 
 These settings control which authentication modes data sources can use, and which endpoint hosts they can reach.
@@ -181,7 +232,7 @@ $$$esql-external-allowed-endpoint-hosts$$$
 
 ## Caching
 
-These settings control the external-source cache, which stores inferred schemas, file listings, and the footers of columnar files.
+These settings control the external-source cache, which stores inferred schemas, column statistics, file listings, and the footers of columnar files.
 
 $$$esql-external-cache-enabled$$$
 
@@ -229,6 +280,16 @@ $$$esql-external-cache-schema-ttl$$$
     - **Default:** `20m`
     - **Valid values:** A time value. `0` removes the limit on schemas, and the memoized dataset total stays on `esql.external.cache.listing.ttl`.
 
+$$$esql-external-cache-stats-max-extremum-size$$$
+
+`esql.external.cache.stats.max_extremum_size` {applies_to}`stack: preview 9.6+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Maximum byte width of a cached minimum or maximum value collected from CSV, TSV, or NDJSON reads for `keyword`, `text`, and `ip` columns. Values wider than this limit aren't stored; queries that need a withheld bound (such as `MIN`, `MAX`, or range filters on that column) read the file instead, while counts and other columns remain usable. Columnar formats such as Parquet read statistics from the file footer and aren't affected. Refer to [column statistics for text files](esql-data-federation-querying.md#column-statistics-for-text-files) for how cached statistics affect query reads.
+
+    - **Default:** `1kb`
+    - **Valid values:** A byte size from `0b` to `1mb`. `0b` withholds all non-empty bounds. Values below `16b` also withhold bounds for `ip` columns.
+
+    Configure the same value on every node; changes apply only to subsequent reads, not existing cache entries. Lower this setting to keep long values out of the statistics cache. Raise it to avoid re-reading files with long text values, bearing in mind that the cache weighs a file's whole statistics entry: an entry over the per-entry memory limit is dropped whole, row counts included, so a file with many columns can exceed it even when every single bound is within this limit.
+
 $$$esql-external-cache-footer-size$$$
 
 `esql.external.cache.footer.size` {applies_to}`stack: preview 9.6+`
@@ -240,7 +301,7 @@ $$$esql-external-cache-footer-size$$$
 $$$esql-external-cache-footer-parsed-size$$$
 
 `esql.external.cache.footer.parsed.size` {applies_to}`stack: preview 9.6+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Memory budget for cached deserialized footers, which avoid re-parsing a footer in every query phase. A parsed footer costs several times its serialized form and grows with column count rather than file size, so raise this when querying wide schemas across large file sets. Applies per columnar format reader, like `esql.external.cache.footer.size`.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Memory budget for cached deserialized footers, which avoid re-parsing a footer in every query phase. A parsed footer costs several times its serialized form and grows with column count rather than file size, so raise this when querying wide schemas across large file sets. Applies per columnar format reader, like `esql.external.cache.footer.size`. Parquet also keeps the split ranges derived from those footers in a second cache of this same size, so parsed Parquet data can use up to twice this budget, on top of `esql.external.cache.footer.size`.
 
     - **Default:** 1% of heap
     - **Valid values:** A percentage of heap or an absolute size
@@ -248,7 +309,7 @@ $$$esql-external-cache-footer-parsed-size$$$
 $$$esql-external-cache-footer-ttl$$$
 
 `esql.external.cache.footer.ttl` {applies_to}`stack: preview 9.6+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) How long a cached footer is kept after it was last read. Shared by the raw and parsed footer caches.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) How long a cached footer is kept after it was last read. Shared by the raw footer cache, the parsed footer cache, and Parquet's split-range cache.
 
     - **Default:** `5m`
     - **Valid values:** A positive time value
@@ -274,8 +335,4 @@ These settings supply the default for an {{esql}} query setting when a query doe
 
 $$$esql-query-settings-wildcards-match-datasets$$$
 
-`esql.query.settings.wildcards_match_datasets` {applies_to}`stack: preview 9.6+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether a wildcard in `FROM` also matches registered datasets. When `false`, a wildcard resolves to indices, data streams, aliases, and views, and a dataset is reached by its exact name. A query overrides this in the `_query` request body or with `SET wildcards_match_datasets`. Refer to [query across datasets and indices](esql-data-federation-querying.md#query-across-datasets-and-indices).
-
-    - **Default:** `false`
-    - **Valid values:** `true`, `false`
+- [`esql.query.settings.wildcards_match_datasets`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-datasets) {applies_to}`stack: preview 9.6+`

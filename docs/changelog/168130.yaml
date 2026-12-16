@@ -1,0 +1,5 @@
+area: Columnar
+issues: []
+pr: 168130
+summary: Fix realtime get with a document with a nested `columnar_stored` source
+type: bug

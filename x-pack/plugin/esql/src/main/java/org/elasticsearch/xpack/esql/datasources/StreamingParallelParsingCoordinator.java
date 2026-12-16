@@ -19,10 +19,10 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -171,6 +172,7 @@ public final class StreamingParallelParsingCoordinator {
             null,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             WarningSinks.NONE,
             StreamingSegmentatorAdmission.unbounded(),
             new NoopCircuitBreaker("streaming-parse-test"),
@@ -230,12 +232,13 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks
     ) throws IOException {
         return parallelRead(
@@ -253,6 +256,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             StreamingSegmentatorAdmission.unbounded(),
             new NoopCircuitBreaker("streaming-parse-test"),
@@ -283,12 +287,13 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -311,6 +316,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -341,12 +347,13 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -369,6 +376,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -393,12 +401,13 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -429,6 +438,7 @@ public final class StreamingParallelParsingCoordinator {
                 .maxRecordBytes(maxRecordBytes)
                 .stats(baseFileOffset, statsStripeSize, true)
                 .statsColumnScope(statsColumnScope)
+                .statsMaxExtremumBytes(statsMaxExtremumBytes)
                 .informationalWarningSink(warningSinks.informationalWarningSink())
                 .readCounters(formatCounters)
                 .build();
@@ -450,6 +460,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -473,12 +484,13 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -500,6 +512,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -522,12 +535,13 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         WarningSinks warningSinks,
         StreamingSegmentatorAdmission admission,
         CircuitBreaker breaker,
@@ -549,6 +563,7 @@ public final class StreamingParallelParsingCoordinator {
             captureSink,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             warningSinks,
             admission,
             breaker,
@@ -599,7 +614,7 @@ public final class StreamingParallelParsingCoordinator {
         private final ErrorPolicy errorPolicy;
         /** See {@link FormatReadContext#readSchema()}. {@code null} = per-file inference. */
         @Nullable
-        private final List<Attribute> readSchema;
+        private final List<DatasetField> readSchema;
         /**
          * The file's column names in file order, read from chunk 0 by {@link #captureFileHeaderColumns}.
          * Written on the segmentator thread before any chunk is dispatched and read by parser threads;
@@ -632,6 +647,8 @@ public final class StreamingParallelParsingCoordinator {
         /** Compressed file being decompressed; {@code null} in tests that only supply a stream. */
         @Nullable
         private final StorageObject storageObject;
+        /** One mtime for the whole file: empty is a non-answer, null is not yet probed. */
+        private final AtomicReference<Optional<Instant>> pinnedSourceMtime = new AtomicReference<>();
 
         private final ArrayBlockingQueue<PoolBuffer> bufferPool;
         /**
@@ -703,6 +720,7 @@ public final class StreamingParallelParsingCoordinator {
         private final long statsStripeSize;
         /** How much per-stripe statistics each chunk harvests (row count only / + projected / + all / nothing). */
         private final StripeColumnScope statsColumnScope;
+        private final int statsMaxExtremumBytes;
         /**
          * Where the chunks of this read hand their pieces of a stripe, so a stripe several chunks observed is
          * staged once rather than once per chunk. {@code null} when there is no sink to stage into or no stripe
@@ -722,12 +740,15 @@ public final class StreamingParallelParsingCoordinator {
         private final AtomicReference<Throwable> firstError = new AtomicReference<>();
         /**
          * Total outstanding tasks for this iterator: the segmentator (1, started at construction) plus
-         * one per parser that has started ({@link #consumeChunk}, including inline parse). Increment
-         * happens at the start of parse work, not at submit, so a rejected {@code execute} never leaves a
-         * stuck count. EOF reads this counter first: a 0 means the segmentator has exited, so a later
-         * {@code chunksDispatched} read is final. The reverse order can pair a stale dispatch count
-         * with a later zero and report EOF while chunks are still unconsumed. A queued unparsed chunk
-         * is not EOF: the consumer still sits behind {@code chunksDispatched}.
+         * one per parser that has started {@link #consumeChunk} with a real chunk (including inline
+         * parse). Increment happens at the start of parse work, not at submit, so a rejected
+         * {@code execute} never leaves a stuck count. A leftover empty-poll after an inline steal is
+         * not counted: it cannot produce pages, and counting it flipped {@code isExhausted()} false
+         * after drain already had every row (#164484). EOF reads this counter first: a 0 means the
+         * segmentator has exited, so a later {@code chunksDispatched} read is final. The reverse order
+         * can pair a stale dispatch count with a later zero and report EOF while chunks are still
+         * unconsumed. A queued unparsed chunk is not EOF: the consumer still sits behind
+         * {@code chunksDispatched}.
          */
         private final AtomicInteger tasksOutstanding;
         /** Executor used to spawn one parser task per dispatched chunk. */
@@ -738,6 +759,11 @@ public final class StreamingParallelParsingCoordinator {
          * incremented. Null in production.
          */
         volatile IntConsumer afterOfferBeforeDispatchCount;
+        /**
+         * Test-only. Invoked on the parser thread when {@link #consumeChunk} sees a leftover empty-poll.
+         * Null in production.
+         */
+        volatile Runnable afterEmptyPoll;
         /**
          * Bounds how far ahead of the consumer the segmentator may dispatch. {@link #pageQueues} is
          * indexed by {@code chunk.index % pageQueueRingSize}; without this semaphore a fast parser
@@ -828,12 +854,13 @@ public final class StreamingParallelParsingCoordinator {
             int parallelism,
             Executor executor,
             ErrorPolicy errorPolicy,
-            @Nullable List<Attribute> readSchema,
+            @Nullable List<DatasetField> readSchema,
             long baseFileOffset,
             int maxRecordBytes,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
             long statsStripeSize,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
             WarningSinks warningSinks
         ) {
             this(
@@ -851,6 +878,7 @@ public final class StreamingParallelParsingCoordinator {
                 captureSink,
                 statsStripeSize,
                 statsColumnScope,
+                statsMaxExtremumBytes,
                 warningSinks,
                 StreamingSegmentatorAdmission.unbounded(),
                 new NoopCircuitBreaker("streaming-parse-test"),
@@ -870,12 +898,13 @@ public final class StreamingParallelParsingCoordinator {
             int parallelism,
             Executor executor,
             ErrorPolicy errorPolicy,
-            @Nullable List<Attribute> readSchema,
+            @Nullable List<DatasetField> readSchema,
             long baseFileOffset,
             int maxRecordBytes,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
             long statsStripeSize,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
             WarningSinks warningSinks,
             StreamingSegmentatorAdmission admission,
             CircuitBreaker breaker,
@@ -898,6 +927,7 @@ public final class StreamingParallelParsingCoordinator {
                 captureSink,
                 statsStripeSize,
                 statsColumnScope,
+                statsMaxExtremumBytes,
                 warningSinks,
                 admission,
                 breaker,
@@ -917,12 +947,13 @@ public final class StreamingParallelParsingCoordinator {
             int parallelism,
             Executor executor,
             ErrorPolicy errorPolicy,
-            @Nullable List<Attribute> readSchema,
+            @Nullable List<DatasetField> readSchema,
             long baseFileOffset,
             int maxRecordBytes,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
             long statsStripeSize,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
             WarningSinks warningSinks,
             StreamingSegmentatorAdmission admission,
             CircuitBreaker breaker,
@@ -946,6 +977,7 @@ public final class StreamingParallelParsingCoordinator {
             this.statsStripeSize = statsStripeSize;
             this.stripeStaging = captureSink != null && statsStripeSize > 0 ? new StripeStatsStaging(captureSink) : null;
             this.statsColumnScope = statsColumnScope != null ? statsColumnScope : StripeColumnScope.PROJECTED;
+            this.statsMaxExtremumBytes = statsMaxExtremumBytes;
             this.warningSinks = warningSinks;
             this.bufferPoolSize = parallelism + 1;
             this.pageQueueRingSize = parallelism + 1;
@@ -1049,7 +1081,11 @@ public final class StreamingParallelParsingCoordinator {
                 try {
                     storageObject.close();
                 } catch (IOException e) {
-                    logger.warn("Failed to close storage object for [{}]", storageObject.path(), e);
+                    logger.warn(
+                        "Failed to close storage object for [{}]",
+                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                        e
+                    );
                 }
             }
         }
@@ -1078,7 +1114,11 @@ public final class StreamingParallelParsingCoordinator {
                 try {
                     stream.close();
                 } catch (Exception e) {
-                    logger.warn("Failed to release stream for [{}]", storageObject != null ? storageObject.path() : "<stream>", e);
+                    logger.warn(
+                        "Failed to release stream for [{}]",
+                        storageObject != null ? ExternalFailures.redactHttpUrl(storageObject.path().toString()) : "<stream>",
+                        e
+                    );
                 }
             }
         }
@@ -1103,7 +1143,11 @@ public final class StreamingParallelParsingCoordinator {
                     stream.close();
                 }
             } catch (Exception e) {
-                logger.warn("Failed to abort transport for [{}]", storageObject != null ? storageObject.path() : "<stream>", e);
+                logger.warn(
+                    "Failed to abort transport for [{}]",
+                    storageObject != null ? ExternalFailures.redactHttpUrl(storageObject.path().toString()) : "<stream>",
+                    e
+                );
             }
         }
 
@@ -1410,7 +1454,7 @@ public final class StreamingParallelParsingCoordinator {
         private void bindInferredSchema(byte[] buffer, int length) throws IOException {
             ByteArrayStorageObject firstChunkObj = chunkStorageObject(0, buffer, 0, length);
             SourceMetadata metadata = reader.metadata(firstChunkObj);
-            List<Attribute> schema = metadata == null ? null : metadata.schema();
+            List<DatasetField> schema = metadata == null ? null : metadata.schema();
             if (schema == null) {
                 return;
             }
@@ -1423,8 +1467,8 @@ public final class StreamingParallelParsingCoordinator {
                 // Per-file inference is held to schema_max_fields, so what it binds is already bounded.
                 if (readSchema != null) {
                     long bytes = 0;
-                    for (Attribute attribute : schema) {
-                        bytes += HeapEstimates.columnBytes(attribute.name().length());
+                    for (DatasetField attribute : schema) {
+                        bytes += HeapEstimates.columnBytes(attribute);
                     }
                     chargeRetainedSchema(bytes);
                 }
@@ -1489,9 +1533,8 @@ public final class StreamingParallelParsingCoordinator {
                 // are missing. Log the real cause at WARN so the two can be connected — this is the only place
                 // it is visible.
                 logger.warn(
-                    () -> "could not read header columns from the first chunk of ["
-                        + (storageObject == null ? "<stream>" : storageObject.path())
-                        + "]",
+                    "could not read header columns from the first chunk of [{}]",
+                    storageObject == null ? "<stream>" : ExternalFailures.redactHttpUrl(storageObject.path().toString()),
                     e
                 );
             }
@@ -1635,25 +1678,31 @@ public final class StreamingParallelParsingCoordinator {
         }
 
         /**
-         * Parses {@code chunk} if non-null. Always increments {@link #tasksOutstanding} at the start
-         * of this method (including an orphan empty-poll) so a submitted task is counted only once it
-         * runs. A null chunk is the orphan empty-poll: net zero, no POISON.
+         * Parses {@code chunk} if non-null. Increments {@link #tasksOutstanding} only for a real chunk
+         * so a submitted leftover that empty-polls after {@link #runOneQueuedInline} stole the FIFO
+         * head cannot flip {@link StreamingParallelIterator#isExhausted()} after drain (#164484).
+         * A null chunk is that orphan empty-poll: no page, no POISON, no counter.
          */
         private void consumeChunk(@Nullable Chunk chunk) {
+            if (chunk == null) {
+                Runnable afterPoll = afterEmptyPoll;
+                if (afterPoll != null) {
+                    afterPoll.run();
+                }
+                return;
+            }
             tasksOutstanding.incrementAndGet();
-            ArrayBlockingQueue<Page> queue = chunk == null ? null : pageQueues[chunk.index % pageQueueRingSize];
+            ArrayBlockingQueue<Page> queue = pageQueues[chunk.index % pageQueueRingSize];
             try {
-                if (chunk == null || closed.get() || firstError.get() != null) {
+                if (closed.get() || firstError.get() != null) {
                     return;
                 }
                 parseChunk(chunk, queue);
             } catch (Exception e) {
                 recordFirstError(e);
             } finally {
-                if (chunk != null) {
-                    chunk.buffer.release();
-                    putPoisonAndSignal(queue);
-                }
+                chunk.buffer.release();
+                putPoisonAndSignal(queue);
                 if (tasksOutstanding.decrementAndGet() == 0) {
                     signalReady();
                 }
@@ -1692,6 +1741,7 @@ public final class StreamingParallelParsingCoordinator {
                 .maxRecordBytes(maxRecordBytes)
                 .stats(chunkFileGlobalStart, statsStripeSize, chunk.last())
                 .statsColumnScope(statsColumnScope)
+                .statsMaxExtremumBytes(statsMaxExtremumBytes)
                 .statsStripeSink(stripeStaging)
                 .informationalWarningSink(warningSinks.informationalWarningSink())
                 .readCounters(formatCounters)
@@ -2481,6 +2531,36 @@ public final class StreamingParallelParsingCoordinator {
         }
 
         /**
+         * The source's last-modified, probed on first use and reused by every later chunk, so a store that
+         * serves no last-modified costs one metadata request per file rather than one per chunk -- GCS,
+         * Azure and http/https all re-enter {@code fetchMetadata()} whenever their {@code cachedLastModified}
+         * is still null, which for such an object is every call, and S3 is the one store that memoizes the
+         * non-answer. Either non-answer is final for this read, as it is for the row readers, which probe
+         * once at open and stop caching the file on a null or a throw.
+         */
+        @Nullable
+        private Instant pinnedSourceMtime() {
+            Optional<Instant> cached = pinnedSourceMtime.get();
+            if (cached == null) {
+                Optional<Instant> probed;
+                try {
+                    probed = Optional.ofNullable(storageObject.lastModified());
+                } catch (IOException e) {
+                    probed = Optional.empty(); // No pin, so the publish guard leaves the file a safe miss.
+                    // The throwable stays out: a store's own message can quote the signed URL back.
+                    logger.debug(
+                        "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                        e.getClass().getSimpleName()
+                    );
+                }
+                pinnedSourceMtime.compareAndSet(null, probed);
+                cached = pinnedSourceMtime.get();
+            }
+            return cached.orElse(null);
+        }
+
+        /**
          * Test-only accessor: returns {@code true} when at least one thread is parked on
          * {@link #dispatchPermits}. Used by close-path tests to deterministically wait for the
          * segmentator to reach the permit-acquire blocking site instead of relying on wall-clock sleeps.
@@ -2496,13 +2576,10 @@ public final class StreamingParallelParsingCoordinator {
             // the chunk under a fabricated mtime — risking a stale warm hit if the file later changes. A null
             // mtime leaves pinnedMtimeMillis at -1, so the chunk's stats are uncacheable (safe-miss). A real
             // last-modified (including a genuine EPOCH) still flows through and stays cacheable.
+            // Only a read that harvests needs the stamp, so one that does not never probes.
             Instant mtime = null;
-            if (storageObject != null) {
-                try {
-                    mtime = storageObject.lastModified();
-                } catch (IOException e) {
-                    // Fall back to null — the chunk cannot be safely cached without a pinned mtime.
-                }
+            if (storageObject != null && captureSink != null && statsColumnScope != StripeColumnScope.NONE) {
+                mtime = pinnedSourceMtime();
             }
             return new ByteArrayStorageObject(path, buffer, offset, length, mtime);
         }

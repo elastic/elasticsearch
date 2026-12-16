@@ -42,6 +42,9 @@ public class ExpandedListRuleCoverageTests extends ESTestCase {
         "InjectRowPositionForRecordRef"
     );
 
+    /** Rules that make the scan that expands a column, after every other rule has run on a scan that reads file rows. */
+    private static final Set<String> MAKES_THE_EXPANDING_SCAN = Set.of("PushNestedExpandToExternalSource");
+
     /** Rules that do not act on a dataset scan. */
     private static final Set<String> NOT_ON_A_DATASET_SCAN = Set.of(
         "ReplaceSourceAttributes",
@@ -79,7 +82,7 @@ public class ExpandedListRuleCoverageTests extends ESTestCase {
         }
 
         Set<String> classified = new TreeSet<>();
-        for (Set<String> names : List.of(GUARDED, SAFE, NOT_ON_A_DATASET_SCAN)) {
+        for (Set<String> names : List.of(GUARDED, SAFE, MAKES_THE_EXPANDING_SCAN, NOT_ON_A_DATASET_SCAN)) {
             for (String name : names) {
                 assertTrue("[" + name + "] is classified twice", classified.add(name));
             }

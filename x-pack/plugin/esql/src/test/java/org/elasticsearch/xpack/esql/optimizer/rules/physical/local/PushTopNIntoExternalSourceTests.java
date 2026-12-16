@@ -96,6 +96,29 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
         assertEquals(items, ext.expandedList());
     }
 
+    /** With a dataset's expansion between the aggregate and the scan there is no scan below the aggregate to give the hint to. */
+    public void testTopNNotPushedOverADatasetExpansion() {
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///test.parquet",
+            "parquet",
+            List.of(USER_ID, DatasetExpansionFixtures.itemsColumn()),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        TopNExec direct = topN(USER_ID, Order.OrderDirection.ASC, 10, aggregateExec(USER_ID, scan, countStarAlias()));
+        assertNotNull(unwrap((TopNExec) applyRule(direct)).pushedTopN());
+
+        TopNExec topN = topN(
+            USER_ID,
+            Order.OrderDirection.ASC,
+            10,
+            aggregateExec(USER_ID, DatasetExpansionFixtures.expandItems(scan), countStarAlias())
+        );
+        assertSame(topN, applyRule(topN));
+    }
+
     public void testTopNPushedDescLimit5() {
         TopNExec topN = topN(USER_ID, Order.OrderDirection.DESC, 5, externalAggregate());
 

@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunctio
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -59,6 +60,8 @@ public final class LogicalVerifier extends PostOptimizationPhasePlanVerifier<Log
         );
         checkKnnRuntimeSearchSupported(optimizedPlan, failures, minimumVersion);
         checkRuntimeMatchOptionsSupported(optimizedPlan, failures, minimumVersion);
+        // Needs the limit above each expansion, which a check of the node alone cannot see
+        DatasetNestedExpand.checkCanMoveIntoScan(optimizedPlan, failures);
         return failures;
     }
 

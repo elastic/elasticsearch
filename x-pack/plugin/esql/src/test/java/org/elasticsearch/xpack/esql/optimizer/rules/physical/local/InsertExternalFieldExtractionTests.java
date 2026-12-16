@@ -501,6 +501,22 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         assertEquals(items, narrowed.expandedList());
     }
 
+    /**
+     * The expansion goes into the scan after this rule, and nothing reads a column late from a scan that expands one, so a
+     * Top-N above a dataset's expansion leaves the scan as it is.
+     */
+    public void testNothingIsDeferredOverADatasetExpansion() {
+        Attribute id = field("id", DataType.LONG);
+        List<Attribute> schema = List.of(id, field("a", DataType.KEYWORD), field("b", DataType.KEYWORD), field("c", DataType.INTEGER));
+        List<Attribute> withItems = new ArrayList<>(schema);
+        withItems.add(DatasetExpansionFixtures.itemsColumn());
+        ExternalSourceExec source = parquetSource(withItems, null);
+        assertThat(applyRule(topN(id, 100, source), columnExtractorAwareRegistry()), instanceOf(ExternalFieldExtractExec.class));
+
+        TopNExec topN = topN(id, 100, DatasetExpansionFixtures.expandItems(source));
+        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
+    }
+
     public void testIdDoesNotPinDataColumn() {
         Attribute sortKey = field("ts", DataType.DATETIME);
         Attribute id = new ExternalMetadataAttribute(Source.EMPTY, ExternalMetadataColumns.ID, DataType.KEYWORD);

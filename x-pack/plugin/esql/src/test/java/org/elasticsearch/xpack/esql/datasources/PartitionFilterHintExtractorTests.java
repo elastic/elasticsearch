@@ -58,6 +58,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
@@ -89,6 +90,16 @@ public class PartitionFilterHintExtractorTests extends ESTestCase {
         assertEquals("year", pathHints.get(0).columnName());
         assertEquals(Operator.EQUALS, pathHints.get(0).operator());
         assertEquals(List.of(2024), pathHints.get(0).values());
+    }
+
+    /** A filter above NESTED_EXPAND is on element rows, so it does not narrow which folders are listed. */
+    public void testNoHintPastNestedExpand() {
+        String path = "s3://bucket/data/*.parquet";
+        UnresolvedExternalRelation rel = new UnresolvedExternalRelation(SRC, Literal.keyword(SRC, path), Map.of());
+        Expression year = new Equals(SRC, unresolved("year"), intLiteral(2024));
+        assertEquals(1, PartitionFilterHintExtractor.extract(new Filter(SRC, rel, year)).size());
+        LogicalPlan plan = new Filter(SRC, new NestedExpand(SRC, rel, unresolved("items")), year);
+        assertTrue(PartitionFilterHintExtractor.extract(plan).isEmpty());
     }
 
     public void testNotEqualsHint() {

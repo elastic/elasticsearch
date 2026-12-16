@@ -148,6 +148,12 @@ public final class NestedExpand extends AbstractNestedExpand {
             && (bound() == false || scope.path().equals(path) || scope.path().startsWith(path + "."));
     }
 
+    /** Child documents are read from the parent row. */
+    @Override
+    public String mustRunWhere() {
+        return "on the data nodes";
+    }
+
     @Override
     public NestedExpand replaceChild(LogicalPlan newChild) {
         return new NestedExpand(source(), newChild, target, path, expanded, paths);

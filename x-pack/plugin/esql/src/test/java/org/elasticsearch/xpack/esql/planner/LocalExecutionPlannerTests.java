@@ -186,6 +186,7 @@ import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.DatasetExpansionFixtures;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
@@ -531,6 +532,39 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         assertEquals("cannot read a scan that expands [items]", e.getMessage());
         assertThat(captured.get(), nullValue());
+    }
+
+    /** A dataset's expansion the last local rule did not move into the scan has nothing to run it, so the plan fails. */
+    public void testDatasetExpansionLeftInThePlanIsNotRun() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(
+            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
+        );
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            DatasetExpansionFixtures.itemsColumn()
+        );
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://test-bucket/f.parquet",
+            "file",
+            attributes,
+            Map.of(),
+            Map.of(),
+            10
+        );
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> planner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                DatasetExpansionFixtures.expandItems(scan),
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            )
+        );
+        assertThat(e.getMessage(), containsString("was not moved into the dataset's scan"));
     }
 
     public void testNoThresholdOnAFieldOfAnExpandedList() {

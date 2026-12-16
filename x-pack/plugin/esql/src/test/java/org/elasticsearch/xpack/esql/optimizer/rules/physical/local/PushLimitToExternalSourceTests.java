@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class PushLimitToExternalSourceTests extends ESTestCase {
@@ -91,6 +93,29 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
 
         assertSame(limit, applyRule(limit));
         assertEquals(FormatReader.NO_LIMIT, ext.pushedLimit());
+    }
+
+    /**
+     * The limit above a dataset's expansion counts element rows and stays; the copy the logical optimizer puts below it
+     * counts file rows and reaches the scan.
+     */
+    public void testOnlyTheLimitBelowADatasetExpansionReachesTheScan() {
+        ExternalSourceExec ext = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///test.parquet",
+            "parquet",
+            List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER), DatasetExpansionFixtures.itemsColumn()),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        LimitExec above = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(ext), literal(10), null);
+        assertSame(above, applyRule(above));
+
+        LimitExec copy = new LimitExec(Source.EMPTY, ext, literal(10), null);
+        LimitExec top = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(copy), literal(10), null);
+        DatasetNestedExpandExec expand = as(as(applyRule(top), LimitExec.class).child(), DatasetNestedExpandExec.class);
+        assertEquals(10, as(as(expand.child(), LimitExec.class).child(), ExternalSourceExec.class).pushedLimit());
     }
 
     public void testLimitNotPushedToNonExternalSource() {

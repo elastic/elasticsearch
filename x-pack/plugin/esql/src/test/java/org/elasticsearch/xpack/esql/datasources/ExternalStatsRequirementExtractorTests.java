@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 
@@ -80,6 +81,14 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
         LogicalPlan filter = new Filter(SRC, relation, new GreaterThan(SRC, unresolved("x"), intLiteral(5)));
         LogicalPlan limit = new Limit(SRC, intLiteral(10), filter);
         LogicalPlan plan = ungroupedAggregate(limit);
+
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan).isEmpty());
+    }
+
+    public void testNestedExpandBetweenStatsAndRelationDoesNotRequireEagerStats() {
+        // ... | NESTED_EXPAND items | STATS COUNT(*) counts elements, which no footer holds
+        LogicalPlan expand = new NestedExpand(SRC, externalRelation(PATH), unresolved("items"));
+        LogicalPlan plan = ungroupedAggregate(expand);
 
         assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan).isEmpty());
     }

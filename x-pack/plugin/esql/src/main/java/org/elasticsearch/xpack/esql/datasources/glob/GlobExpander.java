@@ -507,6 +507,27 @@ public final class GlobExpander {
     }
 
     /**
+     * Builds and compacts an eager-equivalent {@link FileList} from collected entries, sharing the same
+     * folder normalization, partition detection, and compaction helper as {@link #expandAndCompact}.
+     */
+    public static FileList compactedListingOf(List<StorageEntry> entries, String pattern, @Nullable Map<String, Object> config) {
+        String normalizedPath = normalizeFolders(pattern, config);
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        String basePath = StoragePath.of(normalizedPath).patternPrefix().toString();
+        return compactIfResolved(detectedFileListOf(entries, normalizedPath, partitionConfig), basePath);
+    }
+
+    private static FileList compactIfResolved(FileList expanded, String basePath) {
+        if (expanded.isResolved() == false || expanded.fileCount() == 0) {
+            return expanded;
+        }
+        if (expanded instanceof GenericFileList raw) {
+            return FileListCompactor.compact(basePath, raw);
+        }
+        return expanded;
+    }
+
+    /**
      * Expands a glob/comma pattern and compresses the result into a compact representation
      * (DictionaryFileList or DirectoryGroupedFileList). This is the primary entry point for the resolver.
      * Notices raised while listing ride on the returned {@link FileList#listingWarnings()}; nothing is emitted here
@@ -694,14 +715,7 @@ public final class GlobExpander {
             folderRange,
             maxDirectoryListings
         );
-        if (expanded.isResolved() == false || expanded.fileCount() == 0) {
-            return expanded;
-        }
-        if (expanded instanceof GenericFileList raw) {
-            String basePath = patternPrefixOf(normalizedPath, path, storagePath);
-            return FileListCompactor.compact(basePath, raw);
-        }
-        return expanded;
+        return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
     }
 
     /**
@@ -780,17 +794,7 @@ public final class GlobExpander {
             concurrency,
             isCancelled,
             fanOutExecutor,
-            ActionListener.wrap(expanded -> {
-                if (expanded.isResolved() == false || expanded.fileCount() == 0) {
-                    listener.onResponse(expanded);
-                    return;
-                }
-                if (expanded instanceof GenericFileList raw) {
-                    listener.onResponse(FileListCompactor.compact(basePath, raw));
-                } else {
-                    listener.onResponse(expanded);
-                }
-            }, listener::onFailure),
+            ActionListener.wrap(expanded -> listener.onResponse(compactIfResolved(expanded, basePath)), listener::onFailure),
             folderRange
         );
     }
@@ -827,17 +831,7 @@ public final class GlobExpander {
             concurrency,
             isCancelled,
             fanOutExecutor,
-            ActionListener.wrap(expanded -> {
-                if (expanded.isResolved() == false || expanded.fileCount() == 0) {
-                    listener.onResponse(expanded);
-                    return;
-                }
-                if (expanded instanceof GenericFileList raw) {
-                    listener.onResponse(FileListCompactor.compact(basePath, raw));
-                } else {
-                    listener.onResponse(expanded);
-                }
-            }, listener::onFailure),
+            ActionListener.wrap(expanded -> listener.onResponse(compactIfResolved(expanded, basePath)), listener::onFailure),
             folderRange,
             maxDirectoryListings
         );

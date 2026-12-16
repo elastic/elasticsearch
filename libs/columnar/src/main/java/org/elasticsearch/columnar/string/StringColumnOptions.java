@@ -22,6 +22,9 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  * @param dictionary when the column's values are named by ordinals rather than stored
  * @param summary    how much of what the column held it summarises for a later merge
  * @param chunkCodec what compresses the chunks the values are written in
+ * @param compressionLevel how hard {@code chunkCodec} works on those chunks, in
+ *                     [{@link ChunkCodec#MIN_COMPRESSION_LEVEL}, {@link ChunkCodec#MAX_COMPRESSION_LEVEL}]. The column does
+ *                     not record it, because reading a chunk does not depend on it. Compressed ordinal blocks do not use it.
  * @param sizes      the units the column's streams are written in
  * @param singleValued whether each document's blob is its value's own bytes rather than a
  *                     {@link StringBinaryPayload}. Unlike the other options it cannot change for a field: a merge
@@ -38,6 +41,7 @@ public record StringColumnOptions(
     DictionaryPolicy dictionary,
     SummaryPolicy summary,
     ChunkCodec chunkCodec,
+    int compressionLevel,
     Sizes sizes,
     boolean singleValued,
     boolean enableSkipIndex,
@@ -50,12 +54,13 @@ public record StringColumnOptions(
         DictionaryPolicy dictionary,
         SummaryPolicy summary,
         ChunkCodec chunkCodec,
+        int compressionLevel,
         Sizes sizes,
         boolean singleValued,
         boolean enableSkipIndex,
         boolean enablePlainSkipIndex
     ) {
-        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, 0);
+        this(dictionary, summary, chunkCodec, compressionLevel, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, 0);
     }
 
     /**
@@ -102,6 +107,20 @@ public record StringColumnOptions(
             if (plainChunks == null || escapeChunks == null) {
                 throw new IllegalArgumentException("chunk bounds are required");
             }
+        }
+
+        /** These sizes with both compressed streams closed at {@code targetBytes}, each keeping its cap on values. */
+        public Sizes withChunkTargetBytes(int targetBytes) {
+            return new Sizes(
+                valuesPerBlock,
+                new ChunkBounds(targetBytes, plainChunks.maxValues()),
+                new ChunkBounds(targetBytes, escapeChunks.maxValues()),
+                packedOrdinalBlockSize,
+                compressedOrdinalBlockSize,
+                escapeRankBlockSize,
+                slotCountsBlockSize,
+                lengthBlockSize
+            );
         }
 
         /** Blocks are addressed by shifting, so every block size is a power of two within the format's bounds. */
@@ -226,6 +245,7 @@ public record StringColumnOptions(
         DEFAULT_DICTIONARY,
         DEFAULT_SUMMARY,
         ChunkCodec.ZSTD,
+        ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
         DEFAULT_SIZES,
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
@@ -243,6 +263,7 @@ public record StringColumnOptions(
         DictionaryPolicy.NONE,
         SummaryPolicy.NONE,
         ChunkCodec.ZSTD,
+        ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
         new Sizes(
             DEFAULT_VALUES_PER_BLOCK,
             PAYLOAD_PLAIN_CHUNKS,
@@ -268,6 +289,7 @@ public record StringColumnOptions(
         if (chunkCodec == null) {
             throw new IllegalArgumentException("a chunk codec is required; use ChunkCodec.IDENTITY to store the bytes as they are");
         }
+        ChunkCodec.checkCompressionLevel(compressionLevel);
         if (sizes == null) {
             throw new IllegalArgumentException("sizes are required; use StringColumnOptions.DEFAULT_SIZES for the measured ones");
         }
@@ -286,6 +308,7 @@ public record StringColumnOptions(
             dictionaryPolicy,
             summaryPolicy,
             chunkCodec,
+            compressionLevel,
             sizes,
             singleValued,
             enableSkipIndex,
@@ -300,7 +323,23 @@ public record StringColumnOptions(
             dictionary,
             summary,
             chunkCodec,
+            compressionLevel,
             other,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            membershipBitsPerValue
+        );
+    }
+
+    /** These options with a different compression level, which trades write time for a smaller column. */
+    public StringColumnOptions withCompressionLevel(int level) {
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            level,
+            sizes,
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
@@ -314,6 +353,7 @@ public record StringColumnOptions(
             dictionary,
             summary,
             chunkCodec,
+            compressionLevel,
             sizes,
             singleValued,
             enableSkipIndex,
@@ -328,6 +368,7 @@ public record StringColumnOptions(
             dictionary,
             summary,
             chunkCodec,
+            compressionLevel,
             sizes,
             singleValued,
             false,
@@ -341,6 +382,7 @@ public record StringColumnOptions(
             dictionary,
             summary,
             chunkCodec,
+            compressionLevel,
             sizes,
             singleValued,
             enableSkipIndex,
@@ -355,6 +397,7 @@ public record StringColumnOptions(
             dictionary,
             summary,
             chunkCodec,
+            compressionLevel,
             sizes,
             singleValued,
             enableSkipIndex,

@@ -182,6 +182,7 @@ import org.elasticsearch.injection.guice.Module;
 import org.elasticsearch.injection.guice.ModulesBuilder;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.monitor.MonitorService;
+import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.monitor.fs.FsHealthService;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.monitor.metrics.AnalyzerMetrics;
@@ -1971,6 +1972,14 @@ class NodeConstruction {
     ) {
         GatewayMetaState gatewayMetaState = new GatewayMetaState();
         FsHealthService fsHealthService = new FsHealthService(settings, clusterService.getClusterSettings(), threadPool, nodeEnvironment);
+        NodeHealthService nodeHealthService = NodeHealthService.combine(
+            Stream.concat(
+                Stream.of(fsHealthService),
+                pluginsService.filterPlugins(ClusterCoordinationPlugin.class)
+                    .map(ClusterCoordinationPlugin::getNodeHealthService)
+                    .flatMap(Optional::stream)
+            ).toList()
+        );
 
         DiscoveryModule module = new DiscoveryModule(
             settings,
@@ -1987,7 +1996,7 @@ class NodeConstruction {
             environment.configDir(),
             gatewayMetaState,
             rerouteService,
-            fsHealthService,
+            nodeHealthService,
             circuitBreakerService,
             compatibilityVersions,
             featureService,

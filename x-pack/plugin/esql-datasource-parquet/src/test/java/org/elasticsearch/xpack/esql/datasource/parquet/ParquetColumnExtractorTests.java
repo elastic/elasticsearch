@@ -463,9 +463,9 @@ public class ParquetColumnExtractorTests extends ESTestCase {
     }
 
     /**
-     * A DECLARED column whose file type cannot be read as declared (int64 for a declared ip) follows the policy on the
-     * deferred path as on the eager one: {@code fail_fast} fails, a lenient policy null-fills with one detail however
-     * many batches are extracted.
+     * A DECLARED column whose file type cannot be read as declared (int64 for a declared boolean) follows the policy on
+     * the deferred path as on the eager one: {@code fail_fast} fails, a lenient policy null-fills with one detail
+     * however many batches are extracted.
      */
     public void testDeferredDeclaredUncoercibleColumnFollowsErrorMode() throws IOException {
         byte[] data = writeSingleInt64File(new long[] { 5L, 7L, 9L });
@@ -475,13 +475,13 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, loadFooter(so), ErrorPolicy.STRICT)) {
             Exception e = expectThrows(
                 Exception.class,
-                () -> extractor.extract(new String[] { "v" }, new DataType[] { DataType.IP }, positions, blockFactory)
+                () -> extractor.extract(new String[] { "v" }, new DataType[] { DataType.BOOLEAN }, positions, blockFactory)
             );
-            assertThat(e.getMessage(), containsString("cannot be read as its declared type [ip]"));
+            assertThat(e.getMessage(), containsString("cannot be read as its declared type [boolean]"));
         }
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, loadFooter(so), ErrorPolicy.PERMISSIVE)) {
             for (int batch = 0; batch < 2; batch++) {
-                Block[] blocks = extractor.extract(new String[] { "v" }, new DataType[] { DataType.IP }, positions, blockFactory);
+                Block[] blocks = extractor.extract(new String[] { "v" }, new DataType[] { DataType.BOOLEAN }, positions, blockFactory);
                 try (Block block = blocks[0]) {
                     assertTrue(block.areAllValuesNull());
                 }
@@ -491,7 +491,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         assertEquals(
             "one detail across batches, got: " + warnings,
             1,
-            warnings.stream().filter(w -> w.equals("column [v]: [long] in the file, [ip] in the query")).count()
+            warnings.stream().filter(w -> w.equals("column [v]: [long] in the file, [boolean] in the query")).count()
         );
         assertTrue(
             "the eager scan's summary, got: " + warnings,

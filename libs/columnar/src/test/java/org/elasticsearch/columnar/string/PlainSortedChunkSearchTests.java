@@ -26,6 +26,12 @@ import static org.hamcrest.Matchers.lessThan;
 
 public class PlainSortedChunkSearchTests extends ColumnarStringTestCase {
 
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
+
     private static final int VALUES_PER_BLOCK = 128;
 
     private static StringColumnOptions.Sizes smallChunks() {

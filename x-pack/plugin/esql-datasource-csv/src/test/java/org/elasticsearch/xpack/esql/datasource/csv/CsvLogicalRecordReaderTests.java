@@ -26,6 +26,8 @@ import java.util.function.IntSupplier;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
+import static org.hamcrest.Matchers.instanceOf;
+
 /**
  * Pins the per-record byte accounting that {@link CsvLogicalRecordReader} exposes via
  * {@link CsvLogicalRecordReader#lastRecordBytes()} / {@link CsvLogicalRecordReader#bytesRead()}.

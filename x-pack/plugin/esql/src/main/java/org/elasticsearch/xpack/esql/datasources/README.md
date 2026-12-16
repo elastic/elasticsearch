@@ -403,16 +403,19 @@ masked as a partial-stats result". Users who want to keep their buffered rows mu
    coordinator-only plans (single-split EXTERNAL reads under the default adaptive distribution) where
    there is no exchange source handler under the task's session id for the cascade above to find.
 
-`TransportEsqlAsyncStopAction` flips `EsqlExecutionInfo#markPartial` only when at least one of the two
-paths reports it actually transitioned a still-running unit of work — `finishSessionEarly` returning
-`true`, or `runStopHooks` returning `true`. Any other "STOP fired while task was registered" signal
-would be a lie about a possibly complete result (for example, when the task is in the async-store
-persistence window between final compute and `onResponse`). Stop hooks that fire on already-finished
-buffers report `false` and never mark a complete response partial.
+The response is marked partial (`EsqlExecutionInfo#markPartial`) only when a path provably cuts live work,
+and the mark goes in before the cut can let the query complete and store its async response:
+`runStopHooks` marks it itself when a hook cut a driver, and `finishSessionEarly` runs its `onInterrupt`
+callback (the mark) before finishing an exchange that still takes input. An exchange that takes no more
+input, or none registered, is not marked: any other "STOP fired while task was registered" signal would
+be a lie about a possibly complete result (for example, when the task is in the async-store persistence
+window between final compute and `onResponse`). Stop hooks that fire on already-finished buffers report
+`false` and never mark a complete response partial. A STOP that finds nothing to cut is marked by
+`ComputeService#completeIfStopped`, or by `SubPlansExecutor` when it skips a branch.
 
 The hook also records the cut on the buffer, in the same transition that lets the query complete. The
-driver's final status carries it into the result, so `is_partial` is set even when the query stores its
-async response before `TransportEsqlAsyncStopAction` gets to `markPartial`.
+driver's final status carries it into the result, so `is_partial` is set even if the mark above lost the
+race with the query storing its async response.
 
 ### A note on the opt-in "always return partial on first cancel"
 

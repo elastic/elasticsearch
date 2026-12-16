@@ -868,13 +868,9 @@ final class CsvLogicalRecordReader {
      */
     private int drainOpenQuote(int counted, int ch, boolean consumed) throws IOException {
         int current = ch;
-        boolean pendingEscape = false;
-        boolean skipCurrent = consumed;
+        boolean pendingEscape = consumed;
         while (true) {
-            if (skipCurrent) {
-                skipCurrent = false;
-                failIfLineBreak(current);
-            } else if (pendingEscape) {
+            if (pendingEscape) {
                 pendingEscape = false;
                 failIfLineBreak(current);
             } else if (escapeAware && current == escapeChar) {
@@ -907,13 +903,9 @@ final class CsvLogicalRecordReader {
      */
     private int drainPhysicalLineAware(int counted, int ch, boolean consumed) throws IOException {
         int current = ch;
-        boolean pendingEscape = false;
-        boolean skipCurrent = consumed;
+        boolean pendingEscape = consumed;
         while (true) {
-            if (skipCurrent) {
-                skipCurrent = false;
-                failIfLineBreak(current);
-            } else if (pendingEscape) {
+            if (pendingEscape) {
                 pendingEscape = false;
                 failIfLineBreak(current);
             } else if (escapeAware && current == escapeChar) {

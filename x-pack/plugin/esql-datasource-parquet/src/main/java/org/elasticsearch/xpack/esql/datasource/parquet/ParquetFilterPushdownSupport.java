@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -270,9 +271,29 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         return canConvert(expr, dt -> dt != DataType.IP && TYPE_SUPPORTED.test(dt));
     }
 
+    /** True when {@code expr} is structurally a bare {@code CIDR_MATCH} or {@code NOT(CIDR_MATCH)}. */
+    static boolean isRootCidrStructure(Expression expr) {
+        return (expr instanceof Not not ? not.field() : expr) instanceof CIDRMatch;
+    }
+
+    /** True when {@code expr} is a root {@code CIDR_MATCH} or {@code NOT(CIDR_MATCH)} with valid intervals. */
+    static boolean isRootCidr(Expression expr) {
+        Expression inner = expr instanceof Not not ? not.field() : expr;
+        return inner instanceof CIDRMatch cm && ParquetPushedExpressions.parseCidrIntervals(cm) != null;
+    }
+
     private static boolean canConvert(Expression expr, Predicate<DataType> typeSupported) {
+        return canConvert(expr, typeSupported, true);
+    }
+
+    private static boolean canConvert(Expression expr, Predicate<DataType> typeSupported, boolean atRoot) {
         if (PushdownPredicates.allPushdownLiteralsAgree(expr) == false) {
             return false;
+        }
+        // CIDR_MATCH is pushed only at a conjunct root (bare or direct NOT) so nested CIDR leaves
+        // inside compounds stay RECHECK without pulling extra columns into earlier cast stages.
+        if (atRoot && isRootCidr(expr)) {
+            return typeSupported.test(DataType.IP);
         }
         if (expr instanceof EsqlBinaryComparison bc) {
             if (PushdownPredicates.isComparison(bc, typeSupported) == false) {
@@ -326,13 +347,13 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             return PushdownPredicates.isMvCompare(mvCompare, typeSupported);
         }
         if (expr instanceof And and) {
-            return canConvert(and.left(), typeSupported) || canConvert(and.right(), typeSupported);
+            return canConvert(and.left(), typeSupported, false) || canConvert(and.right(), typeSupported, false);
         }
         if (expr instanceof Or or) {
-            return canConvert(or.left(), typeSupported) && canConvert(or.right(), typeSupported);
+            return canConvert(or.left(), typeSupported, false) && canConvert(or.right(), typeSupported, false);
         }
         if (expr instanceof Not not) {
-            return canConvert(not.field(), typeSupported);
+            return canConvert(not.field(), typeSupported, false);
         }
         if (expr instanceof StartsWith sw) {
             return PushdownPredicates.isStartsWith(sw, dt -> dt == DataType.KEYWORD) && literalValueOf(sw.prefix()) != null;

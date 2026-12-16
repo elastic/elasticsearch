@@ -633,12 +633,26 @@ final class ParquetColumnDecoding {
     }
 
     /**
+     * Format-aware {@link DeclaredTypeCoercions#needsBlockCast} for Parquet: delegates coercion admissibility
+     * to {@link ParquetFormatReader#supportsParquetDeclaredCoercion} so Parquet-only pairs (such as
+     * {@code LONG -> IP}) trigger block casting without widening shared {@link DeclaredTypeCoercions#supports}.
+     */
+    static boolean needsBlockCast(@Nullable DataType fileType, DataType declared, boolean hasDeclaredFormat) {
+        return DeclaredTypeCoercions.needsBlockCast(
+            fileType,
+            declared,
+            hasDeclaredFormat,
+            ParquetFormatReader.supportsParquetDeclaredCoercion(fileType, declared)
+        );
+    }
+
+    /**
      * Whether the batch decode of {@code info} can fail or warn on a value, so it must not run over rows a filter
-     * has already dropped. A {@link DeclaredTypeCoercions#needsBlockCast} column decodes at its file type and casts
+     * has already dropped. A {@link #needsBlockCast} column decodes at its file type and casts
      * after the filter, so only that decode counts: a string parse, or a {@code MICROS} scale to {@code date_nanos}.
      */
     static boolean decodeCanFailOrWarn(ColumnInfo info) {
-        DataType decoded = DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+        DataType decoded = needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
             ? info.fileEsqlType()
             : info.esqlType();
         return (decoded == DataType.DATETIME && datetimeDecodeFor(info) == DatetimeDecode.STRING_PARSE)
@@ -1438,7 +1452,7 @@ final class ParquetColumnDecoding {
         }
         DataType declared = info.esqlType();
         DataType fileElementType = info.fileEsqlType();
-        if (DeclaredTypeCoercions.needsBlockCast(fileElementType, declared, info.dateFormatter() != null)) {
+        if (needsBlockCast(fileElementType, declared, info.dateFormatter() != null)) {
             // The recursion decodes at the file's own element type and owns the drop notice for this read; this
             // frame deliberately keeps no tally of its own, since it never reaches the row loops below.
             Block physical = readListColumnInternal(

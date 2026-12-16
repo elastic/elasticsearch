@@ -295,6 +295,24 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate.inputs(), hasSize(0));
     }
 
+    public void testListsOfListsAndOfMapsAreNotReadByTheShortForm() {
+        DatasetField struct = DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)));
+        List<DatasetField> columns = List.of(
+            DatasetField.value("question", KEYWORD, true),
+            DatasetField.list("lists", true, DatasetField.list("e", true, struct)),
+            DatasetField.list("maps", true, DatasetField.map("e", true, DatasetField.value("k", KEYWORD, true), struct))
+        );
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns)
+            .minimumTransportVersion(NestedPredicate.VERSION);
+        error(analyzer, "FROM dns | WHERE NESTED_ANY(lists._element.ttl < 60)", containsString("Unknown column [lists._element.ttl]"));
+        error(analyzer, "FROM dns | WHERE NESTED_ANY(maps._value.ttl < 60)", containsString("Unknown column [maps._value.ttl]"));
+        error(
+            analyzer,
+            "FROM dns | WHERE NESTED_ANY(lists, lists._element.ttl < 60)",
+            containsString("Unknown column [lists._element.ttl]")
+        );
+    }
+
     public void testListOfValuesIsNotACollection() {
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
             project(),

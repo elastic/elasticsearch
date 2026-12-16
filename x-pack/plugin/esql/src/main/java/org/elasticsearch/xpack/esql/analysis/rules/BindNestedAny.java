@@ -502,8 +502,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     private static SortedMap<String, DatasetField> leavesOf(DatasetFieldAttribute column) {
-        DatasetField element = column.field().element();
-        return element == null ? new TreeMap<>() : element.leaves();
+        return listOfStructs(column) ? column.field().element().leaves() : new TreeMap<>();
     }
 
     /** The list column of {@code input} that a child read below a dataset's list names, or {@code null} for another attribute. */

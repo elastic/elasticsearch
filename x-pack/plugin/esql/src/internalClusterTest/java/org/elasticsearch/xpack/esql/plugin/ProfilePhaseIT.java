@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.apache.logging.log4j.Level;
+import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.PlanProfile;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
@@ -17,6 +19,8 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.session.SubPlans;
+import org.elasticsearch.xpack.esql.view.DeleteViewAction;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -150,6 +154,52 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
         // lang is id % 3, so only the multiple of 3 has a lang that is not one of the ids below 5
         try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+        }
+    }
+
+    /**
+     * A named subquery that two filters read is a subquery in each of them once the query is analyzed, and runs in one phase like
+     * {@link #testSameSubqueryRunsInOnePhase}.
+     */
+    @TestLogging(value = SUB_PLANS_LOGGER + ":DEBUG", reason = "asserts that a sub-plan takes the result of another one")
+    public void testNamedSubqueryInTwoFiltersRunsInOnePhase() {
+        createIndex();
+        String query = """
+            LET low_ids = (FROM emps | WHERE id < 5 | KEEP id);
+            FROM emps
+            | WHERE id IN (FROM low_ids)
+            | WHERE lang NOT IN (FROM low_ids)
+            | KEEP id
+            | SORT id
+            """;
+        EsqlQueryResponse.Profile twice = profileTakingAResult(query, 1);
+        assertThat(phases(twice), contains("subplan-0", "main"));
+        assertThat(planPhases(twice), contains("subplan-0", "main"));
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+        }
+    }
+
+    /**
+     * A view that two filters read is a subquery in each of them too, and runs in one phase.
+     */
+    @TestLogging(value = SUB_PLANS_LOGGER + ":DEBUG", reason = "asserts that a sub-plan takes the result of another one")
+    public void testViewInTwoFiltersRunsInOnePhase() {
+        createIndex();
+        String query = """
+            FROM emps
+            | WHERE id IN (FROM low_ids)
+            | WHERE lang NOT IN (FROM low_ids)
+            | KEEP id
+            | SORT id
+            """;
+        try (Releasable view = createView("low_ids", "FROM emps | WHERE id < 5 | KEEP id")) {
+            EsqlQueryResponse.Profile twice = profileTakingAResult(query, 1);
+            assertThat(phases(twice), contains("subplan-0", "main"));
+            assertThat(planPhases(twice), contains("subplan-0", "main"));
+            try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+                assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+            }
         }
     }
 
@@ -323,6 +373,21 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
             prepareIndex("emps").setSource(Map.of("id", i, "lang", i % 3)).get();
         }
         client().admin().indices().prepareRefresh("emps").get();
+    }
+
+    private Releasable createView(String name, String query) {
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View(name, query, null, false))
+            )
+        );
+        return () -> assertAcked(
+            client().execute(
+                DeleteViewAction.INSTANCE,
+                new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { name }, false)
+            )
+        );
     }
 
     private EsqlQueryResponse.Profile profile(String query) {

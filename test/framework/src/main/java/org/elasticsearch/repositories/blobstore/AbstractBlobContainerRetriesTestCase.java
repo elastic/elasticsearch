@@ -22,6 +22,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.CountDown;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
@@ -166,25 +167,29 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
             }
         }, bytes));
 
-        try (InputStream inputStream = blobContainer.readBlob(randomRetryingPurpose(), "read_blob_max_retries")) {
-            final int readLimit;
-            final InputStream wrappedStream;
-            if (randomBoolean()) {
-                // read stream only partly
-                readLimit = randomIntBetween(0, bytes.length);
-                wrappedStream = Streams.limitStream(inputStream, readLimit);
-            } else {
-                readLimit = bytes.length;
-                wrappedStream = inputStream;
-            }
-            final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream));
-            logger.info("maxRetries={}, readLimit={}, byteSize={}, bytesRead={}", maxRetries, readLimit, bytes.length, bytesRead.length);
-            assertArrayEquals(Arrays.copyOfRange(bytes, 0, readLimit), bytesRead);
-            if (readLimit < bytes.length) {
-                // we might have completed things based on an incomplete response, and we're happy with that
-            } else {
-                assertTrue(countDown.isCountedDown());
-            }
+        InputStream inputStream = blobContainer.readBlob(randomRetryingPurpose(), "read_blob_max_retries");
+        final int readLimit;
+        final InputStream wrappedStream;
+        if (randomBoolean()) {
+            // read stream only partly
+            readLimit = randomIntBetween(0, bytes.length);
+            wrappedStream = Streams.limitStream(inputStream, readLimit);
+        } else {
+            readLimit = bytes.length;
+            wrappedStream = inputStream;
+        }
+        final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream, false));
+        logger.info("maxRetries={}, readLimit={}, byteSize={}, bytesRead={}", maxRetries, readLimit, bytes.length, bytesRead.length);
+        assertArrayEquals(Arrays.copyOfRange(bytes, 0, readLimit), bytesRead);
+        if (readLimit < bytes.length) {
+            // We might have completed things based on an incomplete response, and we're happy with that.
+            // When closing a stream we'll attempt to read the entire response (we received the content length for the full response)
+            // and fail since there is no set up for that.
+            // So we catch that exception here.
+            IOUtils.closeWhileHandlingException(inputStream);
+        } else {
+            assertTrue(countDown.isCountedDown());
+            IOUtils.close(inputStream);
         }
     }
 
@@ -236,33 +241,37 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
 
         final int position = randomIntBetween(0, bytes.length - 1);
         final int length = randomIntBetween(0, randomBoolean() ? bytes.length : Integer.MAX_VALUE);
-        try (InputStream inputStream = blobContainer.readBlob(randomRetryingPurpose(), "read_range_blob_max_retries", position, length)) {
-            final int readLimit;
-            final InputStream wrappedStream;
-            if (randomBoolean()) {
-                // read stream only partly
-                readLimit = randomIntBetween(0, length);
-                wrappedStream = Streams.limitStream(inputStream, readLimit);
-            } else {
-                readLimit = length;
-                wrappedStream = inputStream;
-            }
-            final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream));
-            logger.info(
-                "maxRetries={}, position={}, length={}, readLimit={}, byteSize={}, bytesRead={}",
-                maxRetries,
-                position,
-                length,
-                readLimit,
-                bytes.length,
-                bytesRead.length
-            );
-            assertArrayEquals(Arrays.copyOfRange(bytes, position, Math.min(bytes.length, position + readLimit)), bytesRead);
-            if (readLimit == 0 || (readLimit < length && readLimit == bytesRead.length)) {
-                // we might have completed things based on an incomplete response, and we're happy with that
-            } else {
-                assertTrue(countDown.isCountedDown());
-            }
+        InputStream inputStream = blobContainer.readBlob(randomRetryingPurpose(), "read_range_blob_max_retries", position, length);
+        final int readLimit;
+        final InputStream wrappedStream;
+        if (randomBoolean()) {
+            // read stream only partly
+            readLimit = randomIntBetween(0, length);
+            wrappedStream = Streams.limitStream(inputStream, readLimit);
+        } else {
+            readLimit = length;
+            wrappedStream = inputStream;
+        }
+        final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream, false));
+        logger.info(
+            "maxRetries={}, position={}, length={}, readLimit={}, byteSize={}, bytesRead={}",
+            maxRetries,
+            position,
+            length,
+            readLimit,
+            bytes.length,
+            bytesRead.length
+        );
+        assertArrayEquals(Arrays.copyOfRange(bytes, position, Math.min(bytes.length, position + readLimit)), bytesRead);
+        if (readLimit == 0 || (readLimit < length && readLimit == bytesRead.length)) {
+            // We might have completed things based on an incomplete response, and we're happy with that.
+            // When closing a stream we'll attempt to read the entire response (we received the content length for the full response)
+            // and fail since there is no set up for that.
+            // So we catch that exception here.
+            IOUtils.closeWhileHandlingException(inputStream);
+        } else {
+            assertTrue(countDown.isCountedDown());
+            IOUtils.close(inputStream);
         }
     }
 

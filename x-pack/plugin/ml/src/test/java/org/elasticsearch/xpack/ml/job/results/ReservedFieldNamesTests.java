@@ -27,5 +27,7 @@ public class ReservedFieldNamesTests extends ESTestCase {
         assertFalse(ReservedFieldNames.isValidFieldName("event"));
         assertFalse(ReservedFieldNames.isValidFieldName("event.ingested"));
         assertFalse(ReservedFieldNames.isValidFieldName("event.ingested.foo"));
+        // only the event.ingested path is ML-owned; a top-level "ingested" field does not clash with it
+        assertTrue(ReservedFieldNames.isValidFieldName("ingested"));
     }
 }

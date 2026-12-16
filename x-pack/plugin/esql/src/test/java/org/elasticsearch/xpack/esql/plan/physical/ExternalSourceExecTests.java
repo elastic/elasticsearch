@@ -7,18 +7,31 @@
 
 package org.elasticsearch.xpack.esql.plan.physical;
 
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.UnaryOperator;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Focused tests for {@link ExternalSourceExec#withAttributes(List)}: the attribute swap used by
@@ -118,6 +131,96 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertFalse("nodeProperties() must not contain the config map", exec.nodeProperties().contains(secretConfig));
         String rendered = exec.nodeString() + " " + exec.toString();
         assertFalse("EXPLAIN output must not contain the secret value", rendered.contains("PLAINTEXT_DO_NOT_LEAK_String"));
+    }
+
+    private static final DatasetField ITEMS = DatasetField.list(
+        "items",
+        true,
+        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
+    );
+
+    private static ExternalSourceExec plainScan() {
+        return new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/file.parquet",
+            "parquet",
+            List.of(field("id", DataType.LONG), field("items.qty", DataType.LONG)),
+            Map.of(),
+            Map.of(),
+            10
+        );
+    }
+
+    /** Every method that returns a copy of the scan, with an argument that changes something else. */
+    private static Map<String, UnaryOperator<ExternalSourceExec>> copies() {
+        Map<String, UnaryOperator<ExternalSourceExec>> copies = new HashMap<>();
+        copies.put("withMatchInitialPage", e -> e.withMatchInitialPage(null));
+        copies.put("withSplits", e -> e.withSplits(List.of()));
+        copies.put("withFileList", e -> e.withFileList(null));
+        copies.put("withSchemaMap", e -> e.withSchemaMap(Map.of()));
+        copies.put("withPagedListing", e -> e.withPagedListing(true));
+        copies.put("withListingContinuation", e -> e.withListingContinuation(null));
+        copies.put("withPushedFilter", e -> e.withPushedFilter("filter"));
+        copies.put("withPushedFilterAndExpressions", e -> e.withPushedFilterAndExpressions("filter", List.of()));
+        copies.put("withPushedLimit", e -> e.withPushedLimit(5));
+        copies.put("withAttributes", e -> e.withAttributes(List.of()));
+        copies.put("withPushedTopN", e -> e.withPushedTopN(null));
+        copies.put("withUnifiedSchema", e -> e.withUnifiedSchema(null));
+        copies.put("withDeferredExtraction", ExternalSourceExec::withDeferredExtraction);
+        copies.put("withDatasetName", e -> e.withDatasetName("ds"));
+        copies.put("withDeclaredReadSpec", e -> e.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("a", "b"))));
+        copies.put("withEstimatedRowSize", e -> e.withEstimatedRowSize(99));
+        copies.put("withPruningConditions", e -> e.withPruningConditions(List.of(Literal.TRUE)));
+        copies.put("withExpandedList", e -> e.withExpandedList(e.expandedList()));
+        return copies;
+    }
+
+    /** A copy that lost the list would return one row per file row. */
+    public void testEveryCopyKeepsTheExpandedList() {
+        ExternalSourceExec scan = plainScan().withExpandedList(ITEMS);
+        copies().forEach((name, copy) -> assertEquals(name, ITEMS, copy.apply(scan).expandedList()));
+
+        PhysicalPlan rebuilt = scan.transformPropertiesOnly(Integer.class, size -> size == null ? null : size + 1);
+        assertNotSame(scan, rebuilt);
+        assertEquals(ITEMS, ((ExternalSourceExec) rebuilt).expandedList());
+    }
+
+    /** A new copy method fails here until it is in {@link #copies()}. Reflection sees only the public ones. */
+    public void testCopiesListsEveryCopyMethod() {
+        Set<String> declared = new TreeSet<>(Set.of("withEstimatedRowSize"));
+        for (Method method : ExternalSourceExec.class.getMethods()) {
+            if (method.getDeclaringClass() == ExternalSourceExec.class
+                && method.getReturnType() == ExternalSourceExec.class
+                && Modifier.isStatic(method.getModifiers()) == false) {
+                declared.add(method.getName());
+            }
+        }
+        assertEquals(declared, new TreeSet<>(copies().keySet()));
+    }
+
+    public void testExpandedListInEqualityAndNodeString() {
+        ExternalSourceExec plain = plainScan();
+        ExternalSourceExec expanding = plain.withExpandedList(ITEMS);
+        assertNotEquals(plain, expanding);
+        assertEquals(expanding, plain.withExpandedList(ITEMS));
+        assertEquals(expanding.hashCode(), plain.withExpandedList(ITEMS).hashCode());
+        assertThat(expanding.nodeString(), containsString("[expand=items]"));
+        assertThat(plain.nodeString(), not(containsString("[expand=")));
+    }
+
+    public void testScanWithExpandedListIsNotSerialized() {
+        ExternalSourceExec expanding = plainScan().withExpandedList(ITEMS);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
+        assertEquals("a scan that expands [items] cannot be sent to another node", e.getMessage());
+    }
+
+    public void testIsBelowExpandedList() {
+        ExternalSourceExec expanding = plainScan().withExpandedList(ITEMS);
+        assertTrue(expanding.isBelowExpandedList("items.qty"));
+        assertTrue("also when it was not requested", expanding.isBelowExpandedList("items.sku"));
+        assertFalse(expanding.isBelowExpandedList("id"));
+        assertFalse(expanding.isBelowExpandedList("items_total"));
+        assertFalse(plainScan().isBelowExpandedList("items.qty"));
     }
 
     private static FieldAttribute field(String name, DataType type) {

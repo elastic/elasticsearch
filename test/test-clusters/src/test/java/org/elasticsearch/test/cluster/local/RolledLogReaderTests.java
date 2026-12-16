@@ -22,6 +22,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,6 +45,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeNoException;
 import static org.junit.Assume.assumeTrue;
 
 public class RolledLogReaderTests {
@@ -261,10 +264,15 @@ public class RolledLogReaderTests {
                 try {
                     Path first = logs.resolve("test-cluster_index_search_slowlog-1.json.gz");
                     Files.delete(first);
-                    // Older Windows versions keep a deleted file's name until every handle to it is closed, and the reader
-                    // holds this one open, so nothing can be renamed into its slot.
-                    assumeFalse("filesystem keeps a deleted file listed while it is open", Files.exists(first));
-                    for (int i = 2; i <= 4; i++) {
+                    try {
+                        Files.move(logs.resolve("test-cluster_index_search_slowlog-2.json.gz"), first);
+                    } catch (FileAlreadyExistsException | AccessDeniedException e) {
+                        // Older Windows versions keep a deleted file's name until every handle to it is closed, and the reader
+                        // holds this one open, so nothing can be renamed into its slot. Files.exists can't detect this: it
+                        // reports such a file as missing.
+                        assumeNoException("filesystem keeps a deleted file's name while it is open", e);
+                    }
+                    for (int i = 3; i <= 4; i++) {
                         Files.move(
                             logs.resolve("test-cluster_index_search_slowlog-" + i + ".json.gz"),
                             logs.resolve("test-cluster_index_search_slowlog-" + (i - 1) + ".json.gz")

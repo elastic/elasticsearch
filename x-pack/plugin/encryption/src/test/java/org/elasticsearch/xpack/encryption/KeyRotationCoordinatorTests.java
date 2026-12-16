@@ -796,6 +796,68 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         );
     }
 
+    /**
+     * The master never unwraps with the metadata's password id, so it follows the active password id even after the old password was
+     * removed, such as in the same reload or before a failover to this node.
+     */
+    public void testPasswordRotationSubmittedWhenOldPasswordIsNotConfigured() {
+        FeatureService featureService = mock(FeatureService.class);
+        when(featureService.clusterHasFeature(any(), any())).thenReturn(true);
+        MockSecureSettings secure = new MockSecureSettings();
+        secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, "v2");
+        secure.setString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v2", "new-password-fips");
+
+        ProjectEncryptionKeyMetadata existing = new ProjectEncryptionKeyMetadata(
+            Map.of("k1", entry(0L)),
+            "k1",
+            PASSWORD_ID,
+            Map.of(),
+            NO_OP_ENCRYPTION
+        );
+        setup(
+            clusterStateWith(existing, true),
+            0L,
+            TimeValue.timeValueDays(30),
+            TimeValue.timeValueMinutes(1),
+            featureService,
+            List.of(),
+            Settings.builder().setSecureSettings(secure).build()
+        );
+
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", clusterStateWith(existing, true), clusterStateWith(null, true)));
+
+        ArgumentCaptor<KeyRotationCoordinator.KeyRotationTask> task = ArgumentCaptor.forClass(KeyRotationCoordinator.KeyRotationTask.class);
+        verify(taskQueue).submitTask(eq("update-project-encryption-key-password-id"), task.capture(), any());
+        assertEquals(new KeyRotationCoordinator.UpdatePasswordIdTask("v2", PASSWORD_ID), task.getValue());
+    }
+
+    /**
+     * A master that couldn't unwrap the key, such as a stateless master whose cluster secrets no longer have the password the key was
+     * persisted with, has no keys to carry into a password id update, so it doesn't submit one.
+     */
+    public void testPasswordRotationNotSubmittedWhenKeyIsDegraded() {
+        FeatureService featureService = mock(FeatureService.class);
+        when(featureService.clusterHasFeature(any(), any())).thenReturn(true);
+        MockSecureSettings secure = new MockSecureSettings();
+        secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, "v2");
+        secure.setString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v2", "new-password-fips");
+
+        ProjectEncryptionKeyMetadata degraded = ProjectEncryptionKeyMetadata.degraded("k1", PASSWORD_ID, NO_OP_ENCRYPTION, "cannot unwrap");
+        setup(
+            clusterStateWith(degraded, true),
+            0L,
+            TimeValue.timeValueDays(30),
+            TimeValue.timeValueMinutes(1),
+            featureService,
+            List.of(),
+            Settings.builder().setSecureSettings(secure).build()
+        );
+
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", clusterStateWith(degraded, true), clusterStateWith(null, true)));
+
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+    }
+
     public void testReloadImmediatelyTriggersInstallWhenActivePasswordActivated() {
         FeatureService featureService = mock(FeatureService.class);
         when(featureService.clusterHasFeature(any(), any())).thenReturn(true);
@@ -829,7 +891,6 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         );
         setup(clusterStateWith(existing, true), 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureService);
 
-        // Reload with v2 active and both passwords available so the rewrap (unwrap-v1 then wrap-v2) can succeed.
         MockSecureSettings rotated = new MockSecureSettings();
         rotated.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, "v2");
         rotated.setString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + PASSWORD_ID, PASSWORD_VALUE);
@@ -954,7 +1015,11 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         verify(taskQueue).submitTask(eq("re-encrypt-test_kc_custom"), isA(KeyRotationCoordinator.ReEncryptApplyTask.class), any());
     }
 
-    public void testTickDoesNotBeginRotationWhenOneIsAlreadyInFlight() {
+    /**
+     * A tick while an earlier begin-rotation is still queued submits another against the same active key, which the executor drops once
+     * the first has rotated.
+     */
+    public void testTickBeginsRotationAgainstCurrentActiveKey() {
         long generatedAt = 1_000_000_000L;
         long now = generatedAt + TimeValue.timeValueDays(30).millis() + 1;
         ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
@@ -969,11 +1034,13 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         coordinator.tick();
         coordinator.tick();
 
-        verify(taskQueue).submitTask(
-            eq("begin-project-encryption-key-rotation"),
-            isA(KeyRotationCoordinator.BeginRotationTask.class),
-            any()
+        ArgumentCaptor<KeyRotationCoordinator.KeyRotationTask> tasks = ArgumentCaptor.forClass(
+            KeyRotationCoordinator.KeyRotationTask.class
         );
+        verify(taskQueue, times(2)).submitTask(eq("begin-project-encryption-key-rotation"), tasks.capture(), any());
+        for (KeyRotationCoordinator.KeyRotationTask task : tasks.getAllValues()) {
+            assertEquals("k1", ((KeyRotationCoordinator.BeginRotationTask) task).expectedActiveKeyId());
+        }
     }
 
     public void testTickDoesNotBeginRotationWhenActiveKeyIsYoung() {

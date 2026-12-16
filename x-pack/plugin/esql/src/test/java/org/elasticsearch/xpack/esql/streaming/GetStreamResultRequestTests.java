@@ -7,17 +7,20 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 
+import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests the parameters of {@link GetStreamResultRequest}: what is accepted, what is rejected, and the values derived from them.
@@ -37,8 +40,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(request.hasRowLimit(), equalTo(false));
         assertThat(request.hasByteLimit(), equalTo(false));
         assertThat(request.statusOnly(), equalTo(false));
-        // an unset wait_timeout means no wait, as an unset wait_for_completion_timeout does in the async API
-        assertThat(request.waitTimeout().millis(), lessThanOrEqualTo(0L));
+        assertThat(request.waitTimeout(), equalTo(DEFAULT_WAIT_TIMEOUT));
     }
 
     public void testValidValues() {
@@ -57,6 +59,32 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(request.statusOnly(), equalTo(false));
     }
 
+    // ---- the result stream listener ----
+
+    public void testWithResultStreamListenerKeepsEveryOtherField() {
+        TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, 10_000));
+        GetStreamResultRequest original = new GetStreamResultRequest("id", 5, 10, 20, wait);
+        ActionListener<EsqlStreamQueryAction.ResultStream> listener = ActionListener.noop();
+
+        GetStreamResultRequest withListener = original.withResultStreamListener(listener);
+
+        assertThat(withListener.resultStreamListener(), sameInstance(listener));
+        assertThat(withListener.streamId(), equalTo("id"));
+        assertThat(withListener.offset(), equalTo(5L));
+        assertThat(withListener.maxRows(), equalTo(10L));
+        assertThat(withListener.maxBytes(), equalTo(20L));
+        assertThat(withListener.waitTimeout(), equalTo(wait));
+        assertThat("the original is not changed", original.resultStreamListener(), nullValue());
+    }
+
+    public void testTheListenerIsNotPartOfEquality() {
+        GetStreamResultRequest plain = new GetStreamResultRequest("id", 5, 10, 20, null);
+        GetStreamResultRequest withListener = plain.withResultStreamListener(ActionListener.noop());
+
+        assertThat(withListener, equalTo(plain));
+        assertThat(withListener.hashCode(), equalTo(plain.hashCode()));
+    }
+
     // ---- rejected values ----
 
     public void testNegativeOffsetIsRejected() {
@@ -72,6 +100,14 @@ public class GetStreamResultRequestTests extends ESTestCase {
         long negative = randomLongBetween(Long.MIN_VALUE, -2);
         expectThrows(IllegalArgumentException.class, containsString("[max_rows]"), () -> request(negative, NO_LIMIT));
         expectThrows(IllegalArgumentException.class, containsString("[max_bytes]"), () -> request(NO_LIMIT, negative));
+    }
+
+    public void testNegativeWaitTimeoutIsRejected() {
+        expectThrows(
+            IllegalArgumentException.class,
+            containsString("[wait_timeout] must be greater than or equal to 0"),
+            () -> new GetStreamResultRequest("id", 0, 1, 1, TimeValue.MINUS_ONE)
+        );
     }
 
     public void testWaitTimeoutUpperLimit() {

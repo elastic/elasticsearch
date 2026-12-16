@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -447,6 +448,21 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             if (fillType == type) {
                 return fillValue;
             }
+            // A whole number into an unsigned_long column. DataType.areCompatible is the predicate of a binary comparison, which keeps
+            // unsigned_long apart from the other numeric types, so it refuses this pair; filling converts one literal once, and
+            // COALESCE accepts it. A negative value is refused by the conversion, and the literal keeps the long encoding of
+            // unsigned_long values.
+            if (type == DataType.UNSIGNED_LONG
+                && fillType.isWholeNumber()
+                && fillValue instanceof Literal wholeNumber
+                && wholeNumber.value() instanceof Number number) {
+                try {
+                    long unsigned = NumericUtils.asLongUnsigned(DataTypeConverter.safeToUnsignedLong(number.longValue()));
+                    return new Literal(wholeNumber.source(), unsigned, DataType.UNSIGNED_LONG);
+                } catch (InvalidArgumentException e) {
+                    return null;
+                }
+            }
             // Type-compatible but different type (e.g. INTEGER fill into a LONG column): convert the literal once
             if (DataType.areCompatible(fillType, type) && fillValue instanceof Literal lit) {
                 DataType literalType = type.noText();
@@ -528,7 +544,8 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     /**
      * The targeted columns that were left unchanged - whatever the reason: the type has no default under
      * {@code DEFAULT}, the value's type is incompatible, the value is out of range for the column, a string could not be
-     * parsed into it, or the column is {@code null}-typed. {@code FILLNULL} never fails over any of these; they are all
+     * parsed into it, the column is {@code null}-typed, or it is an {@link UnsupportedAttribute} that a {@code *} swept up and that is
+     * not {@link UnsupportedAttribute#isAlwaysNull() always null}. {@code FILLNULL} never fails over any of these; they are all
      * reported by {@code WarnUnfillableFillNull}, so this list is what it warns about. Only meaningful once the node is
      * resolved.
      */
@@ -546,7 +563,11 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                 if (leftAloneByAllFields(attr) && namedTargets.contains(attr.name()) == false) {
                     continue;
                 }
-                if (attr.resolved() && filled.contains(attr.name()) == false) {
+                // An unsupported column that is always null holds nothing a fill would replace, so nothing was left unfilled.
+                if (attr instanceof UnsupportedAttribute unsupported && unsupported.isAlwaysNull()) {
+                    continue;
+                }
+                if ((attr.resolved() || attr instanceof UnsupportedAttribute) && filled.contains(attr.name()) == false) {
                     result.add(attr);
                 }
             }

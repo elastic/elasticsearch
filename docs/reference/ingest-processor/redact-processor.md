@@ -1,5 +1,8 @@
 ---
 navigation_title: "Redact"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/redact-processor.html
 ---
@@ -204,13 +207,19 @@ The username is redacted in the response.
 
 ## Grok watchdog [grok-watchdog-redact]
 
-The watchdog interrupts expressions that take too long to execute. When interrupted, the Redact processor fails with an error. The same [settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options) that control the Grok Watchdog timeout also apply to the Redact processor.
+Starting with {{es}} 9.5.9, 9.6.1, and 9.7.0, the Redact processor enforces the Grok watchdog timeout. Earlier versions did not enforce this timeout for Redact pattern matching, despite the documented behavior.
+
+The watchdog interrupts each individual search for a pattern match that exceeds `ingest.grok.watchdog.max_execution_time`, which defaults to `1s`. The limit applies to each search, rather than the total time spent redacting a field or processing a document. When interrupted, the Redact processor fails with `Grok pattern matching timed out`.
+
+Slow patterns that completed in earlier versions can fail after an upgrade. Test your pipelines with representative input and optimize slow patterns. For the impact and mitigation available for your deployment type, refer to [Redact processor enforces the Grok watchdog timeout](/release-notes/breaking-changes/redact-watchdog.md).
+
+Elastic manages the watchdog timeout in {{serverless-full}}. For self-managed and {{eck}} deployments, refer to the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
 
 
 ## Licensing [redact-licensing]
 
-The `redact` processor is a commercial feature that requires an appropriate license. For more information, refer to [https://www.elastic.co/subscriptions](https://www.elastic.co/subscriptions).
+In {{stack}}, the `redact` processor requires a Platinum or Enterprise [subscription](https://www.elastic.co/subscriptions).
 
-The `skip_if_unlicensed` option can be set on a redact processor to control behavior when the cluster’s license is not sufficient to run such a processor. `skip_if_unlicensed` defaults to `false`, and the redact processor will throw an exception if the cluster’s license is not sufficient. If you set the `skip_if_unlicensed` option to `true`, however, then the redact processor not throw an exception (it will do nothing at all) in the case of an insufficient license.
+If the cluster license is insufficient, the processor throws an exception by default. Set `skip_if_unlicensed` to `true` to skip the processor in that case.
 
 

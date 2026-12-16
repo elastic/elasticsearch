@@ -38,12 +38,15 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.http.HttpTransportSettings;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.XPackSettings;
@@ -60,6 +63,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.oteldata.otlp.OtlpUtils.keyValue;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -74,6 +78,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportActionTests {
+
+    private static final String DEFAULT_TARGET = "metrics-generic.otel-default";
+    private static final String FOO_TARGET = "metrics-foo.otel-default";
 
     private OTLPMetricsTransportAction metricsAction;
     private ClusterSettings clusterSettings;
@@ -456,6 +463,23 @@ public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportAction
     }
 
     /**
+     * Bulk rejects pre-built batches when a default or final pipeline applies, so such targets must take the doc-mode path,
+     * while a pipeline explicitly set to {@code _none} doesn't prevent batch indexing.
+     */
+    public void testBatchIndexingGateRejectsIngestPipelines() throws Exception {
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        List<DataPointGroupingContext.DataPointGroup> groups = collectGroups(
+            ExportMetricsServiceRequest.parseFrom(createMetricsRequest(createMetric()).getRequest().streamInput())
+        );
+        String target = "metrics-generic.otel-default";
+        String pipelineSetting = randomFrom(IndexSettings.DEFAULT_PIPELINE, IndexSettings.FINAL_PIPELINE).getKey();
+        Settings withPipeline = Settings.builder().put(pipelineSetting, "my-pipeline").build();
+        assertFalse(metricsAction.canUseBatchIndexing(true, timeSeriesProject(withPipeline, target), groups));
+        Settings withNoopPipeline = Settings.builder().put(pipelineSetting, IngestService.NOOP_PIPELINE_NAME).build();
+        assertTrue(metricsAction.canUseBatchIndexing(true, timeSeriesProject(withNoopPipeline, target), groups));
+    }
+
+    /**
      * {@code xpack.metrics.batch_indexing.enabled} turns batch indexing off for the OTLP endpoint only, while the cluster-wide
      * {@code indices.batch_indexing} kill switch turns it off for every ingestion path, including this one.
      */
@@ -475,6 +499,43 @@ public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportAction
 
         clusterSettings.applySettings(Settings.EMPTY);
         assertTrue(metricsAction.canUseBatchIndexing(true, projectMetadata, groups));
+    }
+
+    /**
+     * Requests with more than {@link OTLPMetricsTransportAction#MAX_METRICS_FOR_BATCH_INDEXING} distinct metric names take the
+     * doc-mode path; repeating a metric name, for example across data points with different attributes, doesn't count twice.
+     */
+    public void testBatchIndexingGateRejectsTooManyMetrics() throws Exception {
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        ProjectMetadata projectMetadata = timeSeriesProject(Settings.EMPTY, "metrics-generic.otel-default");
+        int limit = OTLPMetricsTransportAction.MAX_METRICS_FOR_BATCH_INDEXING;
+
+        List<DataPointGroupingContext.DataPointGroup> atLimit = collectGroups(requestWithMetrics(limit));
+        assertTrue(metricsAction.canUseBatchIndexing(true, projectMetadata, atLimit));
+
+        List<DataPointGroupingContext.DataPointGroup> overLimit = collectGroups(requestWithMetrics(limit + 1));
+        assertFalse(metricsAction.canUseBatchIndexing(true, projectMetadata, overLimit));
+    }
+
+    /**
+     * A request with {@code metricCount} distinct gauges, each with data points of two series, so every metric name occurs in
+     * two data-point groups.
+     */
+    private static ExportMetricsServiceRequest requestWithMetrics(int metricCount) {
+        List<Metric> metrics = new ArrayList<>();
+        for (int i = 0; i < metricCount; i++) {
+            metrics.add(
+                OtlpUtils.createGaugeMetric(
+                    "metric." + i,
+                    "",
+                    List.of(
+                        OtlpUtils.createDoubleDataPoint(1_000_000L, 0, List.of(keyValue("series", "a"))),
+                        OtlpUtils.createDoubleDataPoint(1_000_000L, 0, List.of(keyValue("series", "b")))
+                    )
+                )
+            );
+        }
+        return OtlpUtils.createMetricsRequest(metrics);
     }
 
     public void testAttributeFanoutReturns413() {
@@ -557,6 +618,63 @@ public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportAction
         var requests = bulkRequest.requests();
         assertThat(requests, hasSize(1));
         assertThat(requests.get(0).index(), equalTo(target));
+    }
+
+    /**
+     * Data points routed to several data streams are batch-indexed as long as every one of them supports it; a single target
+     * without a data stream yet sends the whole request down the doc-mode path.
+     */
+    public void testBatchIndexingGateWithMultipleTargets() throws Exception {
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        List<DataPointGroupingContext.DataPointGroup> groups = collectGroups(twoTargetsRequest());
+        assertTrue(metricsAction.canUseBatchIndexing(true, timeSeriesProject(Settings.EMPTY, DEFAULT_TARGET, FOO_TARGET), groups));
+        assertFalse(metricsAction.canUseBatchIndexing(true, timeSeriesProject(Settings.EMPTY, DEFAULT_TARGET), groups));
+    }
+
+    /** Each target data stream gets a pre-built batch of its own, holding the rows of the items that target it. */
+    public void testEscfBatchPerTarget() throws Exception {
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        OTLPMetricsTransportAction action = createMetricsAction(
+            Settings.EMPTY,
+            timeSeriesProject(Settings.EMPTY, DEFAULT_TARGET, FOO_TARGET)
+        );
+        clusterSettings.applySettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true).build());
+
+        BulkRequestBuilder bulkRequestBuilder = new BulkRequestBuilder(client);
+        action.prepareBulkRequest(new OTLPActionRequest(new BytesArray(twoTargetsRequest().toByteArray())), bulkRequestBuilder);
+
+        BulkRequest bulkRequest = bulkRequestBuilder.request();
+        Map<String, SourceBatch> batches = bulkRequest.takePreBuiltBatches();
+        try {
+            assertThat(batches.keySet(), containsInAnyOrder(DEFAULT_TARGET, FOO_TARGET));
+            assertThat(batches.get(DEFAULT_TARGET).docCount(), equalTo(1));
+            assertThat(batches.get(FOO_TARGET).docCount(), equalTo(2));
+            assertThat(bulkRequest.requests(), hasSize(3));
+            for (var request : bulkRequest.requests()) {
+                IndexRequest indexRequest = (IndexRequest) request;
+                assertSame(batches.get(indexRequest.index()), indexRequest.indexSource().sourceBatch());
+            }
+        } finally {
+            Releasables.close(batches.values());
+        }
+    }
+
+    /** One data point routed to {@link #DEFAULT_TARGET} and two routed to {@link #FOO_TARGET} by a data point attribute. */
+    private static ExportMetricsServiceRequest twoTargetsRequest() {
+        return OtlpUtils.createMetricsRequest(
+            List.of(keyValue("service.name", "svc")),
+            List.of(
+                OtlpUtils.createGaugeMetric(
+                    "cpu",
+                    "1",
+                    List.of(
+                        OtlpUtils.createDoubleDataPoint(0, 0, List.of(keyValue("core", "0"))),
+                        OtlpUtils.createDoubleDataPoint(0, 0, List.of(keyValue("core", "1"), keyValue("data_stream.dataset", "foo"))),
+                        OtlpUtils.createDoubleDataPoint(0, 0, List.of(keyValue("core", "2"), keyValue("data_stream.dataset", "foo")))
+                    )
+                )
+            )
+        );
     }
 
     private static List<DataPointGroupingContext.DataPointGroup> collectGroups(ExportMetricsServiceRequest request) throws Exception {

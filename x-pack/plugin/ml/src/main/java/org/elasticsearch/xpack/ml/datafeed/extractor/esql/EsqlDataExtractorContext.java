@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.query.QueryBuilder;
 
 import java.util.Map;
 
 /**
  * One extraction window of an ES|QL datafeed. {@code timeField} names both the time column of the query output and the source field
- * the request range filter targets; see {@link TimeColumn}.
+ * the request range filter targets; see {@link TimeColumn}. {@code extraFilters}, when not null, is required in addition to the
+ * range by the request filter.
  */
 record EsqlDataExtractorContext(
     String jobId,
@@ -23,5 +25,6 @@ record EsqlDataExtractorContext(
     long end,
     Map<String, String> headers,
     @Nullable String requiredSummaryCountField,
-    @Nullable String projectRouting
+    @Nullable String projectRouting,
+    @Nullable QueryBuilder extraFilters
 ) {}

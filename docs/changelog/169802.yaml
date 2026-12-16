@@ -1,0 +1,5 @@
+area: Columnar
+issues: []
+pr: 169802
+summary: Add experimental index settings to tune ColumNAR string compression
+type: feature

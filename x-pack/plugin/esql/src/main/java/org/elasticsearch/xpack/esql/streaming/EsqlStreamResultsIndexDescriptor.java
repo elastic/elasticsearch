@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.Version;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
@@ -61,6 +64,8 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String PAGE_SIZE_FIELD = "size";
     public static final String PAGE_TRANSPORT_VERSION_FIELD = "transport_version";
     public static final String PAGE_FIELD = "page";
+
+    public static final int METADATA_SEQ = -1;
 
     private static final int MAPPINGS_VERSION = 1;
 
@@ -198,5 +203,17 @@ public final class EsqlStreamResultsIndexDescriptor {
             .setOrigin(ESQL_ORIGIN)
             .setNetNew()
             .build();
+    }
+
+    /**
+     * The id of the document of one page: the stream id followed by the sequence number of the page. The metadata document of a
+     * stream has the stream id itself as its id. Whatever stores, reads or deletes a page names it with this.
+     */
+    public static String pageId(String streamId, long seq) {
+        return streamId + "_" + seq;
+    }
+
+    public static Client createSystemIndexClient(Client client, ProjectId projectId) {
+        return new OriginSettingClient(client.projectClient(projectId), ESQL_ORIGIN);
     }
 }

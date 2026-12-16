@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 public class KeyRotationExecutorTests extends ESTestCase {
 
@@ -104,7 +103,7 @@ public class KeyRotationExecutorTests extends ESTestCase {
         String newKeyId = ProjectEncryptionKeyMetadata.generateKeyId();
         long newGeneratedAt = activeBornAt + 1000L;
         Tuple<ClusterState, Void> result = executor.executeTask(
-            new KeyRotationCoordinator.BeginRotationTask(newKeyId, randomKey(), newGeneratedAt, new AtomicBoolean()),
+            new KeyRotationCoordinator.BeginRotationTask(newKeyId, randomKey(), newGeneratedAt, "k1"),
             state
         );
 
@@ -120,15 +119,37 @@ public class KeyRotationExecutorTests extends ESTestCase {
     public void testBeginRotationIsNoopWhenNoMetadata() {
         ClusterState state = stateWith(null);
         Tuple<ClusterState, Void> result = executor.executeTask(
-            new KeyRotationCoordinator.BeginRotationTask(
-                ProjectEncryptionKeyMetadata.generateKeyId(),
-                randomKey(),
-                0L,
-                new AtomicBoolean()
-            ),
+            new KeyRotationCoordinator.BeginRotationTask(ProjectEncryptionKeyMetadata.generateKeyId(), randomKey(), 0L, "active"),
             state
         );
         assertSame(state, result.v1());
+    }
+
+    /**
+     * A begin-rotation computed before the active key changed, such as a second one queued behind the first, is dropped rather than
+     * rotating again.
+     */
+    public void testBeginRotationDropsWhenActiveKeyChangedSinceSubmit() {
+        ProjectEncryptionKeyMetadata existing = new ProjectEncryptionKeyMetadata(
+            Map.of("k1", entry(100L)),
+            "k1",
+            PASSWORD_ID,
+            Map.of(),
+            NO_OP_ENCRYPTION
+        );
+        ClusterState rotated = executor.executeTask(
+            new KeyRotationCoordinator.BeginRotationTask("k2", randomKey(), 200L, "k1"),
+            stateWith(existing)
+        ).v1();
+
+        Tuple<ClusterState, Void> result = executor.executeTask(
+            new KeyRotationCoordinator.BeginRotationTask("k3", randomKey(), 300L, "k1"),
+            rotated
+        );
+
+        assertSame(rotated, result.v1());
+        assertEquals("k2", metadataOf(result.v1()).getActiveKeyId());
+        assertEquals(Set.of("k1", "k2"), metadataOf(result.v1()).getKeys().keySet());
     }
 
     public void testRotatePasswordUpdatesPasswordIdOnly() {
@@ -239,7 +260,7 @@ public class KeyRotationExecutorTests extends ESTestCase {
             NO_OP_ENCRYPTION
         );
         ClusterState rotated = executor.executeTask(
-            new KeyRotationCoordinator.BeginRotationTask("k3", randomKey(), 400L, new AtomicBoolean()),
+            new KeyRotationCoordinator.BeginRotationTask("k3", randomKey(), 400L, "k2"),
             stateWith(existing)
         ).v1();
 
@@ -384,7 +405,7 @@ public class KeyRotationExecutorTests extends ESTestCase {
     public void testLifecycleTasksAreDroppedWhileMasterHoldsNoKey() {
         ClusterState state = stateWith(degraded("k1"));
         for (KeyRotationCoordinator.KeyRotationTask task : List.of(
-            new KeyRotationCoordinator.BeginRotationTask("k2", randomKey(), 20L, new AtomicBoolean(true)),
+            new KeyRotationCoordinator.BeginRotationTask("k2", randomKey(), 20L, "k1"),
             new KeyRotationCoordinator.UpdatePasswordIdTask("v2", PASSWORD_ID),
             new KeyRotationCoordinator.RetireKeysTask(100L, "k1"),
             new KeyRotationCoordinator.ReEncryptApplyTask("handler", null, null, "k1", ActionListener.noop())

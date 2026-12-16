@@ -12,6 +12,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.RelationClass;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InSubquery;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -27,11 +28,13 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.Collections;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -311,7 +314,6 @@ public class LetResolverTests extends ESTestCase {
      * inlined into the parser's union for the {@code FROM}, rather than nested inside it as one opaque branch.
      */
     public void testMixedFromBindingBesideLiteralSubqueryIsFlat() {
-        assumeTrue("requires SUBQUERY_IN_FROM_COMMAND capability", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         LogicalPlan result = parseAndResolveLet("LET top3 = (FROM logs | LIMIT 3); FROM real_index, top3, (FROM other)");
 
         assertThat(result, instanceOf(UnionAll.class));
@@ -411,7 +413,7 @@ public class LetResolverTests extends ESTestCase {
         assertThat(((Limit) body).child(), instanceOf(UnresolvedMetadata.class));
         UnresolvedMetadata metadata = (UnresolvedMetadata) ((Limit) body).child();
         assertThat(metadata.metadataFields(), hasSize(1));
-        assertThat(metadata.metadataFields().get(0).name(), is("_index"));
+        assertThat(MetadataAttribute.metadataName(metadata.metadataFields().get(0)), is("_index"));
         assertUnresolvedRelation(metadata.child(), "employees,languages*,-languages_lookup");
     }
 
@@ -607,6 +609,36 @@ public class LetResolverTests extends ESTestCase {
         assertThat(relations, hasSize(2));
         assertThat(relations.get(1).indexMode(), is(IndexMode.LOOKUP));
         assertThat(relations.get(1).indexPattern().indexPattern(), is("lookup_idx"));
+    }
+
+    // -----------------------------------------------------------------------
+    // JOIN on a subquery: a bare name is short for FROM name
+    // -----------------------------------------------------------------------
+
+    /**
+     * {@code JOIN x} is short for {@code JOIN (FROM x)}, so a named subquery can be joined by its name.
+     */
+    public void testBindingAsSubqueryJoinTarget() {
+        assumeTrue("requires JOIN_ON_SUBQUERY_SHORT_FORMS capability", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_SHORT_FORMS.isEnabled());
+        LogicalPlan result = parseAndResolveLet("LET x = (FROM base | LIMIT 3); FROM main | JOIN x ON key");
+        SubqueryJoin subqueryJoin = as(result, SubqueryJoin.class);
+        assertUnresolvedRelation(subqueryJoin.left(), "main");
+        assertLimitOver(binding(subqueryJoin.right(), "x"), "base");
+    }
+
+    /**
+     * The bare target of {@code JOIN} is a {@code FROM} relation, so a named subquery shadows an index of the same name there
+     * too, and a name that isn't one is left for index resolution.
+     */
+    public void testSubqueryJoinTargetResolvesLikeFrom() {
+        assumeTrue("requires JOIN_ON_SUBQUERY_SHORT_FORMS capability", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_SHORT_FORMS.isEnabled());
+        LogicalPlan result = parseAndResolveLet("LET languages = (FROM base | LIMIT 3); FROM main | LEFT JOIN languages ON key");
+        assertLimitOver(binding(as(result, SubqueryJoin.class).right(), "languages"), "base");
+
+        result = parseAndResolveLet("LET x = (FROM base | LIMIT 3); FROM x | JOIN other ON key");
+        SubqueryJoin subqueryJoin = as(result, SubqueryJoin.class);
+        assertLimitOver(binding(subqueryJoin.left(), "x"), "base");
+        assertUnresolvedRelation(subqueryJoin.right(), "other");
     }
 
     // -----------------------------------------------------------------------

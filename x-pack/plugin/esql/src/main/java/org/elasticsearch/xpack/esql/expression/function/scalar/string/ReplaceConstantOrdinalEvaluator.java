@@ -91,7 +91,13 @@ final class ReplaceConstantOrdinalEvaluator implements ExpressionEvaluator {
 
     /** Replaces {@code entry} with either the idiom fast path or the real regex engine, whichever applies. */
     private BytesRef processEntry(BytesRef entry) {
-        return idiom != null ? ReplaceCaptureUntilDelimiter.process(entry, idiom) : Replace.process(entry, regex, literalPrefix, newStr);
+        return processEntry(entry, false);
+    }
+
+    private BytesRef processEntry(BytesRef entry, boolean noLineTerminators) {
+        return idiom != null
+            ? ReplaceCaptureUntilDelimiter.process(entry, idiom, noLineTerminators)
+            : Replace.process(entry, regex, literalPrefix, newStr);
     }
 
     @Override
@@ -105,8 +111,14 @@ final class ReplaceConstantOrdinalEvaluator implements ExpressionEvaluator {
                 }
                 // Dictionary path bailed (an entry triggered an exception). Fall through to per-row.
             }
-            return evalPerRow(page.getPositionCount(), strBlock);
+            return evalPerRow(page.getPositionCount(), strBlock, hasNoLineTerminators(strBlock));
         }
+    }
+
+    // One sweep over the page's bytes can clear every row of the (rare) line-terminator check;
+    // only worth doing if the fast path would otherwise run that check per row.
+    private boolean hasNoLineTerminators(BytesRefBlock strBlock) {
+        return idiom != null && idiom.tailDotAll() == false && ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(strBlock);
     }
 
     /**
@@ -154,7 +166,7 @@ final class ReplaceConstantOrdinalEvaluator implements ExpressionEvaluator {
      * {@code ReplaceConstantEvaluator} so behavior — nulls, multi-value warnings, and per-row exception
      * handling — matches the legacy path exactly.
      */
-    private Block evalPerRow(int positionCount, BytesRefBlock strBlock) {
+    private Block evalPerRow(int positionCount, BytesRefBlock strBlock, boolean noLineTerminators) {
         try (BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
             BytesRef strScratch = new BytesRef();
             position: for (int p = 0; p < positionCount; p++) {
@@ -171,7 +183,7 @@ final class ReplaceConstantOrdinalEvaluator implements ExpressionEvaluator {
                 }
                 BytesRef strVal = strBlock.getBytesRef(strBlock.getFirstValueIndex(p), strScratch);
                 try {
-                    result.appendBytesRef(processEntry(strVal));
+                    result.appendBytesRef(processEntry(strVal, noLineTerminators));
                 } catch (IllegalArgumentException e) {
                     warnings().registerException(e);
                     result.appendNull();

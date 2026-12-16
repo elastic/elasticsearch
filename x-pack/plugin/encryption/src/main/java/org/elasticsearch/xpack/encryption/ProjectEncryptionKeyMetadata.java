@@ -96,6 +96,9 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
 
         byte[] unwrap(byte[] wrappedPek, String passwordId);
 
+        /** Called when the key could not be wrapped for this node's persisted cluster state. */
+        default void onWrapForGatewayFailed(Exception e) {}
+
         /** Returns this node's {@link GatewayKeys}. */
         GatewayKeys gatewayKeys();
 
@@ -467,7 +470,13 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
             return gatewayChunk(copy.withoutHandlerProgress());
         }
 
-        GatewayBytes gw = getOrComputeWrappedKeys();
+        GatewayBytes gw;
+        try {
+            gw = getOrComputeWrappedKeys();
+        } catch (RuntimeException e) {
+            pekEncryption.onWrapForGatewayFailed(e);
+            throw e;
+        }
         Map<String, KeyEntry> wrappedEntries = HashMap.newHashMap(keys.size());
         for (Map.Entry<String, KeyEntry> e : keys.entrySet()) {
             wrappedEntries.put(e.getKey(), new KeyEntry(gw.wrappedByKeyId().get(e.getKey()), e.getValue().generatedAt()));

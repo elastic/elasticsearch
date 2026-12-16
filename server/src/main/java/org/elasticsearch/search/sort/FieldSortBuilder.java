@@ -302,7 +302,7 @@ public final class FieldSortBuilder extends SortBuilder<FieldSortBuilder> {
             builder.field(SORT_MODE.getPreferredName(), sortMode);
         }
         if (nestedSort != null) {
-            builder.field(NESTED_FIELD.getPreferredName(), nestedSort);
+            builder.field(NESTED_FIELD.getPreferredName(), nestedSort, params);
         }
         if (numericType != null) {
             builder.field(NUMERIC_TYPE.getPreferredName(), numericType);

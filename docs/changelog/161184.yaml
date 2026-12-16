@@ -1,5 +1,0 @@
-pr: 161184
-summary: Accept explicit null optional fields in OpenAI chat completion chunks
-area: Inference
-type: bug
-issues: []

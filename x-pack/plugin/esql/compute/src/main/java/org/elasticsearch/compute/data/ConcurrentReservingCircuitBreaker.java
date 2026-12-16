@@ -31,9 +31,11 @@ import java.util.concurrent.atomic.AtomicLongArray;
  * <ul>
  *     <li>The shared breaker's usage is always the bytes really held plus the reserve. It may over-count by the
  *     reserve (at most {@code 2 × chunk} once settled), never under-count.</li>
- *     <li>The reserve is only touched after the shared check has passed, so a trip leaves no local state behind.</li>
- *     <li>A charge of at least a chunk goes through exactly, without a refill: reserving more on top of it would
- *     only hold headroom that its own release refills anyway.</li>
+ *     <li>A charge the reserve doesn't cover returns what the reserve has to the shared breaker and then charges
+ *     the whole estimate there, so the shared breaker's usage grows by the rest plus any refill while its parent
+ *     checks see the full allocation. A trip leaves the reserve returned, which only frees headroom.</li>
+ *     <li>A charge of at least a chunk goes through without a refill: reserving more on top of it would only hold
+ *     headroom that its own release refills anyway.</li>
  *     <li>Releases refill the reserve. Once it grows past {@code 2 × chunk} it is trimmed back to {@code chunk};
  *     the gap between the two keeps a charge/release pair from bouncing to the shared breaker.</li>
  *     <li>Near the wrapped breaker's limit the refill tapers to a fraction of the remaining headroom, and below
@@ -103,12 +105,17 @@ public final class ConcurrentReservingCircuitBreaker implements CircuitBreaker, 
             breaker.addEstimateBytesAndMaybeBreak(bytes, label);
             return;
         }
-        if (tryTake(bytes)) {
+        long taken = takeUpTo(bytes);
+        if (taken == bytes) {
             return;
         }
+        if (taken > 0) {
+            // Return what was taken to the wrapped breaker, then charge the whole estimate: its usage grows only by
+            // the rest, while its parent checks (such as real memory) still see the full allocation. Charging the
+            // whole estimate with the taken bytes still counted would trip up to the reserve's size early.
+            breaker.addWithoutBreaking(-taken);
+        }
         long refill = bytes >= chunkBytes ? 0 : refillBytes(bytes);
-        // Throws before anything changes locally. A reserve smaller than bytes stays where it is: taking it would
-        // need a compensating give-back on a trip.
         breaker.addEstimateBytesAndMaybeBreak(bytes + refill, label);
         if (refill > 0) {
             giveBack(reserve.addAndGet(RESERVE, refill));
@@ -129,6 +136,22 @@ public final class ConcurrentReservingCircuitBreaker implements CircuitBreaker, 
     }
 
     /**
+     * Takes as much of {@code bytes} as the reserve holds, up to all of it.
+     *
+     * @return the bytes taken from the reserve
+     */
+    private long takeUpTo(long bytes) {
+        long current;
+        while ((current = reserve.get(RESERVE)) > 0) {
+            long take = Math.min(current, bytes);
+            if (reserve.compareAndSet(RESERVE, current, current - take)) {
+                return take;
+            }
+        }
+        return 0;
+    }
+
+    /**
      * Serves {@code bytes} from the reserve if it covers them.
      */
     private boolean tryTake(long bytes) {
@@ -144,14 +167,18 @@ public final class ConcurrentReservingCircuitBreaker implements CircuitBreaker, 
     /**
      * How much to reserve on top of a {@code bytes} charge: a full chunk while there is plenty of headroom, then a
      * fraction of the headroom left after the charge, then nothing. Reads only the wrapped breaker, never the real
-     * memory behind its parent.
+     * memory behind its parent. The wrapped breaker compares its usage times its overhead to its limit, so the
+     * headroom is measured in the same terms.
      */
     private long refillBytes(long bytes) {
         long limit = breaker.getLimit();
         if (limit < 0) {
             return chunkBytes; // no limit
         }
-        long headroom = limit - breaker.getUsed() - bytes;
+        double overhead = breaker.getOverhead();
+        // breakers that don't model an overhead report 0: measure their headroom in raw bytes
+        long effectiveLimit = overhead > 0 ? (long) (limit / overhead) : limit;
+        long headroom = effectiveLimit - breaker.getUsed() - bytes;
         if (headroom <= 0) {
             return 0;
         }

@@ -101,7 +101,7 @@ Add both settings to every node's keystore before you reload secure settings on 
 
 On {{ech}} and {{ece}}, the control plane configures the password on every node, so these checks don't normally come into play and this section is for information only.
 
-Starting with {{es}} 9.5.8 and 9.6.1, {{es}} enforces the password requirement in the following ways:
+Starting with {{es}} 9.5.9 and 9.6.1, {{es}} enforces the password requirement in the following ways:
 
 * Key creation waits for every master-eligible and data node to have a password. Until then, the elected master logs a warning that names the nodes without a password, lists them in the [health report](#cluster-state-encryption-key-health), and checks again periodically. During a rolling upgrade, the elected master also waits until every node is upgraded and logs a separate warning during that time.
 * After the key exists, a master-eligible or data node without a password can't join the cluster. The node logs a message containing `cannot join the cluster: the cluster uses a cluster state encryption key` and keeps retrying. To let it join, configure the password in its keystore, then restart the node or reload its secure settings. During a rolling upgrade, nodes that run an earlier version can join without a password because they don't run this check, so configure the password on each node before you upgrade it.
@@ -117,7 +117,9 @@ self: ga
 
 A master-eligible node without the password rejects cluster state updates but doesn't log an error itself. Instead, the elected master or another master-eligible node logs an error that names the affected node and contains `cannot wrap PEK for disk`. A data-only node logs the error itself. If most master-eligible nodes are affected, the cluster has no elected master, and the `cluster_state_encryption` health indicator reports an `unknown` status on every node.
 
-1. Find the nodes missing the password by running `bin/elasticsearch-keystore list` on each node, or by checking the logs for the node names in `cannot wrap PEK for disk` errors.
+Starting with {{es}} 9.5.9 and 9.6.1, a node that can't save the key logs a warning containing the message `this node cannot persist the cluster state encryption key` and leaves the cluster. The elected master logs that it removed the node with the reason `health check failed`. Until you change the node's secure settings, by reloading them or restarting the node, the node doesn't rejoin the cluster or take part in elections and it logs `this node is unhealthy` every 10 seconds.
+
+1. Find the nodes missing the password by running `bin/elasticsearch-keystore list` on each node, or by checking the logs for `this node cannot persist the cluster state encryption key` warnings or for the node names in `cannot wrap PEK for disk` errors.
 2. Add `cluster.state.encryption.password.<id>` and `cluster.state.encryption.active_password_id` to the keystore of each affected node. Any password works.
 3. Reload secure settings:
 
@@ -143,9 +145,32 @@ You don't need to configure an encryption password to upgrade an existing deploy
 * **{{eck}} deployments:** ECK doesn't provision the password. Before a feature first stores a managed secret, configure `cluster.state.encryption.password.<id>` and `cluster.state.encryption.active_password_id` through [ECK secure settings](docs-content://deploy-manage/security/k8s-secure-settings.md). ECK applies the change with a rolling restart.
 * **{{ech}} and {{ece}} deployments:** When an existing deployment is upgraded to 9.5 or later, the control plane provisions the password and reloads the secure settings automatically.
 
-If you upgrade to 9.5.8, 9.6.1, or later from an earlier version, and the deployment already has a cluster state encryption key, check that every master-eligible and data node has a password before you upgrade. To check whether a key exists, send `GET /_health_report/cluster_state_encryption` and look for `active_key_id` in the details. If the indicator reports an `unknown` status, the master isn't stable. Check the `master_is_stable` indicator, and if nodes are missing the password, follow [Recover a node that's missing the password](#cluster-state-encryption-recover-missing-password).
+If you upgrade to 9.5.9, 9.6.1, or later from an earlier version, and the deployment already has a cluster state encryption key, check that every master-eligible and data node has a password before you upgrade. To check whether a key exists, send `GET /_health_report/cluster_state_encryption` and look for `active_key_id` in the details. If the indicator reports an `unknown` status, the master isn't stable. Check the `master_is_stable` indicator, and if nodes are missing the password, follow [Recover a node that's missing the password](#cluster-state-encryption-recover-missing-password).
 
 Before the upgrade, a node without a password logs `cannot wrap PEK for disk` errors. A data node stays in the cluster, and a master-eligible node can lose elections. After the upgrade, a node without a password can't rejoin the cluster after it restarts until you configure the password. To find and fix these nodes, refer to [Recover a node that's missing the password](#cluster-state-encryption-recover-missing-password).
+
+### Encryption password configuration error [cluster-state-encryption-password-error]
+
+Every master-eligible and data node needs `cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>` in its keystore. If a node is missing either setting, it can't write cluster state to disk:
+
+* A master-eligible node repeatedly [drops out of the cluster](docs-content://troubleshoot/elasticsearch/discovery-troubleshooting.md) and rejoins. The elected master logs a `publication unexpectedly failed for node` warning that names the affected node and includes the cause.
+* A data-only node stays in the cluster and logs an `Exception occurred when storing new meta data` error that includes the cause.
+
+The cause looks like this:
+
+```text
+cannot wrap PEK for disk: [cluster.state.encryption.active_password_id] is not configured
+```
+
+If `cluster.state.encryption.active_password_id` is set but the keystore doesn't have the matching password, the cause looks like this instead:
+
+```text
+cannot wrap PEK for disk: secure setting [cluster.state.encryption.password.<id>] is not configured
+```
+
+Starting with {{es}} 9.5.9 and 9.6.1, a node in this state can't rejoin the cluster. It logs a message containing `cannot join the cluster: the cluster uses a cluster state encryption key` and keeps retrying.
+
+To fix this, follow [Recover a node that's missing the password](#cluster-state-encryption-recover-missing-password).
 
 ### Rotate the encryption password [cluster-state-encryption-password-rotation]
 
@@ -155,7 +180,7 @@ self: ga
 
 You can rotate each node's password independently without restarting {{es}}. The following procedure rotates the password on one node. Repeat it for any other nodes whose passwords you want to rotate. Keep a node's old password available until that node has rewrapped its on-disk copy of the cluster state encryption key with the new password.
 
-A node rewraps its copy the next time it rewrites the global cluster metadata on its disk, for example after a cluster settings update, a master election, or a change to the key. Index and mapping changes don't cause this. A change to the elected master's active password ID, or the next automatic key rotation, always causes this on every node. If you rotate the passwords on several nodes, rotate the elected master last, so that its change rewraps the copies on the other nodes too.
+A node rewraps its copy the next time it rewrites the global cluster metadata on its disk, for example after a restart, a cluster settings update, a master election, or a change to the key. Index and mapping changes don't cause this. A change to the elected master's active password ID, or the next automatic key rotation, always causes this on every node. If you rotate the passwords on several nodes, rotate the elected master last, so that its change rewraps the copies on the other nodes too.
 
 1. Add the new password to the node's local {{es}} keystore. For example, to use the password ID `v2`:
 
@@ -199,11 +224,11 @@ A node rewraps its copy the next time it rewrites the global cluster metadata on
 
 The `cluster_state_encryption` health indicator reports on the status of the cluster state encryption:
 
-* **Green**: encryption is either working normally, or hasn't been configured (which is expected on most self-managed clusters that haven't set a password).
+* **Green**: encryption is either working normally, or hasn't been configured (which is expected on most self-managed clusters that haven't set a password). A node that has a password but isn't the elected master also reports green while the elected master waits for nodes without a password before it creates the key.
 * **Yellow**: a master-eligible or data node has no usable password once the key exists, so it can't persist the key to disk, the elected master is waiting for nodes without a password before it creates the key, or the elected master holds no key and nothing is encrypted yet.
 * **Red**: the elected master holds no key and encrypted secrets are stored. They can't be decrypted until the key is back.
 
-The health report is calculated by the node that receives the request. Only the elected master knows which nodes it's waiting for: send the request to the elected master to see them in `nodes_without_password`.
+The health report is calculated by the node that receives the request, and only the elected master reports that it's waiting for nodes. To check whether key creation is waiting, find the elected master with `GET /_cat/master`, then send `GET /_health_report/cluster_state_encryption` directly to that node. The nodes it's waiting for are listed in `nodes_without_password`.
 
 ### If the elected master holds no key [cluster-state-encryption-master-without-key]
 

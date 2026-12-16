@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
@@ -57,7 +58,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (plan instanceof Eval eval) {
             return scopeEval(eval, childrenOutput);
         }
-        return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, childrenOutput, Set.of()));
+        return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, plan, childrenOutput, Set.of()));
     }
 
     /** Each assignment sees the columns the earlier assignments of the same {@code EVAL} define. */
@@ -68,15 +69,15 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Set<String> assigned = new HashSet<>();
         List<Alias> fields = new ArrayList<>();
         for (Alias field : eval.fields()) {
-            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, childrenOutput, assigned)));
+            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, eval, childrenOutput, assigned)));
             assigned.add(field.name());
         }
         return fields.equals(eval.fields()) ? eval : new Eval(eval.source(), eval.child(), fields);
     }
 
-    private static Expression scope(NestedAny nested, List<Attribute> childrenOutput, Set<String> assigned) {
+    private static Expression scope(NestedAny nested, LogicalPlan plan, List<Attribute> childrenOutput, Set<String> assigned) {
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
-            Attribute field = nestedField(attribute, childrenOutput, assigned);
+            Attribute field = nestedField(attribute, plan, childrenOutput, assigned);
             return field == null ? attribute : field;
         });
     }
@@ -209,9 +210,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * Whether a column the query defined has this name. The column of a runtime field of the parent documents that shares the
      * child's name is not one: it is beside the child, not a replacement of it.
      */
-    private static boolean queryColumnReplaces(List<Attribute> output, String name) {
+    private static boolean queryColumnReplaces(LogicalPlan plan, List<Attribute> output, String name) {
         for (Attribute column : output) {
-            if (column.synthetic() || column.name().equals(name) == false) {
+            if (column.synthetic() || column.name().equals(name) == false || isDatasetCollectionColumn(column, plan)) {
                 continue;
             }
             if (column instanceof FieldAttribute field
@@ -321,7 +322,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (scope.conflict() != null) {
                 throw error(nested, "NESTED_ANY cannot read [" + scope.path() + "]: " + scope.conflict());
             }
-            if (replacedByColumn(input.output(), scope.path())) {
+            if (replacedByColumn(input, scope.path())) {
                 throw error(nested, "NESTED_ANY cannot use [" + scope.path() + "]: a column of that name replaces it here");
             }
             if (NestedRowChecks.fromLookupIndex(input, field.id())) {
@@ -333,17 +334,35 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /** Whether a column of the query, not a private schema entry, has this name. */
-    private static boolean replacedByColumn(List<Attribute> output, String name) {
-        return output.stream().anyMatch(column -> column.synthetic() == false && column.name().equals(name));
+    private static boolean replacedByColumn(LogicalPlan input, String name) {
+        return input.output()
+            .stream()
+            .anyMatch(
+                column -> column.synthetic() == false && column.name().equals(name) && isDatasetCollectionColumn(column, input) == false
+            );
     }
 
-    private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
+    /**
+     * Whether {@code column} is the list column that a dataset keeps, as an unsupported column, under the name of the collection
+     * it also holds the private schema of. The column and the collection are one field of the source, so the column does not
+     * replace the collection. It is matched by identity, so a column of the query that has the same name still does.
+     */
+    private static boolean isDatasetCollectionColumn(Attribute column, LogicalPlan plan) {
+        String scopedName = NestedScopeField.PREFIX + column.name();
+        return plan.anyMatch(
+            node -> node instanceof ExternalRelation relation
+                && relation.output().stream().anyMatch(attribute -> attribute.id().equals(column.id()))
+                && Schema.of(relation.output()).byName().containsKey(scopedName)
+        );
+    }
+
+    private static Attribute nestedField(UnresolvedAttribute attribute, LogicalPlan plan, List<Attribute> output, Set<String> assigned) {
         String scopedName = NestedScopeField.PREFIX + attribute.name();
         for (Attribute candidate : output) {
             if (candidate instanceof FieldAttribute field
                 && field.name().equals(scopedName)
                 && field.field() instanceof NestedScopeField scope) {
-                if (assigned.contains(attribute.name()) || queryColumnReplaces(output, attribute.name())) {
+                if (assigned.contains(attribute.name()) || queryColumnReplaces(plan, output, attribute.name())) {
                     throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {

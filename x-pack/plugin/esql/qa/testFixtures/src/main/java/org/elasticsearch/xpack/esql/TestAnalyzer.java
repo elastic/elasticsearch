@@ -589,7 +589,11 @@ public class TestAnalyzer {
 
     /** A resolved source over {@code schema} and {@code fileSet}, reporting {@code path} as its location. */
     private static ExternalSourceResolution.ResolvedSource source(String path, List<Attribute> schema, FileList fileSet) {
-        List<DatasetField> columns = ExternalSchema.fieldsOf(schema);
+        return sourceOfFields(path, ExternalSchema.fieldsOf(schema), fileSet);
+    }
+
+    /** A resolved source over {@code columns}, which may hold lists and structs, reporting {@code path} as its location. */
+    private static ExternalSourceResolution.ResolvedSource sourceOfFields(String path, List<DatasetField> columns, FileList fileSet) {
         var metadata = new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -620,6 +624,16 @@ public class TestAnalyzer {
     /** As {@link #externalSourceUnresolved(String, List)}, keyed for a plan rewritten from {@code projectMetadata}. */
     public TestAnalyzer externalSourceUnresolved(ProjectMetadata projectMetadata, String resource, List<Attribute> schema) {
         return externalSourceResolution(projectMetadata, resource, schema, FileList.UNRESOLVED);
+    }
+
+    /**
+     * As {@link #externalSourceUnresolved(ProjectMetadata, String, List)}, for a source whose columns are given as
+     * {@link DatasetField}s, so that they can be lists and structs.
+     */
+    public TestAnalyzer externalSourceUnresolvedFields(ProjectMetadata projectMetadata, String resource, List<DatasetField> columns) {
+        return externalSourceResolution(
+            EsqlTestUtils.externalResolutionFor(projectMetadata, Map.of(resource, sourceOfFields(resource, columns, FileList.UNRESOLVED)))
+        );
     }
 
     /**

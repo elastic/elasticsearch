@@ -419,12 +419,30 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 && context.hints().contains(FileDataHint.KNN_VECTORS);
         }
 
+<<<<<<< HEAD
         /**
          * Raw vector data, not the metadata written alongside it with the same context, which is far too small for direct I/O.
          * Compares the extension itself: files that are not Lucene's, such as recovery's temporary copies, pass through here.
          */
         static boolean isRawVectorFile(String name) {
             return LuceneFilesExtensions.VEC.getExtension().equals(getExtension(name));
+=======
+        // LUCENE WORKAROUND (apache/lucene#16970): the sorted-flush reader of the temp stored fields index opens, reads and closes the
+        // file on one thread, but its INDEX hint replaces the read-once hint, so mmap gives it a shared arena whose close is a
+        // JVM-wide handshake. Restoring the hint gets a confined arena. Remove once Lucene 10.6.1 is adopted.
+        // Lucene names that temp file after the real one, e.g. `_0.fdx__0.tmp`, so match on `.fdx`: other temp files embed base-36
+        // segment names and counters (e.g. `_fdx_ivfvec__0.tmp`) that can spell `fdx`, and those may be cloned on other threads,
+        // which a confined arena forbids.
+        private static IOContext confineTempStoredFieldsIndex(String name, IOContext context) {
+            if (LuceneFilesExtensions.fromExtension(getExtension(name)) != LuceneFilesExtensions.TMP
+                || name.contains("." + LuceneFilesExtensions.FDX.getExtension()) == false
+                || context.hints().contains(ReadOnceHint.INSTANCE)) {
+                return context;
+            }
+            IOContext.FileOpenHint[] hints = Stream.concat(context.hints().stream(), Stream.of(ReadOnceHint.INSTANCE))
+                .toArray(IOContext.FileOpenHint[]::new);
+            return context.withHints(hints);
+>>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
         }
 
         static boolean useDelegate(String name, IOContext ioContext) {

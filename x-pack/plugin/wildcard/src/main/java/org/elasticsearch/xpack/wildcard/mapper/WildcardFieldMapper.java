@@ -416,7 +416,7 @@ public class WildcardFieldMapper extends FieldMapper {
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(wildcardPattern, rewritten, ngrams);
             if (numClauses == null) {
-                // We have no concrete characters and we're not a pure length query e.g. ???
+                // We have no concrete characters and no length requirement, e.g. * or **, so every value matches
                 return new FieldExistsQuery(name());
             }
             if (numClauses > 0) {
@@ -452,7 +452,7 @@ public class WildcardFieldMapper extends FieldMapper {
             Set<QueryNgram> tokens = new LinkedHashSet<>();
             boolean matchAll = breakIntoTokens(wildcardPattern, tokens, ngrams::addTokens);
             if (matchAll) {
-                // We have no concrete characters and we're not a pure length query e.g. ???
+                // We have no concrete characters and no length requirement, e.g. * or **, so every value matches
                 return null;
             }
             int clauseCount = 0;
@@ -491,7 +491,6 @@ public class WildcardFieldMapper extends FieldMapper {
             String ngramIndexPattern = addLineEndChars(wildcardPattern);
             StringBuilder sequence = new StringBuilder();
             int numWildcardChars = 0;
-            int numWildcardStrings = 0;
             for (int i = 0; i < ngramIndexPattern.length();) {
                 final int c = ngramIndexPattern.codePointAt(i);
                 int length = Character.charCount(c);
@@ -501,7 +500,6 @@ public class WildcardFieldMapper extends FieldMapper {
                             tokenizer.accept(tokens, sequence.toString());
                             sequence = new StringBuilder();
                         }
-                        numWildcardStrings++;
                         break;
                     case WildcardQuery.WILDCARD_CHAR:
                         if (sequence.length() > 0) {
@@ -530,7 +528,9 @@ public class WildcardFieldMapper extends FieldMapper {
             if (sequence.length() > 0) {
                 tokenizer.accept(tokens, sequence.toString());
             }
-            return tokens.isEmpty() && (numWildcardChars == 0 || numWildcardStrings > 0);
+            // Only a pattern with no concrete characters and no ? matches every value. Each ? needs a character, so a pattern
+            // such as ??* still has a minimum length, which only the check against the stored value can enforce.
+            return tokens.isEmpty() && numWildcardChars == 0;
         }
 
         @Override

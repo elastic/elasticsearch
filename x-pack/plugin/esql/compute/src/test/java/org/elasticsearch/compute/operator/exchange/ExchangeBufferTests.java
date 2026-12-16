@@ -123,6 +123,57 @@ public class ExchangeBufferTests extends ESTestCase {
         blockFactory.ensureAllBlocksAreReleased();
     }
 
+    /**
+     * A sink adds pages while its reader finishes the buffer and discards the pages. A page that the sink adds right after
+     * the drain of the finish can be taken by the reader before the sink sees the finish. The reader then discards it too.
+     * So the buffer hands out no page once the finish started, and reports every page it doesn't hand out as discarded.
+     */
+    public void testHandsOutNoPageOnceFinishedDiscarding() throws Exception {
+        var blockFactory = blockFactory();
+        for (int round = 0; round < 50; round++) {
+            AtomicInteger discarded = new AtomicInteger();
+            ExchangeBuffer buffer = new ExchangeBuffer(randomIntBetween(1, 1000), page -> discarded.incrementAndGet());
+            Page[] pages = new Page[between(100, 2000)];
+            for (int p = 0; p < pages.length; p++) {
+                pages[p] = new Page(blockFactory.newConstantIntBlockWith(p, 1));
+            }
+            CountDownLatch started = new CountDownLatch(1);
+            Thread sink = new Thread(() -> {
+                started.countDown();
+                for (Page page : pages) {
+                    buffer.addPage(page);
+                }
+            });
+            sink.start();
+            safeAwait(started);
+            int handedOut = 0;
+            int readBeforeFinish = between(0, 10);
+            while (handedOut < readBeforeFinish && sink.isAlive()) {
+                Page page = buffer.pollPage();
+                if (page != null) {
+                    page.releaseBlocks();
+                    handedOut++;
+                }
+            }
+            buffer.finish(true);
+            int handedOutAfterFinish = 0;
+            while (sink.isAlive()) {
+                Page page = buffer.pollPage();
+                if (page != null) {
+                    page.releaseBlocks();
+                    handedOutAfterFinish++;
+                }
+            }
+            sink.join();
+            assertThat("pages handed out after the buffer finished discarding", handedOutAfterFinish, equalTo(0));
+            assertNull(buffer.pollPage());
+            assertThat(buffer.size(), equalTo(0));
+            assertTrue(buffer.isFinished());
+            assertThat(handedOut + discarded.get(), equalTo(pages.length));
+        }
+        blockFactory.ensureAllBlocksAreReleased();
+    }
+
     private static MockBlockFactory blockFactory() {
         BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking();
         return new MockBlockFactory(BlockFactory.builder(bigArrays));

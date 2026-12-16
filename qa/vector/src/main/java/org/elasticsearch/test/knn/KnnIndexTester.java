@@ -33,6 +33,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.NamedThreadFactory;
 import org.elasticsearch.cli.ProcessInfo;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
@@ -343,7 +344,13 @@ public class KnnIndexTester {
                         flatVectorThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
+<<<<<<< HEAD
                         IvfMergeConfigResolver.useCodecDefault()
+=======
+                        IvfMergeConfigResolver.useCodecDefault(),
+                        false,
+                        NoopCircuitBreaker.INSTANCE
+>>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                     );
                 } else {
                     var encoding = resolveQuantEncoding(quantizeBits, args.queryQuantizeBits());

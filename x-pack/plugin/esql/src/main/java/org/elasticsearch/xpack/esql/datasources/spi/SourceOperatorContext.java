@@ -74,7 +74,8 @@ public record SourceOperatorContext(
     boolean deferredExtraction,
     DeclaredReadSpec declaredReadSpec,
     TransportVersion minTransportVersion,
-    @Nullable TaskId queryId
+    @Nullable TaskId queryId,
+    List<Expression> pruningConditions
 ) {
     /**
      * Datasources-side fallback for {@code external_max_concurrent_open_segments} when the planner did not
@@ -96,6 +97,7 @@ public record SourceOperatorContext(
             : Set.of();
         declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         minTransportVersion = minTransportVersion != null ? minTransportVersion : TransportVersion.current();
+        pruningConditions = pruningConditions != null ? List.copyOf(pruningConditions) : List.of();
 
         if (batchSize <= 0) {
             throw new IllegalArgumentException("batchSize must be positive, got: " + batchSize);
@@ -159,7 +161,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -204,7 +207,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -248,7 +252,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -290,7 +295,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -332,6 +338,7 @@ public record SourceOperatorContext(
         private TransportVersion minTransportVersion = TransportVersion.current();
         @Nullable
         private TaskId queryId;
+        private List<Expression> pruningConditions;
 
         public Builder sourceType(String sourceType) {
             this.sourceType = sourceType;
@@ -508,6 +515,11 @@ public record SourceOperatorContext(
             return this;
         }
 
+        public Builder pruningConditions(List<Expression> pruningConditions) {
+            this.pruningConditions = pruningConditions;
+            return this;
+        }
+
         public SourceOperatorContext build() {
             return new SourceOperatorContext(
                 sourceType,
@@ -537,7 +549,8 @@ public record SourceOperatorContext(
                 deferredExtraction,
                 declaredReadSpec,
                 minTransportVersion,
-                queryId
+                queryId,
+                pruningConditions
             );
         }
     }

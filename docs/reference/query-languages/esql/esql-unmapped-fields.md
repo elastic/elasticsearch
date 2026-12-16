@@ -138,6 +138,8 @@ In both cases, {{esql}} cannot use a Lucene index on `unmapped`, so it must read
 
 For example, with `"dynamic": false`, a field `f` that is first read with `LOAD` returns its values for every document. After you map `f` as `keyword`, the same query returns `null` for the documents that were indexed before the mapping, and the real value only for newer documents. If the query uses `LOAD_ALL`, the old value is also missing from the `_unmapped_fields` column, because `f` is no longer an unmapped field.
 
+The same applies to the keys of an object that you map afterwards as a field whose type takes an object as its value, such as `geo_point`, a range type, or `histogram`. With `"dynamic": false`, a document holding `{"location": {"lat": 1.5, "lon": 2.5}}` returns `1.5` and `2.5` for `location.lat` and `location.lon` while `location` is unmapped. After you map `location` as `geo_point`, {{esql}} no longer loads `location.lat` and `location.lon` from `_source`. They are `null`, also for the documents that were indexed before the mapping, even though `_source` still contains them.
+
 The value is not lost. It remains in `_source`, and the [get API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get) still returns it. To make the older documents readable through the mapped field, rewrite them, for example with the [update by query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query) or by [reindexing](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) into an index with the new mapping.
 
 ### Other restrictions [esql-unmapped-fields-other-restrictions]
@@ -177,6 +179,7 @@ In addition to the restrictions above, `LOAD_ALL` has these limitations:
 - The keys of `_unmapped_fields` are flattened, so a key such as `obj.hid` is one name. To select it with `filter_path`, use a pattern that matches the whole key, for example `values.obj*`: `values.obj.hid` doesn't match it.
 - The text formats (`csv`, `tsv` and `txt`) print the column as Java map text, such as `{obj.hid=h, arr=[1, 2]}`, not as JSON, as they do for [`METADATA _source`](/reference/query-languages/esql/esql-metadata-fields.md). Use the JSON format to get the column as JSON.
 - Reading every unmapped field uses more memory than `LOAD`, especially on documents with many fields or large arrays. If you know which fields you need, name them and use `LOAD`.
+- The `_unmapped_fields` column can be larger than the `_source` it comes from. {{esql}} parses `_source` and rebuilds it in the flattened shape, so that `KEEP` and `DROP` can decide what the column holds, and every field of a nested object repeats the full dotted path of its parents. The more deeply nested the documents are, the larger the column is compared with `_source`, and the more it costs to build. To make the column smaller, narrow it with `KEEP` or `DROP`. If you need the document as it is, use [`METADATA _source`](/reference/query-languages/esql/esql-metadata-fields.md).
 
 ## Unmapped fields and runtime fields [esql-unmapped-fields-vs-runtime-fields]
 

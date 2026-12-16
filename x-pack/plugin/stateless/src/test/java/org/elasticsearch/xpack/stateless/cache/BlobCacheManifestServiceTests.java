@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.node.NodeRoleSettings;
 import org.elasticsearch.test.ESTestCase;
@@ -38,6 +39,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.blobcache.shared.SharedBytes.MAX_BYTES_PER_WRITE;
@@ -87,6 +89,10 @@ public class BlobCacheManifestServiceTests extends ESTestCase {
 
     private static ReinstateManifestSummary reinstate(BlobCacheManifestService service, String name) {
         return safeAwait(listener -> service.reinstate(name, listener));
+    }
+
+    private static CaptureManifestSummary capture(BlobCacheManifestService service, String name, Set<Index> indices) {
+        return safeAwait(listener -> service.capture(name, indices, listener));
     }
 
     private static BlobCacheManifestService serviceFor(FakeStatelessNode node) {
@@ -263,6 +269,50 @@ public class BlobCacheManifestServiceTests extends ESTestCase {
             fillWithoutData(node, new FileCacheKey(otherShard, PRIMARY_TERM, key.fileName()), 0, ByteRange.of(0, PAGE));
 
             assertThat(capture(service, "bench"), equalTo(new CaptureManifestSummary(1, 1, PAGE)));
+        }
+    }
+
+    public void testCaptureOnlyRecordsTheGivenIndices() throws Exception {
+        try (var node = createNode()) {
+            final var service = new BlobCacheManifestService(node.sharedCacheService, shardId -> node.searchDirectory, node.threadPool);
+            final var key = writeUploadedBlob(node, 1L, 1);
+            final var otherShard = new ShardId(new Index("other", "other-uuid"), 0);
+            fill(node, key, 0, ByteRange.of(0, PAGE));
+            fillWithoutData(node, new FileCacheKey(otherShard, PRIMARY_TERM, key.fileName()), 0, ByteRange.of(0, 2 * PAGE));
+
+            assertThat(capture(service, "one", Set.of(node.shardId.getIndex())), equalTo(new CaptureManifestSummary(1, 1, PAGE)));
+            assertThat(capture(service, "other", Set.of(otherShard.getIndex())), equalTo(new CaptureManifestSummary(1, 1, 2 * PAGE)));
+            assertThat(capture(service, "both", Set.of(node.shardId.getIndex(), otherShard.getIndex())).shards(), equalTo(2));
+            assertThat(capture(service, "all").shards(), equalTo(2));
+        }
+    }
+
+    public void testReinstateOnlyTouchesTheIndicesOfAScopedManifest() throws Exception {
+        try (var node = createNode()) {
+            final var cache = node.sharedCacheService;
+            final var service = new BlobCacheManifestService(cache, shardId -> node.searchDirectory, node.threadPool);
+            final var key = writeUploadedBlob(node, 1L, 2);
+            final var otherKey = new FileCacheKey(new ShardId(new Index("other", "other-uuid"), 0), PRIMARY_TERM, key.fileName());
+            fill(node, key, 0, ByteRange.of(0, PAGE));
+            fillWithoutData(node, otherKey, 0, ByteRange.of(0, PAGE));
+            capture(service, "scoped", Set.of(node.shardId.getIndex()));
+
+            // both indices then gain a region that the manifest does not describe
+            fill(node, key, 1, ByteRange.of(0, PAGE));
+            fillWithoutData(node, otherKey, 1, ByteRange.of(0, PAGE));
+            final var otherBefore = cache.captureManifest(otherKey::equals);
+
+            final ReinstateManifestSummary reinstated = reinstate(service, "scoped");
+
+            // only the extra region of the scoped index is evicted, the other index is not touched
+            assertThat(reinstated, equalTo(new ReinstateManifestSummary(1, 0, 0L)));
+            assertThat(cache.captureManifest(key::equals).regionCount(), equalTo(1));
+            assertThat(cache.captureManifest(otherKey::equals), equalTo(otherBefore));
+
+            // a manifest of every index evicts the region of the other index too
+            capture(service, "everything");
+            fillWithoutData(node, otherKey, 2, ByteRange.of(0, PAGE));
+            assertThat(reinstate(service, "everything").regionsEvicted(), equalTo(1));
         }
     }
 

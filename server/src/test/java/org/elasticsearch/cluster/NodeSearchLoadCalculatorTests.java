@@ -536,8 +536,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED)
         );
 
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(1));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(0));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
         assertThat(coverage.nodesMissingCapacity(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(1));
@@ -567,8 +567,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED)
         );
 
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(0));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(1));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(1));
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(0));
     }
@@ -600,8 +600,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 1, searchNodeName, STARTED)
         );
 
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(1));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(1));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(1));
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(1));
         assertThat(
@@ -632,7 +632,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED)
         );
 
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(1));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
         assertThat(coverage.arsDeflection().get(searchNodeName), equalTo(new NodeSearchLoadCalculator.ArsDeflection(0d, 0d)));
     }
 
@@ -706,8 +706,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             relocating
         );
 
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(1));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(0));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(1));
         assertThat(coverage.arsDeflection().get(sourceNodeName), equalTo(deflection(equalShare(shardTotal, numberOfReplicas), measured)));
         assertThat(coverage.arsDeflection(), not(hasKey(targetNodeName)));
@@ -741,8 +741,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             shardRoutingBuilder(defaultShardId, searchNodeName, false, STARTED).withRole(ShardRouting.Role.DEFAULT).build()
         );
 
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(0));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(0));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(0));
     }
@@ -777,8 +777,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         assertThat(coverage.nodesMissingCapacity(), equalTo(1));
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(0));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(0));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(0));
     }
@@ -824,8 +824,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         assertThat(coverage.shardsMissingDemand(), equalTo(2));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(2));
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(2));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
         assertThat(coverage.arsDeflection(), aMapWithSize(1));
         assertThat(
             coverage.arsDeflection().get(measuredNodeName),
@@ -857,8 +857,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(1));
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(0));
     }
 
@@ -881,16 +881,16 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         assertThat(coverage.nodesMissingCapacity(), equalTo(0));
-        assertThat(coverage.copiesChargedMeasurement(), equalTo(0));
-        assertThat(coverage.copiesChargedEqualShare(), equalTo(0));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
         assertThat(coverage.shardsMissingDemand(), equalTo(0));
         assertThat(coverage.arsDeflection(), aMapWithSize(0));
     }
 
     public void testInputCoverageValidation() {
         final int nodesMissingCapacity = randomIntBetween(0, 1_000);
-        final int copiesChargedMeasurement = randomIntBetween(0, 1_000);
-        final int copiesChargedEqualShare = randomIntBetween(0, 1_000);
+        final int copiesWithMeasuredDemand = randomIntBetween(0, 1_000);
+        final int copiesWithoutMeasuredDemand = randomIntBetween(0, 1_000);
         final int shardsMissingDemand = randomIntBetween(0, 1_000);
         final Map<String, NodeSearchLoadCalculator.ArsDeflection> deflection = new HashMap<>();
         deflection.put(
@@ -903,14 +903,14 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
 
         final NodeSearchLoadCalculator.InputCoverage legal = new NodeSearchLoadCalculator.InputCoverage(
             nodesMissingCapacity,
-            copiesChargedMeasurement,
-            copiesChargedEqualShare,
+            copiesWithMeasuredDemand,
+            copiesWithoutMeasuredDemand,
             shardsMissingDemand,
             deflection
         );
         assertThat(legal.nodesMissingCapacity(), equalTo(nodesMissingCapacity));
-        assertThat(legal.copiesChargedMeasurement(), equalTo(copiesChargedMeasurement));
-        assertThat(legal.copiesChargedEqualShare(), equalTo(copiesChargedEqualShare));
+        assertThat(legal.copiesWithMeasuredDemand(), equalTo(copiesWithMeasuredDemand));
+        assertThat(legal.copiesWithoutMeasuredDemand(), equalTo(copiesWithoutMeasuredDemand));
         assertThat(legal.shardsMissingDemand(), equalTo(shardsMissingDemand));
         assertThat(legal.arsDeflection(), equalTo(deflection));
 
@@ -919,8 +919,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             AssertionError.class,
             () -> new NodeSearchLoadCalculator.InputCoverage(
                 negativeNodes,
-                copiesChargedMeasurement,
-                copiesChargedEqualShare,
+                copiesWithMeasuredDemand,
+                copiesWithoutMeasuredDemand,
                 shardsMissingDemand,
                 deflection
             )
@@ -933,33 +933,33 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             () -> new NodeSearchLoadCalculator.InputCoverage(
                 nodesMissingCapacity,
                 negativeMeasured,
-                copiesChargedEqualShare,
+                copiesWithoutMeasuredDemand,
                 shardsMissingDemand,
                 deflection
             )
         );
-        assertThat(measuredError.getMessage(), containsString("copiesChargedMeasurement must be non-negative"));
+        assertThat(measuredError.getMessage(), containsString("copiesWithMeasuredDemand must be non-negative"));
 
         final int negativeEqualShare = randomIntBetween(-1_000, -1);
         final AssertionError equalShareError = expectThrows(
             AssertionError.class,
             () -> new NodeSearchLoadCalculator.InputCoverage(
                 nodesMissingCapacity,
-                copiesChargedMeasurement,
+                copiesWithMeasuredDemand,
                 negativeEqualShare,
                 shardsMissingDemand,
                 deflection
             )
         );
-        assertThat(equalShareError.getMessage(), containsString("copiesChargedEqualShare must be non-negative"));
+        assertThat(equalShareError.getMessage(), containsString("copiesWithoutMeasuredDemand must be non-negative"));
 
         final int negativeMissingShards = randomIntBetween(-1_000, -1);
         final AssertionError missingShardsError = expectThrows(
             AssertionError.class,
             () -> new NodeSearchLoadCalculator.InputCoverage(
                 nodesMissingCapacity,
-                copiesChargedMeasurement,
-                copiesChargedEqualShare,
+                copiesWithMeasuredDemand,
+                copiesWithoutMeasuredDemand,
                 negativeMissingShards,
                 deflection
             )

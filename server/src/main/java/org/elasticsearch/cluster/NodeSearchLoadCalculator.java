@@ -59,7 +59,7 @@ public final class NodeSearchLoadCalculator {
      * Counts:
      * <ol>
      *     <li>Search nodes that have not reported capacity</li>
-     *     <li>Search copies charged from their own demand or, when this doesn't exist, an average share</li>
+     *     <li>Active search copies that have reported their own demand, and active search copies that have not</li>
      *     <li>Shards that have not reported any demand</li>
      *     <li>For each search node with at least one copy that has reported its own demand, it also records how far that demand
      *     sits from an equal split</li>
@@ -71,8 +71,8 @@ public final class NodeSearchLoadCalculator {
         final Map<String, NodeSearchCapacity> nodeSearchCapacities = allocation.clusterInfo().getNodeSearchCapacities();
         final Map<ShardId, SearchCopyDemand> perShardDemands = allocation.clusterInfo().getPerShardDemands();
         int nodesMissingCapacity = 0;
-        int copiesChargedMeasurement = 0;
-        int copiesChargedEqualShare = 0;
+        int copiesWithMeasuredDemand = 0;
+        int copiesWithoutMeasuredDemand = 0;
         final Set<ShardId> shardsMissingDemand = new HashSet<>();
         final Map<String, ArsDeflectionSum> deflection = new HashMap<>();
 
@@ -94,10 +94,10 @@ public final class NodeSearchLoadCalculator {
                 }
                 final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(routingNode.nodeId(), shardId));
                 if (measured == null) {
-                    copiesChargedEqualShare++;
+                    copiesWithoutMeasuredDemand++;
                     continue;
                 }
-                copiesChargedMeasurement++;
+                copiesWithMeasuredDemand++;
                 deflection.computeIfAbsent(routingNode.nodeId(), ignored -> new ArsDeflectionSum())
                     .add(allocation.perReplicaDemand(shardId), measured);
             }
@@ -109,8 +109,8 @@ public final class NodeSearchLoadCalculator {
         }
         return new InputCoverage(
             nodesMissingCapacity,
-            copiesChargedMeasurement,
-            copiesChargedEqualShare,
+            copiesWithMeasuredDemand,
+            copiesWithoutMeasuredDemand,
             shardsMissingDemand.size(),
             arsDeflection
         );
@@ -294,25 +294,24 @@ public final class NodeSearchLoadCalculator {
      * How completely search demand and capacity were reported, and how far each search node that has reported demand sits from an
      * equal split.
      *
-     * @param nodesMissingCapacity     search nodes that have not reported their capacity
-     * @param copiesChargedMeasurement active search copies that have reported their own demand, so each is charged that measurement
-     * @param copiesChargedEqualShare  active search copies that have not reported their own demand, so each is charged an equal share
-     *                                 of its shard
-     * @param shardsMissingDemand      shards that have a started search copy and have not reported any demand, so those copies are
-     *                                 charged zero
-     * @param arsDeflection            deflection by node, for nodes with at least one measured copy
+     * @param nodesMissingCapacity        search nodes that have not reported their capacity
+     * @param copiesWithMeasuredDemand    active search copies that have reported their own demand
+     * @param copiesWithoutMeasuredDemand active search copies that have not reported their own demand
+     * @param shardsMissingDemand         shards that have a started search copy and have not reported any demand, so those copies are
+     *                                    charged zero
+     * @param arsDeflection               deflection by node, for nodes with at least one measured copy
      */
     public record InputCoverage(
         int nodesMissingCapacity,
-        int copiesChargedMeasurement,
-        int copiesChargedEqualShare,
+        int copiesWithMeasuredDemand,
+        int copiesWithoutMeasuredDemand,
         int shardsMissingDemand,
         Map<String, ArsDeflection> arsDeflection
     ) {
         public InputCoverage {
             assert nodesMissingCapacity >= 0 : "nodesMissingCapacity must be non-negative: " + nodesMissingCapacity;
-            assert copiesChargedMeasurement >= 0 : "copiesChargedMeasurement must be non-negative: " + copiesChargedMeasurement;
-            assert copiesChargedEqualShare >= 0 : "copiesChargedEqualShare must be non-negative: " + copiesChargedEqualShare;
+            assert copiesWithMeasuredDemand >= 0 : "copiesWithMeasuredDemand must be non-negative: " + copiesWithMeasuredDemand;
+            assert copiesWithoutMeasuredDemand >= 0 : "copiesWithoutMeasuredDemand must be non-negative: " + copiesWithoutMeasuredDemand;
             assert shardsMissingDemand >= 0 : "shardsMissingDemand must be non-negative: " + shardsMissingDemand;
             arsDeflection = Map.copyOf(arsDeflection);
         }

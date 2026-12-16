@@ -37,10 +37,10 @@ public class SearchLoadDeciderInputMetrics {
 
     public static final String NODES_MISSING_CAPACITY_METRIC_NAME =
         "es.allocator.search_load.input_coverage.nodes_missing_capacity.current";
-    public static final String COPIES_CHARGED_MEASUREMENT_METRIC_NAME =
-        "es.allocator.search_load.input_coverage.copies_charged_measurement.current";
-    public static final String COPIES_CHARGED_EQUAL_SHARE_METRIC_NAME =
-        "es.allocator.search_load.input_coverage.copies_charged_equal_share.current";
+    public static final String COPIES_WITH_MEASURED_DEMAND_METRIC_NAME =
+        "es.allocator.search_load.input_coverage.copies_with_measured_demand.current";
+    public static final String COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME =
+        "es.allocator.search_load.input_coverage.copies_without_measured_demand.current";
     public static final String SHARDS_MISSING_DEMAND_METRIC_NAME = "es.allocator.search_load.input_coverage.shards_missing_demand.current";
     public static final String ARS_DEFLECTION_CPU_METRIC_NAME = "es.allocator.search_load.ars_deflection.cpu.current";
     public static final String ARS_DEFLECTION_THREADS_METRIC_NAME = "es.allocator.search_load.ars_deflection.threads.current";
@@ -48,8 +48,8 @@ public class SearchLoadDeciderInputMetrics {
     private final ClusterService clusterService;
     private final AtomicReference<ClusterInfo> latestClusterInfo = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingNodesMissingCapacity = new AtomicReference<>();
-    private final AtomicReference<InputCoverage> pendingCopiesChargedMeasurement = new AtomicReference<>();
-    private final AtomicReference<InputCoverage> pendingCopiesChargedEqualShare = new AtomicReference<>();
+    private final AtomicReference<InputCoverage> pendingCopiesWithMeasuredDemand = new AtomicReference<>();
+    private final AtomicReference<InputCoverage> pendingCopiesWithoutMeasuredDemand = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingShardsMissingDemand = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingCpuDeflection = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingThreadsDeflection = new AtomicReference<>();
@@ -63,16 +63,17 @@ public class SearchLoadDeciderInputMetrics {
             this::recordNodesMissingCapacity
         );
         meterRegistry.registerLongAsyncGauge(
-            COPIES_CHARGED_MEASUREMENT_METRIC_NAME,
-            "Active search copies that have reported their own demand, so each is charged that measurement.",
+            COPIES_WITH_MEASURED_DEMAND_METRIC_NAME,
+            "Active search copies that have reported their own demand, each charged that measurement.",
             "1",
-            this::recordCopiesChargedMeasurement
+            this::recordCopiesWithMeasuredDemand
         );
         meterRegistry.registerLongAsyncGauge(
-            COPIES_CHARGED_EQUAL_SHARE_METRIC_NAME,
-            "Active search copies that have not reported their own demand, so each is charged an equal share of its shard.",
+            COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME,
+            "Active search copies that have not reported their own demand. A copy whose shard has reported a total is charged an "
+                + "equal share of that total. A copy whose shard has not reported a total is charged zero.",
             "1",
-            this::recordCopiesChargedEqualShare
+            this::recordCopiesWithoutMeasuredDemand
         );
         meterRegistry.registerLongAsyncGauge(
             SHARDS_MISSING_DEMAND_METRIC_NAME,
@@ -111,8 +112,8 @@ public class SearchLoadDeciderInputMetrics {
      */
     private void assignCoverage() {
         if (pendingNodesMissingCapacity.get() != null
-            || pendingCopiesChargedMeasurement.get() != null
-            || pendingCopiesChargedEqualShare.get() != null
+            || pendingCopiesWithMeasuredDemand.get() != null
+            || pendingCopiesWithoutMeasuredDemand.get() != null
             || pendingShardsMissingDemand.get() != null
             || pendingCpuDeflection.get() != null
             || pendingThreadsDeflection.get() != null) {
@@ -124,8 +125,8 @@ public class SearchLoadDeciderInputMetrics {
         }
         final InputCoverage coverage = coverage(clusterInfo);
         pendingNodesMissingCapacity.set(coverage);
-        pendingCopiesChargedMeasurement.set(coverage);
-        pendingCopiesChargedEqualShare.set(coverage);
+        pendingCopiesWithMeasuredDemand.set(coverage);
+        pendingCopiesWithoutMeasuredDemand.set(coverage);
         pendingShardsMissingDemand.set(coverage);
         pendingCpuDeflection.set(coverage);
         pendingThreadsDeflection.set(coverage);
@@ -150,13 +151,13 @@ public class SearchLoadDeciderInputMetrics {
     }
 
     // visible for testing
-    final void recordCopiesChargedMeasurement(LongAsyncMeasurement measurement) {
-        recordCount(pendingCopiesChargedMeasurement, measurement, InputCoverage::copiesChargedMeasurement);
+    final void recordCopiesWithMeasuredDemand(LongAsyncMeasurement measurement) {
+        recordCount(pendingCopiesWithMeasuredDemand, measurement, InputCoverage::copiesWithMeasuredDemand);
     }
 
     // visible for testing
-    final void recordCopiesChargedEqualShare(LongAsyncMeasurement measurement) {
-        recordCount(pendingCopiesChargedEqualShare, measurement, InputCoverage::copiesChargedEqualShare);
+    final void recordCopiesWithoutMeasuredDemand(LongAsyncMeasurement measurement) {
+        recordCount(pendingCopiesWithoutMeasuredDemand, measurement, InputCoverage::copiesWithoutMeasuredDemand);
     }
 
     // visible for testing

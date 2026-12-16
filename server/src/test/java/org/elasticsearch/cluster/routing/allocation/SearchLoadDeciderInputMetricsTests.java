@@ -69,13 +69,21 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         );
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_MEASUREMENT_METRIC_NAME)
+                measurements(
+                    fixture,
+                    InstrumentType.LONG_ASYNC_GAUGE,
+                    SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME
+                )
             ),
             equalTo(2L)
         );
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_EQUAL_SHARE_METRIC_NAME)
+                measurements(
+                    fixture,
+                    InstrumentType.LONG_ASYNC_GAUGE,
+                    SearchLoadDeciderInputMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
+                )
             ),
             equalTo(0L)
         );
@@ -116,13 +124,21 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         );
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_EQUAL_SHARE_METRIC_NAME)
+                measurements(
+                    fixture,
+                    InstrumentType.LONG_ASYNC_GAUGE,
+                    SearchLoadDeciderInputMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
+                )
             ),
             equalTo(1L)
         );
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_MEASUREMENT_METRIC_NAME)
+                measurements(
+                    fixture,
+                    InstrumentType.LONG_ASYNC_GAUGE,
+                    SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME
+                )
             ),
             equalTo(0L)
         );
@@ -155,11 +171,15 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
             empty()
         );
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_MEASUREMENT_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME),
             empty()
         );
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_EQUAL_SHARE_METRIC_NAME),
+            measurements(
+                fixture,
+                InstrumentType.LONG_ASYNC_GAUGE,
+                SearchLoadDeciderInputMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
+            ),
             empty()
         );
         assertThat(
@@ -194,7 +214,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         assertDeflection(cpu, kept.node, cpuDeflection(second.shardTotal, second.replicas, second.searchNodes.getFirst().measured));
         assertThat(
             onlyCount(
-                measurements(first, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_MEASUREMENT_METRIC_NAME)
+                measurements(first, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME)
             ),
             equalTo(1L)
         );
@@ -213,7 +233,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
             empty()
         );
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_CHARGED_MEASUREMENT_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME),
             empty()
         );
         assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());

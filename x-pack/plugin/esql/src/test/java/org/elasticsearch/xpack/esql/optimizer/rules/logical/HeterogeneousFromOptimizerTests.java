@@ -18,9 +18,11 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -61,8 +63,8 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizerTests.relation;
@@ -1352,8 +1354,8 @@ public class HeterogeneousFromOptimizerTests extends AbstractLogicalPlanOptimize
             }
 
             @Override
-            public List<Attribute> schema() {
-                return List.of(referenceAttribute("emp_no", INTEGER), referenceAttribute("salary", INTEGER));
+            public List<DatasetField> schema() {
+                return List.of(datasetColumn("emp_no", INTEGER, false), datasetColumn("salary", INTEGER, false));
             }
 
             @Override
@@ -1403,10 +1405,11 @@ public class HeterogeneousFromOptimizerTests extends AbstractLogicalPlanOptimize
     }
 
     private static ExternalRelation externalRelation(List<Attribute> attributes) {
+        List<DatasetField> columns = ExternalSchema.fieldsOf(attributes);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return attributes;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override

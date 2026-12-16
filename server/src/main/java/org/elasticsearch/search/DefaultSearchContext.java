@@ -20,11 +20,11 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchType;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
@@ -41,6 +41,7 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.IndexOrdinalsFieldData;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IdLoader;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperService;
@@ -79,6 +80,8 @@ import org.elasticsearch.search.rank.context.QueryPhaseRankShardContext;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rescore.RescoreContext;
 import org.elasticsearch.search.rescore.RescorePhase;
+import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.slice.SliceBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.suggest.SuggestionSearchContext;
@@ -90,7 +93,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.LongSupplier;
@@ -112,6 +114,10 @@ final class DefaultSearchContext extends SearchContext {
     private DirectoryMetricsAwareExecutor metricsAwareExecutor;
     private final DirectoryMetrics.Capture currentThreadDirectoryMetricsCapture;
     private DirectoryMetrics fetchThreadsMetrics = DirectoryMetrics.EMPTY;
+    @Nullable
+    private volatile QueryLoad.Charging searchLoad;
+    @Nullable
+    private QueryScheduler.QueryPart queryPart;
     private final long memoryAccountingBufferSize;
     private DfsSearchResult dfsResult;
     private QuerySearchResult queryResult;
@@ -217,11 +223,17 @@ final class DefaultSearchContext extends SearchContext {
                     lowLevelCancellation
                 );
             } else {
-                // the tasks searching segments in parallel work for this shard
-                Executor shardExecutor = TaskLoadAttribution.charging(
-                    executor,
-                    readerContext.indexShard().shardSearchStats().searchLoadTarget()
-                );
+                // parallel segment searches are charged to the shard and the phase, or else the load of the task that starts them
+                TaskLoadAttribution.Target shardLoad = readerContext.indexShard().shardSearchStats().searchLoadTarget();
+                Executor searchExecutor = executor;
+                Executor shardExecutor = task -> {
+                    TaskLoadAttribution.Target load = searchLoad;
+                    if (load == null) {
+                        QueryLoad.Charging running = QueryLoad.Charging.running();
+                        load = running == null ? shardLoad : running.load().charging(shardLoad);
+                    }
+                    TaskLoadAttribution.charging(searchExecutor, load).execute(task);
+                };
                 // Always wrap: cache and directory metrics must be collected on worker threads.
                 this.metricsAwareExecutor = new DirectoryMetricsAwareExecutor(shardExecutor, currentThreadDirectoryMetricsCapture);
                 executor = this.metricsAwareExecutor;
@@ -276,6 +288,32 @@ final class DefaultSearchContext extends SearchContext {
     @Override
     public DirectoryMetrics.Capture currentThreadDirectoryMetricsCapture() {
         return currentThreadDirectoryMetricsCapture;
+    }
+
+    @Override
+    @Nullable
+    public QueryLoad.Charging searchLoad() {
+        return searchLoad;
+    }
+
+    /**
+     * Charges the work of this context to {@code searchLoad}, which charges its shard.
+     */
+    public void searchLoad(QueryLoad.Charging searchLoad) {
+        this.searchLoad = searchLoad;
+    }
+
+    @Override
+    @Nullable
+    public QueryScheduler.QueryPart queryPart() {
+        return queryPart;
+    }
+
+    /**
+     * Reports the memory of the query that {@code queryPart} belongs to with the results of this context.
+     */
+    public void queryPart(QueryScheduler.QueryPart queryPart) {
+        this.queryPart = queryPart;
     }
 
     @Override
@@ -847,20 +885,29 @@ final class DefaultSearchContext extends SearchContext {
         if (rewriteQuery instanceof MatchAllDocsQuery == false || this.searchAfter() != null || this.size == 0) {
             return;
         }
-        if (indexService.getIndexSettings().getIndexSortConfig().containsDescendingTimestampSort() == false) {
+        // The tail skips documents before the first hit. That is wrong if the collector filters or counts hits, or if a scroll
+        // page only accepts documents after the last one it returned.
+        if (parsedPostFilter() != null
+            || minimumScore() != null
+            || terminateAfter() != DEFAULT_TERMINATE_AFTER
+            || scrollContext() != null) {
+            return;
+        }
+        // A runtime field can shadow @timestamp. Its values are not in index sort order, so the sort must read the indexed field.
+        // Looking up the type of a field that is not mapped fails, and most indices have no @timestamp.
+        if (searchExecutionContext.isFieldMapped(DataStream.TIMESTAMP_FIELD_NAME) == false
+            || searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
             return;
         }
         SortAndFormats sort = sort();
         if (sort == null) {
             return;
         }
-        SortField primarySort = sort.sort.getSort()[0];
-        if (primarySort.getReverse() || Objects.equals(primarySort.getField(), "@timestamp") == false) {
-            return;
-        }
-        if (primarySort.getComparatorSource() instanceof LongValuesComparatorSource source) {
-            source.setMatchTailQuery();
-        }
+        LongValuesComparatorSource.maybeMarkAsMatchTail(
+            indexService.getIndexSettings().getIndexSortConfig(),
+            indexService.mapperService().mappingLookup(),
+            sort.sort
+        );
     }
 
     @Override

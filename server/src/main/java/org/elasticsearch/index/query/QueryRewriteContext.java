@@ -110,6 +110,7 @@ public class QueryRewriteContext {
     private final boolean allowPartialSearchResults;
     @Nullable
     private TaskId parentTaskId;
+    private Runnable cancellationCheck = () -> {};
 
     public QueryRewriteContext(
         final XContentParserConfiguration parserConfiguration,
@@ -549,6 +550,18 @@ public class QueryRewriteContext {
     }
 
     /**
+     * Sets the check that work done as part of this rewrite, for example combining the results of a compound retriever, calls
+     * periodically so that it stops early once the owning task is cancelled. The check throws if the task was cancelled.
+     */
+    public void setCancellationCheck(Runnable cancellationCheck) {
+        this.cancellationCheck = Objects.requireNonNull(cancellationCheck);
+    }
+
+    public Runnable getCancellationCheck() {
+        return cancellationCheck;
+    }
+
+    /**
      * Records failures of search phases that ran as part of this rewrite, for example a reranker that failed in a search run by a
      * compound retriever. They did not fail the search, and are added to the final search response by the coordinating node.
      */
@@ -733,7 +746,7 @@ public class QueryRewriteContext {
     }
 
     private boolean isSliceFieldAliasEnabled() {
-        return SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && indexSettings != null && indexSettings.isSliceEnabled();
+        return indexSettings != null && indexSettings.isSliceEnabled();
     }
 
     /**

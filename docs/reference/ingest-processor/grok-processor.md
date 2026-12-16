@@ -1,5 +1,8 @@
 ---
 navigation_title: "Grok"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/grok-processor.html
 ---
@@ -356,21 +359,25 @@ This can be useful to reference as the built-in patterns change across versions.
 
 ## Grok watchdog [grok-watchdog]
 
-Grok expressions that take too long to execute are interrupted and the grok processor then fails with an exception. The grok processor has a watchdog thread that determines when evaluation of a grok expression takes too long and is controlled by the following settings:
+The grok watchdog interrupts expressions that take too long to run. When this happens, the processor fails with an exception.
+
+Elastic manages the watchdog timeout in {{serverless-full}}. In {{stack}}, you can configure the watchdog using the following settings.
 
 $$$grok-watchdog-options$$$
 
 | Name | Default | Description |
 | --- | --- | --- |
-| `ingest.grok.watchdog.max_execution_time` | 1s | The maximum allowed execution of a grok expression evaluation. |
-| `ingest.grok.watchdog.interval` {applies_to}`stack: deprecated 9.4`| 1s | How often to check whether there are grok evaluations that take longer than the maximum allowed execution time. As of Elasticsearch 9.4, this setting is no longer necessary and is deprecated. |
+| `ingest.grok.watchdog.max_execution_time` {applies_to}`serverless: unavailable` | 1s | The maximum allowed execution of a grok expression evaluation. |
+| `ingest.grok.watchdog.interval` {applies_to}`stack: deprecated 9.4` {applies_to}`serverless: unavailable` | 1s | How often to check whether there are grok evaluations that take longer than the maximum allowed execution time. As of Elasticsearch 9.4, this setting is no longer necessary and is deprecated. |
 
 
 ## Grok debugging [grok-debugging]
 
 It is advised to use the [Grok Debugger](docs-content://explore-analyze/query-filter/tools/grok-debugger.md) to debug grok patterns. From there you can test one or more patterns in the UI against sample data. Under the covers it uses the same engine as ingest node processor.
 
-Additionally, it is recommended to enable debug logging for Grok so that any additional messages may also be seen in the Elasticsearch server log.
+:::{note}
+:applies_to: serverless: unavailable
+In {{stack}}, you can turn on debug logging for Grok to see additional messages in the {{es}} server log.
 
 ```js
 PUT _cluster/settings
@@ -381,5 +388,6 @@ PUT _cluster/settings
 }
 ```
 % NOTCONSOLE
+:::
 
 

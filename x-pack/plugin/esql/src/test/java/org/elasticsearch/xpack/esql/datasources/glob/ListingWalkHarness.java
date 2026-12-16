@@ -48,6 +48,8 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
@@ -130,6 +132,29 @@ public final class ListingWalkHarness implements StorageProvider {
      */
     public static final int WIDE_HIVE_SEVEN_DAY_WALK_BEFORE_PEEKS = WIDE_HIVE_SEVEN_DAY_WALK_DIRECTORIES - WIDE_HIVE_PREFIXES;
 
+    /**
+     * Compact 10-prefix × 90-day Hive tree for the min-sample walk pin. First account's 1 Jan folder
+     * has {@link #RETENTION_HIVE_QUIET_FILES} objects; other accounts' 1 Jan folders are dense. Remaining
+     * days have one file so {@code estimatedPrefixWidth} lands in the 90-day band. One {@code _temporary}
+     * junk dir sits next to 1 Jan under the first account so {@code indexOfFirstShapedDir} is not 0.
+     */
+    public static final int RETENTION_HIVE_ACCOUNTS = 10;
+    public static final int RETENTION_HIVE_DAYS = 90;
+    public static final int RETENTION_HIVE_QUIET_FILES = 2;
+    public static final int RETENTION_HIVE_DENSE_FILES = 40;
+    public static final int RETENTION_HIVE_MATCHING_FILES = RETENTION_HIVE_QUIET_FILES + (RETENTION_HIVE_ACCOUNTS - 1)
+        * RETENTION_HIVE_DENSE_FILES;
+    public static final String RETENTION_HIVE_PREFIX = "s3://bucket/ret";
+    /**
+     * Globstar so grain-IN cannot splice a day folder and skip the walk. Listing hints still prune
+     * month/day by folder value; folder-range on a directory path drops the leaf name. The globstar
+     * is concatenated so checkstyle does not read it as an empty javadoc.
+     */
+    public static final String RETENTION_HIVE_GLOB = RETENTION_HIVE_PREFIX + "/" + "**/*.parquet";
+    /** Matching day of {@link #retentionHiveTree()}: 1 January 2026 UTC. */
+    public static final Instant RETENTION_HIVE_DAY_START = Instant.parse("2026-01-01T00:00:00Z");
+    public static final Instant RETENTION_HIVE_DAY_END = Instant.parse("2026-01-02T00:00:00Z");
+
     private static final String[] WIDE_HIVE_REGIONS = {
         "us-east-1",
         "us-east-2",
@@ -173,27 +198,53 @@ public final class ListingWalkHarness implements StorageProvider {
     final List<String> enumeratedFiles = Collections.synchronizedList(new ArrayList<>());
     final Map<String, Integer> keysPulled = Collections.synchronizedMap(new LinkedHashMap<>());
     final AtomicInteger listObjectPages = new AtomicInteger();
+    final AtomicInteger listObjectsRequests = new AtomicInteger();
+    final AtomicInteger listObjectsInFlight = new AtomicInteger();
+    final AtomicInteger maxListObjectsInFlight = new AtomicInteger();
     final AtomicInteger listChildrenRequests = new AtomicInteger();
     final AtomicInteger listChildrenInFlight = new AtomicInteger();
     final AtomicInteger maxListChildrenInFlight = new AtomicInteger();
     volatile LongSupplier listChildrenDelayNanos = () -> 0L;
+    volatile LongSupplier listObjectsDelayNanos = () -> 0L;
     /**
      * When set, {@link #listChildrenDelayNanos} is invoked only for prefixes containing this fragment.
      * Blocking delay suppliers used by cancel tests must not run on unfiltered listings.
      */
     volatile String delayListChildrenContaining;
+    volatile String delayListObjectsContaining;
     volatile String failListChildrenContaining;
+    volatile String failListObjectsContaining;
+    volatile boolean failListObjectsUnavailable;
+    volatile boolean failListObjectsRuntime;
+    volatile Consumer<String> onListObjectsExit;
+    volatile Consumer<String> onListObjectsPageExit;
+    volatile Function<StoragePath, InputStream> onNewStream;
     volatile boolean failListChildrenUnavailable;
     volatile boolean failListChildrenRuntime;
     /** Return {@code null} from {@link #listChildren} after this many successful calls. {@code -1} disables. */
     volatile int nullListChildrenAfter = -1;
+    /** Return {@code null} from {@link #listChildren} when the prefix contains this fragment. */
+    volatile String nullListChildrenContaining;
     boolean childrenUnsupported;
+    volatile boolean pageListingUnsupported;
     boolean listsInKeyOrder = true;
+    boolean supportsDurableContinuation = true;
+    /** Page size for {@link #listObjectsPage}. Walk tests keep {@link #LIST_PAGE_SIZE}; paged-discovery tests use 2. */
+    final int listPageSize;
+    /** When true, a non-null token throws so a refill can exercise a clean listing failure. */
+    volatile boolean failListObjectsPageOnResume;
+    /** When set, a token equal to this value throws {@code invalid listing token}. */
+    volatile String failListObjectsPageToken;
 
     public ListingWalkHarness(List<StorageEntry> allEntries) {
+        this(allEntries, LIST_PAGE_SIZE);
+    }
+
+    public ListingWalkHarness(List<StorageEntry> allEntries, int listPageSize) {
         List<StorageEntry> sorted = new ArrayList<>(allEntries);
         sorted.sort(Comparator.comparing(e -> e.path().toString()));
         this.allEntries = List.copyOf(sorted);
+        this.listPageSize = listPageSize;
     }
 
     public int requestCount() {
@@ -202,6 +253,18 @@ public final class ListingWalkHarness implements StorageProvider {
 
     public int listObjectPages() {
         return listObjectPages.get();
+    }
+
+    public int listObjectsRequests() {
+        return listObjectsRequests.get();
+    }
+
+    public int maxListObjectsInFlight() {
+        return maxListObjectsInFlight.get();
+    }
+
+    public int listObjectsInFlight() {
+        return listObjectsInFlight.get();
     }
 
     public int listChildrenRequests() {
@@ -229,6 +292,56 @@ public final class ListingWalkHarness implements StorageProvider {
         this.delayListChildrenContaining = fragment;
     }
 
+    public void setListObjectsDelayNanos(long nanos) {
+        this.listObjectsDelayNanos = () -> nanos;
+    }
+
+    public void setListObjectsDelayNanos(LongSupplier delay) {
+        this.listObjectsDelayNanos = delay == null ? () -> 0L : delay;
+    }
+
+    /** Restricts {@link #setListObjectsDelayNanos} to {@code listObjects} prefixes containing {@code fragment}. */
+    public void setDelayListObjectsContaining(String fragment) {
+        this.delayListObjectsContaining = fragment;
+    }
+
+    /** Invoked when a {@link #listObjects} call returns or throws, including iterator close. */
+    public void setOnListObjectsExit(Consumer<String> observer) {
+        this.onListObjectsExit = observer;
+    }
+
+    /** Invoked when a {@link #listObjectsPage} call returns. */
+    public void setOnListObjectsPageExit(Consumer<String> observer) {
+        this.onListObjectsPageExit = observer;
+    }
+
+    /** Hook invoked when opening a stub object stream. */
+    public void setOnNewStream(Function<StoragePath, InputStream> hook) {
+        this.onNewStream = hook;
+    }
+
+    /** Snapshot of enumerated file paths, in enumeration order. */
+    public List<String> enumeratedFiles() {
+        synchronized (enumeratedFiles) {
+            return List.copyOf(enumeratedFiles);
+        }
+    }
+
+    /** Throws from {@link #listObjects} when the prefix contains this fragment. */
+    public void setFailListObjectsContaining(String fragment) {
+        this.failListObjectsContaining = fragment;
+    }
+
+    /** {@link #setFailListObjectsContaining} throws 503-class {@code ExternalUnavailableException}. */
+    public void setFailListObjectsUnavailable(boolean unavailable) {
+        this.failListObjectsUnavailable = unavailable;
+    }
+
+    /** {@link #setFailListObjectsContaining} throws a {@link RuntimeException}, not {@link IOException}. */
+    public void setFailListObjectsRuntime(boolean runtime) {
+        this.failListObjectsRuntime = runtime;
+    }
+
     /** Snapshot of recursive {@code listObjects} prefixes, in call order. */
     public List<String> listedPrefixes() {
         synchronized (listedPrefixes) {
@@ -251,6 +364,10 @@ public final class ListingWalkHarness implements StorageProvider {
         this.childrenUnsupported = childrenUnsupported;
     }
 
+    public void setPageListingUnsupported(boolean pageListingUnsupported) {
+        this.pageListingUnsupported = pageListingUnsupported;
+    }
+
     /** Throws from {@link #listChildren} when the prefix contains this fragment. */
     public void setFailListChildrenContaining(String fragment) {
         this.failListChildrenContaining = fragment;
@@ -270,8 +387,16 @@ public final class ListingWalkHarness implements StorageProvider {
         this.nullListChildrenAfter = successfulBeforeNull;
     }
 
+    public void setNullListChildrenContaining(String fragment) {
+        this.nullListChildrenContaining = fragment;
+    }
+
     public void setListsInKeyOrder(boolean listsInKeyOrder) {
         this.listsInKeyOrder = listsInKeyOrder;
+    }
+
+    public void setSupportsDurableContinuation(boolean supportsDurableContinuation) {
+        this.supportsDurableContinuation = supportsDurableContinuation;
     }
 
     /** LIST pages a recursive {@code listObjects} of {@code objects} keys costs. An empty listing is still one page. */
@@ -315,6 +440,48 @@ public final class ListingWalkHarness implements StorageProvider {
         }
     }
 
+    /** Quiet first matching day, dense siblings. See {@link #RETENTION_HIVE_ACCOUNTS}. */
+    public static List<StorageEntry> retentionHiveTree() {
+        return retentionHiveTree(RETENTION_HIVE_QUIET_FILES, RETENTION_HIVE_DENSE_FILES);
+    }
+
+    /**
+     * Same 10-prefix × 90-day layout as {@link #retentionHiveTree()} with {@code firstMatchingFiles} under
+     * account a00's 1 Jan folder and {@code otherMatchingFiles} under the other accounts' 1 Jan folders.
+     */
+    public static List<StorageEntry> retentionHiveTree(int firstMatchingFiles, int otherMatchingFiles) {
+        LocalDate start = LocalDate.of(2026, 1, 1);
+        LocalDate end = LocalDate.of(2026, 3, 31);
+        List<StorageEntry> entries = new ArrayList<>();
+        int days = 0;
+        for (LocalDate day = start; day.isAfter(end) == false; day = day.plusDays(1)) {
+            days++;
+            for (int a = 0; a < RETENTION_HIVE_ACCOUNTS; a++) {
+                String account = String.format(Locale.ROOT, "a%02d", a);
+                String prefix = RETENTION_HIVE_PREFIX + "/account=" + account;
+                int files;
+                if (day.equals(start)) {
+                    files = a == 0 ? firstMatchingFiles : otherMatchingFiles;
+                } else {
+                    files = 1;
+                }
+                addRetentionDay(entries, prefix, day, files);
+            }
+        }
+        assert days == RETENTION_HIVE_DAYS : days;
+        // Unshaped, sorts before {@code day=*}. {@code .txt} misses the parquet glob so finish does not
+        // keep it and the name-filter tally stays 0.
+        entries.add(entry(RETENTION_HIVE_PREFIX + "/account=a00/year=2026/month=01/_temporary/x.txt"));
+        return entries;
+    }
+
+    private static void addRetentionDay(List<StorageEntry> entries, String prefix, LocalDate day, int files) {
+        String folder = prefix + "/year=" + day.getYear() + "/month=" + pad2(day.getMonthValue()) + "/day=" + pad2(day.getDayOfMonth());
+        for (int n = 0; n < files; n++) {
+            entries.add(entry(folder + "/f-" + n + ".parquet"));
+        }
+    }
+
     /**
      * 154-prefix Hive VPC tree: padded {@code month}/{@code day}/{@code hour}, 1 June (match), 2 June and 1 July
      * (prune siblings), {@link #WIDE_HIVE_HOURS} hours × {@link #WIDE_HIVE_FILES_PER_LEAF} files per leaf.
@@ -330,6 +497,18 @@ public final class ListingWalkHarness implements StorageProvider {
     public static List<StorageEntry> wideHiveSevenDayTree() {
         List<LocalDate> days = new ArrayList<>(WIDE_HIVE_SEVEN_DAYS + 1);
         for (int d = 1; d <= WIDE_HIVE_SEVEN_DAYS; d++) {
+            days.add(LocalDate.of(2026, 6, d));
+        }
+        days.add(LocalDate.of(2026, 7, 1));
+        return wideHiveTree(days);
+    }
+
+    /** June 1–30 plus 1 July. Hour-grain peeks of pruned June days exceed the 3000 directory ceiling. */
+    public static final int WIDE_HIVE_JUNE_DAYS = 30;
+
+    public static List<StorageEntry> wideHiveJuneTree() {
+        List<LocalDate> days = new ArrayList<>(WIDE_HIVE_JUNE_DAYS + 1);
+        for (int d = 1; d <= WIDE_HIVE_JUNE_DAYS; d++) {
             days.add(LocalDate.of(2026, 6, d));
         }
         days.add(LocalDate.of(2026, 7, 1));
@@ -740,7 +919,7 @@ public final class ListingWalkHarness implements StorageProvider {
         }
         for (Map.Entry<String, String> binding : bindings.entrySet()) {
             List<PartitionFilterHint> forKey = PartitionValueMatcher.hintsFor(binding.getKey(), hints);
-            if (forKey.isEmpty() == false && PartitionValueMatcher.keepsIsolated(binding.getValue(), forKey) == false) {
+            if (forKey.isEmpty() == false && PartitionValueMatcher.keepsIsolated(binding.getValue(), forKey, null) == false) {
                 return false;
             }
         }
@@ -760,54 +939,160 @@ public final class ListingWalkHarness implements StorageProvider {
         return listsInKeyOrder;
     }
 
+    @Override
+    public boolean supportsDurableContinuation() {
+        return supportsDurableContinuation;
+    }
+
     /** Prefix listing is always recursive, like S3; {@code recursive} is ignored. */
     @Override
-    public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+    public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
         String p = withTrailingSlash(prefix.toString());
         listedPrefixes.add(p);
-        List<StorageEntry> under = new ArrayList<>();
-        for (StorageEntry e : allEntries) {
-            if (e.path().toString().startsWith(p)) {
-                under.add(e);
+        listObjectsRequests.incrementAndGet();
+        if (failListObjectsContaining != null && p.contains(failListObjectsContaining)) {
+            delayListObjects(p, true);
+            try {
+                if (failListObjectsUnavailable) {
+                    throw new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, StoragePath.NONE, "HTTP 503", "", false, 0L);
+                }
+                if (failListObjectsRuntime) {
+                    throw new RuntimeException("injected listing failure");
+                }
+                throw new IOException("injected listing failure");
+            } finally {
+                notifyListObjectsExit(p);
             }
         }
-        return new StorageIterator() {
-            int cursor;
-            int fetched;
-            boolean started;
+        int inFlight = listObjectsInFlight.incrementAndGet();
+        maxListObjectsInFlight.accumulateAndGet(inFlight, Math::max);
+        boolean handedOut = false;
+        try {
+            delayListObjects(p, false);
+            List<StorageEntry> under = new ArrayList<>();
+            for (StorageEntry e : allEntries) {
+                if (e.path().toString().startsWith(p)) {
+                    under.add(e);
+                }
+            }
+            StorageIterator iterator = new StorageIterator() {
+                int cursor;
+                int fetched;
+                boolean started;
+                boolean closed;
 
-            @Override
-            public boolean hasNext() {
-                if (started == false) {
+                @Override
+                public boolean hasNext() {
+                    if (started == false) {
+                        listObjectPages.incrementAndGet();
+                        fetched = Math.min(under.size(), LIST_PAGE_SIZE);
+                        started = true;
+                    }
+                    if (cursor < fetched) {
+                        return true;
+                    }
+                    if (cursor >= under.size()) {
+                        return false;
+                    }
                     listObjectPages.incrementAndGet();
-                    fetched = Math.min(under.size(), LIST_PAGE_SIZE);
-                    started = true;
+                    fetched = Math.min(under.size(), cursor + LIST_PAGE_SIZE);
+                    return cursor < fetched;
                 }
-                if (cursor < fetched) {
-                    return true;
-                }
-                if (cursor >= under.size()) {
-                    return false;
-                }
-                listObjectPages.incrementAndGet();
-                fetched = Math.min(under.size(), cursor + LIST_PAGE_SIZE);
-                return cursor < fetched;
-            }
 
-            @Override
-            public StorageEntry next() {
-                if (hasNext() == false) {
-                    throw new NoSuchElementException();
+                @Override
+                public StorageEntry next() {
+                    if (hasNext() == false) {
+                        throw new NoSuchElementException();
+                    }
+                    StorageEntry e = under.get(cursor++);
+                    enumeratedFiles.add(e.path().toString());
+                    keysPulled.merge(p, 1, Integer::sum);
+                    return e;
                 }
-                StorageEntry e = under.get(cursor++);
-                enumeratedFiles.add(e.path().toString());
-                keysPulled.merge(p, 1, Integer::sum);
-                return e;
-            }
 
-            @Override
-            public void close() {}
-        };
+                @Override
+                public void close() {
+                    if (closed == false) {
+                        closed = true;
+                        listObjectsInFlight.decrementAndGet();
+                        notifyListObjectsExit(p);
+                    }
+                }
+            };
+            handedOut = true;
+            return iterator;
+        } finally {
+            if (handedOut == false) {
+                listObjectsInFlight.decrementAndGet();
+            }
+        }
+    }
+
+    /** Prefix listing is always recursive, like S3; {@code recursive} is ignored. */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        if (pageListingUnsupported) {
+            delayListObjects(withTrailingSlash(dir.toString()), false);
+            return null;
+        }
+        String p = withTrailingSlash(dir.toString());
+        listedPrefixes.add(p);
+        listObjectsRequests.incrementAndGet();
+        listObjectPages.incrementAndGet();
+        if (failListObjectsContaining != null && p.contains(failListObjectsContaining)) {
+            delayListObjects(p, true);
+            if (failListObjectsUnavailable) {
+                throw new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, StoragePath.NONE, "HTTP 503", "", false, 0L);
+            }
+            if (failListObjectsRuntime) {
+                throw new RuntimeException("injected listing failure");
+            }
+            throw new IOException("injected listing failure");
+        }
+        if (failListObjectsPageOnResume && token != null) {
+            throw new IOException("invalid listing token");
+        }
+        if (failListObjectsPageToken != null && failListObjectsPageToken.equals(token)) {
+            throw new IOException("invalid listing token");
+        }
+        delayListObjects(p, false);
+        List<StorageEntry> under = new ArrayList<>();
+        String nameLead = namePrefix == null ? "" : namePrefix;
+        for (StorageEntry e : allEntries) {
+            String path = e.path().toString();
+            if (path.startsWith(p) == false) {
+                continue;
+            }
+            if (nameLead.isEmpty() == false) {
+                String relative = path.substring(p.length());
+                if (relative.startsWith(nameLead) == false) {
+                    continue;
+                }
+            }
+            under.add(e);
+        }
+        int start = 0;
+        if (token != null) {
+            try {
+                start = Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                throw new IOException("invalid listing token");
+            }
+            if (start < 0 || start > under.size()) {
+                throw new IOException("invalid listing token");
+            }
+        }
+        int end = Math.min(under.size(), start + listPageSize);
+        List<StorageEntry> page = List.copyOf(under.subList(start, end));
+        for (StorageEntry e : page) {
+            enumeratedFiles.add(e.path().toString());
+        }
+        String next = end < under.size() ? Integer.toString(end) : null;
+        Consumer<String> observer = onListObjectsPageExit;
+        if (observer != null) {
+            observer.accept(p);
+        }
+        return new ListingPage(page, next);
     }
 
     @Override
@@ -817,6 +1102,7 @@ public final class ListingWalkHarness implements StorageProvider {
         }
         String p = withTrailingSlash(prefix.toString());
         if (failListChildrenContaining != null && p.contains(failListChildrenContaining)) {
+            delayListChildren(p, true);
             if (failListChildrenUnavailable) {
                 throw new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, StoragePath.NONE, "HTTP 503", "", false, 0L);
             }
@@ -824,6 +1110,18 @@ public final class ListingWalkHarness implements StorageProvider {
                 throw new RuntimeException("injected listing failure");
             }
             throw new IOException("injected listing failure");
+        }
+        if (nullListChildrenContaining != null && p.contains(nullListChildrenContaining)) {
+            childListedPrefixes.add(p);
+            listChildrenRequests.incrementAndGet();
+            int inFlight = listChildrenInFlight.incrementAndGet();
+            maxListChildrenInFlight.accumulateAndGet(inFlight, Math::max);
+            try {
+                delayListChildren(p, false);
+                return null;
+            } finally {
+                listChildrenInFlight.decrementAndGet();
+            }
         }
         childListedPrefixes.add(p);
         listChildrenRequests.incrementAndGet();
@@ -833,12 +1131,7 @@ public final class ListingWalkHarness implements StorageProvider {
             if (nullListChildrenAfter >= 0 && listChildrenRequests.get() > nullListChildrenAfter) {
                 return null;
             }
-            if (delayListChildrenContaining == null || p.contains(delayListChildrenContaining)) {
-                long delay = listChildrenDelayNanos.getAsLong();
-                if (delay > 0) {
-                    LockSupport.parkNanos(delay);
-                }
-            }
+            delayListChildren(p, false);
             List<StorageEntry> files = new ArrayList<>();
             Set<String> dirs = new LinkedHashSet<>();
             for (StorageEntry e : allEntries) {
@@ -868,6 +1161,49 @@ public final class ListingWalkHarness implements StorageProvider {
         }
     }
 
+    /**
+     * @param matchingFragmentOnly when {@code true}, delay only if {@link #delayListChildrenContaining} is set
+     *                             and matches — injected failures stay instant unless a test names that prefix
+     */
+    private void delayListChildren(String prefix, boolean matchingFragmentOnly) {
+        if (matchingFragmentOnly) {
+            if (delayListChildrenContaining == null || prefix.contains(delayListChildrenContaining) == false) {
+                return;
+            }
+        } else if (delayListChildrenContaining != null && prefix.contains(delayListChildrenContaining) == false) {
+            return;
+        }
+        long delay = listChildrenDelayNanos.getAsLong();
+        if (delay > 0) {
+            LockSupport.parkNanos(delay);
+        }
+    }
+
+    /**
+     * @param matchingFragmentOnly when {@code true}, delay only if {@link #delayListObjectsContaining} is set
+     *                             and matches — injected failures stay instant unless a test names that prefix
+     */
+    private void delayListObjects(String prefix, boolean matchingFragmentOnly) {
+        if (matchingFragmentOnly) {
+            if (delayListObjectsContaining == null || prefix.contains(delayListObjectsContaining) == false) {
+                return;
+            }
+        } else if (delayListObjectsContaining != null && prefix.contains(delayListObjectsContaining) == false) {
+            return;
+        }
+        long delay = listObjectsDelayNanos.getAsLong();
+        if (delay > 0) {
+            LockSupport.parkNanos(delay);
+        }
+    }
+
+    private void notifyListObjectsExit(String prefix) {
+        Consumer<String> observer = onListObjectsExit;
+        if (observer != null) {
+            observer.accept(prefix);
+        }
+    }
+
     @Override
     public StorageObject newObject(StoragePath path) {
         return new StubStorageObject(path, 0, exists(path));
@@ -875,12 +1211,12 @@ public final class ListingWalkHarness implements StorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path, long length) {
-        return new StubStorageObject(path, length, true);
+        return new StubStorageObject(path, length, exists(path));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-        return new StubStorageObject(path, length, true);
+        return new StubStorageObject(path, length, exists(path));
     }
 
     @Override
@@ -902,6 +1238,10 @@ public final class ListingWalkHarness implements StorageProvider {
     @Override
     public void close() {}
 
+    public static boolean isDetachedCopyList(FileList fileList) {
+        return fileList instanceof GenericFileList g && g.files().getClass().getName().contains("SubList") == false;
+    }
+
     /** Files the reference keeps, plus the metadata expand must match. */
     public record Reference(
         List<String> paths,
@@ -913,7 +1253,7 @@ public final class ListingWalkHarness implements StorageProvider {
         boolean inferenceAnchor
     ) {}
 
-    private static final class StubStorageObject extends AbstractTestStorageObject {
+    private final class StubStorageObject extends AbstractTestStorageObject {
         private final StoragePath path;
         private final long length;
         private final boolean exists;
@@ -926,12 +1266,13 @@ public final class ListingWalkHarness implements StorageProvider {
 
         @Override
         public InputStream newStream() {
-            return InputStream.nullInputStream();
+            Function<StoragePath, InputStream> hook = onNewStream;
+            return hook != null ? hook.apply(path) : InputStream.nullInputStream();
         }
 
         @Override
         public InputStream newStream(long position, long length) {
-            return InputStream.nullInputStream();
+            return newStream();
         }
 
         @Override

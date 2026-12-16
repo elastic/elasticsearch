@@ -49,21 +49,21 @@ interface EsqlQueryRunner {
     static EsqlQueryResponse runWithSingleRetry(
         EsqlSyncQueryRunner syncQueryRunner,
         String query,
-        QueryBuilder timeFilter,
+        QueryBuilder requestFilter,
         List<EsqlQueryParam> params,
         BooleanSupplier cancelled,
         String jobId
     ) {
         throwIfCancelled(cancelled);
         try {
-            return syncQueryRunner.run(query, timeFilter, params);
+            return syncQueryRunner.run(query, requestFilter, params);
         } catch (NodeClosedException | NodeDisconnectedException | NodeNotConnectedException | UnavailableShardsException e) {
-            return retryAfterNodeFailure(syncQueryRunner, query, timeFilter, params, cancelled, jobId, e);
+            return retryAfterNodeFailure(syncQueryRunner, query, requestFilter, params, cancelled, jobId, e);
         } catch (ElasticsearchException e) {
             if (isRetryableNodeFailure(e) == false) {
                 throw e;
             }
-            return retryAfterNodeFailure(syncQueryRunner, query, timeFilter, params, cancelled, jobId, e);
+            return retryAfterNodeFailure(syncQueryRunner, query, requestFilter, params, cancelled, jobId, e);
         }
     }
 
@@ -78,7 +78,7 @@ interface EsqlQueryRunner {
     private static EsqlQueryResponse retryAfterNodeFailure(
         EsqlSyncQueryRunner syncQueryRunner,
         String query,
-        QueryBuilder timeFilter,
+        QueryBuilder requestFilter,
         List<EsqlQueryParam> params,
         BooleanSupplier cancelled,
         String jobId,
@@ -95,7 +95,7 @@ interface EsqlQueryRunner {
             nodeFailure
         );
         throwIfCancelled(cancelled);
-        return syncQueryRunner.run(query, timeFilter, params);
+        return syncQueryRunner.run(query, requestFilter, params);
     }
 
     private static void throwIfCancelled(BooleanSupplier cancelled) {
@@ -114,8 +114,7 @@ interface EsqlQueryRunner {
         ExecutionMetadata executionMetadata,
         ActionListener<EsqlQueryResponse> listener
     ) {
-        var request = EsqlQueryExecutor.newRequest(client, query, filter, params, projectRouting);
-        request.executionMetadata(executionMetadata);
+        var request = EsqlQueryExecutor.newRequest(client, query, filter, params, projectRouting, executionMetadata);
         EsqlQueryExecutor.executeAsync(client, request, headers, listener);
     }
 }

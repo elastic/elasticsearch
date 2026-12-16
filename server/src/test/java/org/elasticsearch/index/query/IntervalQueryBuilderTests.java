@@ -10,6 +10,7 @@
 package org.elasticsearch.index.query;
 
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
+import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.IndexReader;
@@ -23,6 +24,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
@@ -34,6 +36,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptContext;
@@ -1261,5 +1264,267 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             builder1.toQuery(createSearchExecutionContext());
         });
         assertEquals("Either [gte] or [gt], one of them must be provided", exc.getCause().getMessage());
+    }
+
+    /**
+     * A proximity search over two lists of alternatives, as generated for {@code A near10 B}. Lucene splits the
+     * {@code any_of} lists under {@code max_gaps} into one source per combination of groups. Alternatives with the
+     * same fixed width share a group, so we expect one source per combination of widths, here 3 x 3 rather than
+     * the 3 x 7 sources we get when every multi-term alternative is a group of its own.
+     */
+    public void testFixedWidthAlternativesAreGrouped() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": false,
+                    "max_gaps": 9,
+                    "intervals": [
+                      { "any_of": { "intervals": [
+                        { "match": { "query": "recordkeep" } },
+                        { "all_of": { "ordered": true, "max_gaps": 0, "intervals": [
+                          { "match": { "query": "record" } },
+                          { "prefix": { "prefix": "keep" } } ] } },
+                        { "match": { "query": "separately managed account", "max_gaps": 0, "ordered": true } },
+                        { "prefix": { "prefix": "annuit" } },
+                        { "prefix": { "prefix": "rollover" } } ] } },
+                      { "any_of": { "intervals": [
+                        { "match": { "query": "federal court", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "district court", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "appeals court", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "administrative law judge", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "tribunal" } },
+                        { "match": { "query": "arbitration panel", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "supervisory review", "max_gaps": 0, "ordered": true } } ] } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        SearchExecutionContext context = createSearchExecutionContext();
+        IntervalsSourceProvider provider = builder.getSourceProvider();
+        TextFamilyFieldType fieldType = textFieldType(context);
+        assertEquals(21, provider.getUngroupedSource(context, fieldType).pullUpDisjunctions().size());
+        assertEquals(9, provider.getSource(context, fieldType).pullUpDisjunctions().size());
+    }
+
+    /**
+     * A nested {@code any_of}, also when wrapped in a single-child {@code all_of}, must build the same source as the
+     * flat one, so that an unordered {@code all_of} over them deduplicates them and needs separate intervals, as it
+     * did before alternatives were grouped by width.
+     */
+    public void testNestedFixedWidthAlternativesAreFlattened() throws IOException {
+        IntervalsSourceProvider apple = phrase("red apple");
+        IntervalsSourceProvider pear = phrase("green pear");
+        IntervalsSourceProvider plum = phrase("blue plum");
+        IntervalsSourceProvider pair = anyOf(apple, pear);
+        IntervalsSourceProvider wrappedPair = new IntervalsSourceProvider.Combine(List.of(pair), false, -1, null);
+        SearchExecutionContext context = createSearchExecutionContext();
+        TextFamilyFieldType fieldType = textFieldType(context);
+        IntervalsSource flat = anyOf(apple, pear, plum).getSource(context, fieldType);
+        assertEquals(flat, anyOf(pair, plum).getSource(context, fieldType));
+        assertEquals(flat, anyOf(wrappedPair, plum).getSource(context, fieldType));
+    }
+
+    /**
+     * A filter does not group alternatives: Lucene splits a {@code not_contained_by} filter over phrase alternatives
+     * into one exclusion per alternative, and keeps an interval that any of them does not exclude. Lucene 11 groups
+     * them into a single exclusion.
+     */
+    public void testNotContainedByFilterIsNotGrouped() throws IOException {
+        IntervalsSourceProvider.IntervalFilter filter = new IntervalsSourceProvider.IntervalFilter(
+            anyOf(phrase("red apple"), phrase("green pear")),
+            "not_contained_by"
+        );
+        // The "red" in "red apple" is not contained by "green pear".
+        assertMatches(new IntervalsSourceProvider.Match("red", -1, false, null, filter, null), "red apple");
+    }
+
+    /**
+     * Under {@code max_gaps}, a sub-source with a variable width counts its own gaps as width, so the shorter
+     * interval that grouping keeps can have more gaps than a longer one it hides. The alternatives are not grouped.
+     */
+    public void testMaxGapsWithVariableWidthSiblingIsNotGrouped() throws IOException {
+        IntervalsSourceProvider alternatives = anyOf(phrase("red apple"), phrase("green pear"));
+        IntervalsSourceProvider freshBaked = new IntervalsSourceProvider.Match("fresh baked", -1, true, null, null, null);
+        IntervalsSourceProvider query = new IntervalsSourceProvider.Combine(
+            List.of(alternatives, phrase("pie"), freshBaked),
+            false,
+            2,
+            null
+        );
+        // "red apple" + "fresh ... baked" + "pie" is [0,10] with 2 gaps, "green pear" + "fresh baked" + "pie" is [3,10] with 3.
+        assertMatches(query, "red apple fresh green pear with some baked fresh baked pie");
+    }
+
+    /**
+     * Sources that need an interval that grouping hides in an enclosed source keep matching. In
+     * {@code prefix red apple marker green pear pie}, an ordered {@code any_of("red apple", "green pear")} followed by
+     * {@code pie} matches {@code [1,6]} when the alternatives are split, but only {@code [4,6]} when they are grouped.
+     */
+    public void testEnclosingSourcesKeepMatchesHiddenByGrouping() throws IOException {
+        IntervalsSourceProvider group = anyOf(phrase("red apple"), phrase("green pear"));
+        IntervalsSourceProvider pie = phrase("pie");
+        IntervalsSourceProvider marker = phrase("marker");
+        IntervalsSourceProvider redOrGreenPie = new IntervalsSourceProvider.Combine(List.of(group, pie), true, -1, null);
+        String text = "prefix red apple marker green pear pie";
+        // in a phrase
+        assertMatches(block(phrase("prefix"), redOrGreenPie), text);
+        // filtered by what it contains
+        IntervalsSourceProvider.IntervalFilter containing = new IntervalsSourceProvider.IntervalFilter(marker, "containing");
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(group, pie), true, -1, containing), text);
+        // filtering what it contains
+        IntervalsSourceProvider.IntervalFilter containedBy = new IntervalsSourceProvider.IntervalFilter(redOrGreenPie, "contained_by");
+        assertMatches(new IntervalsSourceProvider.Match("marker", -1, false, null, containedBy, null), text);
+
+        // a filter with alternatives under max_gaps: split, "e f" overlapping "e b" only returns [0,3], which makes
+        // [0,6] with "b" and "c". Grouped, the filter also returns [4,5], which makes the shorter [1,6] with more gaps
+        // and hides [0,6]
+        IntervalsSourceProvider.IntervalFilter overlapping = new IntervalsSourceProvider.IntervalFilter(
+            anyOf(phrase("e b"), phrase("e f")),
+            "overlapping"
+        );
+        IntervalsSourceProvider filteredEf = new IntervalsSourceProvider.Match("e f", -1, true, null, overlapping, null);
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(phrase("b"), phrase("c"), filteredEf), false, 1, null), "e b x f e f c");
+    }
+
+    /**
+     * Lucene replaces equal sub-sources of an ordered or unordered source with one source that needs a separate
+     * occurrence for each, so alternatives next to an equal sub-source, or in sub-sources that are only equal without
+     * grouping, are not grouped, see {@link IntervalsSourceProvider.Combine#getSizedSource}.
+     */
+    public void testEqualSubSourcesAreNotGrouped() throws IOException {
+        // two a's at [0,1] and "a a" at [0,1] make [0,6] with "c", which has 2 gaps. Grouped, "a b" at [1,2] hides it
+        // behind [1,6], which has 3
+        IntervalsSourceProvider aOrDd = anyOf(phrase("a"), phrase("d d"));
+        IntervalsSourceProvider aaOrAb = anyOf(phrase("a a"), phrase("a b"));
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(aOrDd, aOrDd, aaOrAb, phrase("c")), false, 2, null), "a a b d d d c");
+
+        // both sub-sources are any_of("red pear red", "green apple red") without grouping, so their occurrences may
+        // overlap. Grouped, the second has to start after the first
+        IntervalsSourceProvider phrases = anyOf(phrase("red pear red"), phrase("green apple red"));
+        IntervalsSourceProvider prefixes = anyOf(phrase("red pear"), phrase("green apple"));
+        IntervalsSourceProvider prefixesThenRed = block(prefixes, phrase("red"));
+        assertMatches(new IntervalsSourceProvider.Combine(List.of(phrases, prefixesThenRed), true, -1, null), "green apple red pear red");
+
+        // equal without grouping, so they need two occurrences. Grouped, one occurrence would match both
+        IntervalsSourceProvider unordered = new IntervalsSourceProvider.Combine(List.of(phrases, prefixesThenRed), false, -1, null);
+        assertMatches(unordered, "green apple red", 0);
+        assertMatches(unordered, "green apple red x red pear red", 1);
+    }
+
+    /**
+     * A sub-source with too many combinations to expand without grouping could not be built at all before grouping.
+     * Next to siblings in an ordered or unordered source, whether it equals one of them can only be told by expanding
+     * it, so building fails with the expansion error, wherever it is among its siblings, rather than return matches
+     * that depend on the clause limit. In a phrase, where equal sub-sources do not matter, it stays grouped.
+     */
+    public void testUnexpandableSubSourceNextToSiblingsFails() throws IOException {
+        IntervalsSourceProvider ab = phrase("a b");
+        IntervalsSourceProvider cd = phrase("c d");
+        IntervalsSourceProvider endings = anyOf(phrase("e f"), phrase("g h"));
+        IntervalsSourceProvider whole = block(anyOf(ab, cd), endings);
+        // The same four phrases in two batches that can each be expanded.
+        IntervalsSourceProvider inBatches = anyOf(block(ab, endings), block(cd, endings));
+        IntervalsSourceProvider x = phrase("x");
+        int maxClauseCount = IndexSearcher.getMaxClauseCount();
+        IndexSearcher.setMaxClauseCount(3);
+        try {
+            SearchExecutionContext context = createSearchExecutionContext();
+            TextFamilyFieldType fieldType = textFieldType(context);
+            assertEquals(4, inBatches.getUngroupedSource(context, fieldType).pullUpDisjunctions().size());
+            assertNotNull(block(x, whole).getSource(context, fieldType));
+            for (IntervalsSourceProvider query : List.of(
+                new IntervalsSourceProvider.Combine(List.of(whole, inBatches), false, -1, null),
+                new IntervalsSourceProvider.Combine(List.of(x, whole), true, 1, null)
+            )) {
+                IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> query.getSource(context, fieldType));
+                assertThat(error.getMessage(), containsString("Too many disjunctions to expand"));
+            }
+        } finally {
+            IndexSearcher.setMaxClauseCount(maxClauseCount);
+        }
+    }
+
+    private static IntervalsSourceProvider anyOf(IntervalsSourceProvider... alternatives) {
+        return new IntervalsSourceProvider.Disjunction(List.of(alternatives), null);
+    }
+
+    private static IntervalsSourceProvider block(IntervalsSourceProvider... clauses) {
+        return new IntervalsSourceProvider.Combine(List.of(clauses), true, 0, null);
+    }
+
+    private static IntervalsSourceProvider phrase(String text) {
+        return new IntervalsSourceProvider.Match(text, 0, true, null, null, null);
+    }
+
+    private void assertMatches(IntervalsSourceProvider provider, String text) throws IOException {
+        assertMatches(provider, text, 1);
+    }
+
+    private void assertMatches(IntervalsSourceProvider provider, String text, int expected) throws IOException {
+        Query query = new IntervalQueryBuilder(TEXT_FIELD_NAME, provider).toQuery(createSearchExecutionContext());
+        try (
+            Directory directory = newDirectory();
+            RandomIndexWriter iw = new RandomIndexWriter(random(), directory, new MockAnalyzer(random()))
+        ) {
+            Document doc = new Document();
+            doc.add(new TextField(TEXT_FIELD_NAME, text, Field.Store.NO));
+            iw.addDocument(doc);
+            try (IndexReader reader = iw.getReader()) {
+                assertEquals(query.toString(), expected, newSearcher(reader).count(query));
+            }
+        }
+    }
+
+    public void testVariableWidthSiblingDoesNotGroupNestedAlternatives() throws IOException {
+        IntervalsSourceProvider nested = block(anyOf(phrase("red apple"), phrase("green pear")), phrase("pie"));
+        IntervalsSourceProvider fixedSibling = phrase("fresh");
+        IntervalsSourceProvider variableSibling = new IntervalsSourceProvider.Match("fresh baked", -1, true, null, null, null);
+        IntervalsSourceProvider withFixedSibling = new IntervalsSourceProvider.Combine(List.of(nested, fixedSibling), false, 3, null);
+        IntervalsSourceProvider withVariableSibling = new IntervalsSourceProvider.Combine(List.of(nested, variableSibling), false, 3, null);
+        SearchExecutionContext context = createSearchExecutionContext();
+        TextFamilyFieldType fieldType = textFieldType(context);
+        // The two alternatives inside the phrase stay together only beside the fixed-width sibling.
+        assertEquals(1, withFixedSibling.getSource(context, fieldType).pullUpDisjunctions().size());
+        assertEquals(2, withVariableSibling.getSource(context, fieldType).pullUpDisjunctions().size());
+    }
+
+    public void testSizedSourceWidths() throws IOException {
+        int variable = IntervalsSourceProvider.SizedSource.VARIABLE_WIDTH;
+        IntervalsSourceProvider hello = phrase("hello");
+        IntervalsSourceProvider helloWorld = phrase("hello world");
+        IntervalsSourceProvider.IntervalFilter filter = new IntervalsSourceProvider.IntervalFilter(hello, "containing");
+        assertEquals(variable, width(new IntervalsSourceProvider.Match("hello world", 0, true, null, filter, null)));
+
+        assertEquals(1, width(new IntervalsSourceProvider.Prefix("hel", null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Wildcard("h?llo", null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Regexp("hel.*", null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Fuzzy("hello", 0, true, Fuzziness.AUTO, null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Range("a", "b", true, true, null, null)));
+
+        IntervalsSourceProvider prefix = new IntervalsSourceProvider.Prefix("wor", null, null);
+        assertEquals(3, width(block(helloWorld, prefix)));
+        assertEquals(2, width(new IntervalsSourceProvider.Combine(List.of(helloWorld), false, 5, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), true, 1, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), false, 0, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), true, 0, filter)));
+
+        assertEquals(1, width(anyOf(hello, prefix)));
+        IntervalsSourceProvider goodbyeWorld = phrase("goodbye world");
+        assertEquals(2, width(anyOf(helloWorld, goodbyeWorld)));
+        assertEquals(variable, width(anyOf(helloWorld, hello)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Disjunction(List.of(helloWorld, goodbyeWorld), filter)));
+    }
+
+    private int width(IntervalsSourceProvider provider) throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        return provider.getSizedSource(context, textFieldType(context)).width();
+    }
+
+    private static TextFamilyFieldType textFieldType(SearchExecutionContext context) {
+        return (TextFamilyFieldType) context.getFieldType(TEXT_FIELD_NAME);
     }
 }

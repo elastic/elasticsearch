@@ -25,7 +25,6 @@ import org.elasticsearch.cluster.action.index.MappingUpdatedAction;
 import org.elasticsearch.cluster.coordination.CoordinationDiagnosticsService;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.metadata.IndexMetadataVerifier;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.allocation.RecoveryDirectCancellationService;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -80,6 +79,7 @@ import org.elasticsearch.repositories.SnapshotMetrics;
 import org.elasticsearch.reservedstate.service.FileSettingsService;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.snapshots.RestoreMetrics;
 import org.elasticsearch.snapshots.SnapshotShardsService;
 import org.elasticsearch.snapshots.SnapshotsService;
 import org.elasticsearch.tasks.TaskCancellationService;
@@ -257,6 +257,7 @@ public class Node implements Closeable {
         injector.getInstance(IndicesMetrics.class).start();
         injector.getInstance(AnalyzerMetrics.class).start();
         injector.getInstance(SnapshotMetrics.class).start();
+        injector.getInstance(RestoreMetrics.class).start();
         injector.getInstance(RecoveryMetricsCollector.class).start();
         injector.getInstance(HealthPeriodicLogger.class).start();
         injector.getInstance(PersistentTaskLifecycleManager.class).start();
@@ -284,20 +285,21 @@ public class Node implements Closeable {
         injector.getInstance(PeerRecoverySourceService.class).start();
 
         // Load (and maybe upgrade) the metadata stored on disk
-        final GatewayMetaState gatewayMetaState = injector.getInstance(GatewayMetaState.class);
-        gatewayMetaState.start(
-            settings(),
-            transportService,
-            clusterService,
-            injector.getInstance(MetaStateService.class),
-            injector.getInstance(IndexMetadataVerifier.class),
-            injector.getInstance(MetadataUpgrader.class),
-            injector.getInstance(PersistedClusterStateService.class),
-            pluginsService.filterPlugins(ClusterCoordinationPlugin.class).toList(),
-            injector.getInstance(CompatibilityVersions.class)
-        );
+        injector.getInstance(GatewayMetaState.class)
+            .start(
+                settings(),
+                transportService,
+                clusterService,
+                injector.getInstance(MetaStateService.class),
+                injector.getInstance(IndexMetadataVerifier.class),
+                injector.getInstance(MetadataUpgrader.class),
+                injector.getInstance(PersistedClusterStateService.class),
+                pluginsService.filterPlugins(ClusterCoordinationPlugin.class).toList(),
+                injector.getInstance(CompatibilityVersions.class)
+            );
         // TODO: Do not expect that the legacy metadata file is always present https://github.com/elastic/elasticsearch/issues/95211
-        if (Assertions.ENABLED && DiscoveryNode.isStateless(settings()) == false) {
+        // Master-ineligible nodes may defer writing legacy node metadata until their first commit.
+        if (Assertions.ENABLED && DiscoveryNode.isStateless(settings()) == false && DiscoveryNode.isMasterNode(settings())) {
             try {
                 final NodeMetadata nodeMetadata = NodeMetadata.FORMAT.loadLatestState(
                     logger,
@@ -311,12 +313,8 @@ public class Node implements Closeable {
                 assert false : e;
             }
         }
-        // we load the global state here (the persistent part of the cluster state stored on disk) to
-        // pass it to the bootstrap checks to allow plugins to enforce certain preconditions based on the recovered state.
-        final Metadata onDiskMetadata = gatewayMetaState.getPersistedState().getLastAcceptedState().metadata();
-        assert onDiskMetadata != null : "metadata is null but shouldn't"; // this is never null
         validateNodeBeforeAcceptingRequests(
-            new BootstrapContext(environment, onDiskMetadata),
+            new BootstrapContext(environment),
             transportService.boundAddress(),
             pluginsService.flatMap(Plugin::getBootstrapChecks).toList()
         );
@@ -462,6 +460,7 @@ public class Node implements Closeable {
         stopIfStarted(IndicesMetrics.class);
         stopIfStarted(AnalyzerMetrics.class);
         stopIfStarted(SnapshotMetrics.class);
+        stopIfStarted(RestoreMetrics.class);
         stopIfStarted(RecoveryMetricsCollector.class);
 
         pluginLifecycleComponents.forEach(Node::stopIfStarted);
@@ -538,6 +537,7 @@ public class Node implements Closeable {
         toClose.add(injector.getInstance(IndicesMetrics.class));
         toClose.add(injector.getInstance(AnalyzerMetrics.class));
         toClose.add(injector.getInstance(SnapshotMetrics.class));
+        toClose.add(injector.getInstance(RestoreMetrics.class));
         toClose.add(injector.getInstance(RecoveryMetricsCollector.class));
         if (ReadinessService.enabled(environment)) {
             toClose.add(injector.getInstance(ReadinessService.class));

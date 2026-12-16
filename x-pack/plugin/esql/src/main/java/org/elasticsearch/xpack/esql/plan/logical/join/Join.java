@@ -71,6 +71,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputExpressions;
+import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.INNER;
 import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.LEFT;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType;
 
@@ -237,9 +238,10 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         JoinType joinType = config.type();
         List<NamedExpression> output;
         // TODO: make the other side nullable
-        if (LEFT.equals(joinType)) {
+        // An INNER join has the same columns as a LEFT one; it only drops the rows that match nothing.
+        if (LEFT.equals(joinType) || INNER.equals(joinType)) {
             if (config.joinOnConditions() == null) {
-                // right side becomes nullable and overrides left except for join keys, which we preserve from the left
+                // right side overrides left except for join keys, which we preserve from the left; for a LEFT join it becomes nullable
                 AttributeSet rightKeys = AttributeSet.of(config.rightFields());
                 List<? extends NamedExpression> rightOutputWithoutMatchFields = rightOutput.stream()
                     .filter(ne -> rightKeys.contains(ne.toAttribute()) == false)
@@ -271,7 +273,8 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     public static List<Attribute> makeReference(List<Attribute> output) {
         List<Attribute> out = new ArrayList<>(output.size());
         for (Attribute a : output) {
-            if (a.resolved() && a instanceof ReferenceAttribute == false) {
+            // An exact match, as a dataset's list column is a reference that carries its field
+            if (a.resolved() && a.getClass() != ReferenceAttribute.class) {
                 out.add(new ReferenceAttribute(a.source(), a.qualifier(), a.name(), a.dataType(), a.nullable(), a.id(), a.synthetic()));
             } else {
                 out.add(a);
@@ -385,6 +388,10 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                     // We check LIMITs in LookupJoin pre-optimization so they are still not allowed there
                     if (plan instanceof PipelineBreaker
                         || (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR)) {
+                        String reason = plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()
+                            ? "; this JOIN on a subquery runs on the coordinating cluster; "
+                                + "move LOOKUP JOIN before the join or use [_coordinator:]"
+                            : "";
                         failures.add(
                             fail(
                                 this,
@@ -392,12 +399,15 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                                     + plan.source().text()
                                     + "]"
                                     + plan.source().source()
+                                    + reason
                             )
                         );
                     }
                 }
             }
-            for (LogicalPlan child : plan.children()) {
+            // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
+            // join itself blocks this one when it runs on the coordinator, as it does when its left side reads a remote cluster.
+            for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
                 checkForRemoteJoinBlockers(child, failures);
             }
         }

@@ -154,6 +154,8 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     private byte currentType;
     /** The column of the current scalar double, whose dense column may hold the client's spelling; -1 otherwise. */
     private int scalarDoubleCol = -1;
+    /** The array reader on the current DOUBLE element, whose text is its stored spelling or its canonical rendering. */
+    private ArrayReader doubleElementReader;
     private int cachedInt;
     private long cachedLong;
     private float cachedFloat;
@@ -305,6 +307,7 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
             case SourceValueType.DOUBLE -> {
                 cachedDouble = row.getDoubleValue(colIdx);
                 scalarDoubleCol = colIdx;
+                doubleElementReader = null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -371,6 +374,7 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 currentType = SourceValueType.DOUBLE;
                 cachedDouble = reader.doubleValue();
                 scalarDoubleCol = -1;
+                doubleElementReader = reader;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -438,6 +442,7 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 currentType = SourceValueType.DOUBLE;
                 cachedDouble = kv.doubleValue();
                 scalarDoubleCol = -1;
+                doubleElementReader = null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -572,10 +577,17 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     /**
      * The text of the current double. A scalar sits in a column that renders it: a dense DOUBLE column returns the
      * client's spelling when it stored one and the canonical rendering otherwise (see {@code EscfColumnData#lexicalForms()}).
-     * An array element or a key-value value renders canonically; they do not carry spellings yet.
+     * An element of an array kept as a column is rendered the same way by the array's DOUBLE child. An element of an
+     * inline array or a key-value value renders canonically; they do not carry spellings yet.
      */
     private String doubleText() {
-        return scalarDoubleCol >= 0 ? row.getStringValue(scalarDoubleCol).string() : Double.toString(cachedDouble);
+        if (scalarDoubleCol >= 0) {
+            return row.getStringValue(scalarDoubleCol).string();
+        }
+        if (doubleElementReader != null) {
+            return doubleElementReader.textValue().string();
+        }
+        return Double.toString(cachedDouble);
     }
 
     @Override
@@ -741,7 +753,12 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     protected float doFloatValue() {
         return switch (numericType()) {
             case SourceValueType.FLOAT -> cachedFloat;
-            case SourceValueType.DOUBLE -> (float) cachedDouble;
+            // The text of a scalar or of a columnar array element is the client's (see doubleText), so the float matches the
+            // JSON parser's; an inline array element's or a key-value value's is only the canonical rendering, which can differ
+            // on the rare doubles where narrowing needs the text.
+            case SourceValueType.DOUBLE -> FloatNarrowing.isFloatMidpoint(cachedDouble)
+                ? Float.parseFloat(doubleText())
+                : (float) cachedDouble;
             case SourceValueType.INT -> (float) cachedInt;
             case SourceValueType.LONG -> (float) cachedLong;
             default -> throw unexpectedNumberType();

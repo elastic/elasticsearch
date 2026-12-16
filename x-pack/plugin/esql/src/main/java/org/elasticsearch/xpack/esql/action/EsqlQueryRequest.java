@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.io.IOException;
@@ -53,6 +54,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     public static TimeValue DEFAULT_WAIT_FOR_COMPLETION = TimeValue.timeValueSeconds(1);
 
     private boolean async;
+    private DirectClient directClient = DirectClient.NONE;
 
     private String query;
     private boolean columnar;
@@ -83,6 +85,11 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
      * Runtime-only state of the node that runs the query: it is not serialized.
      */
     private transient Map<String, ViewQuerySettings> viewSettings = Map.of();
+    /**
+     * The {@code @timestamp} range the query asks for, once the query has got far enough to extract it.
+     * Runtime-only state of the node that runs the query: it is not serialized, and kept when the query fails.
+     */
+    private transient RequestedTimeRange requestedTimeRange;
     /**
      * Values from the canonical {@code settings.{}} block; merged into {@link #requestSettings} by
      * {@link #applyCanonicalRequestSettings()}. A setting that also has a legacy top-level body field
@@ -116,6 +123,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
      */
     EsqlQueryRequest(EsqlQueryRequest source) {
         this.async = source.async;
+        this.directClient = source.directClient;
         this.query = source.query;
         this.columnar = source.columnar;
         this.profile = source.profile;
@@ -135,6 +143,22 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         this.requestSettings.putAll(source.requestSettings);
         this.canonicalRequestSettings.putAll(source.canonicalRequestSettings);
         this.tables.putAll(source.tables);
+    }
+
+    /**
+     * Whether the query returns every row it produces, with no default limit added and no cap on an explicit one. Only a request that
+     * streams its pages out without holding them asks for this, so it is never set from a request body or sent to another node.
+     */
+    public boolean unlimitedResults() {
+        return false;
+    }
+
+    /**
+     * Copies {@code source}, except that the copy is synchronous or asynchronous as given.
+     */
+    EsqlQueryRequest(EsqlQueryRequest source, boolean async) {
+        this(source);
+        this.async = async;
     }
 
     public EsqlQueryRequest() {}
@@ -200,13 +224,29 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         InferenceSettings inferenceSettings,
         EsqlFlags flags
     ) {
-        EsqlStatement statement = parser.parse(query(), params(), inferenceSettings, pragmas(), flags);
+        EsqlStatement statement = parser.parse(query(), params(), inferenceSettings, pragmas(), flags, requestSettings());
         QuerySettings.validate(statement, settingsValidationCtx);
         return statement;
     }
 
     public boolean async() {
         return async;
+    }
+
+    /**
+     * The client that sent this query, for usage telemetry. It is not serialized.
+     */
+    public DirectClient directClient() {
+        return directClient;
+    }
+
+    /**
+     * Sets the client that sent this query. It is not serialized, so only the REST handlers set it; any other request keeps
+     * {@link DirectClient#NONE}.
+     */
+    public EsqlQueryRequest setDirectClient(DirectClient directClient) {
+        this.directClient = Objects.requireNonNull(directClient);
+        return this;
     }
 
     /**
@@ -377,8 +417,15 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     @Override
     public Task createTask(TaskId taskId, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        var status = new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
-        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, status);
+        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, newTaskStatus(taskId));
+    }
+
+    /**
+     * The status of the task of this request, which is what the tasks API and the list of running queries show for it. Every task
+     * of an ES|QL query has this status, so that the list of running queries can read it off any of them.
+     */
+    protected final EsqlQueryStatus newTaskStatus(TaskId taskId) {
+        return new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
     }
 
     private static class EsqlQueryRequestTask extends CancellableTask {
@@ -457,6 +504,21 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     /** The settings each resolved view's definition applies, by view name; empty if the query resolved no views (yet). */
     public Map<String, ViewQuerySettings> viewSettings() {
         return viewSettings;
+    }
+
+    /** Records the {@code @timestamp} range the query asks for. Not serialized. */
+    public void setRequestedTimeRange(@Nullable RequestedTimeRange requestedTimeRange) {
+        this.requestedTimeRange = requestedTimeRange;
+    }
+
+    /**
+     * The {@code @timestamp} range the query asks for, see {@link RequestedTimeRange}, or {@code null} if neither the request filter
+     * nor the query bounds {@code @timestamp} or the query failed before it was extracted. It is extracted once the query's now is
+     * fixed, after parsing and view resolution, so a query that fails before that has none.
+     */
+    @Nullable
+    public RequestedTimeRange requestedTimeRange() {
+        return requestedTimeRange;
     }
 
     Map<QuerySettingDef<?>, Object> canonicalRequestSettings() {

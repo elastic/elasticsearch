@@ -33,12 +33,7 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -46,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -88,11 +84,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 public class ParallelParsingCoordinatorTests extends ESTestCase {
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new FieldAttribute(Source.EMPTY, "line", new EsField("line", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
-    );
+    private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
     public void testComputeSegmentsSimple() throws IOException {
         String content = "line1\nline2\nline3\nline4\nline5\nline6\n";
@@ -754,9 +750,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         String signature = "X-Amz-Signature=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         String path = "https://bucket.s3.example.com/data/employees.csv?" + signature;
         CountDownLatch leaderRelease = new CountDownLatch(1);
-        CountDownLatch leaderOpened = new CountDownLatch(1);
-        FailingAbortStorageObject obj = new FailingAbortStorageObject(contentBytes, path, leaderRelease, leaderOpened);
-        FirstSegmentStallingReader reader = new FirstSegmentStallingReader(blockFactory(), leaderRelease);
+        CountDownLatch leaderParked = new CountDownLatch(1);
+        FailingAbortStorageObject obj = new FailingAbortStorageObject(contentBytes, path, leaderRelease);
+        FirstSegmentStallingReader reader = new FirstSegmentStallingReader(blockFactory(), leaderRelease, leaderParked);
 
         // Guard: a single-segment file takes the fallback that hands back the reader's own iterator, and the
         // abort this warning sits in never runs.
@@ -804,10 +800,13 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 )
             ) {
                 assertTrue("a later segment should produce a page while the leader is parked", it.hasNext());
-                // A page from a later segment says nothing about where the leader got to, and the abort only
-                // has something to fail on once the leader's stream is open. Waiting for that open is what
-                // makes the warning this asserts reachable on every schedule rather than the lucky one.
-                assertTrue("the leading segment never opened its stream", leaderOpened.await(30, TimeUnit.SECONDS));
+                // A page from a later segment says nothing about where the leader got to. Opening its stream is
+                // not enough either: a leader still reading its first batch when the close sets the closed flag
+                // stops on its own and closes its stream itself, and if that close removes the stream before the
+                // abort does, the warning is never logged. A leader parked past that check holds its stream until
+                // the abort closes it or its stall times out, so waiting for the park is what makes the warning
+                // this asserts reachable.
+                assertTrue("the leading segment never parked", leaderParked.await(30, TimeUnit.SECONDS));
             }
             mockLog.assertAllExpectationsMatched();
         } finally {
@@ -959,6 +958,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
                 stripeSize,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 false // not the file's final split, so the trailing chunk anchors no right grid line
             );
             try (outer) {
@@ -1531,6 +1531,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             false,
             metrics
         );
@@ -1733,8 +1734,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Files smaller than {@code 2 * minimumSegmentSize()} fall back to single-threaded reading;
      * the coordinator skips segment computation and forwards the original {@link StorageObject}
-     * directly. Verifies that NDJSON's bumped 4 MiB threshold (Stage 5) actually enforces the
-     * "no parallelism below ~8 MiB" contract documented on {@code minimumSegmentSize()}.
+     * directly.
      */
     public void testFallsBackToSingleThreadedReadWhenFileTooSmall() throws Exception {
         // 64 KiB minimum vs ~21 byte fixture: file is far below `2 * minSegmentSize`, must fall
@@ -1801,10 +1801,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not call
-     * {@code metadata()} (CsvFormatReader.metadata opens no-arg {@code newStream()}). File width then
-     * comes from {@code FormatReadContext.readSchema}; this test does not wrap the reader to observe
-     * {@code withSchema} separately.
+     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not sample
+     * the object. File width then comes from {@code FormatReadContext.readSchema}; this test does not
+     * wrap the reader to observe {@code withSchema} separately.
      */
     public void testParallelReadEmptyProjectionWithReadSchemaSkipsLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1824,10 +1823,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             "payload must exceed 2*minimumSegmentSize so sequential fallback cannot open no-arg newStream",
             bytes.length > 2L * reader.minimumSegmentSize()
         );
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "c", DataType.INTEGER)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("a", DataType.INTEGER, false),
+            datasetColumn("b", DataType.INTEGER, false),
+            datasetColumn("c", DataType.INTEGER, false)
         );
 
         ExecutorService exec = Executors.newFixedThreadPool(4);
@@ -1853,7 +1852,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("pinned leader must not open no-arg newStream (metadata GET)", 0, obj.noArgOpens());
+            assertEquals("pinned leader must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("pinned schema must not open a schema-sample range", 0, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -1861,8 +1861,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Empty {@code List.of()} is a present pin that must still infer: {@code metadata()} /
-     * no-arg {@code newStream()}. File width comes from inference, not width 0.
+     * Empty {@code List.of()} is a present pin that must still infer. The sample is a ranged prefix,
+     * not an unranged GET. File width comes from inference, not width 0.
      */
     public void testParallelReadEmptyProjectionEmptyReadSchemaStillInfersLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1906,7 +1906,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("empty List.of() pin must still open no-arg newStream (metadata GET)", 1, obj.noArgOpens());
+            assertEquals("schema sample must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("empty pin must still open the schema-sample range", 1, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -2574,10 +2575,17 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
      */
     private static class FirstSegmentStallingReader extends LineFormatReader {
         private final CountDownLatch leaderRelease;
+        private final CountDownLatch leaderParked;
 
         FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease) {
+            this(blockFactory, leaderRelease, new CountDownLatch(1));
+        }
+
+        /** {@code leaderParked} is counted down when the leader reaches the stall, just before it waits on {@code leaderRelease}. */
+        FirstSegmentStallingReader(BlockFactory blockFactory, CountDownLatch leaderRelease, CountDownLatch leaderParked) {
             super(blockFactory);
             this.leaderRelease = leaderRelease;
+            this.leaderParked = leaderParked;
         }
 
         @Override
@@ -2596,9 +2604,11 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 public Page next() {
                     if (firstPage && isFirstSplit) {
                         firstPage = false;
-                        // Block the leader before emitting anything until the consumer releases it (which it
-                        // does only after pulling a page — necessarily from a later segment, since the leader
-                        // has enqueued nothing). Later segments are never gated and run at full speed.
+                        // Block the leader before emitting anything until leaderRelease is counted down: by the
+                        // consumer after it pulls a page (necessarily from a later segment, since the leader has
+                        // enqueued nothing), or by a stream close that releases it, as the failing abort does.
+                        // Later segments are never gated and run at full speed.
+                        leaderParked.countDown();
                         try {
                             leaderRelease.await(30, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
@@ -2710,6 +2720,64 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         assertEquals(200, rows);
     }
 
+    /**
+     * Two arms for the two context builds: per segment, and the single-segment fallback.
+     */
+    public void testTheConfiguredExtremumWidthReachesEverySegmentContext() throws Exception {
+        int narrow = 64;
+
+        ContextCapturingLineReader segmented = new ContextCapturingLineReader(blockFactory());
+        readCapturingContexts(segmented, new InMemoryStorageObject(lines(200)), 4, narrow);
+        assertThat("fixture must drive the multi-segment path", segmented.contexts.size(), Matchers.greaterThanOrEqualTo(2));
+        for (FormatReadContext ctx : segmented.contexts) {
+            assertEquals("every segment reads at the configured width", narrow, ctx.statsMaxExtremumBytes());
+        }
+
+        ContextCapturingLineReader single = new ContextCapturingLineReader(blockFactory());
+        readCapturingContexts(single, new InMemoryStorageObject(lines(200)), 1, narrow);
+        assertEquals("the single-segment fallback reads once", 1, single.contexts.size());
+        assertEquals(narrow, single.contexts.get(0).statsMaxExtremumBytes());
+    }
+
+    private static void readCapturingContexts(ContextCapturingLineReader reader, StorageObject obj, int parallelism, int maxExtremumBytes)
+        throws Exception {
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelRead(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                parallelism,
+                exec,
+                null,
+                true,
+                true,
+                SCHEMA,
+                0L,
+                ParallelParsingCoordinator.DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
+                null,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                maxExtremumBytes,
+                true,
+                ExternalSourceMetrics.NOOP,
+                null,
+                ExternalReadCounters.NOOP,
+                null,
+                null,
+                null
+            )
+        ) {
+            while (iter.hasNext()) {
+                iter.next().releaseBlocks();
+            }
+        } finally {
+            exec.shutdown();
+        }
+    }
+
     private static byte[] lines(int count) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < count; i++) {
@@ -2743,6 +2811,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 true,
                 ExternalSourceMetrics.NOOP,
                 null,
@@ -3070,7 +3139,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                         StripeStatsHarvester harvester = new StripeStatsHarvester(
                             context.statsStripeSize(),
                             context.statsFileFinal(),
-                            context.statsStripeSink()
+                            context.statsStripeSink(),
+                            context.statsMaxExtremumBytes()
                         );
                         harvester.getOrCreate(harvester.ordinalOf(context.statsBaseOffset())).rows = rows;
                         harvester.emit(path, context.statsBaseOffset(), chunkBytes, MTIME, "cfg", "read", true, SCHEMA);
@@ -3460,20 +3530,18 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * Path, plus a leading-segment stream that cannot be released. Only that one fails: a finished worker
-     * closes its own stream, and the leader never finishes, so the throw can only come from the abort. The
-     * close counts the latch down before throwing, so the abort releases the parked leader itself instead
-     * of the surrounding close waiting out the stall.
+     * closes its own stream, and the test abandons the read while the leader is parked, so the throw comes
+     * from the abort. The close counts the latch down before throwing, so the abort releases the parked
+     * leader itself instead of the surrounding close waiting out the stall.
      */
     private static final class FailingAbortStorageObject extends InMemoryStorageObject {
         private final StoragePath path;
         private final CountDownLatch leaderRelease;
-        private final CountDownLatch leaderOpened;
 
-        FailingAbortStorageObject(byte[] data, String path, CountDownLatch leaderRelease, CountDownLatch leaderOpened) {
+        FailingAbortStorageObject(byte[] data, String path, CountDownLatch leaderRelease) {
             super(data);
             this.path = StoragePath.of(path);
             this.leaderRelease = leaderRelease;
-            this.leaderOpened = leaderOpened;
         }
 
         @Override
@@ -3487,9 +3555,6 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             if (position != 0) {
                 return in;
             }
-            // The leading segment is registered as a live stream from here on, which is what the abort
-            // reaches. A worker that has not got this far returns before opening anything.
-            leaderOpened.countDown();
             return new FilterInputStream(in) {
                 @Override
                 public void close() throws IOException {
@@ -3503,11 +3568,12 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Counts no-arg {@code newStream()} opens. {@link CsvFormatReader#metadata} uses that overload;
-     * {@link StreamCountingStorageObject} ignores it, so it cannot prove a metadata GET was skipped.
+     * Counts unranged {@code newStream()} opens and the schema-sample range. The sample is
+     * {@code newStream(0, schemaSampleBytes)}; segment reads are smaller ranges.
      */
     private static class NoArgStreamCountingStorageObject extends InMemoryStorageObject {
         private final AtomicInteger noArgOpens = new AtomicInteger();
+        private final AtomicInteger sampleRangeOpens = new AtomicInteger();
 
         NoArgStreamCountingStorageObject(byte[] data) {
             super(data);
@@ -3519,8 +3585,20 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             return super.newStream();
         }
 
+        @Override
+        public InputStream newStream(long position, long length) {
+            if (position == 0L && length == ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes()) {
+                sampleRangeOpens.incrementAndGet();
+            }
+            return super.newStream(position, length);
+        }
+
         int noArgOpens() {
             return noArgOpens.get();
+        }
+
+        int sampleRangeOpens() {
+            return sampleRangeOpens.get();
         }
     }
 

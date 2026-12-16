@@ -12,12 +12,15 @@ package org.elasticsearch.common.logging.activity;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.ActionLoggingFieldsContext;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
 import org.elasticsearch.logging.Level;
+import org.elasticsearch.xcontent.ToXContent;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Predicate;
 
@@ -75,6 +78,27 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
         Setting.Property.NodeScope
     );
 
+    // By default the vectors are written in full.
+    static final VectorFormat DEFAULT_VECTOR_FORMAT = VectorFormat.RAW;
+
+    /**
+     * How vectors in logged queries are written: {@code raw} (the default) writes them as they are, {@code base64} writes float
+     * vectors as the base64 encoded big-endian float32 bytes, which is more compact, and leaves other vectors as they are, and
+     * {@code elided} writes no vector contents at all, for any kind of vector.
+     */
+    public static final Setting<VectorFormat> QUERY_LOGGER_VECTOR_FORMAT = new Setting<>(
+        QUERY_LOGGER_SETTINGS_PREFIX + "vector_format",
+        DEFAULT_VECTOR_FORMAT.paramValue(),
+        VectorFormat::fromString,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /** The params to serialize a query with, so that vectors are written in {@code vectorFormat}. */
+    static ToXContent.Params formatParams(VectorFormat vectorFormat) {
+        return new ToXContent.MapParams(Map.of(VectorFormat.PARAM, vectorFormat.paramValue()));
+    }
+
     private final ActivityLogProducer<Context> producer;
     private final ActivityLogWriter writer;
     private final ActionLoggingFields additionalFields;
@@ -84,6 +108,7 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
     private volatile long threshold = -1;
     private volatile Level logLevel = Level.INFO;
     private volatile boolean logSystemSearches = false;
+    private volatile ToXContent.Params formatParams = formatParams(DEFAULT_VECTOR_FORMAT);
 
     public QueryLogger(
         ClusterSettings settings,
@@ -113,6 +138,7 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
         settings.initializeAndWatch(QUERY_LOGGER_LEVEL, this::setLogLevel);
         settings.initializeAndWatch(QUERY_LOGGER_INCLUDE_USER, fieldsContext::setIncludeUserInformation);
         settings.initializeAndWatch(QUERY_LOGGER_LOG_SYSTEM, v -> logSystemSearches = v);
+        settings.initializeAndWatch(QUERY_LOGGER_VECTOR_FORMAT, v -> formatParams = formatParams(v));
     }
 
     private void setLogLevel(Level level) {
@@ -141,7 +167,7 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
         if (threshold > 0 && context.getTookInNanos() < threshold) {
             return Optional.empty();
         }
-        Optional<ESLogMessage> event = producer.produce(context, additionalFields);
+        Optional<ESLogMessage> event = producer.produce(context, additionalFields, formatParams);
         if (isSystemSearch) {
             event.ifPresent(message -> message.field(QueryLogging.QUERY_FIELD_IS_SYSTEM, true));
         }

@@ -723,7 +723,7 @@ public class DownsampleActionIT extends IlmESRestTestCase {
         assertBusy(() -> {
             Map<String, Object> explainResponse = explainIndex(client(), index);
             assertThat(explainResponse.get("failed_step"), is(DownsampleStep.NAME));
-            assertThat(String.valueOf(explainResponse.get("step_info")), containsString("belongs to a different source"));
+            assertThat(String.valueOf(explainResponse.get("step_info")), containsString("is not a downsample of the source"));
         }, 60, TimeUnit.SECONDS);
         // The source index is kept, and the downsample index still belongs to the other source
         assertTrue("Source index should not have been deleted", indexExists(index));

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.core.Nullable;
 
 import java.util.Map;
@@ -24,15 +25,18 @@ public final class HeapEstimates {
     private static final long MAP_ENTRY_BYTES = 100L;
 
     /**
-     * Allowance for a {@code ReferenceAttribute} plus its {@code NameId}, excluding the column name. Not a measured
-     * deep size.
+     * Allowance for the object that holds one schema column, excluding its name. Sized for a {@code ReferenceAttribute}
+     * plus its {@code NameId}, which is larger than a {@link DatasetField}. Not a measured deep size.
      */
     private static final long COLUMN_SHELL_BYTES = 128L;
+
+    /** Shallow size of a {@link DatasetField} record on this JVM. */
+    private static final long DATASET_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(DatasetField.class);
 
     private HeapEstimates() {}
 
     /**
-     * Heap one schema column keeps reachable: the attribute shell plus its name. The name is charged because a
+     * Heap one schema column keeps reachable: its object shell plus its name. The name is charged because a
      * flattened nested field is named by its whole dotted path, so a column's name can dwarf the rest of it and a
      * schema's size is then the sum of its names, not its column count.
      *
@@ -40,6 +44,36 @@ public final class HeapEstimates {
      */
     public static long columnBytes(int nameLength) {
         return COLUMN_SHELL_BYTES + stringBytes(nameLength);
+    }
+
+    /**
+     * {@link #columnBytes(int)} of a field plus, recursively, of each of its children, so a field that describes the
+     * fields inside it is charged for them too.
+     */
+    public static long columnBytes(DatasetField field) {
+        long bytes = columnBytes(field.name().length());
+        for (DatasetField child : field.children().values()) {
+            bytes += columnBytes(child);
+        }
+        return bytes;
+    }
+
+    /**
+     * Heap a {@link DatasetField} keeps reachable: the record itself and its name and, when it has children, the
+     * entries of their map and, recursively, each child. A field without children holds the shared empty map and is
+     * charged nothing for it. Unlike {@link #columnBytes(DatasetField)}, which charges every field the allowance of a
+     * planning column, this is the shape of the field itself.
+     */
+    public static long fieldBytes(DatasetField field) {
+        long bytes = DATASET_FIELD_SHELL_BYTES + stringBytes(field.name());
+        Map<String, DatasetField> children = field.children();
+        if (children.isEmpty() == false) {
+            bytes += mapShapeBytes(children);
+            for (DatasetField child : children.values()) {
+                bytes += fieldBytes(child);
+            }
+        }
+        return bytes;
     }
 
     /**

@@ -517,6 +517,9 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         boolean set = query.startsWith(SET_SETTINGS);
         assertThat(message.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), equalTo(set ? "Europe/Paris" : "Z"));
         assertThat(message.get(EsqlLogProducer.SETTINGS_PREFIX + "unmapped_fields"), equalTo(set ? "NULLIFY" : "DEFAULT"));
+        // also at the root names a release shipped them under
+        assertThat(message.get("elasticsearch.querylog.settings.time_zone"), equalTo(set ? "Europe/Paris" : "Z"));
+        assertThat(message.get("elasticsearch.querylog.settings.unmapped_fields"), equalTo(set ? "NULLIFY" : "DEFAULT"));
     }
 
     private void assertQuery(String query, long hits) {

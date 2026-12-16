@@ -51,7 +51,9 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     // version 18: datasets, data_sources and views move under esql
     // version 19: time_range_filter and view_settings move under esql
     // version 20: peak memory under resources
-    public static final int INDEX_TEMPLATE_VERSION = 20;
+    // version 21: settings also under esql, has_aggregations and is_remote also under dsl; the root names 9.6 shipped stay mapped and
+    // written
+    public static final int INDEX_TEMPLATE_VERSION = 21;
 
     public static final String QUERY_LOGGING_TEMPLATE_VERSION_VARIABLE = "xpack.stack.querylog.template.version";
 
@@ -142,5 +144,15 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     @Override
     protected String getOrigin() {
         return ClientHelper.STACK_ORIGIN;
+    }
+
+    /**
+     * Rolls the query log data stream over when its template changes, so that a field the new template adds, such as one under a
+     * producer's namespace, gets its mapping at once rather than being mapped dynamically in the old write index until the stream next
+     * rolls over.
+     */
+    @Override
+    protected boolean applyRolloverAfterTemplateV2Update() {
+        return true;
     }
 }

@@ -16,8 +16,6 @@ import org.elasticsearch.xcontent.ToXContent;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
-import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
-
 /**
  * Generic log producer class.
  * Each log producer receives a context and decides whether to log, and at which level. Then it extracts logging information
@@ -37,6 +35,36 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     String PARENT_NODE_ID_FIELD = "elasticsearch.parent.node.id";
 
     /**
+     * Where a producer's fields go under {@code elasticsearch.querylog}. The fields every language shares are at the root,
+     * and each language's own fields are under its namespace.
+     */
+    enum Namespace {
+        ROOT(QueryLogging.ES_QUERY_FIELDS_PREFIX),
+        DSL(QueryLogging.ES_QUERY_FIELDS_PREFIX + "dsl."),
+        ESQL(QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql."),
+        EQL(QueryLogging.ES_QUERY_FIELDS_PREFIX + "eql."),
+        SQL(QueryLogging.ES_QUERY_FIELDS_PREFIX + "sql.");
+
+        private final String prefix;
+
+        Namespace(String prefix) {
+            this.prefix = prefix;
+        }
+
+        /**
+         * The full name of a field in this namespace. It builds a new string, so call it to initialize a constant, not per write.
+         */
+        public String field(String name) {
+            return prefix + name;
+        }
+    }
+
+    /**
+     * The namespace this producer's own fields go under.
+     */
+    Namespace namespace();
+
+    /**
      * Produces a {@link ESLogMessage} if the producer decides to log, or nothing otherwise.
      */
     Optional<ESLogMessage> produce(Context context, ActionLoggingFields additionalFields, ToXContent.Params formatParams);
@@ -51,7 +79,7 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     /**
      * Produces a {@link ESLogMessage} with common fields.
      */
-    default ESLogMessage produceCommon(Context context, String prefix, ActionLoggingFields additionalFields) {
+    default ESLogMessage produceCommon(Context context, ActionLoggingFields additionalFields) {
         var fields = new ESLogMessage();
         fields.withFields(additionalFields.logFields());
         fields.field(X_OPAQUE_ID_FIELD, context.getOpaqueId());
@@ -59,9 +87,9 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
         long tookInNanos = context.getTookInNanos();
         fields.field(EVENT_DURATION_FIELD, tookInNanos);
         fields.field(EVENT_OUTCOME_FIELD, context.isSuccess() ? "success" : "failure");
-        fields.field(prefix + "took", tookInNanos);
-        fields.field(prefix + "took_millis", TimeUnit.NANOSECONDS.toMillis(tookInNanos));
-        fields.field(prefix + "type", context.getType());
+        fields.field(QueryLogging.QUERY_FIELD_TOOK, tookInNanos);
+        fields.field(QueryLogging.QUERY_FIELD_TOOK_MILLIS, TimeUnit.NANOSECONDS.toMillis(tookInNanos));
+        fields.field(QueryLogging.QUERY_FIELD_TYPE, context.getType());
         fields.field(EVENT_ACTION_FIELD, context.getAction());
         fields.field(TASK_ID_FIELD, context.getTaskId());
         context.getParentTaskId().ifPresent(taskId -> {
@@ -73,15 +101,15 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
             fields.field("error.message", context.getErrorMessage());
         }
         if (context.isTimedOut()) {
-            fields.field(prefix + "timed_out", true);
+            fields.field(QueryLogging.QUERY_FIELD_TIMED_OUT, true);
         }
         context.shardInfo().ifPresent(shardInfo -> {
-            fields.field(QUERY_FIELD_SHARDS + "successful", shardInfo.successfulShards());
+            fields.field(QueryLogging.QUERY_FIELD_SHARDS_SUCCESSFUL, shardInfo.successfulShards());
             if (shardInfo.skippedShards() != null && shardInfo.skippedShards() > 0) {
-                fields.field(QUERY_FIELD_SHARDS + "skipped", shardInfo.skippedShards());
+                fields.field(QueryLogging.QUERY_FIELD_SHARDS_SKIPPED, shardInfo.skippedShards());
             }
             if (shardInfo.failedShards() != null && shardInfo.failedShards() > 0) {
-                fields.field(QUERY_FIELD_SHARDS + "failed", shardInfo.failedShards());
+                fields.field(QueryLogging.QUERY_FIELD_SHARDS_FAILED, shardInfo.failedShards());
             }
         });
         return fields;

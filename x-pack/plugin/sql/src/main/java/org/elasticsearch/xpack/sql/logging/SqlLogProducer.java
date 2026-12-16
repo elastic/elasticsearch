@@ -19,8 +19,13 @@ import java.util.Optional;
 public class SqlLogProducer implements ActivityLogProducer<SqlCaptureContext> {
 
     @Override
+    public Namespace namespace() {
+        return Namespace.SQL;
+    }
+
+    @Override
     public Optional<ESLogMessage> produce(SqlCaptureContext context, ActionLoggingFields additionalFields, ToXContent.Params formatParams) {
-        ESLogMessage msg = produceCommon(context, QueryLogging.ES_QUERY_FIELDS_PREFIX, additionalFields);
+        ESLogMessage msg = produceCommon(context, additionalFields);
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
         context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.QUERY_FIELD_FILTER, filter));
         var params = context.params();

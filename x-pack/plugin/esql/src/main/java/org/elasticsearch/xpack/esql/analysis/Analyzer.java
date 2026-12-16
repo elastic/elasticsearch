@@ -372,7 +372,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
-                new ResolveChildReads(),  // Must be before ResolveUnmapped: only a name that is no child is unmapped
+                new ResolveChildReads(),
                 new ResolveUnmapped(),
                 new InsertDefaultInnerTimeSeriesAggregate(),
                 new ImplicitCastAggregateMetricDoubles(),

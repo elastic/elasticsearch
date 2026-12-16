@@ -254,8 +254,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
             // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
-            // neither loaded nor nullified. ResolveChildReads, which ran before, read it where the command takes an expression; a
-            // name that is left is in the place of a column, which a child is not.
+            // neither loaded nor nullified. ResolveChildReads reads it where the command takes an expression.
             List<UnresolvedAttribute> unmapped = uas.stream()
                 .filter(ua -> ResolveChildReads.isChildOfMapInScope(plan, ua, context) == false)
                 .toList();

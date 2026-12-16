@@ -41,27 +41,14 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * What a dotted name means when no column has it, see {@link MapLike}: an expression on the most specific map-like column in scope
- * whose name is a prefix of it, which reads the child from the value of that column. {@code RENAME attrs AS a | WHERE a.host == "x"}
- * reads the key {@code host} of {@code a}, and so do a name under a map that a {@code LOOKUP JOIN} or an {@code ENRICH} brought in
- * and a name after a {@code STATS}.
+ * Makes a dotted name that no column has an expression on the most specific map-like column in scope whose name is a prefix of
+ * it, see {@link MapLike}: {@code RENAME attrs AS a | WHERE a.host == "x"} reads the key {@code host} of {@code a}.
  * <p>
- * A column of the name always comes first. That includes the column that the index of a {@code FROM} has for a key of one of its
- * map-like fields that the query names. Only a name that neither is a column nor is under a map-like column is unmapped.
+ * The name is replaced wherever a command takes an expression, and that adds no column. A command that takes the name of a column,
+ * such as {@code KEEP}, does not take a child, and the name stays an unknown column there.
  * <p>
- * This rule replaces the name by that expression where a command takes an expression: in a {@code WHERE}, an {@code EVAL}, a
- * {@code SORT}, a {@code STATS}, the groupings of a {@code LIMIT ... BY} and of a {@code CHANGE_POINT}, the input of a
- * {@code DISSECT}, a {@code GROK}, a {@code URI_PARTS}, a {@code REGISTERED_DOMAIN}, a {@code USER_AGENT} and an
- * {@code IP_LOCATION}, the prompt of a {@code COMPLETION} and the fields of a {@code RERANK}. It adds no column, so after
- * {@code WHERE a.host == "x"} the output has no {@code a.host}. A grouping {@code BY a.host} is named {@code a.host}, like every
- * grouping expression is named by its text.
- * <p>
- * A command that takes the name of a column, such as {@code KEEP}, {@code DROP}, {@code RENAME} or {@code MV_EXPAND}, does not take
- * a child, and the name stays an unknown column there. {@code EVAL h = a.host} makes the child a column.
- * <p>
- * The map in scope answers in every mode of {@code unmapped_fields}, and before it: this rule runs before {@link ResolveUnmapped},
- * which leaves a name under a map-like column of the input alone, also where this rule does not read it. Only a name with no such
- * map is unmapped, so a name under a map is never nullified and never loaded from {@code _source}.
+ * A column of the name comes first, and {@code unmapped_fields} last: {@link ResolveUnmapped} leaves a name under a map-like
+ * column alone, so it is never nullified and never loaded from {@code _source}.
  */
 public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
@@ -70,9 +57,7 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
         if (mapChildren(context) == false) {
             return plan;
         }
-        // Top down, so that a command is only looked at when its input was resolved before this pass: the rules before this one had
-        // their turn on it, and a name that is left is not one of theirs.
-        return plan.transformDown(LogicalPlan.class, p -> p.childrenResolved() && p.resolved() == false ? resolve(p) : p);
+        return plan.transformUp(LogicalPlan.class, p -> p.childrenResolved() && p.resolved() == false ? resolve(p) : p);
     }
 
     /**
@@ -83,20 +68,9 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
     }
 
     /**
-     * Whether {@code name}, which {@code plan} could not resolve, is the child of a map-like column in scope where it is written.
-     * Such a name is not unmapped.
-     * <p>
-     * The fields of one {@code EVAL} work like a chain of {@code EVAL}s, so the scope of a name in one of them is the input with
-     * the fields before it: in {@code EVAL attrs = "x", h = attrs.host} the name is under no map, and in
-     * {@code EVAL a = attrs, h = a.host} it is a child of {@code a}.
-     * <p>
-     * For a join each side is looked at by itself: a name in its {@code ON} that could be the child of a map of either side is not
-     * unmapped either, also when the other side has a column of that name, as in {@code LOOKUP JOIN lk ON attrs.host} where
-     * {@code lk} has the field and the left side has the map. A join does not take a child, so the name stays an unknown
-     * column there, in every mode of {@code unmapped_fields}, instead of being nullified or loaded from {@code _source}.
-     * <p>
-     * In a {@code STATS} the scope is the one that this rule reads in, see {@link #inAggregate}: in
-     * {@code STATS v = VALUES(a.host) BY a = id} the grouping hides the map {@code a}, so the name is under no map and is unmapped.
+     * Whether {@code name}, which {@code plan} could not resolve, is under a map-like column in scope where it is written, and so
+     * is not unmapped. The scope is the one that this rule reads in: a field of an {@code EVAL} sees the fields before it, and a
+     * grouping of a {@code STATS} hides a column of its name from the aggregates. For a join, a map of either side counts.
      */
     public static boolean isChildOfMapInScope(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
         if (mapChildren(context) == false) {

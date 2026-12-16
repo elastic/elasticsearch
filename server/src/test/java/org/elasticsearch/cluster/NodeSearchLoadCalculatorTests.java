@@ -617,18 +617,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         IndexMetadata index,
         ShardRouting... shards
     ) {
-        return allocation(demands, capacities, perShardDemands, index, Map.of(), shards);
-    }
-
-    private static RoutingAllocation allocation(
-        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands,
-        Map<String, NodeSearchCapacity> capacities,
-        Map<ShardId, SearchCopyDemand> perShardDemands,
-        IndexMetadata index,
-        Map<String, Set<DiscoveryNodeRole>> nodeRoles,
-        ShardRouting... shards
-    ) {
-        return TestRoutingAllocationFactory.forClusterState(clusterState(index, nodeRoles, shards))
+        return TestRoutingAllocationFactory.forClusterState(clusterState(index, shards))
             .clusterInfo(searchClusterInfo(demands, capacities, perShardDemands))
             .build();
     }
@@ -665,11 +654,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     private static ClusterState clusterState(IndexMetadata index, ShardRouting... shards) {
-        return clusterState(index, Map.of(), shards);
-    }
-
-    private static ClusterState clusterState(IndexMetadata index, Map<String, Set<DiscoveryNodeRole>> nodeRoles, ShardRouting... shards) {
-        final Set<String> nodeIds = new HashSet<>(nodeRoles.keySet());
+        final Set<String> nodeIds = new HashSet<>();
         for (ShardRouting shard : shards) {
             if (shard.currentNodeId() != null) {
                 nodeIds.add(shard.currentNodeId());
@@ -680,8 +665,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         }
         final DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
         for (String nodeId : nodeIds) {
-            final Set<DiscoveryNodeRole> roles = nodeRoles.getOrDefault(nodeId, Set.of(DiscoveryNodeRole.SEARCH_ROLE));
-            nodes.add(DiscoveryNodeUtils.builder(nodeId).name(nodeId).roles(roles).build());
+            nodes.add(DiscoveryNodeUtils.builder(nodeId).name(nodeId).roles(Set.of(DiscoveryNodeRole.SEARCH_ROLE)).build());
         }
         final IndexRoutingTable.Builder indexRouting = IndexRoutingTable.builder(index.getIndex());
         for (ShardRouting shard : shards) {
@@ -724,5 +708,4 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     private static NodeSearchCapacity randomNodeSearchCapacity() {
         return new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true));
     }
-
 }

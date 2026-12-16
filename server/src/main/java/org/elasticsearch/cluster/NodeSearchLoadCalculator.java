@@ -157,6 +157,12 @@ public final class NodeSearchLoadCalculator {
             return allocation.perReplicaDemand(shardId);
         }
 
+        /** A node with the search role. A routing node whose discovery node is missing is not one. */
+        private static boolean isSearchNode(RoutingNode routingNode) {
+            final DiscoveryNode discoveryNode = routingNode.node();
+            return discoveryNode != null && discoveryNode.getRoles().contains(DiscoveryNodeRole.SEARCH_ROLE);
+        }
+
         private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {
             final NodeSearchCapacity capacity = nodeSearchCapacities.get(nodeId);
             if (capacity == null) {
@@ -204,11 +210,6 @@ public final class NodeSearchLoadCalculator {
         private double threadCharge() {
             return threadCharge;
         }
-    }
-
-    private static boolean isSearchNode(RoutingNode routingNode) {
-        final DiscoveryNode discoveryNode = routingNode.node();
-        return discoveryNode != null && discoveryNode.getRoles().contains(DiscoveryNodeRole.SEARCH_ROLE);
     }
 
     /**

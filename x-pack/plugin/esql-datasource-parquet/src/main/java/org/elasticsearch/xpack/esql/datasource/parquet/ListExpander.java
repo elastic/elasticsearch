@@ -274,7 +274,7 @@ final class ListExpander implements Releasable {
         if (entries == 0) {
             removedRows = 0;
             lastRowGiven = true;
-            return new Expanded(nullBlocks(1, blockFactory), new int[1]);
+            return new Expanded(nullRow(blockFactory), new int[1]);
         }
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         int[] rowOf = new int[entries];
@@ -325,11 +325,11 @@ final class ListExpander implements Releasable {
         }
     }
 
-    private Block[] nullBlocks(int length, BlockFactory blockFactory) {
+    private Block[] nullRow(BlockFactory blockFactory) {
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
-            Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(length));
+            Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(1));
             success = true;
             return blocks;
         } finally {

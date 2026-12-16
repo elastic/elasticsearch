@@ -74,13 +74,21 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** Random lists, pages, batch sizes and filters give what expanding the same rows in memory gives. */
     public void testMatchesExpandingInMemory() throws IOException {
+        String fields = "optional binary sku (STRING); optional int64 qty; optional boolean ok; optional double price;";
+        String standard = items(fields);
+        assertMatchesExpandingInMemory(standard, randomFrom(0, 2, 5));
+        assertMatchesExpandingInMemory(standard.replace("optional group element", "required group element"), 0);
+        // Two levels: the repeated group is the element.
+        assertMatchesExpandingInMemory("message m { optional group items (LIST) { repeated group entry { " + fields + " } } }", 0);
+    }
+
+    private void assertMatchesExpandingInMemory(String schema, int nullElements) throws IOException {
+        warnings.clear();
         Object[] rows = new Object[between(1, 400)];
-        int nullElements = randomFrom(0, 0, 2, 5);
         for (int r = 0; r < rows.length; r++) {
             rows[r] = randomRow(rarely() ? 300 : 6, nullElements);
         }
-        String fields = "optional binary sku (STRING); optional int64 qty; optional boolean ok; optional double price;";
-        File file = file(fields, rows);
+        File file = file(MessageTypeParser.parseMessageType(schema), rows);
         List<DatasetField> all = List.of(
             value("ok", DataType.BOOLEAN),
             value("price", DataType.DOUBLE),
@@ -468,6 +476,22 @@ public class ListExpanderTests extends ListReadTestCase {
             assertEquals("trip " + trips, 0, breaker.getUsed());
         }
         assertTrue("several charges must trip, tripped " + trips, trips >= 5);
+    }
+
+    /** Under a limit only the first pages are there, and they end at different entries of each child. */
+    public void testFirstPagesOnly() {
+        PageReader x = pages(page(reps(0, 0, 0), defs(VALUE, VALUE, VALUE), 1));
+        PageReader y = pages(page(reps(0, 0, 0, 0, 0), defs(VALUE, VALUE, VALUE, VALUE, VALUE), 1));
+        Function<ColumnDescriptor, PageReader> pages = leaf -> leaf.getPath()[3].equals("x") ? x : y;
+        SkipWarnings nullElements = new SkipWarnings(ListExpander.NULL_ELEMENTS_SUMMARY, warnings::add);
+        try (ListExpander expander = new ListExpander(plan(), pages, false, 10, 0, FILE, breaker, null, nullElements, warnings::add)) {
+            assertTrue(expander.nextBatch(3));
+            try (Expanded expanded = expander.read(null, 3, blockFactory)) {
+                for (Block child : expanded.children()) {
+                    assertEquals(List.of(1L, 2L, 3L), values(child));
+                }
+            }
+        }
     }
 
     public void testReadFailureNamesTheChildAndTheFile() {

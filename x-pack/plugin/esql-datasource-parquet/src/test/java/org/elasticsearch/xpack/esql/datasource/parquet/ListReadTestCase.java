@@ -220,7 +220,10 @@ public abstract class ListReadTestCase extends ESTestCase {
     }
 
     static File file(String fields, Object... rows) throws IOException {
-        MessageType schema = MessageTypeParser.parseMessageType(items(fields));
+        return file(MessageTypeParser.parseMessageType(items(fields)), rows);
+    }
+
+    static File file(MessageType schema, Object... rows) throws IOException {
         WriterVersion version = randomFrom(WriterVersion.values());
         int pageSize = randomFrom(64, 512, 1 << 20);
         return new File(schema, write(schema, version, randomBoolean(), pageSize, randomFrom(128, 1 << 20), groups(schema, rows)));

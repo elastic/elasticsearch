@@ -335,8 +335,4 @@ These settings supply the default for an {{esql}} query setting when a query doe
 
 $$$esql-query-settings-wildcards-match-datasets$$$
 
-`esql.query.settings.wildcards_match_datasets` {applies_to}`stack: preview 9.6+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether a wildcard in `FROM` also matches registered datasets. When `false`, a wildcard resolves to indices, data streams, aliases, and views, and a dataset is reached by its exact name. A query overrides this in the `_query` request body or with `SET wildcards_match_datasets`. Refer to [query across datasets and indices](esql-data-federation-querying.md#query-across-datasets-and-indices).
-
-    - **Default:** `false`
-    - **Valid values:** `true`, `false`
+- [`esql.query.settings.wildcards_match_datasets`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-datasets) {applies_to}`stack: preview 9.6+`

@@ -7,16 +7,16 @@
 
 package org.elasticsearch.xpack.metering.usagestore;
 
-import java.time.Instant;
+import java.time.LocalDate;
 import java.util.Objects;
 
 /**
  * The usage of one type in one instance group.
  *
  * @param total      the sum of all quantities
- * @param firstUsage the earliest usage timestamp, not the date recording started
+ * @param firstUsage the UTC day of the earliest usage, not the day recording started. A day and nothing finer, as for the range.
  */
-public record UsageTotal(long total, Instant firstUsage) {
+public record UsageTotal(long total, LocalDate firstUsage) {
 
     public UsageTotal {
         Objects.requireNonNull(firstUsage, "firstUsage");

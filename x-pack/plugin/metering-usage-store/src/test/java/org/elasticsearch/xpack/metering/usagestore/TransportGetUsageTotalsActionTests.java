@@ -20,7 +20,6 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockUtils;
 
-import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Map;
 import java.util.Set;
@@ -75,13 +74,13 @@ public class TransportGetUsageTotalsActionTests extends ESTestCase {
             UNTIL,
             Map.of(
                 "restored-uuid",
-                Map.of("workflows", new UsageTotal(7, Instant.parse("2027-02-01T00:00:00Z"))),
+                Map.of("workflows", new UsageTotal(7, LocalDate.of(2027, 2, 1))),
                 "own-uuid",
                 Map.of(
                     "workflows",
-                    new UsageTotal(12345, Instant.parse("2027-01-04T10:15:00Z")),
+                    new UsageTotal(12345, LocalDate.of(2027, 1, 4)),
                     "agent_builder",
-                    new UsageTotal(0, Instant.parse("2027-03-05T06:07:08.009Z"))
+                    new UsageTotal(0, LocalDate.of(2027, 3, 5))
                 )
             )
         );
@@ -89,9 +88,9 @@ public class TransportGetUsageTotalsActionTests extends ESTestCase {
         assertThat(response.instanceGroups().get("own-uuid").keySet(), contains("agent_builder", "workflows"));
         assertThat(Strings.toString(response), equalTo("""
             {"cluster_uuid":"own-uuid","since":"2027-01-01","until":"2028-01-01","instance_groups":{\
-            "own-uuid":{"agent_builder":{"total":0,"first_usage":"2027-03-05T06:07:08.009Z"},\
-            "workflows":{"total":12345,"first_usage":"2027-01-04T10:15:00Z"}},\
-            "restored-uuid":{"workflows":{"total":7,"first_usage":"2027-02-01T00:00:00Z"}}}}"""));
+            "own-uuid":{"agent_builder":{"total":0,"first_usage":"2027-03-05"},\
+            "workflows":{"total":12345,"first_usage":"2027-01-04"}},\
+            "restored-uuid":{"workflows":{"total":7,"first_usage":"2027-02-01"}}}}"""));
     }
 
     /** The action validates the request before it runs, as any transport action does. */

@@ -38,7 +38,9 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    a temporary file — created on the first escape, so a column without one creates no file — and replayed.
    Its ordinals are not staged: they stream into the data as the values are walked, through
    `NumericColumnWriter.Stream`, with only the first two blocks held back until the trial that picks their
-   shape has them. A new structure streams too; staging needs a reason.
+   shape has them. The Bloom skip region is staged too: its directory has to precede the filters, and a
+   filter's size is known only when its entry ends, so both go to temporary files and are appended to the
+   skip index at the end (or dropped). A new structure streams too; staging needs a reason.
 
 7. **Metadata and content live in different files**, one of each per segment and shared by every field:
 

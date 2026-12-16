@@ -67,7 +67,7 @@ public class SigtermShutdownCleanupService implements ClusterStateListener {
     /**
      * Schedule a {@link SubmitCleanupSigtermShutdown} action when there is a sigterm {@link SingleNodeShutdownMetadata} in the cluster
      * state.  Actions are scheduled based on the started time of the shutdown and the grace period.
-     * See {@link #computeDelay(long, long, long)} for details in the calculation.  The action is rescheduled
+     * Rescheduling on grace-period changes avoids cleaning up records using stale deadlines.
      */
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
@@ -110,7 +110,23 @@ public class SigtermShutdownCleanupService implements ClusterStateListener {
                 // The node still has the same ephemeral id, so we proceed with the normal cleanup after
                 // the grace period has expired.
 
-                final Scheduler.Cancellable cleanup = cleanups.get(node);
+                final long gracePeriodMillis = shutdown.getGracePeriod().millis();
+                Scheduler.Cancellable cleanup = cleanups.get(node);
+                if (cleanup instanceof ScheduledCleanup scheduledCleanup
+                    && cleanup.isCancelled() == false
+                    && scheduledCleanup.gracePeriodMillis != gracePeriodMillis) {
+                    logger.debug(
+                        "rescheduling SIGTERM cleanup for node [{}], grace period changed from [{}ms] to [{}ms]",
+                        shutdown.getNodeId(),
+                        scheduledCleanup.gracePeriodMillis,
+                        gracePeriodMillis
+                    );
+                    cleanup.cancel();
+                    if (cleanups.remove(node, cleanup) == false) {
+                        continue;
+                    }
+                    cleanup = null;
+                }
                 // Skip nodes that already have an active delayed cleanup or an in-flight master task.
                 if (cleanup == PENDING_DELAYED_CLEANUP
                     || cleanup == IN_FLIGHT_CLEANUP
@@ -130,15 +146,18 @@ public class SigtermShutdownCleanupService implements ClusterStateListener {
                 if (cleanups.putIfAbsent(node, PENDING_DELAYED_CLEANUP) != null) {
                     continue;
                 }
-                final Scheduler.ScheduledCancellable scheduledCleanup;
+                final ScheduledCleanup scheduledCleanup;
                 try {
-                    scheduledCleanup = threadPool.schedule(
-                        new SubmitCleanupSigtermShutdown(
-                            node,
-                            cleanupNode -> submitCleanupTask("sigterm-grace-period-expired", cleanupNode)
+                    scheduledCleanup = new ScheduledCleanup(
+                        threadPool.schedule(
+                            new SubmitCleanupSigtermShutdown(
+                                node,
+                                cleanupNode -> submitCleanupTask("sigterm-grace-period-expired", cleanupNode)
+                            ),
+                            computeDelay(now, shutdown.getStartedAtMillis(), gracePeriodMillis),
+                            executor
                         ),
-                        computeDelay(now, shutdown.getStartedAtMillis(), shutdown.getGracePeriod().millis()),
-                        executor
+                        gracePeriodMillis
                     );
                 } catch (RuntimeException e) {
                     cleanups.remove(node, PENDING_DELAYED_CLEANUP);
@@ -307,6 +326,18 @@ public class SigtermShutdownCleanupService implements ClusterStateListener {
         @Override
         public boolean isCancelled() {
             return false;
+        }
+    }
+
+    private record ScheduledCleanup(Scheduler.Cancellable delegate, long gracePeriodMillis) implements Scheduler.Cancellable {
+        @Override
+        public boolean cancel() {
+            return delegate.cancel();
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return delegate.isCancelled();
         }
     }
 }

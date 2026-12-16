@@ -122,12 +122,6 @@ tests:
   - :x-pack:plugin:sql:qa:mixed-node:v8.14.3#javaRestTest
   method: testNullsOrderWithMissingOrderSupportQueryingNewNode
   issue: https://github.com/elastic/elasticsearch/issues/170038
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testRereadsWhenFixedWindowShiftsWhileFilesAreOpened
-  issue: https://github.com/elastic/elasticsearch/issues/169917
-
 # Examples:
 #
 #  Mute a single test case in a YAML test suite:

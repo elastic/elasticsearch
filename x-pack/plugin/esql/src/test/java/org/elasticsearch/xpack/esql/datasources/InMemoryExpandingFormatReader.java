@@ -61,7 +61,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     /**
      * A file of this format: a first line naming the {@link ItemsShape} of {@code items}, then one line per row, its values
      * separated by tabs and {@code \N} for a null. A list {@code items} is {@code []} when empty, else its elements separated
-     * by {@code |}, each {@code \N} or {@code <qty>,<sku>,<tags>} with the tags separated by {@code ;}; a keyword {@code items} is {@code x}; an absent one is not written.
+     * by {@code |}, each {@code \N} or {@code <qty>,<sku>,<tags>} with the tags separated by {@code ;}; a keyword
+     * {@code items} is {@code x}; an absent one is not written.
      */
     static final class RowsObject extends AbstractTestStorageObject {
         private final byte[] bytes;

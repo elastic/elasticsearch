@@ -58,6 +58,11 @@ class AggregateMetricDoubleArrowFormatter extends BlockArrowFormatter {
     }
 
     @Override
+    boolean supportsMultivalued() {
+        return false;
+    }
+
+    @Override
     public boolean isMultivalued(String columnName, Block block) {
         return forbidMultivalued(columnName, esqlType, block);
     }

@@ -106,6 +106,7 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -140,15 +141,32 @@ public class ArrowResponseTests extends ESTestCase {
     }
 
     public void testArrowSchemaJsonPreservesNestedFieldsAndMetadata() throws IOException {
+        Set<String> anchors = new HashSet<>();
+        Set<String> schemaIds = new HashSet<>();
         try (var state = new ArrowResponseState()) {
-            var formatter = ArrowResponse.ESQL_FORMATTERS.get(DataType.DATE_RANGE).create(state);
-            var field = ArrowResponse.arrowField(formatter, "value", true);
-            var schema = new Schema(List.of(field));
-            assertEquals(schema, Schema.fromJSON(schema.toJson()));
-            assertEquals(schema, Schema.fromJSON(ArrowDocsSupport.schemaJson(field)));
-            assertEquals("date_range", field.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
-            assertEquals("$data$", field.getChildren().get(0).getName());
-            assertFalse(field.getChildren().get(0).isNullable());
+            for (var entry : ArrowResponse.ESQL_FORMATTERS.entrySet()) {
+                var type = entry.getKey();
+                var formatter = entry.getValue().create(state);
+                assertTrue("Duplicate type anchor for " + type, anchors.add(ArrowDocsSupport.typeAnchor(type)));
+
+                var singleField = ArrowResponse.arrowField(formatter, "value", formatter.alwaysList());
+                var singleSchema = new Schema(List.of(singleField));
+                assertEquals(singleSchema, Schema.fromJSON(ArrowDocsSupport.schemaJson(singleField)));
+                assertEquals(type.outputType(), singleField.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+
+                if (formatter.supportsMultivalued()) {
+                    assertTrue("Duplicate single schema ID for " + type, schemaIds.add(ArrowDocsSupport.schemaId(type, "single")));
+                    assertTrue("Duplicate multivalue schema ID for " + type, schemaIds.add(ArrowDocsSupport.schemaId(type, "multivalue")));
+                    var mvField = ArrowResponse.arrowField(formatter, "value", true);
+                    var mvSchema = new Schema(List.of(mvField));
+                    assertEquals(mvSchema, Schema.fromJSON(ArrowDocsSupport.schemaJson(mvField)));
+                    assertEquals(type.outputType(), mvField.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+                    assertEquals("$data$", mvField.getChildren().get(0).getName());
+                    assertFalse(mvField.getChildren().get(0).isNullable());
+                } else {
+                    assertTrue("Duplicate schema ID for " + type, schemaIds.add(ArrowDocsSupport.schemaId(type, null)));
+                }
+            }
         }
     }
 

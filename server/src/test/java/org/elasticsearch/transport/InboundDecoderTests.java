@@ -455,6 +455,50 @@ public class InboundDecoderTests extends ESTestCase {
         }
     }
 
+    public void testOversizedHeaderCredentialsFillingMaxHeaderSizeAreAccepted() throws IOException {
+        final String credentials = randomAlphaOfLength(largestCredentialsWithin(ByteSizeValue.ofKb(1)));
+        threadContext.putHeader(LEADING_REQUEST_HEADER, credentials);
+        threadContext.putHeader("_large", randomAlphaOfLength(4096));
+        try (
+            RecyclerBytesStreamOutput os = new RecyclerBytesStreamOutput(recycler);
+            InboundDecoder decoder = oversizedHeaderDecoder(ByteSizeValue.ofKb(1), ByteSizeValue.ofKb(8));
+            ReleasableBytesReference releasable = wrapAsReleasable(serializeRequest(os))
+        ) {
+            final ArrayList<Object> fragments = new ArrayList<>();
+            assertEquals(0, decoder.decode(releasable, fragments::add));
+            assertThat(fragments, contains(new InboundDecoder.OversizedHeaderCredentials(credentials)));
+        }
+    }
+
+    /**
+     * The whole oversized header is buffered, so credentials longer than {@code maxHeaderSize} could be read in full, but they must
+     * still be rejected because they don't fit within the limit that applies before authentication.
+     */
+    public void testOversizedHeaderCredentialsLargerThanMaxHeaderSizeAreRejected() throws IOException {
+        final int credentialsLength = largestCredentialsWithin(ByteSizeValue.ofKb(1)) + between(1, 2048);
+        threadContext.putHeader(LEADING_REQUEST_HEADER, randomAlphaOfLength(credentialsLength));
+        threadContext.putHeader("_large", randomAlphaOfLength(4096));
+        try (
+            RecyclerBytesStreamOutput os = new RecyclerBytesStreamOutput(recycler);
+            InboundDecoder decoder = oversizedHeaderDecoder(ByteSizeValue.ofKb(1), ByteSizeValue.ofKb(8));
+            ReleasableBytesReference releasable = wrapAsReleasable(serializeRequest(os))
+        ) {
+            final StreamCorruptedException e = expectThrows(
+                StreamCorruptedException.class,
+                () -> decoder.decode(releasable, fragment -> fail("unexpected fragment " + fragment))
+            );
+            assertThat(e.getMessage(), containsString("exceeds limit of [1kb]"));
+        }
+    }
+
+    /**
+     * The longest ASCII credentials that, as the first request header, end within {@code maxHeaderSize}: the variable header starts
+     * with the map size (1 byte), the key length (1 byte), the key, and the value length (2 bytes for values of 128 to 16383 bytes).
+     */
+    private static int largestCredentialsWithin(ByteSizeValue maxHeaderSize) {
+        return Math.toIntExact(maxHeaderSize.getBytes()) - TcpHeader.HEADER_SIZE - 1 - 1 - LEADING_REQUEST_HEADER.length() - 2;
+    }
+
     public void testOversizedHeaderWithoutLeadingCredentialsIsRejected() throws IOException {
         threadContext.putHeader("_large", randomAlphaOfLength(4096));
         try (RecyclerBytesStreamOutput os = new RecyclerBytesStreamOutput(recycler)) {

@@ -260,11 +260,13 @@ public class InboundDecoder implements Releasable {
 
     /**
      * Reads the value of the leading request header from the start of the variable header, which begins with the request headers map.
-     * Returns {@code null} if more bytes are needed, and fails if the first request header is any other header.
+     * Only the first {@code maxHeaderSize} bytes are read, so the value must end within them. Returns {@code null} if it does not end
+     * within the bytes read, and fails if the first request header is any other header.
      */
     @Nullable
     private String readLeadingRequestHeader(BytesReference reference, int totalHeaderSize) throws IOException {
-        final int available = Math.min(reference.length(), totalHeaderSize) - TcpHeader.HEADER_SIZE;
+        final int available = (int) Math.min(Math.min(reference.length(), totalHeaderSize), maxHeaderSize.getBytes())
+            - TcpHeader.HEADER_SIZE;
         try (StreamInput in = reference.slice(TcpHeader.HEADER_SIZE, available).streamInput()) {
             if (in.readVInt() == 0 || leadingRequestHeader.equals(in.readString()) == false) {
                 throw headerTooLarge(totalHeaderSize, maxHeaderSize);

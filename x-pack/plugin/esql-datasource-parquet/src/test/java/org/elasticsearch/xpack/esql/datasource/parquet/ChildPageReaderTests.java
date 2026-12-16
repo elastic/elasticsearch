@@ -117,6 +117,53 @@ public class ChildPageReaderTests extends ListReadTestCase {
         assertEquals(List.of("row", "", "", "row", "row none null", "row none"), entries(file, plan(file)));
     }
 
+    public void testEntriesOfAnInnerListInLongPages() throws IOException {
+        Object[] rows = new Object[between(2000, 3000)];
+        List<String> expected = new ArrayList<>();
+        int levels = 0;
+        for (int r = 0; r < rows.length; r++) {
+            List<Object> row = new ArrayList<>();
+            for (int e = between(0, 3); e > 0; e--) {
+                List<String> tags = randomList(0, 6, () -> "t");
+                levels += Math.max(1, tags.size());
+                expected.add(row.isEmpty() ? "row" : "");
+                row.add(Map.of("tags", tags));
+            }
+            if (row.isEmpty()) {
+                levels++;
+                expected.add("row none");
+            }
+            rows[r] = row;
+        }
+        assertTrue("longer than a chunk", levels > 4096);
+        MessageType schema = MessageTypeParser.parseMessageType(items(TAGS));
+        for (WriterVersion version : WriterVersion.values()) {
+            for (int pageSize : new int[] { 512, 1 << 20 }) {
+                File file = new File(schema, write(schema, version, false, pageSize, 1 << 20, groups(schema, rows)));
+                assertEquals(expected, entries(file, plan(file)));
+            }
+        }
+    }
+
+    /** A page of a file with page indexes says which row it starts at, which is no position among its entries. */
+    public void testFirstRowOfAPageIsNotAPosition() {
+        ColumnInfo info = plan().reference();
+        int[] reps = reps(0, 1, 0, 0, 1);
+        int[] defs = defs(VALUE, VALUE, VALUE, VALUE, VALUE);
+        for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
+            assertTrue(page.getFirstRowIndex().isPresent());
+            try (
+                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", null);
+                PageColumnReader values = new PageColumnReader(pages, info.descriptor(), info, "items.x", null, null, warnings::add)
+            ) {
+                values.skipRows(3);
+                try (Block block = values.readBatch(2, blockFactory)) {
+                    assertEquals(List.of(4L, 5L), values(block));
+                }
+            }
+        }
+    }
+
     /** A child of every type reads as a top-level column of the same values does, from each page version and encoding. */
     public void testChildReadsAsTheFlatColumn() throws IOException {
         IntFunction<Object> int32 = k -> k * 7919 - 50_000;

@@ -131,7 +131,9 @@ public abstract class ListReadTestCase extends ESTestCase {
                 BytesInput.concat(BytesInput.fromInt((int) r.size()), r, BytesInput.fromInt((int) d.size()), d, values(defs, firstValue))
             );
             int size = (int) bytes.size();
-            return new DataPageV1(bytes, reps.length, size, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+            int rows = (int) Arrays.stream(reps).filter(rep -> rep == 0).count();
+            // Says where its first row is, as a file with page indexes does. That is no position among entries.
+            return new DataPageV1(bytes, reps.length, size, 50, rows, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
         } catch (IOException e) {
             throw new AssertionError(e);
         }
@@ -139,9 +141,8 @@ public abstract class ListReadTestCase extends ESTestCase {
 
     static DataPage v2(int[] reps, int[] defs, long firstValue) {
         try {
-            int rows = (int) Arrays.stream(reps).filter(r -> r == 0).count();
+            int rows = (int) Arrays.stream(reps).filter(rep -> rep == 0).count();
             int nulls = (int) Arrays.stream(defs).filter(d -> d < VALUE).count();
-            // Says where its first row is, as a file with page indexes does. That is no position among entries.
             return DataPageV2.uncompressed(
                 rows,
                 nulls,

@@ -672,3 +672,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testFanOutPagingHonorsCapChangeBetweenPages
   issue: https://github.com/elastic/elasticsearch/issues/170474
+- class: org.elasticsearch.xpack.stateless.StatelessMergeIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testRefreshOnLargeMerge_true
+  issue: https://github.com/elastic/elasticsearch/issues/170480

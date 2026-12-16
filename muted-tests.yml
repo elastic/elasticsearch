@@ -656,3 +656,8 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
+- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
+  tasks:
+  - :x-pack:plugin:searchable-snapshots:heapPressureTest
+  method: testHeldRequestCacheHitsDoNotKillTheDataNode
+  issue: https://github.com/elastic/elasticsearch/issues/170726

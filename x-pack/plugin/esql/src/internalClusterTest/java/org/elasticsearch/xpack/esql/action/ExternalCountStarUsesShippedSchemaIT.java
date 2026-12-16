@@ -37,7 +37,7 @@ public class ExternalCountStarUsesShippedSchemaIT extends AbstractExternalDataSo
 
     /** CSV/TSV {@code minimumSegmentSize} is 1 MiB; a smaller file never forms a non-leading FileSplit. */
     private static final int CSV_MIN_BYTES = 2 * 1024 * 1024 + 64 * 1024;
-    /** NDJSON {@code minimumSegmentSize} defaults to 4 MiB. */
+    /** NDJSON {@code minimumSegmentSize} defaults to 1 MiB; the file is sized above twice that. */
     private static final int NDJSON_MIN_BYTES = 4 * 1024 * 1024 + 256 * 1024;
     private static final Map<String, Object> MACRO_SPLITS = Map.of("target_split_size", "1kb");
     private static final TimeValue COUNT_TIMEOUT = TimeValue.timeValueMinutes(2);
@@ -80,7 +80,7 @@ public class ExternalCountStarUsesShippedSchemaIT extends AbstractExternalDataSo
 
         Path ndjson = dir.resolve("rows.ndjson");
         int ndjsonRows = writeNdjson(ndjson, NDJSON_MIN_BYTES);
-        assertThat("ndjson must exceed NDJSON minimumSegmentSize", Files.size(ndjson), greaterThan(4L * 1024 * 1024));
+        assertThat("ndjson must exceed 2x NDJSON minimumSegmentSize", Files.size(ndjson), greaterThan(2L * 1024 * 1024));
         assertCountStar("ndjson", registerDataset("count_ndjson", StoragePath.fileUri(ndjson), MACRO_SPLITS), ndjsonRows);
     }
 

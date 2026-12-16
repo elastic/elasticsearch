@@ -38,7 +38,8 @@ public enum FeatureFlag {
     ESQL_DATA_SOURCE_TEST_CONNECTION("es.esql_data_source_test_connection_feature_flag_enabled=true", Version.fromString("9.6.0"), null),
     ESQL_NESTED("es.esql_nested_feature_flag_enabled=true", Version.fromString("9.7.0"), null),
     QUERY_SAMPLING("es.query_sampling_feature_flag_enabled=true", Version.fromString("9.7.0"), null),
-    ASH_QUANTIZATION("es.ash_quantization_feature_flag_enabled=true", Version.fromString("9.7.0"), null);
+    ASH_QUANTIZATION("es.ash_quantization_feature_flag_enabled=true", Version.fromString("9.7.0"), null),
+    METERING_USAGE_STORE("es.metering_usage_store_feature_flag_enabled=true", Version.fromString("9.7.0"), null);
 
     public final String systemProperty;
     public final Version from;

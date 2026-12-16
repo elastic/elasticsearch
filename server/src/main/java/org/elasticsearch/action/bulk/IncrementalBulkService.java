@@ -203,9 +203,14 @@ public class IncrementalBulkService {
      * which are most of what they take on the heap, are held serialized, see {@link SerializedException}, and accounted for in the
      * indexing pressure.
      * <p>
-     * The accounting is released together with the last reference to this. The handler holds the initial reference, whatever is going
-     * to complete the request holds another, and the response that {@link #build()} returns takes that one over and holds it until it is
-     * itself released. So whoever goes last releases the accounting, without having to know whether a response is going to be built.
+     * The accounting is released when the last reference to this is released, and there are up to two:
+     * <ul>
+     *     <li>the handler's, which it holds from its creation until it is closed, which the REST layer does when it starts sending the
+     *     response, or when the client goes away</li>
+     *     <li>the completion's, which {@link Handler#lastItems} acquires, and which is either released when the request fails as a whole,
+     *     or handed over to the response that {@link #build()} returns, which holds it until its own last reference is released, that
+     *     is, once the REST layer has written it out</li>
+     * </ul>
      */
     private static final class Responses extends AbstractRefCounted {
 

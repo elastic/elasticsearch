@@ -2201,16 +2201,12 @@ public class MetadataIndexTemplateService {
             try {
                 // templates must be consistent with regards to dependencies
                 indexScopedSettings.validate(settings, true);
+                MetadataCreateIndexService.validateSliceRoutingPartitionSize(settings, null);
             } catch (IllegalArgumentException iae) {
                 validationErrors.add(iae.getMessage());
                 for (Throwable t : iae.getSuppressed()) {
                     validationErrors.add(t.getMessage());
                 }
-            }
-            try {
-                MetadataCreateIndexService.validateSliceRoutingPartitionSize(settings, null);
-            } catch (IllegalArgumentException iae) {
-                validationErrors.add(iae.getMessage());
             }
             List<String> indexSettingsValidation = metadataCreateIndexService.getIndexSettingsValidationErrors(
                 settings,

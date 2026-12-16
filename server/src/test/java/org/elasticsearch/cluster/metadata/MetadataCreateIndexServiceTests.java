@@ -2130,8 +2130,13 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         // a routing partition size of 1 is no partition, and without slices any partition size is allowed
         MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceSettings(true, 1), null);
         MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceSettings(false, partitionSize), null);
-        // an index created before the check may have both settings, and an index created from it keeps them
-        MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceWithPartition, sliceSettings(true, 2));
+        // an index created before the check may have both settings, and an index created from it keeps them, but not with another
+        // routing partition size
+        MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceWithPartition, sliceSettings(true, partitionSize));
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> MetadataCreateIndexService.validateSliceRoutingPartitionSize(sliceWithPartition, sliceSettings(true, partitionSize + 1))
+        );
     }
 
     /**

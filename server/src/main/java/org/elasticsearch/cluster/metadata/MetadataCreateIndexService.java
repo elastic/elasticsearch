@@ -2183,7 +2183,7 @@ public class MetadataCreateIndexService {
      * This runs where the settings of a new index or a template are chosen, not in the setting's validator, because that validator
      * also runs on every read of the setting and when existing index metadata is loaded. Indices created before this check may have
      * both settings; an index created from such an index (resize, restore) keeps them, so they are not rejected when
-     * {@code existingIndexSettings} has them too.
+     * {@code existingIndexSettings} has them too, with the same routing partition size.
      *
      * @param indexSettings         the settings of the new index or of the template
      * @param existingIndexSettings the settings of the index the new one is created from (resize source or snapshot), or
@@ -2191,7 +2191,11 @@ public class MetadataCreateIndexService {
      */
     public static void validateSliceRoutingPartitionSize(Settings indexSettings, @Nullable Settings existingIndexSettings) {
         if (hasSliceRoutingPartition(indexSettings)
-            && (existingIndexSettings == null || hasSliceRoutingPartition(existingIndexSettings) == false)) {
+            && (existingIndexSettings == null
+                || hasSliceRoutingPartition(existingIndexSettings) == false
+                || IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(
+                    existingIndexSettings
+                ) != IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(indexSettings))) {
             throw new IllegalArgumentException(
                 Strings.format(
                     "The setting [%s] is not supported together with [%s=%d].",

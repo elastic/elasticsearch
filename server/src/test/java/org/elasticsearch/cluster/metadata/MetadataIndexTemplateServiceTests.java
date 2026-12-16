@@ -867,6 +867,18 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             () -> service.addIndexTemplateV2(projectWithComponent, true, "composed", composed)
         );
         assertThat(e.getMessage(), containsString(expected));
+
+        // a component template with both settings is rejected on its own
+        e = expectThrows(
+            InvalidIndexTemplateException.class,
+            () -> service.addComponentTemplate(
+                ProjectMetadata.builder(randomProjectIdOrDefault()).build(),
+                true,
+                "both",
+                new ComponentTemplate(new Template(sliceWithPartition, null, null), null, null)
+            )
+        );
+        assertThat(e.getMessage(), containsString(expected));
     }
 
     /**

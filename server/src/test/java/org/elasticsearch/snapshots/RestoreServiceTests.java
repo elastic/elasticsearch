@@ -181,6 +181,27 @@ public class RestoreServiceTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=2]"));
+
+        // an old snapshot keeps its combination, but a restore request cannot change the routing partition size of it
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> RestoreService.updateIndexSettings(
+                snapshot,
+                oldIndex,
+                Settings.builder().put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 3).build(),
+                Strings.EMPTY_ARRAY
+            )
+        );
+        assertThat(e.getMessage(), containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=3]"));
+
+        // ignoring either setting of the old snapshot removes the combination
+        restored = RestoreService.updateIndexSettings(
+            snapshot,
+            oldIndex,
+            Settings.EMPTY,
+            new String[] { IndexSettings.SLICE_ENABLED.getKey() }
+        );
+        assertThat(IndexSettings.SLICE_ENABLED.get(restored.getSettings()), equalTo(false));
     }
 
     private static IndexMetadata partitionedIndex(boolean sliceEnabled) {

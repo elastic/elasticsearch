@@ -51,6 +51,18 @@ public final class FetchFieldsPhase implements FetchSubPhase {
     );
 
     /**
+     * Whether {@code field} is a stored metadata field. A metadata field name can resolve to no field type, for example the
+     * internal slice fields of a slice-enabled index, which are hidden from field resolution; that is not a stored field.
+     */
+    private static boolean isStoredMetadataField(SearchExecutionContext context, String field) {
+        if (context.isMetadataField(field) == false) {
+            return false;
+        }
+        final MappedFieldType fieldType = context.getFieldType(field);
+        return fieldType != null && fieldType.isStored();
+    }
+
+    /**
      * Returns a fresh mutable set of default metadata fields that are metadata mappers for
      * {@code context}. Callers may add further fields to the result. Filtering by
      * {@link SearchExecutionContext#isMetadataField} avoids surfacing a user-mapped field
@@ -96,8 +108,7 @@ public final class FetchFieldsPhase implements FetchSubPhase {
                     fetchFieldsContext.fields()
                         .stream()
                         .filter(
-                            fieldAndFormat -> (searchExecutionContext.isMetadataField(fieldAndFormat.field) == false
-                                || searchExecutionContext.getFieldType(fieldAndFormat.field).isStored() == false
+                            fieldAndFormat -> (isStoredMetadataField(searchExecutionContext, fieldAndFormat.field) == false
                                 || IdFieldMapper.NAME.equals(fieldAndFormat.field)
                                 || SourceFieldMapper.NAME.equals(fieldAndFormat.field))
                         )
@@ -112,8 +123,7 @@ public final class FetchFieldsPhase implements FetchSubPhase {
                 if (SourceFieldMapper.NAME.equals(fieldAndFormat.field) || IdFieldMapper.NAME.equals(fieldAndFormat.field)) {
                     continue;
                 }
-                if (searchExecutionContext.isMetadataField(fieldAndFormat.field)
-                    && searchExecutionContext.getFieldType(fieldAndFormat.field).isStored()) {
+                if (isStoredMetadataField(searchExecutionContext, fieldAndFormat.field)) {
                     fetchContextMetadataFields.add(fieldAndFormat);
                 }
             }

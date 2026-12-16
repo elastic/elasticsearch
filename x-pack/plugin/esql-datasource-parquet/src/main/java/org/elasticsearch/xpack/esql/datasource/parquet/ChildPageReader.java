@@ -58,6 +58,7 @@ final class ChildPageReader implements PageReader, Releasable {
         CircuitBreaker breaker,
         DefinitionLevels definitionLevels
     ) {
+        assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
         this.pages = pages;
         this.descriptor = descriptor;
         this.name = name;

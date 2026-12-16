@@ -18,7 +18,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -612,7 +612,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         );
 
         Exception ex = new ElasticsearchStatusException("boom", RestStatus.BAD_REQUEST);
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             ex,
             executionInfo,
             DriverCompletionInfo.EMPTY,
@@ -633,7 +633,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning("some warning"));
 
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             new RuntimeException("boom"),
             executionInfo,
             DriverCompletionInfo.EMPTY,
@@ -914,7 +914,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ElasticsearchStatusException cause = new ElasticsearchStatusException("index missing", RestStatus.NOT_FOUND);
         Thread.sleep(10);
 
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             cause,
             executionInfo,
             DriverCompletionInfo.EMPTY,
@@ -951,7 +951,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             Set.of()
         );
 
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             new RuntimeException("boom"),
             executionInfo,
             nonEmpty,
@@ -990,7 +990,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             Set.of()
         );
 
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             new RuntimeException("boom"),
             executionInfo,
             completedWork,
@@ -1027,7 +1027,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             Set.of("eval warning")
         );
 
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             new RuntimeException("boom"),
             executionInfo,
             completedWork,
@@ -1064,7 +1064,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             Set.of()
         );
 
-        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+        StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
             new RuntimeException("boom"),
             executionInfo,
             partialWork,

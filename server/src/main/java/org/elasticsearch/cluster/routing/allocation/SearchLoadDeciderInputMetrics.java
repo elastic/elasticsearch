@@ -109,7 +109,7 @@ public class SearchLoadDeciderInputMetrics {
     /**
      * Gives every gauge the latest update once none of them still holds the previous one.
      */
-    private synchronized void assignCoverage() {
+    private void assignCoverage() {
         if (pendingNodesMissingCapacity.get() != null
             || pendingCopiesChargedMeasurement.get() != null
             || pendingCopiesChargedEqualShare.get() != null

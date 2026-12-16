@@ -200,8 +200,8 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         );
     }
 
-    /** An update that arrives before the node has started is ignored, so nothing is recorded. */
-    public void testUpdateArrivesBeforeTheNodeHasStarted() {
+    /** An update that arrives before the node has started, or after it has stopped, is ignored, so nothing is recorded. */
+    public void testUpdateArrivesBeforeTheNodeHasStartedOrAfterItHasStopped() {
         final Fixture fixture = measuredSearchNodes(1);
         when(fixture.clusterService.lifecycleState()).thenReturn(randomFrom(Lifecycle.State.INITIALIZED, Lifecycle.State.STOPPED));
 

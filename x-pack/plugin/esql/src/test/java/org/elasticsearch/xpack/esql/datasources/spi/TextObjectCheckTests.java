@@ -103,6 +103,53 @@ public class TextObjectCheckTests extends ESTestCase {
         );
     }
 
+    /**
+     * The probed bytes answer the first read on their own: a source that trickles past its first bytes is not asked for the
+     * rest of the request, as it would be through a PushbackInputStream, which stalled a reader that had enough.
+     */
+    public void testReplayDoesNotReadTheSourceWhileProbedBytesAnswer() throws IOException {
+        byte[] bytes = "id,name\n1,a\n".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger sourceReads = new AtomicInteger();
+        InputStream source = new FilterInputStream(new ByteArrayInputStream(bytes)) {
+            private boolean served;
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                sourceReads.incrementAndGet();
+                if (served) {
+                    throw new AssertionError("the source was read again although the probed bytes answered the request");
+                }
+                served = true;
+                return super.read(b, off, Math.min(len, bytes.length));
+            }
+
+            @Override
+            public boolean markSupported() {
+                return false;
+            }
+        };
+        InputStream checked = TextObjectCheck.require(source, StandardCharsets.UTF_8, PATH, "CSV");
+        byte[] buffer = new byte[8192];
+        int n = checked.read(buffer, 0, buffer.length);
+        assertEquals(bytes.length, n);
+        assertEquals(1, sourceReads.get());
+    }
+
+    /** The replay stream honours the InputStream contract for skip and available, and reads on past the probed bytes. */
+    public void testReplayStreamSkipAndAvailable() throws IOException {
+        byte[] bytes = "id,name\n1,a\n2,b\n".getBytes(StandardCharsets.UTF_8);
+        try (InputStream in = TextObjectCheck.require(unmarkable(bytes), StandardCharsets.UTF_8, PATH, "CSV")) {
+            assertEquals(0, in.skip(-5));
+            assertEquals(0, in.skip(0));
+            assertEquals(bytes.length, in.available());
+            assertEquals(3, in.skip(3));
+            assertEquals('n', in.read());
+            byte[] rest = in.readAllBytes();
+            assertArrayEquals(Arrays.copyOfRange(bytes, 4, bytes.length), rest);
+            assertEquals(-1, in.read());
+        }
+    }
+
     /** A bounded sample is not read past its budget. */
     public void testProbeIsCappedAtTheBudget() throws IOException {
         byte[] bytes = new byte[1000];

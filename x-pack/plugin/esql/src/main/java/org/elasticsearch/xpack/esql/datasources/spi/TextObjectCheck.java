@@ -7,14 +7,15 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.PushbackInputStream;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
+import java.util.Arrays;
 
 /**
  * The one place that decides, for every text rail (csv, tsv, ndjson), whether an object is text at all.
@@ -36,7 +37,7 @@ import java.nio.charset.CodingErrorAction;
  */
 public final class TextObjectCheck {
 
-    /** How many leading bytes are inspected. */
+    /** The most leading bytes inspected. */
     public static final int PROBE_BYTES = 4096;
 
     /** More than one decoded character in this many replaced for malformed input means the object is not text. */
@@ -45,12 +46,15 @@ public final class TextObjectCheck {
     /** A lone malformed byte is never enough: a short Latin-1 file read as UTF-8 has one and is still text. */
     private static final int MIN_REPLACED = 2;
 
+    private static final byte[] NO_BYTES = new byte[0];
+
     private TextObjectCheck() {}
 
     /**
-     * Inspects the first {@link #PROBE_BYTES} of {@code in} and returns a stream that yields the same bytes from the start:
-     * {@code in} itself when it supports mark and reset (so a reader that recognises its concrete type keeps its fast path),
-     * else a wrapper. Does not close {@code in} on failure: whoever owns it decides whether to drain or abort it.
+     * Inspects the first bytes of {@code in}, up to {@link #PROBE_BYTES} and no more than one read returns, and returns a
+     * stream that yields the same bytes from the start: {@code in} itself when it supports mark and reset (so a reader
+     * that recognises its concrete type keeps its fast path), else a wrapper. Does not close {@code in} on failure:
+     * whoever owns it decides whether to drain or abort it.
      *
      * @param formatLabel the format the object was read as, e.g. {@code CSV}, {@code TSV} or {@code NDJSON}
      * @throws ExternalClientException if the leading bytes are not text in {@code encoding}
@@ -86,14 +90,12 @@ public final class TextObjectCheck {
         byte[] window;
         if (in.markSupported()) {
             in.mark(probe);
-            window = in.readNBytes(probe);
+            window = firstBytes(in, probe);
             in.reset();
             result = in;
         } else {
-            window = in.readNBytes(probe);
-            PushbackInputStream pushback = new PushbackInputStream(in, Math.max(1, window.length));
-            pushback.unread(window, 0, window.length);
-            result = pushback;
+            window = firstBytes(in, probe);
+            result = new ReplayInputStream(in, window);
         }
         String problem = problem(window, encoding, allowedControls);
         if (problem != null) {
@@ -102,6 +104,103 @@ public final class TextObjectCheck {
             throw e;
         }
         return result;
+    }
+
+    /**
+     * Serves the probed bytes, then the rest of the source. Unlike {@link java.io.PushbackInputStream}, a read that the
+     * probed bytes can answer returns at once and does not go on to read the source for the remainder of the request:
+     * a source that trickles or pauses past its first bytes would otherwise stall a reader that, before the check, had
+     * enough and stopped.
+     */
+    private static final class ReplayInputStream extends FilterInputStream {
+        private byte[] replay;
+        private int position;
+
+        ReplayInputStream(InputStream in, byte[] replay) {
+            super(in);
+            this.replay = replay;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (position < replay.length) {
+                int b = replay[position++] & 0xFF;
+                releaseWhenDrained();
+                return b;
+            }
+            return in.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) {
+                return 0;
+            }
+            if (position < replay.length) {
+                int n = Math.min(len, replay.length - position);
+                System.arraycopy(replay, position, b, off, n);
+                position += n;
+                releaseWhenDrained();
+                return n;
+            }
+            return in.read(b, off, len);
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            if (n <= 0) {
+                return 0;
+            }
+            if (position < replay.length) {
+                int skipped = (int) Math.min(n, replay.length - position);
+                position += skipped;
+                releaseWhenDrained();
+                return skipped;
+            }
+            return in.skip(n);
+        }
+
+        @Override
+        public int available() throws IOException {
+            return (replay.length - position) + in.available();
+        }
+
+        /** The probed bytes are of no use once served: do not hold them for as long as the stream stays open. */
+        private void releaseWhenDrained() {
+            if (position >= replay.length) {
+                replay = NO_BYTES;
+                position = 0;
+            }
+        }
+
+        @Override
+        public boolean markSupported() {
+            return false;
+        }
+
+        @Override
+        public synchronized void mark(int readlimit) {}
+
+        @Override
+        public synchronized void reset() throws IOException {
+            throw new IOException("mark/reset not supported");
+        }
+    }
+
+    /**
+     * The bytes one read call returns, at most {@code max}: what the source has ready, not a wait for a full window. A
+     * source that trickles or pauses (a slow store, a throttled read) must not be stalled by the check, and the schema read
+     * that follows would not have waited for more than one read either. What is checked therefore depends on how the source
+     * chunks its data: a first read of a single byte checks that byte only. Stores return kilobytes, and waiting for more
+     * would bring back the stall.
+     */
+    private static byte[] firstBytes(InputStream in, int max) throws IOException {
+        if (max == 0) {
+            return new byte[0];
+        }
+        byte[] buffer = new byte[max];
+        int n = in.read(buffer, 0, max);
+        return n <= 0 ? new byte[0] : Arrays.copyOf(buffer, n);
     }
 
     /** {@code null} when {@code bytes} are text in {@code encoding}, else why not. Package-visible for testing. */

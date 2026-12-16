@@ -146,6 +146,8 @@ DiskBBQ groups similar vectors into small clusters using [hierarchical K-means](
 
 DiskBBQ typically performs well for recall levels up to around 95%. For use cases requiring exceptionally high recall (99% or higher), many vector clusters may need to be visited, which can negatively impact performance. In very high recall cases, [bbq_hnsw](#bbq-hnsw), or other HNSW-based formats deliver better performance depending on memory availability.
 
+{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` DiskBBQ is particularly optimized for [slice indices](/reference/elasticsearch/index-settings/slice-indices.md). It clusters the vectors of each slice separately, so a kNN search only visits the clusters of the requested slices instead of filtering out the vectors of other slices.
+
 The following example creates an index with a `dense_vector` field configured to use the `bbq_disk` algorithm.
 
 ```console

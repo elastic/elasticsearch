@@ -98,7 +98,7 @@ import static org.mockito.Mockito.when;
  */
 public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
-    /** For tests in which the cluster state supplier given to the warming listener is never called. */
+    /** For tests in which the cluster state is not needed. */
     private static final Supplier<ClusterState> UNUSED_CLUSTER_STATE_SUPPLIER = () -> null;
 
     private static Set<Setting<?>> warmingServiceSettings() {

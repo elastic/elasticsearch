@@ -849,6 +849,61 @@ public class BytesRefArrayTests extends ESTestCase {
         expectThrows(NullPointerException.class, () -> array.append(newValue));
     }
 
+    public void testFirstPageGrowsOnceForUniformValues() {
+        int count = 32;
+        BytesRef value = new BytesRef(randomByteArrayOfLength(between(20, 24)));
+        try (BytesRefArray array = new BytesRefArray(count, mockBigArrays())) {
+            long bytes = array.ramBytesUsed();
+            int grows = 0;
+            for (int i = 0; i < count; i++) {
+                array.append(value);
+                if (array.ramBytesUsed() > bytes) {
+                    grows++;
+                    bytes = array.ramBytesUsed();
+                }
+            }
+            assertEquals(1, grows);
+            assertThat(array.get(0, new BytesRef()).bytes.length, lessThan(HALF_PAGE_SIZE));
+            assertEquals(value, array.get(count - 1, new BytesRef()));
+        }
+    }
+
+    public void testLargeFirstValueDoesNotInflatePageEstimate() {
+        try (BytesRefArray array = new BytesRefArray(64, mockBigArrays())) {
+            array.append(new BytesRef(randomByteArrayOfLength(between(190, 192))));
+            BytesRef small = new BytesRef("a");
+            for (int i = 1; i < 64; i++) {
+                array.append(small);
+            }
+            assertThat(array.get(0, new BytesRef()).bytes.length, lessThan(2 * Math.toIntExact(array.totalBytes())));
+        }
+    }
+
+    public void testFirstPageEstimateDoesNotPromoteEarly() {
+        BytesRef value = new BytesRef(randomByteArrayOfLength(32));
+        try (BytesRefArray array = new BytesRefArray(500, mockBigArrays())) {
+            BytesRef scratch = new BytesRef();
+            while (array.totalBytes() < HALF_PAGE_SIZE) {
+                array.append(value);
+                assertFirstPageSize(array.totalBytes(), array.get(0, scratch).bytes.length);
+            }
+        }
+    }
+
+    public void testLargeAppendKeepsNormalGrowthHeadroom() {
+        try (BytesRefArray array = new BytesRefArray(100, mockBigArrays())) {
+            BytesRef small = new BytesRef("a");
+            for (int i = 0; i < 4; i++) {
+                array.append(small);
+            }
+            array.append(new BytesRef(randomByteArrayOfLength(between(400, 1000))));
+            int payload = Math.toIntExact(array.totalBytes());
+            int capacity = array.get(0, new BytesRef()).bytes.length;
+            assertThat(capacity, greaterThanOrEqualTo(payload + payload / 8));
+            assertThat(capacity, lessThan(payload * 2));
+        }
+    }
+
     /**
      * The first byte page grows as a small array and switches to a full recycled page only once the grown size reaches
      * half a page, so a column with a small payload is not accounted as a full page.

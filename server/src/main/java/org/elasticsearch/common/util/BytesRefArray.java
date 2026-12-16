@@ -34,6 +34,8 @@ import java.util.Arrays;
 public final class BytesRefArray extends AbstractRefCounted implements Accountable, Releasable, Writeable {
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(BytesRefArray.class);
     private static final int HALF_PAGE_SIZE = PageCacheRecycler.PAGE_SIZE_IN_BYTES / 2;
+    // Avoid extrapolating from a single outlier. A 32-entry block of 23-byte values outgrows its initial 96 bytes on the fifth append.
+    private static final int MIN_ENTRIES_FOR_SIZE_ESTIMATE = 4;
     static long MAX_INT_OFFSET = Integer.MAX_VALUE - 1024; // package level for testing
 
     private final BigArrays bigArrays;
@@ -179,8 +181,21 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         }
     }
 
+    private long prepareAppend(int length) {
+        final long newOffset = lastOffset + length;
+        if (newOffset < HALF_PAGE_SIZE
+            && newOffset > bytes.currentPage.length
+            && size >= MIN_ENTRIES_FOR_SIZE_ESTIMATE
+            && size < initialCapacity) {
+            // Project from complete entries only: the value that triggered growth may be unusually large or split across chunks.
+            int estimatedBytes = (int) Math.ceil((double) lastOffset * initialCapacity / size);
+            bytes.growFirstPage(newOffset, estimatedBytes);
+        }
+        return newOffset;
+    }
+
     public void append(BytesRef value) {
-        final long newOffset = lastOffset + value.length;
+        final long newOffset = prepareAppend(value.length);
         try {
             bytes.append(value.bytes, value.offset, value.length);
             appendOffset(newOffset, value.length);
@@ -197,7 +212,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
      */
     public void append(BytesRef v1, BytesRef v2) {
         final int length = Math.toIntExact(v1.length + v2.length);
-        final long newOffset = lastOffset + length;
+        final long newOffset = prepareAppend(length);
         try {
             bytes.append(v1.bytes, v1.offset, v1.length);
             bytes.append(v2.bytes, v2.offset, v2.length);
@@ -215,7 +230,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
      */
     public void append(BytesReference value) {
         final int length = value.length();
-        final long newOffset = lastOffset + length;
+        final long newOffset = prepareAppend(length);
         try {
             if (value.hasArray()) {
                 bytes.append(value.array(), value.arrayOffset(), length);
@@ -241,7 +256,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
     public void append(PagedBytesCursor cursor) {
         final int length = cursor.remaining();
-        final long newOffset = lastOffset + length;
+        final long newOffset = prepareAppend(length);
         try {
             bytes.append(cursor);
             appendOffset(newOffset, length);
@@ -751,14 +766,20 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         }
 
         private void growFirstPage(long minSize) {
+            growFirstPage(minSize, 0);
+        }
+
+        private void growFirstPage(long minSize, int estimatedBytes) {
             byte[] oldPage = pages[0];
-            final int newSize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Byte.BYTES);
-            if (newSize >= HALF_PAGE_SIZE) {
+            final int oversize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Byte.BYTES);
+            if (oversize >= HALF_PAGE_SIZE) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
                 caches[0] = newPage;
                 currentPage = pages[0] = newPage.v();
             } else {
+                // An estimate alone must not promote a small payload to a full recycled page.
+                final int newSize = Math.clamp(estimatedBytes, oversize, HALF_PAGE_SIZE - 1);
                 bigArrays.adjustBreaker(newSize, false);
                 currentPage = pages[0] = new byte[newSize];
             }

@@ -81,7 +81,6 @@ public class ChangesSnapshotBenchmark {
     private static final String MAPPING = """
         { "_doc": { "properties": { "value": { "type": "keyword" } } } }
         """;
-    private static final byte[] SOURCE = "{\"value\":\"some recovery source payload\"}".getBytes(StandardCharsets.UTF_8);
     private static final int NUM_SEGMENTS = 5;
     private static final int NUM_HOSTS = 64;
 
@@ -101,6 +100,10 @@ public class ChangesSnapshotBenchmark {
     public int searchBatchSize;
 
     /** The number of unused sequence numbers left after every {@code gapEveryDocs} documents. */
+    /** The approximate size of the stored {@code _source} of each document. */
+    @Param({ "40" })
+    public int sourceBytes;
+
     @Param({ "0" })
     public long gapSize;
 
@@ -136,7 +139,7 @@ public class ChangesSnapshotBenchmark {
                 document.add(new NumericDocValuesField("host", random.nextInt(NUM_HOSTS)));
                 seqID.set(seqNo, 1);
                 seqID.addFields(document);
-                document.add(new StoredField(SourceFieldMapper.NAME, SOURCE));
+                document.add(new StoredField(SourceFieldMapper.NAME, randomSource(random)));
                 writer.addDocument(document);
             }
             writer.forceMerge(1);
@@ -151,6 +154,21 @@ public class ChangesSnapshotBenchmark {
         try (Stream<Path> files = Files.walk(directoryPath)) {
             files.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
         }
+    }
+
+    /** Random letters, so that the stored fields do not compress away to nothing. */
+    private byte[] randomSource(Random random) {
+        byte[] source = new byte[sourceBytes];
+        for (int i = 0; i < source.length; i++) {
+            source[i] = (byte) ('a' + random.nextInt(26));
+        }
+        byte[] prefix = "{\"value\":\"".getBytes(StandardCharsets.UTF_8);
+        byte[] json = new byte[prefix.length + source.length + 2];
+        System.arraycopy(prefix, 0, json, 0, prefix.length);
+        System.arraycopy(source, 0, json, prefix.length, source.length);
+        json[json.length - 2] = '"';
+        json[json.length - 1] = '}';
+        return json;
     }
 
     private long seqNoOfDoc(int doc) {

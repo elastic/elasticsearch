@@ -14,9 +14,11 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fieldvisitor.FieldsVisitor;
@@ -40,13 +42,21 @@ import java.util.List;
  * A {@link Translog.Snapshot} from changes in a Lucene index
  */
 public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
+    /**
+     * Stops reading the stored fields of a whole window ahead of time once the sources read so far
+     * reach this many bytes. The remaining documents of the window are read one by one when needed.
+     */
+    private static final long DEFAULT_MAX_PRELOADED_SOURCE_BYTES = ByteSizeValue.ofMb(8).getBytes();
+
     private long lastSeenSeqNo;
     private int skippedOperations;
     private final boolean singleConsumer;
 
     private int docIndex = 0;
     private int maxDocIndex;
-    private final ParallelArray parallelArray;
+    private ParallelArray parallelArray;
+    private FieldsVisitor[] preloadedFields = new FieldsVisitor[0];
+    private final long maxPreloadedSourceBytes;
 
     private int storedFieldsReaderOrd = -1;
     private StoredFieldsReader storedFieldsReader = null;
@@ -79,18 +89,47 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         boolean singleConsumer,
         boolean accessStats
     ) throws IOException {
+        this(
+            mapperService,
+            engineSearcher,
+            searchBatchSize,
+            fromSeqNo,
+            toSeqNo,
+            requiredFullRange,
+            singleConsumer,
+            accessStats,
+            DEFAULT_MAX_PRELOADED_SOURCE_BYTES
+        );
+    }
+
+    /**
+     * As the public constructor, with an explicit limit for the sources that are read ahead of
+     * time.
+     */
+    LuceneChangesSnapshot(
+        MapperService mapperService,
+        Engine.Searcher engineSearcher,
+        int searchBatchSize,
+        long fromSeqNo,
+        long toSeqNo,
+        boolean requiredFullRange,
+        boolean singleConsumer,
+        boolean accessStats,
+        long maxPreloadedSourceBytes
+    ) throws IOException {
         super(mapperService, engineSearcher, searchBatchSize, fromSeqNo, toSeqNo, requiredFullRange, accessStats);
+        this.maxPreloadedSourceBytes = maxPreloadedSourceBytes;
         this.creationThread = Assertions.ENABLED ? Thread.currentThread() : null;
         this.singleConsumer = singleConsumer;
         this.parallelArray = new ParallelArray(this.searchBatchSize, columnarId);
         this.lastSeenSeqNo = fromSeqNo - 1;
-        final SeqNoBatchCollector.SeqNoBatch batch = nextBatch();
-        this.maxDocIndex = batch.size();
+        final SeqNoBatchCollector.SeqNoBatch window = nextWindow();
+        this.maxDocIndex = window.size();
         this.syntheticVectorPatchLoader = mapperService.mappingLookup().syntheticVectorsLoader(null);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         boolean routingStoredAsDocValues = routingMapper != null && routingMapper.docValues();
         this.ordinalToRoutingLookup = routingStoredAsDocValues ? new DocValuesOrdinalToRoutingLookup() : null;
-        fillParallelArray(batch, parallelArray);
+        fillParallelArray(window);
     }
 
     @Override
@@ -134,10 +173,10 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private int nextDocIndex() throws IOException {
         // we have processed all docs in the current search - fetch the next batch
         if (docIndex == maxDocIndex && docIndex > 0) {
-            var batch = nextBatch();
-            fillParallelArray(batch, parallelArray);
+            var window = nextWindow();
+            fillParallelArray(window);
             docIndex = 0;
-            maxDocIndex = batch.size();
+            maxDocIndex = window.size();
         }
         if (docIndex < maxDocIndex) {
             int idx = docIndex;
@@ -147,15 +186,28 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         return -1;
     }
 
-    private void fillParallelArray(SeqNoBatchCollector.SeqNoBatch batch, ParallelArray parallelArray) throws IOException {
+    private void fillParallelArray(SeqNoBatchCollector.SeqNoBatch batch) throws IOException {
         final int size = batch.size();
         if (size > 0) {
+            // repeated sequence numbers can make a window larger than the arrays we have
+            if (size > parallelArray.docID.length) {
+                parallelArray = new ParallelArray(size, columnarId);
+            }
+            if (size > preloadedFields.length) {
+                preloadedFields = new FieldsVisitor[size];
+            } else {
+                Arrays.fill(preloadedFields, null);
+            }
             parallelArray.useSequentialStoredFieldsReader = singleConsumer && size >= 10 && batch.hasConsecutiveDocs();
             if (parallelArray.useSequentialStoredFieldsReader == false) {
                 storedFieldsReaderOrd = -1;
                 storedFieldsReader = null;
             }
-            // for better loading performance we visit the documents in docID order, and so visit all leaves in order.
+            // Documents are visited in docID order, and so all leaves are visited in order. When the documents of
+            // a window are scattered over the segments, the stored fields are read in this same pass, so that each
+            // stored fields block is decompressed once for the whole window instead of once for every batch.
+            boolean preloadStoredFields = parallelArray.useSequentialStoredFieldsReader == false;
+            long preloadedSourceBytes = 0;
             final int[] positionsInDocOrder = parallelArray.useSequentialStoredFieldsReader ? null : batch.positionsInDocOrder();
             int docBase = -1;
             int maxDoc = 0;
@@ -164,6 +216,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             LeafReaderContext leaf = null;
             SortedDocValues routingDocValues = null;
             BinaryDocValues idDocValues = null;
+            StoredFields leafStoredFields = null;
             for (int i = 0; i < size; i++) {
                 final int index = positionsInDocOrder == null ? i : positionsInDocOrder[i];
                 final int docID = batch.doc(index);
@@ -173,6 +226,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                         docBase = leaf.docBase;
                         maxDoc = leaf.reader().maxDoc();
                     } while (docID >= docBase + maxDoc);
+                    leafStoredFields = null;
                     combinedDocValues = new CombinedDocValues(leaf.reader());
                     if (ordinalToRoutingLookup != null) {
                         routingDocValues = leaf.reader().getSortedDocValues(RoutingFieldMapper.NAME);
@@ -205,8 +259,28 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                         parallelArray.columnarIds[index] = null;
                     }
                 }
+                if (preloadStoredFields) {
+                    if (leafStoredFields == null) {
+                        // the documents are visited in increasing docID order, which suits the sequential reader
+                        leafStoredFields = singleConsumer && leaf.reader() instanceof SequentialStoredFieldsLeafReader sequentialLeaf
+                            ? sequentialLeaf.getSequentialStoredFieldsReader()
+                            : leaf.reader().storedFields();
+                        setNextSyntheticFieldsReader(leaf);
+                    }
+                    final FieldsVisitor fields = new FieldsVisitor(true, sourceFieldName(parallelArray.hasRecoverySource[index]));
+                    leafStoredFields.document(segmentDocID, fields);
+                    preloadedFields[index] = fields;
+                    if (fields.source() != null) {
+                        preloadedSourceBytes += fields.source().length();
+                    }
+                    preloadStoredFields = preloadedSourceBytes < maxPreloadedSourceBytes;
+                }
             }
         }
+    }
+
+    private static String sourceFieldName(boolean hasRecoverySource) {
+        return hasRecoverySource ? SourceFieldMapper.RECOVERY_SOURCE_NAME : SourceFieldMapper.NAME;
     }
 
     static int countOperations(Engine.Searcher engineSearcher, IndexSettings indexSettings, long fromSeqNo, long toSeqNo)
@@ -229,32 +303,37 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             return null;
         }
         final long version = parallelArray.version[docIndex];
-        final String sourceField = parallelArray.hasRecoverySource[docIndex]
-            ? SourceFieldMapper.RECOVERY_SOURCE_NAME
-            : SourceFieldMapper.NAME;
-        final FieldsVisitor fields = new FieldsVisitor(true, sourceField);
-
-        if (parallelArray.useSequentialStoredFieldsReader) {
-            if (storedFieldsReaderOrd != leaf.ord) {
-                if (leaf.reader() instanceof SequentialStoredFieldsLeafReader) {
-                    storedFieldsReader = ((SequentialStoredFieldsLeafReader) leaf.reader()).getSequentialStoredFieldsReader();
-                    storedFieldsReaderOrd = leaf.ord;
-                    setNextSyntheticFieldsReader(leaf);
-                } else {
-                    storedFieldsReader = null;
-                    storedFieldsReaderOrd = -1;
+        final FieldsVisitor preloaded = preloadedFields[docIndex];
+        final FieldsVisitor fields;
+        if (preloaded != null) {
+            // release the buffered source as soon as it is consumed
+            preloadedFields[docIndex] = null;
+            fields = preloaded;
+            setNextSyntheticFieldsReader(leaf);
+        } else {
+            fields = new FieldsVisitor(true, sourceFieldName(parallelArray.hasRecoverySource[docIndex]));
+            if (parallelArray.useSequentialStoredFieldsReader) {
+                if (storedFieldsReaderOrd != leaf.ord) {
+                    if (leaf.reader() instanceof SequentialStoredFieldsLeafReader) {
+                        storedFieldsReader = ((SequentialStoredFieldsLeafReader) leaf.reader()).getSequentialStoredFieldsReader();
+                        storedFieldsReaderOrd = leaf.ord;
+                        setNextSyntheticFieldsReader(leaf);
+                    } else {
+                        storedFieldsReader = null;
+                        storedFieldsReaderOrd = -1;
+                    }
                 }
             }
-        }
 
-        if (storedFieldsReader != null) {
-            assert singleConsumer : "Sequential access optimization must not be enabled for multiple consumers";
-            assert parallelArray.useSequentialStoredFieldsReader;
-            assert storedFieldsReaderOrd == leaf.ord : storedFieldsReaderOrd + " != " + leaf.ord;
-            storedFieldsReader.document(segmentDocID, fields);
-        } else {
-            setNextSyntheticFieldsReader(leaf);
-            leaf.reader().storedFields().document(segmentDocID, fields);
+            if (storedFieldsReader != null) {
+                assert singleConsumer : "Sequential access optimization must not be enabled for multiple consumers";
+                assert parallelArray.useSequentialStoredFieldsReader;
+                assert storedFieldsReaderOrd == leaf.ord : storedFieldsReaderOrd + " != " + leaf.ord;
+                storedFieldsReader.document(segmentDocID, fields);
+            } else {
+                setNextSyntheticFieldsReader(leaf);
+                leaf.reader().storedFields().document(segmentDocID, fields);
+            }
         }
         final BytesReference source = fields.source() != null && fields.source().length() > 0
             ? addSyntheticFields(Source.fromBytes(fields.source()), segmentDocID).internalSourceRef()

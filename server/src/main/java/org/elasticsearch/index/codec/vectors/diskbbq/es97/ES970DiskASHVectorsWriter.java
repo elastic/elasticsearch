@@ -29,6 +29,7 @@ import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsListWriter;
@@ -89,6 +90,7 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
     private final IvfFlushConfigSource flushConfigSource;
     private final IvfMergeConfigResolver mergeConfigResolver;
     private final AshConfigResolver ashConfigResolver;
+    private final CircuitBreaker segmentBuildBreaker;
     // the projection matrices the shard's segments share
     private final AshProjectionRegistry projectionRegistry;
 
@@ -110,7 +112,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         String sliceField,
         IvfFlushConfigSource flushConfigSource,
         IvfMergeConfigResolver mergeConfigResolver,
-        AshConfigResolver ashConfigResolver
+        AshConfigResolver ashConfigResolver,
+        CircuitBreaker segmentBuildBreaker
     ) throws IOException {
         super(
             state,
@@ -136,6 +139,7 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         this.flushConfigSource = flushConfigSource != null ? flushConfigSource : IvfFlushConfigSource.empty();
         this.mergeConfigResolver = mergeConfigResolver != null ? mergeConfigResolver : IvfMergeConfigResolver.useCodecDefault();
         this.ashConfigResolver = ashConfigResolver;
+        this.segmentBuildBreaker = segmentBuildBreaker;
         this.projectionRegistry = AshProjectionRegistry.of(state.segmentInfo.dir);
     }
 
@@ -405,7 +409,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             fieldInfo.getVectorSimilarityFunction(),
             skipDocIds,
             projectionSource,
-            trainingFactor
+            trainingFactor,
+            segmentBuildBreaker
         );
         pendingAshMatrix = ashWriter.getAshProjectionMatrix();
         updateSharedProjection(fieldInfo, projectionSource, pendingAshMatrix);

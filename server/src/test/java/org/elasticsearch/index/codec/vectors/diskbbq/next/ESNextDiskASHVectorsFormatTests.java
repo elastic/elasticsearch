@@ -53,6 +53,7 @@ import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.codec.vectors.ESBaseKnnVectorsFormatTestCase;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
@@ -1314,7 +1315,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             sliceField,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
-            false
+            false,
+            NoopCircuitBreaker.INSTANCE
         );
         IndexWriterConfig iwc = segmentPerCommitConfig(localFormat);
         iwc.setIndexSort(new Sort(new SortField(sliceField, SortField.Type.STRING, false, SortField.STRING_LAST)));
@@ -1564,7 +1566,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             null,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
-            false
+            false,
+            NoopCircuitBreaker.INSTANCE
         );
     }
 

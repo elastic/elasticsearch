@@ -264,6 +264,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * empty and LimitOperator has charged the pages that left them.
      */
     private final List<AsyncExternalSourceBuffer> liveBuffers = new CopyOnWriteArrayList<>();
+    /**
+     * Latched to {@code true} when any driver buffer is removed from {@link #liveBuffers} after
+     * being hard-cut ({@link AsyncExternalSourceBuffer#readCancelled()}). Keeps
+     * {@link #refillCancelled()} accurate after the last operator closes while an in-flight
+     * shared refill is still unwinding.
+     */
+    private volatile boolean anyDriverReadCancelled;
     /** Pages returned from {@code getOutput} that LimitOperator has not yet charged. */
     private final AtomicInteger outstandingEmitted = new AtomicInteger();
     private final Object caughtUpLock = new Object();
@@ -1027,6 +1034,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
             liveBuffers.add(buffer);
             operatorHold = Releasables.releaseOnce(() -> {
+                if (buffer.readCancelled()) {
+                    anyDriverReadCancelled = true;
+                }
                 liveBuffers.remove(buffer);
                 notifyCaughtUp();
                 Releasables.close(producerMemory, this::releaseOperator);
@@ -1063,6 +1073,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             String scheme = path.scheme();
             String formatName = formatReader.formatName();
             if (sliceQueue != null) {
+                // Defer prefetch until driver ownership exists so pre-driver planning failures never
+                // leave an unclosed factory with an in-flight LIST or charged reservation.
+                sliceQueue.kickPrefetch();
                 startSliceQueueRead(buffer, driverContext, producerMemory, operatorReader, formatCounters);
             } else if (fileList != null && fileList.isResolved()) {
                 List<String> projectedColumns = dataProjectedColumns();
@@ -2088,6 +2101,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return readerRamp.parkedCount();
     }
 
+    /** Visible for tests waiting for {@code quiesceThenRefill} to park on {@link #caughtUp}. */
+    boolean hasCaughtUpWaiter() {
+        synchronized (caughtUpLock) {
+            return caughtUp != null;
+        }
+    }
+
     private void dispatchParked(List<ParkedProducer> toStart, List<ParkedProducer> toSkip) {
         for (ParkedProducer parked : toSkip) {
             parked.finishBuffer().onResponse(null);
@@ -2927,7 +2947,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             state.refillSignal = quiesceThenRefill(state);
             return;
         }
-        SubscribableListener<Void> refill = state.queue.refill(state.buffer::readCancelled);
+        SubscribableListener<Void> refill = state.queue.refill(this::refillCancelled);
         if (refill.isDone()) {
             Holder<Exception> failure = new Holder<>();
             refill.addListener(ActionListener.wrap(v -> {}, failure::set));
@@ -2978,7 +2998,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 // refill() re-checks pending/continuation under the lock. Do not gate on
                 // needsRefill() here: a concurrent append between that check and refill()
                 // would complete the producer while splits sit in pending.
-                state.queue.refill(state.buffer::readCancelled).addListener(ActionListener.wrap(v -> {
+                state.queue.refill(AsyncExternalSourceOperatorFactory.this::refillCancelled).addListener(ActionListener.wrap(v -> {
                     state.buffer.setSplitsTotal(state.queue.totalSlices());
                     done.onResponse(null);
                 }, done::onFailure));
@@ -2991,6 +3011,27 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         new Arm().onResponse(null);
         return done;
+    }
+
+    /**
+     * Task/factory-level read-cancellation check for shared {@link ExternalSliceQueue#refill} calls:
+     * returns {@code true} only when every live driver buffer has finished and at least one was
+     * hard-cut ({@code readCancelled}). One driver's hard-cut must not cancel a shared refill while
+     * sibling drivers are still reading.
+     */
+    private boolean refillCancelled() {
+        boolean anyReadCancelled = false;
+        for (AsyncExternalSourceBuffer buffer : liveBuffers) {
+            if (buffer.noMoreInputs() == false) {
+                return false;
+            }
+            if (buffer.readCancelled()) {
+                anyReadCancelled = true;
+            }
+        }
+        // Check anyDriverReadCancelled after scanning liveBuffers: operatorHold records it before
+        // removing the buffer, so a refill running after all drivers closed still observes the cut.
+        return anyReadCancelled || anyDriverReadCancelled;
     }
 
     /**
@@ -3415,7 +3456,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
                     mapping = info.mapping();
-                    perFileReadSchema = info.fileSchema().attributes();
+                    perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
             List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
@@ -3882,6 +3923,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         });
         if (prev >= 0 && prev <= 1) {
             if (sliceQueue != null) {
+                // An Error escaping sliceQueue.close() skips closeDynamicThreshold()/onClose below;
+                // RuntimeException from abort hooks is absorbed by closeAbortBestEffort.
                 sliceQueue.close();
             }
             closeDynamicThreshold();

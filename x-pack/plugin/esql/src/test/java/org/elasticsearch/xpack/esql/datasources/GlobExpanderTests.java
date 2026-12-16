@@ -11070,6 +11070,38 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals(1, bounded.fileCount());
     }
 
+    public void testCompactedListingOfMatchesExpandAndCompact() throws IOException {
+        List<StorageEntry> entries = new ArrayList<>();
+        for (String year : List.of("2024", "2025")) {
+            for (String month : List.of("01", "06")) {
+                entries.add(entry("s3://bucket/data/year=" + year + "/month=" + month + "/f.parquet", 100));
+            }
+        }
+        String pattern = "s3://bucket/data/*" + "*/*.parquet";
+        FileList eager = GlobExpander.expandAndCompact(
+            pattern,
+            new TreeStubProvider(entries),
+            List.of(),
+            HIVE_ON,
+            StoragePath.of(pattern),
+            MAX,
+            MAX,
+            MAX
+        );
+        FileList compacted = GlobExpander.compactedListingOf(entries, pattern, HIVE_ON);
+
+        assertTrue(compacted.isResolved());
+        assertFalse(compacted.isTruncated());
+        assertEquals(eager.fileCount(), compacted.fileCount());
+        assertEquals(eager.originalPattern(), compacted.originalPattern());
+        assertEquals(eager.partitionMetadata(), compacted.partitionMetadata());
+        assertEquals(eager.listingWarnings(), compacted.listingWarnings());
+        for (int i = 0; i < eager.fileCount(); i++) {
+            assertEquals(eager.path(i), compacted.path(i));
+            assertEquals(eager.size(i), compacted.size(i));
+        }
+    }
+
     /** Counts what the drain actually pulled, which is what separates a saved request from a filtered key. */
     private static class CountingStubProvider extends StubProvider {
         private int keysPulled;

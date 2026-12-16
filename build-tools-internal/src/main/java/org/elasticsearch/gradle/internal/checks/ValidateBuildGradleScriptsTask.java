@@ -167,6 +167,18 @@ public abstract class ValidateBuildGradleScriptsTask extends DefaultTask {
                 "Move the configuration into the target project or a shared plugin/convention applied by that project."
             )
         );
+        rules.add(
+            new ScriptRule(
+                "cross-project-iteration",
+                "Configuring all or sub projects from build.gradle",
+                ValidateBuildGradleScriptsTask::isBuildScript,
+                Pattern.compile("\\b(?:rootProject\\s*\\.\\s*)?(?:allprojects|subprojects)\\s*[{(]"),
+                true,
+                "allprojects { } and subprojects { } configure other projects' models from this script, which is not compatible "
+                    + "with isolated projects and forces every project to be configured together.",
+                "Move the configuration into a convention plugin applied by each project that needs it."
+            )
+        );
     }
 
     /**

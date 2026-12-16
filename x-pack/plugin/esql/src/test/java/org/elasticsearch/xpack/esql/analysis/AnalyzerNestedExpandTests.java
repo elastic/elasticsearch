@@ -67,6 +67,9 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_lookup_rt}: a lookup index with {@code id}, a runtime {@code long} {@code items.qty} and a {@code long}
  *     {@code items.calc}, resolved without nested fields as every lookup index is.</li>
  *     <li>{@code ne_conflict}: two indices, one maps {@code items.sub} as an object and the other as nested.</li>
+ *     <li>{@code ne_text}: nested {@code items} with {@code note}, a {@code text} field that reports the {@code standard} analyzer,
+ *     {@code legacy}, a {@code text} field that reports none, {@code gapped}, one with a {@code position_increment_gap} of 7, and
+ *     {@code title}, one with the {@code english} analyzer and a {@code position_increment_gap} of 50.</li>
  *     <li>{@code ne_rt}: nested {@code items} with {@code sku}, and a runtime {@code long} {@code items.calc}.</li>
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
  *     nested {@code items}.</li>
@@ -90,7 +93,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
 
     @Before
     public void requireCapability() {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     @Override
@@ -759,6 +762,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex("ne_text", resolution("ne_text", textIndex()))
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",
@@ -801,6 +805,23 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("items.parts.pn", "keyword"),
             field("events", "nested"),
             field("events.start", "long")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse textIndex() {
+        return index(
+            "ne_text",
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(100)
+                .build(),
+            field("items.legacy", "text"),
+            new IndexFieldCapabilitiesBuilder("items.gapped", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(7)
+                .build(),
+            new IndexFieldCapabilitiesBuilder("items.title", "text").indexAnalyzer("english").indexAnalyzerPositionIncrementGap(50).build()
         );
     }
 

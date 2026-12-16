@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -508,7 +509,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             result.completionInfo().planProfiles(),
                             versionedResult.minimumVersion()
                         ),
-                        executionInfo
+                        executionInfo,
+                        QueryCost.ifExternalSource(executionInfo, result.completionInfo())
                     )
                     : null;
                 computeDone.set(true);

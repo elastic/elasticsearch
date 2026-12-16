@@ -88,14 +88,6 @@ final class RunningFileStatsFold {
     static RunningFileStatsFold firstFileWins(
         Map<String, DataType> anchorTypes,
         boolean implicitNullsForAbsentColumn,
-        Set<String> declaredTypeColumns
-    ) {
-        return firstFileWins(anchorTypes, implicitNullsForAbsentColumn, declaredTypeColumns, DeclaredTypeCoercions::supports);
-    }
-
-    static RunningFileStatsFold firstFileWins(
-        Map<String, DataType> anchorTypes,
-        boolean implicitNullsForAbsentColumn,
         Set<String> declaredTypeColumns,
         BiPredicate<DataType, DataType> coercionSupport
     ) {

@@ -2353,7 +2353,7 @@ public class OrcFormatReaderTests extends ESTestCase {
     }
 
     public void testBigintDeclaredIpRemainsUncoercible() throws Exception {
-        // Option B scope: only Parquet permits declared LONG -> IP; ORC bigint -> ip remains rejected.
+        // Only Parquet permits declared LONG -> IP; ORC bigint -> ip remains rejected.
         TypeDescription schema = TypeDescription.createStruct().addField("ip", TypeDescription.createLong());
         byte[] orcData = createOrcFile(schema, batch -> {
             batch.size = 1;

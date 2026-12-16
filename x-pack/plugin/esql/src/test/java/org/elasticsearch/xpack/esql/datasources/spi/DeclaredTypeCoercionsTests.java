@@ -2594,5 +2594,44 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
                 }
             }
         }
+
+        // Dense LongVector fast path and multi-value element removal.
+        try (
+            Block denseSrc = blockFactory.newLongArrayVector(new long[] { 167_772_161L, 0xFFFF_FFFFL }, 2).asBlock();
+            Block denseCast = castStrict(denseSrc, DataType.LONG, DataType.IP)
+        ) {
+            BytesRefBlock ips = (BytesRefBlock) denseCast;
+            assertEquals(StringUtils.parseIP("10.0.0.1"), ips.getBytesRef(0, new BytesRef()));
+            assertEquals(StringUtils.parseIP("255.255.255.255"), ips.getBytesRef(1, new BytesRef()));
+        }
+
+        List<String> mvWarnings = new ArrayList<>();
+        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(2)) {
+            builder.beginPositionEntry();
+            builder.appendLong(167_772_161L);
+            builder.appendLong(-1L);
+            builder.endPositionEntry();
+            builder.beginPositionEntry();
+            builder.appendLong(0x1_0000_0000L);
+            builder.endPositionEntry();
+            try (
+                Block mvSrc = builder.build();
+                Block mvCast = DeclaredTypeCoercions.castBlock(
+                    mvSrc,
+                    DataType.LONG,
+                    DataType.IP,
+                    null,
+                    blockFactory,
+                    "ip",
+                    capturing(mvWarnings)
+                )
+            ) {
+                BytesRefBlock ips = (BytesRefBlock) mvCast;
+                assertEquals(1, ips.getValueCount(0));
+                assertEquals(StringUtils.parseIP("10.0.0.1"), ips.getBytesRef(ips.getFirstValueIndex(0), new BytesRef()));
+                assertTrue(ips.isNull(1));
+            }
+        }
+        assertThat(mvWarnings, hasSize(2));
     }
 }

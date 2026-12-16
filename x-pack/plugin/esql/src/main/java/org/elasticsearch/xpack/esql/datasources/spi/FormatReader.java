@@ -603,7 +603,9 @@ public interface FormatReader extends Closeable {
      * Whether this reader supports coercing a column stored as {@code from} into an explicitly
      * declared target type {@code to} at read time. Defaults to {@link DeclaredTypeCoercions#supports};
      * formats with a format-specific read-time coercion beyond the shared ingest set override this
-     * without widening {@link DeclaredTypeCoercions#supports} for other formats or mapper parity.
+     * without widening {@link DeclaredTypeCoercions#supports} for other formats or mapper parity
+     * (e.g., Parquet {@code UINT_32} widens to {@code LONG} and may carry IPv4 addresses, whereas
+     * ingest mappers and ORC signed {@code bigint -> ip} remain rejected).
      */
     default boolean supportsDeclaredCoercion(DataType from, DataType to) {
         return DeclaredTypeCoercions.supports(from, to);

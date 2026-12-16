@@ -17024,7 +17024,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
             0,
             Arrays.asList("10.0.0.1", null, null, "255.255.255.255")
         );
-        assertFalse(drainWarnings().isEmpty());
+        List<String> permissiveWarnings = drainWarnings();
+        assertThat(permissiveWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(permissiveWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
 
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 10, 0.0, false);
         assertSinglePageIpValues(
@@ -17037,7 +17039,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
             0,
             List.of("10.0.0.1", "255.255.255.255")
         );
-        assertFalse(drainWarnings().isEmpty());
+        List<String> skipWarnings = drainWarnings();
+        assertThat(skipWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(skipWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
 
         assertExtractedIpValues(
             storageObject,
@@ -17046,7 +17050,89 @@ public class ParquetFormatReaderTests extends ESTestCase {
             new long[] { 0L, 1L, 3L },
             Arrays.asList("10.0.0.1", null, "255.255.255.255")
         );
-        assertFalse(drainWarnings().isEmpty());
+        List<String> extractorWarnings = drainWarnings();
+        assertThat(extractorWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+    }
+
+    public void testInt64DeclaredIpWithPushedIpPredicateAndOutOfRangeRows() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("ip").named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("ip", 167_772_161L); // 10.0.0.1
+            Group g1 = factory.newGroup();
+            g1.add("ip", -1L);
+            Group g2 = factory.newGroup();
+            g2.add("ip", 4_294_967_296L);
+            Group g3 = factory.newGroup();
+            g3.add("ip", 0xFFFF_FFFFL); // 255.255.255.255
+            return List.of(g0, g1, g2, g3);
+        });
+        StorageObject storageObject = createStorageObject(parquetData);
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+        ReferenceAttribute ipAttr = new ReferenceAttribute(Source.EMPTY, "ip", DataType.IP);
+        // Range matching CIDR_MATCH(ip, "10.0.0.0/8") pushed on the ip column itself.
+        ParquetFormatReader cidrRangeReader = declaredReader("ip").withPushedFilter(
+            new ParquetPushedExpressions(
+                List.of(
+                    new GreaterThanOrEqual(
+                        Source.EMPTY,
+                        ipAttr,
+                        new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.0"), DataType.IP),
+                        null
+                    ),
+                    new LessThanOrEqual(
+                        Source.EMPTY,
+                        ipAttr,
+                        new Literal(Source.EMPTY, StringUtils.parseIP("10.255.255.255"), DataType.IP),
+                        null
+                    )
+                )
+            )
+        );
+        InvalidArgumentException strictEx = expectThrows(InvalidArgumentException.class, () -> {
+            try (
+                CloseableIterator<Page> it = cidrRangeReader.readRange(
+                    storageObject,
+                    new RangeReadContext(List.of("ip"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(strictEx.getMessage(), containsString("unsigned 32-bit integer [0..4294967295]"));
+
+        assertSinglePageIpValues(
+            cidrRangeReader,
+            storageObject,
+            List.of("ip"),
+            parquetData.length,
+            plannerTypes,
+            ErrorPolicy.PERMISSIVE,
+            0,
+            List.of("10.0.0.1")
+        );
+        List<String> rangeWarnings = drainWarnings();
+        assertThat(rangeWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(rangeWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
+
+        ParquetFormatReader isNullReader = declaredReader("ip").withPushedFilter(
+            new ParquetPushedExpressions(List.of(new IsNull(Source.EMPTY, ipAttr)))
+        );
+        assertSinglePageIpValues(
+            isNullReader,
+            storageObject,
+            List.of("ip"),
+            parquetData.length,
+            plannerTypes,
+            ErrorPolicy.PERMISSIVE,
+            0,
+            Arrays.asList(null, null)
+        );
+        List<String> isNullWarnings = drainWarnings();
+        assertThat(isNullWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(isNullWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
     }
 
     private void assertSinglePageIpValues(

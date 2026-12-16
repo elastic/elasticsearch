@@ -3916,7 +3916,8 @@ public class ExternalSourceResolver {
         RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
             attributesToTypeMap(allMetadata.get(0).schema()),
             implicitNullsForAbsentColumn,
-            declaredTypeColumns
+            declaredTypeColumns,
+            DeclaredTypeCoercions::supports
         );
         for (int i = 0; i < allMetadata.size(); i++) {
             fold.accept(i, allMetadata.get(i));
@@ -3958,7 +3959,8 @@ public class ExternalSourceResolver {
                     implicitNullsForAbsentColumn,
                     declaredColumns,
                     invalidCountColumns,
-                    unsignedForeignDomainColumns
+                    unsignedForeignDomainColumns,
+                    DeclaredTypeCoercions::supports
                 );
             }
             perFileFlatStats.add(flat);
@@ -3981,24 +3983,6 @@ public class ExternalSourceResolver {
      * false) are left for {@link SourceStatisticsSerializer#alignHarvestWithFold}. Returns
      * {@code harvest} when nothing changes.
      */
-    @Nullable
-    static Map<String, Object> alignHarvestWithAnchorTypes(
-        @Nullable Map<String, Object> harvest,
-        @Nullable Map<String, DataType> fileTypes,
-        @Nullable Map<String, DataType> plannerTypes,
-        boolean implicitNullsForAbsentColumn,
-        Set<String> declaredTypeColumns
-    ) {
-        return alignHarvestWithAnchorTypes(
-            harvest,
-            fileTypes,
-            plannerTypes,
-            implicitNullsForAbsentColumn,
-            declaredTypeColumns,
-            DeclaredTypeCoercions::supports
-        );
-    }
-
     @Nullable
     static Map<String, Object> alignHarvestWithAnchorTypes(
         @Nullable Map<String, Object> harvest,
@@ -4126,27 +4110,6 @@ public class ExternalSourceResolver {
      * post-merge count drop. The anchor file is not passed here. {@code invalidCountColumns} and
      * {@code unsignedForeignDomainColumns} accumulate names whose merged counts are dropped after the fold.
      */
-    static Map<String, Object> rewriteNonAnchorHarvest(
-        Map<String, Object> flat,
-        Map<String, DataType> fileTypes,
-        Map<String, DataType> anchorTypes,
-        boolean implicitNullsForAbsentColumn,
-        Set<String> declaredColumns,
-        Set<String> invalidCountColumns,
-        Set<String> unsignedForeignDomainColumns
-    ) {
-        return rewriteNonAnchorHarvest(
-            flat,
-            fileTypes,
-            anchorTypes,
-            implicitNullsForAbsentColumn,
-            declaredColumns,
-            invalidCountColumns,
-            unsignedForeignDomainColumns,
-            DeclaredTypeCoercions::supports
-        );
-    }
-
     static Map<String, Object> rewriteNonAnchorHarvest(
         Map<String, Object> flat,
         Map<String, DataType> fileTypes,
@@ -5835,7 +5798,7 @@ public class ExternalSourceResolver {
     /** Returns the per-format read-time coercion predicate, falling back to {@link DeclaredTypeCoercions#supports}. */
     private BiPredicate<DataType, DataType> supportsDeclaredCoercion(@Nullable String sourceType) {
         FormatReader reader = sourceType == null ? null : dataSourceModule.formatReaderRegistry().findByName(sourceType);
-        return reader != null ? reader::supportsDeclaredCoercion : DeclaredTypeCoercions::supports;
+        return DeclaredTypeCoercions.coercionSupport(reader);
     }
 
     /**

@@ -4146,7 +4146,33 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
-        if (ranges.isEmpty() && zeroRows(file.statistics()) == false) {
+        if (ranges.isEmpty()) {
+            // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
+            // the whole-file fallback carries no count, so a partition aggregate would scan the file.
+            if (zeroRows(file.statistics())) {
+                FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
+                return new PlanResult.Splits(
+                    List.of(
+                        harvestSplit(
+                            file.filePath(),
+                            file.fileLength(),
+                            file.format(),
+                            file.config(),
+                            file.partitionValues(),
+                            file.columnMapping(),
+                            file.readSchema(),
+                            file.reconciledTypes(),
+                            file.declaredReadSpec(),
+                            file.inferredFileTypes(),
+                            file.statistics(),
+                            file.foldedSourceMetadata(),
+                            reader != null && implicitNullsFor(reader),
+                            file.unknownNativeTypes(),
+                            DeclaredTypeCoercions.coercionSupport(reader)
+                        )
+                    )
+                );
+            }
             return new PlanResult.Splits(
                 List.of(
                     wholeFileSplit(
@@ -4162,33 +4188,6 @@ public class FileSplitProvider implements SplitProvider {
             );
         }
         FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
-        boolean implicitNulls = reader != null && implicitNullsFor(reader);
-        BiPredicate<DataType, DataType> coercionSupport = declaredCoercionSupport(reader);
-        if (ranges.isEmpty()) {
-            // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
-            // the whole-file fallback carries no count, so a partition aggregate would scan the file.
-            return new PlanResult.Splits(
-                List.of(
-                    harvestSplit(
-                        file.filePath(),
-                        file.fileLength(),
-                        file.format(),
-                        file.config(),
-                        file.partitionValues(),
-                        file.columnMapping(),
-                        file.readSchema(),
-                        file.reconciledTypes(),
-                        file.declaredReadSpec(),
-                        file.inferredFileTypes(),
-                        file.statistics(),
-                        file.foldedSourceMetadata(),
-                        implicitNulls,
-                        file.unknownNativeTypes(),
-                        coercionSupport
-                    )
-                )
-            );
-        }
         List<ExternalSplit> splits = new ArrayList<>(ranges.size());
         addRangeAwareSplits(
             file.filePath(),
@@ -4204,15 +4203,11 @@ public class FileSplitProvider implements SplitProvider {
             ranges,
             splits,
             file.foldedSourceMetadata(),
-            implicitNulls,
+            reader != null && implicitNullsFor(reader),
             file.unknownNativeTypes(),
-            coercionSupport
+            DeclaredTypeCoercions.coercionSupport(reader)
         );
         return new PlanResult.Splits(splits);
-    }
-
-    private static BiPredicate<DataType, DataType> declaredCoercionSupport(@Nullable FormatReader reader) {
-        return reader != null ? reader::supportsDeclaredCoercion : DeclaredTypeCoercions::supports;
     }
 
     /**
@@ -5697,7 +5692,7 @@ public class FileSplitProvider implements SplitProvider {
                         foldedSourceMetadata,
                         implicitNullsFor(reader),
                         unknownNativeTypes,
-                        declaredCoercionSupport(reader)
+                        DeclaredTypeCoercions.coercionSupport(reader)
                     )
                 );
                 return true;
@@ -5727,7 +5722,7 @@ public class FileSplitProvider implements SplitProvider {
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
                     unknownNativeTypes,
-                    declaredCoercionSupport(reader)
+                    DeclaredTypeCoercions.coercionSupport(reader)
                 );
                 return true;
             } catch (IOException e) {
@@ -5846,7 +5841,7 @@ public class FileSplitProvider implements SplitProvider {
                         task.foldedSourceMetadata(),
                         implicitNullsFor(reader),
                         task.unknownNativeTypes(),
-                        declaredCoercionSupport(reader)
+                        DeclaredTypeCoercions.coercionSupport(reader)
                     )
                 )
             );
@@ -5879,7 +5874,7 @@ public class FileSplitProvider implements SplitProvider {
                             task.foldedSourceMetadata(),
                             implicitNullsFor(reader),
                             task.unknownNativeTypes(),
-                            declaredCoercionSupport(reader)
+                            DeclaredTypeCoercions.coercionSupport(reader)
                         );
                         closing.onResponse(splits);
                     } catch (Exception e) {

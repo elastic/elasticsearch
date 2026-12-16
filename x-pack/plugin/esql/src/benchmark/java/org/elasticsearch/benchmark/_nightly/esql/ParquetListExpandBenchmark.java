@@ -1,0 +1,270 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.benchmark._nightly.esql;
+
+import org.apache.parquet.conf.PlainParquetConfiguration;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.benchmark.ExtraParam;
+import org.elasticsearch.benchmark.Utils;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetFilterPushdownSupport;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.Warmup;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Reads a list of structs from a Parquet file as rows. The {@code flat} layout is a file that already holds those rows, so it
+ * also repeats the other columns. Every file gives the same number of rows, however many elements a list has.
+ * <p>
+ * The file is in memory, so this shows nothing of what a read from a remote store costs.
+ */
+@Fork(1)
+@Warmup(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@BenchmarkMode(Mode.Throughput)
+@OutputTimeUnit(TimeUnit.SECONDS)
+@State(Scope.Thread)
+public class ParquetListExpandBenchmark {
+
+    static {
+        if (false == "true".equals(System.getProperty("skipSelfTest"))) {
+            selfTest();
+        }
+    }
+
+    private static final int OUTPUT_ROWS = 100_000;
+    private static final int LIMIT = 100;
+    /** The reader fetches a file of up to 4 MB whole, so every file is made larger by a column that is not projected. */
+    private static final int PADDING = 5 * 1024 * 1024;
+
+    /** Rows read after expanding. */
+    int outputRows = OUTPUT_ROWS;
+
+    @Param({ "list", "flat" })
+    public String layout;
+
+    @Param({ "1", "10", "100" })
+    @ExtraParam({ "3" })
+    public int elements;
+
+    @Param({ "long", "plain" })
+    @ExtraParam({ "dictionary" })
+    public String child;
+
+    @Param({ "default" })
+    @ExtraParam({ "small" })
+    public String pageSize;
+
+    @Param({ "all", "filter1pct", "filter50pct", "limit100" })
+    public String query;
+
+    private BlockFactory blockFactory;
+    private StorageObject storageObject;
+    private long fixtureBytes;
+    private List<String> projection;
+    private Object pushedFilter;
+
+    @Setup(Level.Trial)
+    public void setup() throws IOException {
+        BenchmarkLogging.configure();
+        blockFactory = DatasourceBenchmarks.newBlockFactory();
+        byte[] bytes = fixture();
+        fixtureBytes = bytes.length;
+        storageObject = DatasourceBenchmarks.inMemoryStorageObject(bytes, "memory://list-expand.parquet");
+        projection = List.of("bucket", "name", isList() ? "items.x" : "x");
+        pushedFilter = switch (query) {
+            case "filter1pct" -> bucketBelow(1);
+            case "filter50pct" -> bucketBelow(50);
+            default -> null;
+        };
+    }
+
+    @Benchmark
+    public int read(ReadMetrics metrics) throws IOException {
+        int rows = 0;
+        try (CloseableIterator<Page> pages = pages()) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        metrics.record(rows, fixtureBytes);
+        return rows;
+    }
+
+    private CloseableIterator<Page> pages() throws IOException {
+        FormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(pushedFilter);
+        if (isList()) {
+            DatasetField x = DatasetField.value("x", "long".equals(child) ? DataType.LONG : DataType.KEYWORD, true);
+            reader = reader.withExpansion(DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", x))));
+        }
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(projection)
+            .batchSize(1000)
+            .rowLimit("limit100".equals(query) ? LIMIT : FormatReader.NO_LIMIT)
+            .build();
+        return reader.read(storageObject, context);
+    }
+
+    static void selfTest() {
+        for (String layout : Utils.possibleValues(ParquetListExpandBenchmark.class, "layout")) {
+            for (String elements : Utils.possibleValues(ParquetListExpandBenchmark.class, "elements")) {
+                for (String child : Utils.possibleValues(ParquetListExpandBenchmark.class, "child")) {
+                    for (String pageSize : Utils.possibleValues(ParquetListExpandBenchmark.class, "pageSize")) {
+                        for (String query : Utils.possibleValues(ParquetListExpandBenchmark.class, "query")) {
+                            selfTest(layout, Integer.parseInt(elements), child, pageSize, query);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void selfTest(String layout, int elements, String child, String pageSize, String query) {
+        ParquetListExpandBenchmark bench = new ParquetListExpandBenchmark();
+        // A hundred lists of a hundred elements, so that each bucket has a row.
+        bench.outputRows = 10_000;
+        bench.layout = layout;
+        bench.elements = elements;
+        bench.child = child;
+        bench.pageSize = pageSize;
+        bench.query = query;
+        int fileRows = bench.outputRows / elements;
+        int expected = switch (query) {
+            case "filter1pct" -> elements * survivors(fileRows, 1);
+            case "filter50pct" -> elements * survivors(fileRows, 50);
+            case "limit100" -> LIMIT;
+            default -> elements * fileRows;
+        };
+        String cell = "ParquetListExpandBenchmark[" + String.join("/", layout, Integer.toString(elements), child, pageSize, query) + "]";
+        try {
+            bench.setup();
+            int actual = bench.read(new ReadMetrics());
+            if (actual != expected) {
+                throw new AssertionError(cell + " read " + actual + " rows, expected " + expected);
+            }
+            // A child that the reader cannot resolve reads as null, with the right number of rows.
+            try (CloseableIterator<Page> pages = bench.pages()) {
+                while (pages.hasNext()) {
+                    Page page = pages.next();
+                    boolean hasNulls = page.getPositionCount() > 0 && page.getBlock(2).mayHaveNulls();
+                    page.releaseBlocks();
+                    if (hasNulls) {
+                        throw new AssertionError(cell + " read a null child");
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new AssertionError(cell + " failed", e);
+        }
+    }
+
+    private static int survivors(int rows, int below) {
+        return rows / 100 * below + Math.min(rows % 100, below);
+    }
+
+    private boolean isList() {
+        return "list".equals(layout);
+    }
+
+    private static Object bucketBelow(int bound) {
+        ReferenceAttribute bucket = new ReferenceAttribute(Source.EMPTY, "bucket", DataType.INTEGER);
+        LessThan filter = new LessThan(Source.EMPTY, bucket, new Literal(Source.EMPTY, bound, DataType.INTEGER), null);
+        return new ParquetFilterPushdownSupport().pushFilters(List.of(filter)).pushedFilter();
+    }
+
+    private byte[] fixture() throws IOException {
+        String x = "long".equals(child) ? "optional int64 x;" : "optional binary x (STRING);";
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message m { required int32 bucket; required binary name (STRING); "
+                + (isList() ? "optional group items (LIST) { repeated group list { optional group element { " + x + " } } }" : x)
+                + " optional binary padding; }"
+        );
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groups = new SimpleGroupFactory(schema);
+        ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(DatasourceBenchmarks.byteArrayOutputFile(out))
+            .withConf(new PlainParquetConfiguration())
+            .withType(schema)
+            .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+            .withDictionaryEncoding("name", false)
+            .withDictionaryEncoding("padding", false)
+            .withDictionaryEncoding(isList() ? "items.list.element.x" : "x", "dictionary".equals(child));
+        if ("small".equals(pageSize)) {
+            builder.withPageRowCountLimit(isList() ? 500 / elements : 500);
+        }
+        try (ParquetWriter<Group> writer = builder.build()) {
+            for (int row = 0; row < outputRows / elements; row++) {
+                if (isList()) {
+                    Group group = newRow(groups, row, row == 0);
+                    Group items = group.addGroup("items");
+                    for (int e = 0; e < elements; e++) {
+                        addChild(items.addGroup("list").addGroup("element"), row * elements + e);
+                    }
+                    writer.write(group);
+                } else {
+                    for (int e = 0; e < elements; e++) {
+                        Group group = newRow(groups, row, row + e == 0);
+                        addChild(group, row * elements + e);
+                        writer.write(group);
+                    }
+                }
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static Group newRow(SimpleGroupFactory groups, int row, boolean padded) {
+        Group group = groups.newGroup().append("bucket", row % 100).append("name", "the name of row " + row);
+        return padded ? group.append("padding", Binary.fromConstantByteArray(new byte[PADDING])) : group;
+    }
+
+    private void addChild(Group group, int value) {
+        switch (child) {
+            case "long" -> group.add("x", (long) value);
+            case "dictionary" -> group.add("x", "value " + value % 50);
+            case "plain" -> group.add("x", "the value of element " + value);
+            default -> throw new IllegalArgumentException("unknown child: " + child);
+        }
+    }
+}

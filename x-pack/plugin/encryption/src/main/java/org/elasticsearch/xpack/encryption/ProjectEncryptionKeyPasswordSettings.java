@@ -25,6 +25,12 @@ final class ProjectEncryptionKeyPasswordSettings {
     static final String PASSWORD_PREFIX = "cluster.state.encryption.password.";
     static final String ACTIVE_PASSWORD_ID_KEY = "cluster.state.encryption.active_password_id";
 
+    static final String CHECK_PASSWORD = "Check that ["
+        + ACTIVE_PASSWORD_ID_KEY
+        + "] and the matching ["
+        + PASSWORD_PREFIX
+        + "<id>] secure setting are configured in its keystore and usable, then restart it or reload its secure settings";
+
     static final Setting.AffixSetting<SecureString> PASSWORD = Setting.prefixKeySetting(
         PASSWORD_PREFIX,
         key -> SecureSetting.secureString(key, null)

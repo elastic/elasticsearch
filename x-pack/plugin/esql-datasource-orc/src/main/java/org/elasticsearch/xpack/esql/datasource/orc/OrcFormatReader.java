@@ -637,7 +637,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
         TypeDescription schema = reader.getSchema();
-        List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
+        List<DatasetField> attributes = context.readSchema() != null ? context.readSchema() : convertOrcSchemaToAttributes(schema);
 
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
@@ -1122,7 +1122,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     /**
      * Maximum recursion depth for nested STRUCT flattening; mirrors
-     * {@code ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH}. Groups deeper than the cap
+     * the Parquet reader's depth limit. Groups deeper than the cap
      * surface as a single UNSUPPORTED attribute and a DEBUG log line.
      *
      * <p>Depth counts from 1 at the schema's top-level children, so the deepest reachable

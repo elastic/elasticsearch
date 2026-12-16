@@ -39,10 +39,12 @@ public interface QueryMetricsListener {
     enum Outcome {
         /** The query returned its results. */
         SUCCESS,
-        /** The query failed, for any reason other than a cancellation. */
+        /** The query failed, for any reason other than a cancellation or a timeout. */
         FAILED,
-        /** The query was cancelled: by the user, because its task was cancelled, or because it expired. */
-        CANCELLED
+        /** The query was cancelled: by the user, because its task was cancelled, or because it expired. A timeout is not a cancellation. */
+        CANCELLED,
+        /** The query ran past its timeout, which counts the time it waited to start, and was cancelled for it. */
+        TIMED_OUT
     }
 
     /**

@@ -223,6 +223,18 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
 
     @Override
     protected void doExecute(Task task, EsqlStreamQueryRequest request, ActionListener<ActionResponse.Empty> listener) {
+        // The timeout starts here, before the request waits for a thread of the search pool, so that the time it waits is part of it.
+        // It is on this task, which lives until the query is done, so it also bounds the work that goes on after the response ended at a
+        // limit, when the rest of the pages are stored.
+        final EsqlQueryTimeout.Timeout timeout;
+        try {
+            timeout = transportEsqlQueryAction.queryTimeout().start((CancellableTask) task, request);
+        } catch (IllegalArgumentException e) {
+            listener.onFailure(e);
+            return;
+        }
+        // The listener of a request that times out while it waits for that thread is failed when it does, not when the thread is free.
+        ActionListener<ActionResponse.Empty> timedListener = timeout.wrap(listener);
         // The security headers of the user who starts the query. They are stored with the stream, so that a later request for the
         // stream can be checked against its creator. They are taken at the start of the action, as an async query takes them when
         // its task is created, so that what is stored does not depend on which thread starts the stream later.
@@ -232,7 +244,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
         streamTask(task).setOriginHeaders(originHeaders);
-        requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
+        requestExecutor.execute(ActionRunnable.wrap(timedListener, l -> {
+            timeout.markStarted();
+            prepareAndExecuteWithLogging(task, request, originHeaders, l);
+        }));
     }
 
     private void prepareAndExecuteWithLogging(
@@ -241,6 +256,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         Map<String, String> originHeaders,
         ActionListener<ActionResponse.Empty> listener
     ) {
+        // A request that was cancelled while it waited for this thread, by its timeout or otherwise, does not start.
+        ((CancellableTask) task).ensureNotCancelled();
         if (request.allowPartialResults() == null) {
             request.defaultAllowPartialResults(defaultAllowPartialResults);
         }
@@ -466,14 +483,16 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     TransportEsqlQueryAction.failIfCancelled(task, result);
                 } catch (TaskCancelledException cancelled) {
                     // The compute completed, and the query turns into a failure: its work is not lost with the result.
+                    // A query cancelled by its timeout is a timeout, not a cancellation.
+                    Exception failure = EsqlQueryTimeout.translate(task, cancelled);
                     transportEsqlQueryAction.collectMetricsOnce(
                         metricsCollected,
                         executionInfo,
                         result.completionInfo(),
-                        QueryMetricsListener.Outcome.CANCELLED
+                        PlanExecutor.outcomeOf(failure)
                     );
                     executionInfo.addFailedWork(result.completionInfo());
-                    throw cancelled;
+                    throw failure;
                 }
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);
                 markPartialFromCompletionInfo(result);
@@ -537,7 +556,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             }, failure -> {
                 computeDone.set(true);
                 // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
-                Exception ex = QueryCpuCap.resolve(failure, executionInfo);
+                Exception ex = QueryCpuCap.resolve(EsqlQueryTimeout.translate(task, failure), executionInfo);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
                 DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(
                     executionInfo,

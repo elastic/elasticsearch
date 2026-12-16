@@ -5476,6 +5476,12 @@ public class EsqlCapabilities {
          */
         USAGE_DIRECT_CLIENTS,
 
+        /**
+         * The {@code timeout} request field of {@code POST /_query}, {@code POST /_query/async} and {@code POST /_query/stream}, and the
+         * {@code esql.query.default_timeout} and {@code esql.query.max_timeout} cluster settings.
+         */
+        QUERY_TIMEOUT(EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG),
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

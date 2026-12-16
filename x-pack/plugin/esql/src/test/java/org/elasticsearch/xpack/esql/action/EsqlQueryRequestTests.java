@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
 import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
 import org.elasticsearch.xpack.esql.telemetry.DirectClient;
@@ -1472,6 +1473,59 @@ public class EsqlQueryRequestTests extends ESTestCase {
         try (XContentParser parser = XContentType.JSON.xContent().createParser(config, json)) {
             return fromXContentFunc.apply(parser);
         }
+    }
+
+    /** {@code timeout} is a field of all three query endpoints, and it is not {@code keep_alive}. */
+    public void testTimeoutIsParsedOnEveryEndpoint() throws IOException {
+        assumeTrue("the query timeout is behind a feature flag", EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG.isEnabled());
+        TimeValue timeout = randomTimeValue();
+        String json = "{\"query\": \"FROM idx\", \"timeout\": \"" + timeout.getStringRep() + "\"}";
+
+        EsqlQueryRequest sync = parseEsqlQueryRequest(json, RequestXContent::parseSync);
+        EsqlQueryRequest async = parseEsqlQueryRequest(json, RequestXContent::parseAsync);
+        EsqlQueryRequest stream = parseEsqlQueryRequest(json, parser -> RequestXContent.parseStream(parser).request());
+
+        for (EsqlQueryRequest request : List.of(sync, async, stream)) {
+            assertEquals(timeout, request.timeout());
+            assertNull(request.keepAlive());
+        }
+    }
+
+    public void testNegativeTimeoutIsRejectedByTheParser() {
+        assumeTrue("the query timeout is behind a feature flag", EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG.isEnabled());
+        XContentParseException e = expectThrows(
+            XContentParseException.class,
+            () -> parseEsqlQueryRequestSync("{\"query\": \"FROM idx\", \"timeout\": \"-5s\"}")
+        );
+        assertThat(e.getCause().getMessage(), containsString("negative durations are not supported"));
+    }
+
+    public void testMinusOneTimeoutMeansNoTimeout() throws IOException {
+        assumeTrue("the query timeout is behind a feature flag", EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG.isEnabled());
+        EsqlQueryRequest request = parseEsqlQueryRequestSync("{\"query\": \"FROM idx\", \"timeout\": \"-1\"}");
+        assertEquals(TimeValue.MINUS_ONE, request.timeout());
+    }
+
+    public void testTimeoutDefaultsToNothing() throws IOException {
+        EsqlQueryRequest request = parseEsqlQueryRequestSync("{\"query\": \"FROM idx\"}");
+        assertNull(request.timeout());
+        assertEquals(EsqlQueryRequest.NO_DEADLINE, request.deadlineNanos());
+    }
+
+    public void testTimeoutIsKeptByTheCopyOfARequest() throws IOException {
+        assumeTrue("the query timeout is behind a feature flag", EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG.isEnabled());
+        EsqlQueryRequest request = parseEsqlQueryRequestSync("{\"query\": \"FROM idx\", \"timeout\": \"5s\"}");
+        request.deadlineNanos(12345L);
+
+        EsqlQueryRequest copy = new EsqlQueryRequest(request);
+
+        assertEquals(TimeValue.timeValueSeconds(5), copy.timeout());
+        assertEquals(12345L, copy.deadlineNanos());
+    }
+
+    public void testTimeoutIsAnUnknownFieldWhileItsFeatureFlagIsOff() {
+        assumeTrue("the query timeout is behind a feature flag", EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG.isEnabled() == false);
+        expectThrows(XContentParseException.class, () -> parseEsqlQueryRequestSync("{\"query\": \"FROM idx\", \"timeout\": \"5s\"}"));
     }
 
     /** {@code max_rows}, {@code max_bytes} and {@code store} belong to {@code POST /_query/stream} only. */

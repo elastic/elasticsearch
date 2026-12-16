@@ -48,13 +48,6 @@ public class CaptureRateTests extends ESTestCase {
         assertThat(rate.effective(), equalTo(QuerySamplingSettings.CAPTURE_RATE.get(Settings.EMPTY)));
     }
 
-    public void testTheConfiguredRateStaysWhenItIsAboveTheFloor() {
-        CaptureRate rate = new CaptureRate(0.5, 3600);
-
-        rate.observe(500, 10); // the floor would be 2%
-        assertThat(rate.effective(), equalTo(0.5));
-    }
-
     public void testWithoutTrafficWhateverArrivesIsWanted() {
         CaptureRate rate = new CaptureRate(0.01, 100);
 
@@ -72,13 +65,25 @@ public class CaptureRateTests extends ESTestCase {
         assertThat(capped.effective(), equalTo(1.0));
     }
 
-    public void testTheTrafficIsSmoothed() {
+    public void testTheTrafficIsSmoothedOverAMinute() {
         CaptureRate rate = new CaptureRate(0.0, 3600);
         rate.observe(500, 10); // 50 a second
-        rate.observe(1000, 10); // 100 a second: 0.3 of it and 0.7 of the earlier 50
-        double smoothed = 0.3 * 100 + 0.7 * 50;
+        rate.observe(1000, 10); // 100 a second, for 10 s of the minute
+        double smoothed = 50 + (1 - Math.exp(-10.0 / 60)) * (100 - 50);
 
         assertThat(rate.effective(), closeTo(1.0 / smoothed, 1e-12));
+    }
+
+    public void testAQuietSpellForgetsTheTrafficAndASecondOfTrafficBringsTheRateDownAgain() {
+        CaptureRate rate = new CaptureRate(0.01, 100);
+        rate.observe(5000, 10);
+        assertThat(rate.effective(), equalTo(0.01));
+
+        rate.observe(1, 3600); // one search after an hour without any, as on a node that is quiet or was just switched on
+        assertThat(rate.effective(), equalTo(1.0));
+
+        rate.observe(500, 1); // the node is busy after all: a second of it is enough to know
+        assertThat(rate.effective(), equalTo(0.01));
     }
 
     public void testSettingsChangeTheRateAtOnce() {
@@ -94,14 +99,5 @@ public class CaptureRateTests extends ESTestCase {
         assertThat(rate.effective(), equalTo(0.4));
         rate.baseRate(0.01);
         assertThat("now the floor is higher", rate.effective(), closeTo(0.2, 1e-12));
-    }
-
-    public void testForgettingTheTrafficRemovesTheFloor() {
-        CaptureRate rate = new CaptureRate(0.01, 3600);
-        rate.observe(10, 10);
-        assertThat(rate.effective(), closeTo(1.0, 1e-12));
-
-        rate.forgetTraffic();
-        assertThat(rate.effective(), equalTo(0.01));
     }
 }

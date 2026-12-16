@@ -198,17 +198,13 @@ public class QueryCaptureSinkTests extends ESTestCase {
         }
         assertThat("an interval has not passed", sink.effectiveCaptureRate(), equalTo(0.0));
 
-        millis.addAndGet(TimeUnit.SECONDS.toMillis(10));
+        millis.addAndGet(TimeUnit.SECONDS.toMillis(1));
         search(sink, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID);
-        assertThat("21 searches in 10 s, and 3600 captures an hour are wanted", sink.effectiveCaptureRate(), closeTo(1 / 2.1, 1e-9));
+        assertThat("21 searches in a second, and 1 a second is wanted", sink.effectiveCaptureRate(), closeTo(1 / 21.0, 1e-9));
 
-        millis.addAndGet(TimeUnit.SECONDS.toMillis(60));
+        millis.addAndGet(TimeUnit.MINUTES.toMillis(10));
         search(sink, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID);
-        assertThat(
-            "after a quiet spell what came before is forgotten, and whatever arrives is wanted",
-            sink.effectiveCaptureRate(),
-            equalTo(1.0)
-        );
+        assertThat("after a quiet spell whatever arrives is wanted", sink.effectiveCaptureRate(), equalTo(1.0));
     }
 
     private static QueryCaptureSink sink(boolean enabled, double rate, Predicate<CapturedSearch> handoff) {

@@ -75,8 +75,10 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     private final AtomicReference<Mark> lastUpdate;
     private final AtomicLong lastWarning = new AtomicLong(NEVER);
 
-    // how often the capture rate is brought up to date with the traffic, by the searches themselves
-    private static final long UPDATE_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(10);
+    // How often the capture rate is brought up to date with the traffic, by the searches themselves. Short, because the first
+    // search after a quiet spell, or after sampling is switched on, sees no traffic and raises the rate to that of a quiet node:
+    // on a busy node this is how long it stays there.
+    private static final long UPDATE_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(1);
 
     /** The number of kNN searches there had been when the capture rate was last brought up to date, and when. */
     private record Mark(long knnSearches, long millis) {}
@@ -123,11 +125,7 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         }
         long total = knnSearches.sum();
         if (lastUpdate.compareAndSet(last, new Mark(total, now))) {
-            long elapsed = now - last.millis();
-            if (elapsed >= 2 * UPDATE_INTERVAL_MILLIS) {
-                captureRate.forgetTraffic(); // after a quiet spell, or while sampling was off, the traffic before it says nothing
-            }
-            captureRate.observe(total - last.knnSearches(), elapsed / 1000.0);
+            captureRate.observe(total - last.knnSearches(), (now - last.millis()) / 1000.0);
         }
     }
 

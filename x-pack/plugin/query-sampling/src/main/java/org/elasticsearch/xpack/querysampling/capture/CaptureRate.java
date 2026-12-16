@@ -10,10 +10,12 @@ package org.elasticsearch.xpack.querysampling.capture;
 /**
  * The capture probability: the configured rate, raised so that low traffic still yields the per-hour floor. The floor
  * rate depends only on earlier arrivals, so the probability recorded with each search stays unbiased as the rate moves.
+ * The traffic is the one of about the last minute: an observation counts for as long as it lasted, so they need not be
+ * evenly spaced, and what came before a long quiet spell is forgotten.
  */
 public final class CaptureRate {
 
-    private static final double SMOOTHING = 0.3;
+    private static final double SMOOTHING_SECONDS = 60;
     private static final double SECONDS_PER_HOUR = 3600;
     private static final double UNKNOWN = -1;
 
@@ -44,14 +46,14 @@ public final class CaptureRate {
         recompute();
     }
 
+    /** The traffic since the last call: {@code arrivals} searches in {@code seconds}, which must be more than 0. */
     public synchronized void observe(long arrivals, double seconds) {
         double perSecond = arrivals / seconds;
-        smoothedPerSecond = smoothedPerSecond == UNKNOWN ? perSecond : SMOOTHING * perSecond + (1 - SMOOTHING) * smoothedPerSecond;
-        recompute();
-    }
-
-    public synchronized void forgetTraffic() {
-        smoothedPerSecond = UNKNOWN;
+        if (smoothedPerSecond == UNKNOWN) {
+            smoothedPerSecond = perSecond;
+        } else {
+            smoothedPerSecond += -Math.expm1(-seconds / SMOOTHING_SECONDS) * (perSecond - smoothedPerSecond);
+        }
         recompute();
     }
 

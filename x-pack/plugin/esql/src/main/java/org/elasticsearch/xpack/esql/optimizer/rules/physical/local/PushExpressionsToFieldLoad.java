@@ -189,6 +189,11 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             if (fuse.field().field() instanceof UnionTypeEsField) {
                 return e;
             }
+            // Only a field the node reads from its input is loaded beside it. An expression can read other fields, such as the
+            // child fields a NESTED_ANY predicate loads from the nested documents itself.
+            if (nodeWithExpression.references().contains(fuse.field()) == false) {
+                return e;
+            }
             if (primaries.canPush(nodeWithExpression) == false) {
                 return e;
             }

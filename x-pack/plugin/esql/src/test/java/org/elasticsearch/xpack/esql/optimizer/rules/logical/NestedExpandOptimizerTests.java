@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -14,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -204,6 +206,12 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(fieldNames(local), hasItem("$$items.v$converted_to$long"));
     }
 
+    public void testLocalOptimizerKeepsAChildNestedAnyReads() {
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        LogicalPlan local = localPlan(optimize(analyze("FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id", NestedPredicate.VERSION)));
+        assertThat(fieldNames(local), hasItem("items.qty"));
+    }
+
     /** A data node's stats count a field of a nested object as not extractable from its parent, so none exists there. */
     private static LogicalPlan localPlan(LogicalPlan plan) {
         var stats = new EsqlTestUtils.TestSearchStats() {
@@ -232,7 +240,11 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     private LogicalPlan analyze(String query) {
-        return nestedAnalyzer(minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION).query(query);
+        return analyze(query, NestedExpand.VERSION);
+    }
+
+    private LogicalPlan analyze(String query, TransportVersion required) {
+        return nestedAnalyzer(minimumVersion.supports(required) ? minimumVersion : required).query(query);
     }
 
     private static List<String> names(List<Attribute> attributes) {

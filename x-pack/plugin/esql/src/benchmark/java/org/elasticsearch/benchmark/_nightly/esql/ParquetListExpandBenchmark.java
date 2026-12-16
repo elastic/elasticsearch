@@ -7,6 +7,7 @@
 
 package org.elasticsearch.benchmark._nightly.esql;
 
+import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
@@ -24,6 +25,7 @@ import org.elasticsearch.benchmark.ExtraParam;
 import org.elasticsearch.benchmark.Utils;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -194,15 +196,26 @@ public class ParquetListExpandBenchmark {
                 throw new AssertionError(cell + " read " + actual + " rows, expected " + expected);
             }
             // A child that the reader cannot resolve reads as null, with the right number of rows.
+            String lastName = null;
             try (CloseableIterator<Page> pages = bench.pages()) {
                 while (pages.hasNext()) {
                     Page page = pages.next();
-                    boolean hasNulls = page.getPositionCount() > 0 && page.getBlock(2).mayHaveNulls();
+                    int rows = page.getPositionCount();
+                    boolean hasNulls = rows > 0 && page.getBlock(2).mayHaveNulls();
+                    if (rows > 0) {
+                        BytesRefBlock names = page.getBlock(1);
+                        lastName = names.getBytesRef(names.getFirstValueIndex(rows - 1), new BytesRef()).utf8ToString();
+                    }
                     page.releaseBlocks();
                     if (hasNulls) {
                         throw new AssertionError(cell + " read a null child");
                     }
                 }
+            }
+            // The repeated column, which a row count does not show.
+            String expectedName = "the name of row " + (fileRows - 1);
+            if (query.equals("all") && expectedName.equals(lastName) == false) {
+                throw new AssertionError(cell + " read [" + lastName + "] as the last name, expected [" + expectedName + "]");
             }
         } catch (IOException e) {
             throw new AssertionError(cell + " failed", e);

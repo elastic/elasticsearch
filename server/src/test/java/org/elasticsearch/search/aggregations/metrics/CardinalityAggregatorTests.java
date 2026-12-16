@@ -224,6 +224,34 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
     }
 
     /**
+     * Indices that sort and deduplicate ranges still store {@code ip_range} ranges in hash set order, which can differ between
+     * documents, and between indices, holding the same ranges.
+     */
+    public void testIpRangeCardinalityIgnoresHashSetOrder() throws IOException {
+        final String fieldName = "rangeField";
+        RangeType rangeType = RangeType.IP;
+        RangeFieldMapper.Range a = new RangeFieldMapper.Range(
+            rangeType,
+            InetAddresses.forString("192.168.0.1"),
+            InetAddresses.forString("192.168.0.5"),
+            true,
+            true
+        );
+        RangeFieldMapper.Range b = new RangeFieldMapper.Range(
+            rangeType,
+            InetAddresses.forString("10.0.0.1"),
+            InetAddresses.forString("10.0.0.20"),
+            true,
+            true
+        );
+        CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field(fieldName);
+        testAggregation(aggregationBuilder, Queries.ALL_DOCS_INSTANCE, iw -> {
+            iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRangesInOrder(List.of(a, b)))));
+            iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRangesInOrder(List.of(b, a)))));
+        }, card -> assertEquals(1.0, card.getValue(), 0), rangeFieldType(fieldName, rangeType, false));
+    }
+
+    /**
      * A strict columnar index stores each document's ranges in source order with duplicates, and other indices sort and deduplicate
      * them. {@code [a, b]}, {@code [b, a]}, {@code [a, a]} and {@code [a]} hold two distinct sets of ranges either way.
      */

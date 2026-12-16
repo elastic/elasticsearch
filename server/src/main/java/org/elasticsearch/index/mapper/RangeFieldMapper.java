@@ -269,13 +269,14 @@ public class RangeFieldMapper extends FieldMapper {
                         public BinaryDVLeafFieldData load(LeafReaderContext context) {
                             return new BinaryDVLeafFieldData(context.reader(), getFieldName()) {
                                 /**
-                                 * The ranges sorted and deduplicated, as every index other than a strict columnar one stores them, so
-                                 * aggregations and scripts behave the same whichever way the index stores them.
+                                 * The ranges sorted and deduplicated, so aggregations and scripts see the same bytes for the same
+                                 * ranges in every index. Other indices already store numeric ranges that way, but store
+                                 * {@code ip_range} ranges in hash set order, so those are sorted here too.
                                  */
                                 @Override
                                 public SortableBinaryDocValues getBytesValues() {
                                     SortableBinaryDocValues values = super.getBytesValues();
-                                    if (keepArrayOrder == false) {
+                                    if (keepArrayOrder == false && rangeType != RangeType.IP) {
                                         return values;
                                     }
                                     return FieldData.singleton(
@@ -577,7 +578,7 @@ public class RangeFieldMapper extends FieldMapper {
         return super.syntheticSourceSupport();
     }
 
-    /** Reads the binary encoded ranges of a strict columnar index sorted and deduplicated, as other indices store them. */
+    /** Reads binary encoded ranges sorted and deduplicated, whatever order the index stored them in. */
     private static final class SortedRangesBinaryDocValues extends FilterBinaryDocValues {
         private final RangeType rangeType;
 

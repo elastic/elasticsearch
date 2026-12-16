@@ -158,7 +158,8 @@ public enum BinaryRangeUtil {
 
     /**
      * Sorts the encoded ranges of a document and removes duplicates, without decoding them. Strict columnar indices store ranges in
-     * source order, and aggregations read them through this so a document's ranges count the same as in any other index.
+     * source order, and every index stores {@code ip_range} ranges in hash set order, so aggregations read them through this to see
+     * the same bytes for the same ranges in every index.
      *
      * <p>Every bound encoding sorts like the value it encodes, and a variable-length bound encodes its length in its first byte, so no
      * bound is a prefix of another. Comparing the bytes of {@code [from][to]} therefore orders ranges by {@code from} and then by

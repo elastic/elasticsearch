@@ -42,6 +42,7 @@ import static org.elasticsearch.index.query.RangeQueryBuilder.GTE_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.GT_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.LTE_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.LT_FIELD;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
@@ -519,8 +520,14 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
 
         String actual = syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(b, a, b)));
         assertThat(actual, equalTo(syntheticSource(standard, doc -> doc.field("field", List.of(b, a, b)))));
-        assertThat(actual, equalTo(syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(a, b)))));
-        assertThat(docValueFields(mapperService, List.of(b, a, b), null), hasSize(2));
+        List<Object> docValues = docValueFields(mapperService, List.of(b, a, b), null);
+        assertThat(docValues, hasSize(2));
+        if (rangeType() == RangeType.IP) {
+            // ip_range ranges are kept in hash set order, which for two ranges in one bucket is the order they were added in.
+            assertThat(docValues, containsInAnyOrder(docValueFields(mapperService, List.of(a, b), null).toArray()));
+        } else {
+            assertThat(actual, equalTo(syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(a, b)))));
+        }
     }
 
     /** A range field inside a nested object keeps its order too, although nested mapper contexts don't carry the index mode. */

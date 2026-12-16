@@ -398,15 +398,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     ) {
         for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
             if (shard.fieldType(field) instanceof AbstractScriptFieldType) {
-                throw new IllegalArgumentException(
-                    "NESTED_ANY cannot search ["
-                        + field
-                        + "] with ["
-                        + functionName
-                        + "]: it is a runtime field in ["
-                        + shard.shardIdentifier()
-                        + "]"
-                );
+                throw searchError(field, functionName, "it is a runtime field in [" + shard.shardIdentifier() + "]");
             }
         }
     }
@@ -421,12 +413,10 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context
                 && context.executionContext().nestedLookup().getNestedMappers().containsKey(path)
                 && shard.fieldType(field) instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
-                throw new IllegalArgumentException(
-                    "NESTED_ANY cannot search ["
-                        + field
-                        + "] with ["
-                        + functionName
-                        + "]: it is a key of a flattened field in ["
+                throw searchError(
+                    field,
+                    functionName,
+                    "it is a key of a flattened field in ["
                         + shard.shardIdentifier()
                         + "], which holds text rather than ["
                         + type.typeName()
@@ -434,6 +424,10 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
                 );
             }
         }
+    }
+
+    private static IllegalArgumentException searchError(String field, String functionName, String reason) {
+        return new IllegalArgumentException("NESTED_ANY cannot search [" + field + "] with [" + functionName + "]: " + reason);
     }
 
     /**

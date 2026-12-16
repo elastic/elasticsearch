@@ -173,10 +173,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
         for (Attribute attribute : reads.children().values()) {
-            String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
-            if (isRuntimeFieldOfTheRows(input, name)) {
-                throw runtimeFieldError(nested, name);
-            }
+            checkNotARuntimeField(nested, input, publicName(schemaOf((FieldAttribute) attribute, schema.byName())));
         }
     }
 
@@ -245,13 +242,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             for (String name : fields) {
                 FieldAttribute read = schema.byName().get(NestedScopeField.PREFIX + name);
                 if (read == null || read.field() instanceof NestedScopeField == false) {
-                    throw error(nested, "Field [" + name + "] is outside the nested scope");
+                    throw outsideScopeError(nested, name);
                 }
                 checkReadable(nested, read, path);
                 checkValue(nested, read);
-                if (isRuntimeFieldOfTheRows(input, name)) {
-                    throw runtimeFieldError(nested, name);
-                }
+                checkNotARuntimeField(nested, input, name);
             }
         });
     }
@@ -294,7 +289,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 path = scope.path();
                 children.put(attribute.id(), attribute);
             } else {
-                throw error(nested, "Field [" + attribute.name() + "] is outside the nested scope");
+                throw outsideScopeError(nested, attribute.name());
             }
         }
         if (path == null) {
@@ -344,10 +339,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             && field.field() instanceof NestedScopeField scope
             && scope.kind() == NestedScopeField.Kind.COLLECTION) {
             if (scope.conflict() != null) {
-                throw error(nested, "NESTED_ANY cannot read [" + scope.path() + "]: " + scope.conflict());
+                throw conflictError(nested, scope.path(), scope.conflict());
             }
             if (replacedByColumn(input.output(), scope.path())) {
-                throw error(nested, "NESTED_ANY cannot use [" + scope.path() + "]: a column of that name replaces it here");
+                throw replacedByColumnError(nested, scope.path());
             }
             if (NestedRowChecks.fromLookupIndex(input, field.id())) {
                 throw lookupError(nested, scope.path());
@@ -369,7 +364,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 && field.name().equals(scopedName)
                 && field.field() instanceof NestedScopeField scope) {
                 if (assigned.contains(attribute.name()) || queryColumnReplaces(output, attribute.name())) {
-                    throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
+                    throw replacedByColumnError(attribute, attribute.name());
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {
                     return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
@@ -430,7 +425,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private static void checkReadable(NestedAny nested, FieldAttribute read, @Nullable String path) {
         NestedScopeField scope = (NestedScopeField) read.field();
         if (scope.conflict() != null) {
-            throw error(nested, "NESTED_ANY cannot read [" + publicName(read) + "]: " + scope.conflict());
+            throw conflictError(nested, publicName(read), scope.conflict());
         }
         if (path != null && path.equals(scope.path()) == false) {
             throw error(nested, "NESTED_ANY requires one nested path");
@@ -447,11 +442,27 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return field.name().substring(NestedScopeField.PREFIX.length());
     }
 
-    private static VerificationException runtimeFieldError(NestedAny nested, String name) {
-        return error(
-            nested,
-            "NESTED_ANY cannot read [" + name + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
-        );
+    private static void checkNotARuntimeField(NestedAny nested, LogicalPlan input, String name) {
+        if (isRuntimeFieldOfTheRows(input, name)) {
+            throw error(
+                nested,
+                "NESTED_ANY cannot read ["
+                    + name
+                    + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
+            );
+        }
+    }
+
+    private static VerificationException outsideScopeError(NestedAny nested, String name) {
+        return error(nested, "Field [" + name + "] is outside the nested scope");
+    }
+
+    private static VerificationException conflictError(NestedAny nested, String name, String conflict) {
+        return error(nested, "NESTED_ANY cannot read [" + name + "]: " + conflict);
+    }
+
+    private static VerificationException replacedByColumnError(Expression expression, String name) {
+        return error(expression, "NESTED_ANY cannot use [" + name + "]: a column of that name replaces it here");
     }
 
     private static VerificationException lookupError(NestedAny nested, String name) {

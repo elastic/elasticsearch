@@ -128,7 +128,7 @@ public final class ExternalSliceQueue {
     private volatile Exception failure;
     /** Set by {@link #close()} and {@link #failRefill}; {@link #finishAppend} must not append. */
     private volatile boolean closed;
-    /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, or queue close. */
+    /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, transition off fan-out, or queue close. */
     @Nullable
     private final Releasable fanOut;
     private boolean fanOutClosed;
@@ -898,7 +898,7 @@ public final class ExternalSliceQueue {
         final Releasable leftover;
         final boolean drop;
         final Exception storedFailure;
-        final boolean exhausted;
+        final boolean fanOutDone;
         boolean owned = false;
         try {
             SplitThresholdSkip.SplitOrder order = this.splitOrder;
@@ -914,7 +914,7 @@ public final class ExternalSliceQueue {
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
-                    exhausted = false;
+                    fanOutDone = false;
                     storedFailure = failure;
                     started = null;
                     prefetchCont = null;
@@ -923,7 +923,7 @@ public final class ExternalSliceQueue {
                     leftover = appendPage(result, sortedPage, order, preCoalesce);
                     owned = true;
                     drop = false;
-                    exhausted = continuation == null;
+                    fanOutDone = continuation == null || (fanOut != null && continuation.resume().fanOut() != fanOut);
                     storedFailure = null;
                     if (canStartPrefetchLocked()) {
                         started = new SubscribableListener<>();
@@ -944,7 +944,7 @@ public final class ExternalSliceQueue {
             throw e;
         }
         Releasables.close(leftover);
-        if (exhausted) {
+        if (fanOutDone) {
             closeFanOut();
         }
         if (drop) {

@@ -129,7 +129,7 @@ A segment writes one file of each kind, shared by every field, split by how they
   choose which intervals to visit before touching any value bytes. A plain column with membership filters
   holds a Bloom filter per compressed chunk instead, which a term or any-of query probes to skip the chunks
   that cannot hold the value. A dictionary column with escaped values keeps its ordinal bounds and adds Bloom
-  filters of the escapes (each entry covers 2048 escaped values and the documents they sit in), so a query for
+  filters of the escapes (each entry covers the escapes of one escape chunk and the documents they sit in), so a query for
   a value outside the dictionary skips the intervals whose escapes cannot be it. Both need format version 4.
 
 Everything but `.cnm` is read through the mapped input, never materialized.

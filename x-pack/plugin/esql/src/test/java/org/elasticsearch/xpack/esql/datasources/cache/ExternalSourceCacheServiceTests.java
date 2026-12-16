@@ -54,6 +54,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
@@ -479,7 +480,11 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             }));
 
             service.publishListingIfAbsent(unbounded, second, service.captureListingGeneration(unbounded));
-            assertSame("a resident entry is not replaced", first, service.listingCache().get(unbounded));
+            assertSame(
+                "a resident entry is not replaced",
+                first,
+                ((ExternalSourceCacheService.CompleteListingEntry) service.listingCache().get(unbounded)).fileList()
+            );
         }
     }
 
@@ -539,7 +544,10 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertNotSame(alias, fromLeader);
             leaderCompletion.get().onResponse(fromLeader);
             assertSame("waiters receive the leader's listing", fromLeader, waiter.actionGet());
-            assertSame(fromLeader, service.listingCache().getIfCompleted(unbounded));
+            assertSame(
+                fromLeader,
+                ((ExternalSourceCacheService.CompleteListingEntry) service.listingCache().getIfCompleted(unbounded)).fileList()
+            );
 
             // Pre-invalidation generation alias is rejected.
             long staleGen = service.captureListingGeneration(unbounded);
@@ -573,6 +581,297 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             PlainActionFuture<FileList> next = new PlainActionFuture<>();
             service.getOrComputeListingAsync(key, l -> l.onResponse(fresh), next);
             assertSame(fresh, next.actionGet());
+        }
+    }
+
+    public void testPrefixListingPublishExtendInvalidationAndCrossChainRejection() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/data/*.csv", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/data/a.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/data/b.csv"), 20, Instant.EPOCH));
+            List<StorageEntry> p1AndP2 = List.of(p1.get(0), p2.get(0));
+            long gen = service.captureListingGeneration(key);
+            long chainId = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chainId > 0);
+            assertEquals(chainId, service.getPrefixListingIfPresent(key).chainId());
+            assertEquals(-1L, service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen));
+            assertFalse(service.publishPrefetchedPage(key, "wrong-tok", p2, "t2", 2, chainId));
+            assertFalse(service.publishPrefetchedPage(key, "t1", p2, "t2", 2, chainId + 1));
+            assertTrue(service.publishPrefetchedPage(key, "t1", p2, "t2", 2, chainId));
+            var extended = service.getPrefixListingIfPresent(key);
+            assertNotNull(extended);
+            assertEquals(2, extended.entries().size());
+            assertEquals("t2", extended.nextToken());
+            assertEquals(chainId, extended.chainId());
+
+            // Deterministic post-read snapshot-identity race: if another writer replaces the resident prefix
+            // between snapshot read and publication, the stale-snapshot append must be rejected.
+            ListingCacheKey raceKey = ListingCacheKey.build("s3", "bucket", "/race/*.csv", "ep1", "", Map.of(), "unbounded");
+            long raceGen = service.captureListingGeneration(raceKey);
+            long raceChainId = service.publishPrefixListingIfLonger(raceKey, p1, "t1", 1, raceGen);
+            assertTrue(raceChainId > 0);
+            ExecutorService raceExec = Executors.newSingleThreadExecutor();
+            try {
+                AtomicReference<Future<Boolean>> concurrentWinner = new AtomicReference<>();
+                boolean staleLost = service.publishPrefetchedPage(raceKey, "t1", p2, "t2-stale", 2, raceChainId, () -> {
+                    Future<Boolean> f = raceExec.submit(
+                        () -> service.publishPrefetchedPage(raceKey, "t1", p2, "t2-winner", 2, raceChainId)
+                    );
+                    concurrentWinner.set(f);
+                    try {
+                        assertTrue(f.get(10, TimeUnit.SECONDS));
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                assertFalse("append whose snapshot was replaced after read must lose", staleLost);
+                assertTrue(concurrentWinner.get().get(10, TimeUnit.SECONDS));
+                assertEquals("t2-winner", service.getPrefixListingIfPresent(raceKey).nextToken());
+            } finally {
+                raceExec.shutdownNow();
+            }
+
+            // Complete publish supersedes prefix via onPublish, and stale gen is rejected.
+            service.publishListingIfAbsent(key, testCompactFileList(), gen);
+            assertNull(service.getPrefixListingIfPresent(key));
+            assertEquals(-1L, service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen));
+
+            // Active async flight blocks BOTH initial prefix publish (with a longer candidate) and tail-append (with resident prefix).
+            ListingCacheKey keyAsync = ListingCacheKey.build("s3", "bucket", "/other/*.csv", "ep1", "", Map.of(), "unbounded");
+            long genAsync = service.captureListingGeneration(keyAsync);
+            long chainAsync = service.publishPrefixListingIfLonger(keyAsync, p1, "t1", 1, genAsync);
+            assertTrue(chainAsync > 0);
+            AtomicReference<ActionListener<FileList>> parked = new AtomicReference<>();
+            service.getOrComputeListingAsync(keyAsync, parked::set, new PlainActionFuture<>());
+            assertEquals(-1L, service.publishPrefixListingIfLonger(keyAsync, p1AndP2, "t2", 2, genAsync));
+            assertFalse(service.publishPrefetchedPage(keyAsync, "t1", p2, "t2", 2, chainAsync));
+            parked.get().onResponse(testCompactFileList());
+
+            // Active sync flight blocks BOTH initial prefix publish (with a longer candidate) and tail-append (with resident prefix).
+            ListingCacheKey keySync = ListingCacheKey.build("s3", "bucket", "/sync/*.csv", "ep1", "", Map.of(), "unbounded");
+            long genSync = service.captureListingGeneration(keySync);
+            long chainSync = service.publishPrefixListingIfLonger(keySync, p1, "t1", 1, genSync);
+            assertTrue(chainSync > 0);
+            CountDownLatch syncParked = new CountDownLatch(1);
+            CountDownLatch releaseSync = new CountDownLatch(1);
+            ExecutorService syncExec = Executors.newSingleThreadExecutor();
+            try {
+                Future<FileList> syncFuture = syncExec.submit(() -> service.getOrComputeListing(keySync, k -> {
+                    syncParked.countDown();
+                    assertTrue(releaseSync.await(10, TimeUnit.SECONDS));
+                    return testCompactFileList();
+                }));
+                assertTrue(syncParked.await(10, TimeUnit.SECONDS));
+                assertEquals(-1L, service.publishPrefixListingIfLonger(keySync, p1AndP2, "t2", 2, genSync));
+                assertFalse(service.publishPrefetchedPage(keySync, "t1", p2, "t2", 2, chainSync));
+                releaseSync.countDown();
+                syncFuture.get(10, TimeUnit.SECONDS);
+            } finally {
+                syncExec.shutdownNow();
+            }
+
+            assertNotNull(service.getPrefixListingIfPresent(raceKey));
+            service.clearAll();
+            assertNull(service.getPrefixListingIfPresent(raceKey));
+            assertNull(service.getPrefixListingIfPresent(keyAsync));
+            assertNull(service.getPrefixListingIfPresent(keySync));
+
+            // Disable/re-enable clears prefix store and starts fresh chainIds so a stale chain cannot append even on reused tokens.
+            ListingCacheKey toggleKey = ListingCacheKey.build("s3", "bucket", "/toggle/*.csv", "ep1", "", Map.of(), "unbounded");
+            long genBefore = service.captureListingGeneration(toggleKey);
+            long chainBefore = service.publishPrefixListingIfLonger(toggleKey, p1, "t1", 1, genBefore);
+            assertTrue(chainBefore > 0);
+            assertNotNull(service.getPrefixListingIfPresent(toggleKey));
+            service.setEnabled(false);
+            service.setEnabled(true);
+            assertNull(service.getPrefixListingIfPresent(toggleKey));
+            long genAfter = service.captureListingGeneration(toggleKey);
+            long chainAfter = service.publishPrefixListingIfLonger(toggleKey, p1, "t1", 1, genAfter);
+            assertTrue(chainAfter > chainBefore);
+            assertFalse(service.publishPrefetchedPage(toggleKey, "t1", p2, "t2", 2, chainBefore));
+            var afterReenable = service.getPrefixListingIfPresent(toggleKey);
+            assertNotNull(afterReenable);
+            assertEquals(chainAfter, afterReenable.chainId());
+            assertEquals(1, afterReenable.entries().size());
+        }
+    }
+
+    public void testPrefixStaleGenerationAcrossDifferentStripeKeys() {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey keyA = ListingCacheKey.build("s3", "bucket", "/data/*.csv", "ep1", "", Map.of(), "hint=a");
+            ListingCacheKey keyB = ListingCacheKey.build("s3", "bucket", "/data/*.csv", "ep1", "", Map.of(), "hint=b");
+            assertNotEquals("keys must fall on distinct key-hash stripes", keyA.hashCode() & 63, keyB.hashCode() & 63);
+            long genOld = service.captureListingGeneration(keyA);
+            service.invalidateListingsAt(StoragePath.of("s3://bucket/data/*.csv"), "ep1");
+            long genNew = service.captureListingGeneration(keyB);
+            assertNotEquals(genOld, genNew);
+            List<StorageEntry> shortEntries = List.of(new StorageEntry(StoragePath.of("s3://bucket/data/a.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> longEntries = List.of(
+                new StorageEntry(StoragePath.of("s3://bucket/data/a.csv"), 10, Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://bucket/data/b.csv"), 10, Instant.EPOCH)
+            );
+            long chainOld = service.publishPrefixListingIfLonger(keyA, shortEntries, "t1", 1, genOld);
+            assertEquals(-1L, chainOld);
+            long chainB = service.publishPrefixListingIfLonger(keyB, shortEntries, "t1", 1, genNew);
+            assertTrue(chainB > 0);
+            assertEquals(chainB, service.getPrefixListingIfPresent(keyB).chainId());
+            assertEquals(-1L, service.publishPrefixListingIfLonger(keyB, longEntries, "t2", 2, genOld));
+            assertEquals(1, service.getPrefixListingIfPresent(keyB).entries().size());
+
+            // Partition generation numerically equal to chainB (or advancing past it) must NOT reopen stale chain
+            // nor break the live chainB: replace keyB once so a fresh chain (chainFresh > chainB) is installed,
+            // then advance partition generation to equal chainFresh via unrelated-key invalidation in keyB's partition.
+            assertFalse(service.invalidateIfPrefixTokenMatches(keyB, "wrong-tok", chainB));
+            assertFalse(service.invalidateIfPrefixTokenMatches(keyB, "t1", chainB + 99));
+            assertNotNull(service.getPrefixListingIfPresent(keyB));
+            assertTrue(service.invalidateIfPrefixTokenMatches(keyB, "t1", chainB));
+            assertNull(service.getPrefixListingIfPresent(keyB));
+
+            long genFresh = service.captureListingGeneration(keyB);
+            long chainFresh = service.publishPrefixListingIfLonger(keyB, shortEntries, "t1", 1, genFresh);
+            assertTrue(chainFresh > chainB);
+            // Bump partition generation via an unrelated dataset in keyB's partition until gen >= chainFresh.
+            int partB = ExternalSourceCacheService.listingPartitionOf(
+                List.of(keyB.scheme(), keyB.bucketOrContainer(), keyB.prefixAndGlob(), keyB.storageIdentity())
+            );
+            ListingCacheKey unrelatedInPartB = null;
+            for (int i = 0; i < 10_000; i++) {
+                ListingCacheKey cand = ListingCacheKey.build("s3", "bucket", "/u-" + i + "/*.csv", "ep1", "", Map.of(), "");
+                int candPart = ExternalSourceCacheService.listingPartitionOf(
+                    List.of(cand.scheme(), cand.bucketOrContainer(), cand.prefixAndGlob(), cand.storageIdentity())
+                );
+                if (candPart == partB && cand.equals(keyB) == false) {
+                    unrelatedInPartB = cand;
+                    break;
+                }
+            }
+            assertNotNull(unrelatedInPartB);
+            while (service.captureListingGeneration(keyB) < chainFresh) {
+                service.invalidateListingsAt(StoragePath.of("s3://bucket" + unrelatedInPartB.prefixAndGlob()), "ep1");
+            }
+            assertEquals(chainFresh, service.captureListingGeneration(keyB));
+            // Stale chainB (1) is still rejected even when partition generation == chainFresh (2), while chainFresh extends & invalidates.
+            assertFalse(service.publishPrefetchedPage(keyB, "t1", longEntries.subList(1, 2), "t2", 2, chainB));
+            assertFalse(service.invalidateIfPrefixTokenMatches(keyB, "t1", chainB));
+            assertTrue(service.publishPrefetchedPage(keyB, "t1", longEntries.subList(1, 2), "t2", 2, chainFresh));
+            assertEquals(2, service.getPrefixListingIfPresent(keyB).entries().size());
+            assertTrue(service.invalidateIfPrefixTokenMatches(keyB, "t2", chainFresh));
+            assertNull(service.getPrefixListingIfPresent(keyB));
+        }
+    }
+
+    public void testPrefixTailAppendDoesNotRenewHeadTtl() {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, clockNanos::get)) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/ttl/*.csv", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/ttl/a.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/ttl/b.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> p3 = List.of(new StorageEntry(StoragePath.of("s3://bucket/ttl/c.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> freshP1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/ttl/fresh.csv"), 10, Instant.EPOCH));
+
+            long gen1 = service.captureListingGeneration(key);
+            long chain1 = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen1);
+            assertTrue(chain1 > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(9));
+            assertTrue(service.publishPrefetchedPage(key, "t1", p2, "t2", 2, chain1));
+            assertEquals(2, service.getPrefixListingIfPresent(key).entries().size());
+
+            // Past the head's original 10s deadline: reads return null, tail append is rejected, and shorter fresh head replaces it.
+            clockNanos.set(TimeUnit.SECONDS.toNanos(11));
+            assertNull("near-expiry append must not extend head TTL", service.getPrefixListingIfPresent(key));
+            assertFalse("expired snapshot must reject tail append", service.publishPrefetchedPage(key, "t2", p3, "t3", 3, chain1));
+
+            long gen2 = service.captureListingGeneration(key);
+            long chain2 = service.publishPrefixListingIfLonger(key, freshP1, "t1-new", 1, gen2);
+            assertTrue("shorter fresh page 1 must replace expired prefix", chain2 > chain1);
+            var refreshed = service.getPrefixListingIfPresent(key);
+            assertNotNull(refreshed);
+            assertEquals(chain2, refreshed.chainId());
+            assertEquals(1, refreshed.entries().size());
+        }
+    }
+
+    /** Complete listings keep the full 63% budget and per-entry ceiling when no prefixes occupy the listing store. */
+    public void testCompleteListingKeepsFull63PercentBudgetAndPerEntryCeiling() throws Exception {
+        long totalBytes = ExternalSourceCacheSettings.CACHE_SIZE.get(defaultSettings()).getBytes();
+        long fullListingBudget = totalBytes - (totalBytes / 5) - (totalBytes * 3 / 20) - (totalBytes / 50);
+        long fullCeiling = WeightedStore.perEntryCeiling(fullListingBudget);
+        long shrunkCeiling = WeightedStore.perEntryCeiling(fullListingBudget - fullListingBudget / 4);
+
+        List<StorageEntry> entries = new ArrayList<>(2000);
+        for (int i = 0; i < 2000; i++) {
+            entries.add(new StorageEntry(StoragePath.of("s3://bucket/full/part-" + i + ".parquet"), 1024L, Instant.EPOCH));
+        }
+        FileList bigComplete = GlobExpander.fileListOf(entries, "s3://bucket/full/*.parquet");
+        assertThat(bigComplete.estimatedBytes(), greaterThan(shrunkCeiling));
+        assertThat(bigComplete.estimatedBytes(), lessThan(fullCeiling));
+
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey k0 = ListingCacheKey.build("s3", "bucket", "/full-0/*.parquet", "", "", Map.of(), "");
+            assertSame(bigComplete, service.getOrComputeListing(k0, k -> bigComplete));
+            assertSame(
+                "complete listing above 3/4 ceiling must be admitted under full 63% ceiling",
+                bigComplete,
+                service.getListingIfPresent(k0)
+            );
+
+            // Fill > 48% of total cache (> old 47.25% shrunk slice) across distinct keys; all must remain cached.
+            List<ListingCacheKey> keys = new ArrayList<>();
+            keys.add(k0);
+            for (int i = 1; i < 4; i++) {
+                ListingCacheKey ki = ListingCacheKey.build("s3", "bucket", "/full-" + i + "/*.parquet", "", "", Map.of(), "");
+                keys.add(ki);
+                assertSame(bigComplete, service.getOrComputeListing(ki, k -> bigComplete));
+            }
+            for (ListingCacheKey k : keys) {
+                assertSame("complete listing must not be evicted below full 63% budget", bigComplete, service.getListingIfPresent(k));
+            }
+        }
+    }
+
+    /** Prefix entries enforce the quarter per-entry ceiling and obey mutual exclusion in both directions with complete listings. */
+    public void testPrefixListingEnforcesQuarterPerEntryCeilingAndCompleteBeatsPrefix() throws Exception {
+        long totalBytes = ExternalSourceCacheSettings.CACHE_SIZE.get(defaultSettings()).getBytes();
+        long fullListingBudget = totalBytes - (totalBytes / 5) - (totalBytes * 3 / 20) - (totalBytes / 50);
+        long prefixCeiling = WeightedStore.perEntryCeiling(fullListingBudget / 4);
+
+        List<StorageEntry> oversizedPrefix = new ArrayList<>(600);
+        for (int i = 0; i < 600; i++) {
+            oversizedPrefix.add(new StorageEntry(StoragePath.of("s3://bucket/pref/part-" + i + ".csv"), 100L, Instant.EPOCH));
+        }
+        assertThat(ExternalSourceCacheService.PrefixListingEntry.estimateBytes(oversizedPrefix.size()), greaterThan(prefixCeiling));
+
+        List<StorageEntry> smallPrefix = oversizedPrefix.subList(0, 4);
+        FileList complete = testCompactFileList();
+
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey oversizedKey = ListingCacheKey.build("s3", "bucket", "/pref-big/*.csv", "ep1", "", Map.of(), "unbounded");
+            long genOversized = service.captureListingGeneration(oversizedKey);
+            assertEquals(-1L, service.publishPrefixListingIfLonger(oversizedKey, oversizedPrefix, "t1", 600, genOversized));
+            assertNull(service.getPrefixListingIfPresent(oversizedKey));
+
+            // Prefix -> complete: publishing a complete listing replaces the prefix at the same key.
+            ListingCacheKey key1 = ListingCacheKey.build("s3", "bucket", "/pref-excl-1/*.csv", "ep1", "", Map.of(), "unbounded");
+            long gen1 = service.captureListingGeneration(key1);
+            assertTrue(service.publishPrefixListingIfLonger(key1, smallPrefix, "t1", 4, gen1) > 0);
+            assertNotNull(service.getPrefixListingIfPresent(key1));
+            assertSame(complete, service.getOrComputeListing(key1, k -> complete));
+            assertSame(complete, service.getListingIfPresent(key1));
+            assertNull("complete listing must replace resident prefix", service.getPrefixListingIfPresent(key1));
+
+            // Complete -> prefix ("complete beats prefix"): publishing a prefix where a complete listing is resident is refused.
+            ListingCacheKey key2 = ListingCacheKey.build("s3", "bucket", "/pref-excl-2/*.csv", "ep1", "", Map.of(), "unbounded");
+            assertSame(complete, service.getOrComputeListing(key2, k -> complete));
+            long gen2 = service.captureListingGeneration(key2);
+            assertEquals(-1L, service.publishPrefixListingIfLonger(key2, smallPrefix, "t1", 4, gen2));
+            assertNull("prefix must not overwrite resident complete listing", service.getPrefixListingIfPresent(key2));
+            assertSame(complete, service.getListingIfPresent(key2));
         }
     }
 

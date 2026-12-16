@@ -76,14 +76,19 @@ public class InboundPipeline implements Releasable {
     }
 
     /**
-     * Decodes the bytes that are already pending, after decoding paused while an oversized header was being authorized. Must be called
-     * on the same thread as {@link #handleBytes}.
+     * Lets decoding continue past the oversized header announced by {@link #oversizedHeaderAuthorizationRequired}, and decodes the bytes
+     * that are already pending. Does nothing if the pipeline closed while the header was being authorized. Must be called on the same
+     * thread as {@link #handleBytes}.
      */
-    public void resumeDecoding() throws IOException {
+    protected final void oversizedHeaderAuthorized() throws IOException {
         if (uncaughtException != null) {
             throw new IllegalStateException("Pipeline state corrupted by uncaught exception", uncaughtException);
         }
-        if (isClosed || pending.isEmpty()) {
+        if (isClosed) {
+            return;
+        }
+        decoder.authorizeOversizedHeader();
+        if (pending.isEmpty()) {
             return;
         }
         try {
@@ -152,7 +157,7 @@ public class InboundPipeline implements Releasable {
 
     /**
      * Called when the decoder pauses on an oversized header to have the credentials at its start authorized. Implementations must
-     * eventually either call {@link InboundDecoder#authorizeOversizedHeader()} followed by {@link #resumeDecoding()}, or close the channel.
+     * eventually either call {@link #oversizedHeaderAuthorized()} or close the channel.
      */
     protected void oversizedHeaderAuthorizationRequired(String credentials) {
         throw new IllegalStateException("this pipeline does not authorize oversized headers");

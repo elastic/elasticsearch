@@ -165,17 +165,16 @@ public class SecurityNetty4Transport extends Netty4Transport {
         if (false == isRemoteClusterServerChannel) {
             return super.getInboundPipeline(channel, false);
         } else {
-            final InboundDecoder decoder = new InboundDecoder(
-                recycler,
-                RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings),
-                RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE.get(settings),
-                RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER,
-                SERVER
-            );
             return new InboundPipeline(
                 getStatsTracker(),
                 threadPool.relativeTimeInMillisSupplier(),
-                decoder,
+                new InboundDecoder(
+                    recycler,
+                    RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings),
+                    RemoteClusterPortSettings.MAX_AUTHENTICATED_REQUEST_HEADER_SIZE.get(settings),
+                    RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER,
+                    SERVER
+                ),
                 new InboundAggregator(
                     getInflightBreaker(),
                     getRequestHandlers()::getHandler,
@@ -226,10 +225,9 @@ public class SecurityNetty4Transport extends Netty4Transport {
                             Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials),
                             ActionListener.wrap(aVoid -> channel.eventLoop().execute(() -> {
                                 logger.debug("Transport CCS credentials authenticated for oversized header on channel [{}]", channel);
-                                decoder.authorizeOversizedHeader();
                                 channel.config().setAutoRead(true);
                                 try {
-                                    resumeDecoding();
+                                    oversizedHeaderAuthorized();
                                 } catch (Exception e) {
                                     channel.pipeline().fireExceptionCaught(e);
                                 }

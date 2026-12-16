@@ -578,10 +578,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyFailure
   issue: https://github.com/elastic/elasticsearch/issues/170273
-- class: org.elasticsearch.escf.EscfEncoderMapTests
-  tasks:
-  - :server:test
-  issue: https://github.com/elastic/elasticsearch/issues/170276
 - class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
   tasks:
   - :x-pack:plugin:otel-data:javaRestTest

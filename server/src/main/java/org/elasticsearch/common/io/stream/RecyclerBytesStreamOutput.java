@@ -177,6 +177,165 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         }
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Attempt to get one page to perform a write directly into the page. The page will only be returned if the requested bytes can fit.
+     * If requested bytes cannot fit, null will be returned. This will advance the current position in the stream.
+     *
+     * @param bytes the number of bytes for the single write
+     * @return a direct page if there is enough space in current page, otherwise null
+     */
+    public BytesRef tryGetPageForWrite(int bytes) {
+        final int currentOffset = this.currentOffset;
+        if (bytes <= maxOffset - currentOffset) {
+            this.currentOffset = currentOffset + bytes;
+            return new BytesRef(this.currentBufferPool, currentOffset, bytes);
+        } else {
+            return null;
+        }
+    }
+
+    /**
+     * Gives back the last {@code bytes} of the space just taken with {@link #tryGetPageForWrite}, for a write whose exact size is
+     * only known once it is done. Must directly follow that call and the write into the returned page.
+     */
+    public void unreserve(int bytes) {
+        assert bytes >= 0 && currentOffset - bytes >= 0 : "cannot unreserve " + bytes + " bytes at offset " + currentOffset;
+        this.currentOffset -= bytes;
+    }
+
+    // overridden with some code duplication the same way other write methods in this class are overridden to bypass StreamOutput's
+    // intermediary buffers
+    @Override
+    public void writeString(String str) {
+        int currentOffset = this.currentOffset;
+        final int charCount = str.length();
+        int bytesNeededForVInt = vIntLength(charCount);
+        // maximum serialized length is 3 bytes per char + n bytes for the vInt
+        if (/* beware overflow */ (long) charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
+            writeStringWithBoundsChecks(charCount, str);
+            return;
+        }
+
+        int offset = currentOffset;
+        byte[] currentBufferPool = this.currentBufferPool;
+        // mostly duplicated from StreamOutput.writeString to get more reliable compilation of this very hot loop
+        putVInt(charCount, bytesNeededForVInt, currentBufferPool, offset);
+        offset += bytesNeededForVInt;
+
+        for (int i = 0; i < charCount; i++) {
+            offset = putCharUtf8(currentBufferPool, str.charAt(i), offset);
+        }
+        this.currentOffset = offset;
+    }
+
+    // slower (cold) path extracted to its own method to allow fast & hot path to be inlined
+    private void writeStringWithBoundsChecks(int charCount, String str) {
+        writeVInt(charCount);
+        int i = 0;
+        int position = currentOffset;
+        while (i < charCount) {
+            final int lastSafePosition = this.maxOffset - MAX_CHAR_BYTES;
+            final var currentBufferPool = this.currentBufferPool;
+            while (i < charCount && position <= lastSafePosition) {
+                position = putCharUtf8(currentBufferPool, str.charAt(i++), position);
+            }
+            this.currentOffset = position;
+            final int oldPageIndex = this.pageIndex;
+            while (this.pageIndex == oldPageIndex && i < charCount) {
+                writeCharUtf8(str.charAt(i++));
+            }
+            position = this.currentOffset;
+        }
+    }
+
+    /**
+     * Like {@link StreamOutputHelper#writeCharUtf8(StreamOutput, int)} except no {@code throws IOException}.
+     */
+    private void writeCharUtf8(int c) {
+        if (c <= 0x7F) {
+            writeByte((byte) c);
+        } else if (c > 0x07FF) {
+            writeByte((byte) (0xE0 | c >> 12 & 0x0F));
+            writeByte((byte) (0x80 | c >> 6 & 0x3F));
+            writeByte((byte) (0x80 | c >> 0 & 0x3F));
+        } else {
+            writeByte((byte) (0xC0 | c >> 6 & 0x1F));
+            writeByte((byte) (0x80 | c >> 0 & 0x3F));
+        }
+    }
+
+    @Override
+    public void writeOptionalString(@Nullable String str) throws IOException {
+        if (str == null) {
+            writeBoolean(false);
+        } else {
+            writeBoolean(true);
+            writeString(str);
+        }
+    }
+
+    @Override
+    public void writeGenericString(String value) throws IOException {
+        writeByte((byte) 0);
+        writeString(value);
+    }
+
+    @Override
+    public void writeText(Text text) throws IOException {
+        if (text.hasBytes()) {
+            super.writeText(text);
+            return;
+        }
+        final String str = text.string();
+        final int byteLength = UnicodeUtil.calcUTF16toUTF8Length(str, 0, str.length());
+        final int currentOffset = this.currentOffset;
+        if (/* beware overflow */ byteLength <= maxOffset - currentOffset - Integer.BYTES) {
+            final byte[] currentBufferPool = this.currentBufferPool;
+            ByteUtils.writeIntBE(byteLength, currentBufferPool, currentOffset);
+            final int end = UnicodeUtil.UTF16toUTF8(str, 0, str.length(), currentBufferPool, currentOffset + Integer.BYTES);
+            assert end == currentOffset + Integer.BYTES + byteLength : end + " vs " + currentOffset + " plus " + byteLength;
+            this.currentOffset = end;
+        } else {
+            writeTextWithBoundsChecks(str, byteLength);
+        }
+    }
+
+    // slower (cold) path extracted to its own method to allow fast & hot path to be inlined
+    private void writeTextWithBoundsChecks(String str, int byteLength) throws IOException {
+        writeInt(byteLength);
+        final long startPosition = position();
+        // a code point that straddles the end of a page is encoded here first and then written across the boundary one byte at a time
+        final byte[] straddlingCodePoint = new byte[MAX_CODE_POINT_BYTES];
+        final int charCount = str.length();
+        int i = 0;
+        while (i < charCount) {
+            final byte[] currentBufferPool = this.currentBufferPool;
+            final int currentOffset = this.currentOffset;
+            // no char needs more than MAX_CHAR_BYTES, including the pair of chars making up a supplementary code point
+            int chunkChars = Math.min((this.maxOffset - currentOffset) / MAX_CHAR_BYTES, charCount - i);
+            if (0 < chunkChars && i + chunkChars < charCount && Character.isHighSurrogate(str.charAt(i + chunkChars - 1))) {
+                // leave the whole surrogate pair for the next step, otherwise each half would be encoded as the replacement character
+                chunkChars -= 1;
+            }
+            if (0 < chunkChars) {
+                this.currentOffset = UnicodeUtil.UTF16toUTF8(str, i, chunkChars, currentBufferPool, currentOffset);
+                i += chunkChars;
+            } else {
+                // too little of the page left to fit another char, so this code point straddles the boundary
+                final int chars = Character.charCount(str.codePointAt(i));
+                final int length = UnicodeUtil.UTF16toUTF8(str, i, chars, straddlingCodePoint, 0);
+                for (int b = 0; b < length; b++) {
+                    writeByte(straddlingCodePoint[b]);
+                }
+                i += chars;
+            }
+        }
+        assert position() - startPosition == byteLength : position() - startPosition + " bytes written but expected " + byteLength;
+    }
+
+>>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
     @Override
     public void flush() {
         // nothing to do

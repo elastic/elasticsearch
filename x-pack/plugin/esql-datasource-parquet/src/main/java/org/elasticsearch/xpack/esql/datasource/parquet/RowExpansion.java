@@ -144,7 +144,7 @@ final class RowExpansion implements RowEmitter {
             if (expanded.lastRowGoesOn()) {
                 holdRow(blocks, rows.keptCount() - 1);
             }
-            try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), keptCount)) {
+            try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), rows.keptCount())) {
                 for (int col = 0; col < blocks.length; col++) {
                     Block row = blocks[col];
                     int child = childOfColumn[col];

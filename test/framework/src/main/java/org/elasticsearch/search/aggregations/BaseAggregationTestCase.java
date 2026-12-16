@@ -64,11 +64,11 @@ public abstract class BaseAggregationTestCase<AB extends AbstractAggregationBuil
     public void testSupportsConcurrentExecution() {
         int cardinality = randomIntBetween(-1, 100);
         AB builder = createTestAggregatorBuilder();
-        boolean supportsConcurrency = builder.supportsParallelCollection(field -> cardinality);
+        boolean supportsConcurrency = builder.supportsParallelCollection((field, limit) -> cardinality);
         AggregationBuilder bucketBuilder = new HistogramAggregationBuilder("test");
-        assertTrue(bucketBuilder.supportsParallelCollection(field -> cardinality));
+        assertTrue(bucketBuilder.supportsParallelCollection((field, limit) -> cardinality));
         bucketBuilder.subAggregation(builder);
-        assertThat(bucketBuilder.supportsParallelCollection(field -> cardinality), equalTo(supportsConcurrency));
+        assertThat(bucketBuilder.supportsParallelCollection((field, limit) -> cardinality), equalTo(supportsConcurrency));
     }
 
     /**

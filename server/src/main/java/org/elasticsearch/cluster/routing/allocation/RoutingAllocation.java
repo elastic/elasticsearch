@@ -31,6 +31,7 @@ import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
 import java.util.Collections;
@@ -497,7 +498,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
             currentNanoTime,
             true,
             changesObserver,
-            preserveDecisionLabels
+            preserveDecisionLabels,
+            RestoreService.RestoreInProgressUpdater.NOOP
         );
     }
 

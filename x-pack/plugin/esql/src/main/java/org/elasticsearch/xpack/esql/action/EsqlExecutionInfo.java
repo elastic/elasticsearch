@@ -84,6 +84,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public static final TransportVersion EXECUTION_METADATA_VERSION = TransportVersion.fromName("esql_execution_metadata");
     public static final TransportVersion EXECUTION_CLUSTER_NAME_VERSION = TransportVersion.fromName("esql_cluster_name");
     public static final TransportVersion EXECUTION_PROFILE_FORMAT_VERSION = TransportVersion.fromName("esql_profile_format");
+    private static final TransportVersion ESQL_EXECUTION_INFO_EXTERNAL_SOURCE = TransportVersion.fromName(
+        "esql_execution_info_external_source"
+    );
     public static final TransportVersion EXECUTION_DROP_SKIP_UNAVAILABLE_VERSION = TransportVersion.fromName("esql_drop_skip_unavailable");
 
     public enum IncludeExecutionMetadata {
@@ -147,11 +150,11 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private transient ExternalPlanningReservation externalPlanning;
     private transient boolean hasLinkedProjects;
     /**
-     * Whether the analyzed plan contained an external relation. Runtime-only coordinator state: it is not serialized
-     * ({@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does not read it). Gates query
-     * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
+     * Whether the analyzed plan contained an external relation. Gates query metering independently of the scan counters,
+     * so an external-source query that ends up scanning nothing is still metered. It is serialized so that a stored async
+     * response, which is read back on another node, still shows the cost of the query in its profile.
      */
-    private transient volatile boolean externalSource;
+    private volatile boolean externalSource;
     /**
      * The cap on the CPU time of the query in nanoseconds, or {@code -1} for none: {@code esql.external.max_query_cpu_time} as it was
      * when the query started, so that the whole query is held to one value. Coordinator-only, not serialized.
@@ -218,6 +221,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.queryProfile = in.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)
             ? EsqlQueryProfile.readFrom(in)
             : new EsqlQueryProfile();
+        // Read back on the node that serves a stored async response, where the cost of the query is rendered from it.
+        this.externalSource = in.getTransportVersion().supports(ESQL_EXECUTION_INFO_EXTERNAL_SOURCE) && in.readBoolean();
     }
 
     @Override
@@ -238,6 +243,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         out.writeBoolean(isPartial);
         if (out.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)) {
             queryProfile.writeTo(out);
+        }
+        if (out.getTransportVersion().supports(ESQL_EXECUTION_INFO_EXTERNAL_SOURCE)) {
+            out.writeBoolean(externalSource);
         }
 
         assert inSubplan == false : "Should not be serializing execution info while in subplans";
@@ -305,7 +313,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.externalPlanning = reservation;
     }
 
-    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. Not serialized. */
+    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. */
     public void markExternalSource() {
         this.externalSource = true;
     }
@@ -791,9 +799,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     /**
      * Fires all registered stop hooks and returns {@code true} if at least one hook reported that it cut a
-     * live unit of work. Callers can use this to decide whether STOP truncated the query (and therefore
-     * the response should be flagged {@code is_partial=true}) or whether STOP merely raced with natural
-     * completion (in which case the response is honestly complete).
+     * live unit of work, in which case STOP truncated the query and the response is {@link #markPartial marked partial};
+     * otherwise STOP merely raced with natural completion (and the response is honestly complete).
      * <p>
      * No wrapping try/catch here: today's hooks are {@code Driver::runStopHooks} which delegates to
      * {@link org.elasticsearch.compute.operator.DriverContext#runStopHooks()}, and that already isolates
@@ -808,6 +815,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         }
         if (anyCut) {
             stopCutLiveWork = true;
+            // marked here, as addStopHook does, not by the caller later: the cut driver may complete the query meanwhile.
+            // It still follows the cut, so the window is narrowed, not closed.
+            markPartial();
         }
         // Re-read after the loop: a concurrent {@link #addStopHook} can consume a one-shot
         // transition and set the sticky bit after the snapshot above.

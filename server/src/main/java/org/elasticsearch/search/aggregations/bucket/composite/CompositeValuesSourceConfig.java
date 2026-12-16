@@ -28,6 +28,7 @@ public class CompositeValuesSourceConfig {
             IndexReader reader,
             int size,
             LongConsumer addRequestCircuitBreakerBytes,
+            boolean queryMatchesNoDocs,
             CompositeValuesSourceConfig config
         );
     }
@@ -136,8 +137,16 @@ public class CompositeValuesSourceConfig {
         BigArrays bigArrays,
         IndexReader reader,
         int size,
-        LongConsumer addRequestCircuitBreakerBytes
+        LongConsumer addRequestCircuitBreakerBytes,
+        boolean queryMatchesNoDocs
     ) {
-        return this.singleDimensionValuesSourceProvider.createValuesSource(bigArrays, reader, size, addRequestCircuitBreakerBytes, this);
+        return this.singleDimensionValuesSourceProvider.createValuesSource(
+            bigArrays,
+            reader,
+            size,
+            addRequestCircuitBreakerBytes,
+            queryMatchesNoDocs,
+            this
+        );
     }
 }

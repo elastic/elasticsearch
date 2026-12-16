@@ -17,6 +17,7 @@ import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.BaseAggregationBuilder;
 import org.elasticsearch.search.aggregations.BucketOrder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.MultiValuesSourceFieldConfig;
 import org.elasticsearch.search.aggregations.support.ValueType;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
@@ -30,7 +31,6 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.function.ToLongFunction;
 
 import static org.elasticsearch.test.InternalAggregationTestCase.randomNumericDocValueFormat;
 import static org.elasticsearch.xpack.analytics.multiterms.InternalMultiTermsTests.randomBucketOrder;
@@ -166,7 +166,7 @@ public class MultiTermsAggregationBuilderTests extends AbstractXContentSerializi
                 List.of(sourceBuilder.build(), sourceBuilder.build())
             );
             builder.addAggregator(terms);
-            assertFalse(builder.supportsParallelCollection(field -> randomIntBetween(-1, 100)));
+            assertFalse(builder.supportsParallelCollection((field, limit) -> randomIntBetween(-1, 100)));
         }
         {
             AggregatorFactories.Builder builder = new AggregatorFactories.Builder();
@@ -179,14 +179,14 @@ public class MultiTermsAggregationBuilderTests extends AbstractXContentSerializi
             );
             terms.shardSize(10);
             builder.addAggregator(terms);
-            assertFalse(builder.supportsParallelCollection(field -> -1));
+            assertFalse(builder.supportsParallelCollection((field, limit) -> -1));
             List<String> fields = new ArrayList<>();
-            assertTrue(builder.supportsParallelCollection(field -> {
+            assertTrue(builder.supportsParallelCollection((field, limit) -> {
                 fields.add(field);
                 return randomIntBetween(0, 9);
             }));
             assertEquals(List.of("field1", "field2"), fields);
-            assertFalse(builder.supportsParallelCollection(field -> randomIntBetween(10, 100)));
+            assertFalse(builder.supportsParallelCollection((field, limit) -> randomIntBetween(10, 100)));
             terms.terms(
                 List.of(
                     sourceBuilder1.build(),
@@ -194,7 +194,7 @@ public class MultiTermsAggregationBuilderTests extends AbstractXContentSerializi
                     new MultiValuesSourceFieldConfig.Builder().setScript(new Script("id")).build()
                 )
             );
-            assertFalse(builder.supportsParallelCollection(field -> randomIntBetween(-1, 100)));
+            assertFalse(builder.supportsParallelCollection((field, limit) -> randomIntBetween(-1, 100)));
         }
         {
             MultiValuesSourceFieldConfig.Builder sourceBuilder1 = new MultiValuesSourceFieldConfig.Builder();
@@ -205,14 +205,14 @@ public class MultiTermsAggregationBuilderTests extends AbstractXContentSerializi
                 List.of(sourceBuilder1.build(), sourceBuilder2.build())
             );
             terms.shardSize(10);
-            assertTrue(terms.supportsParallelCollection(field -> randomIntBetween(0, 9)));
+            assertTrue(terms.supportsParallelCollection((field, limit) -> randomIntBetween(0, 9)));
             terms.subAggregation(new TermsAggregationBuilder("name") {
                 @Override
-                public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+                public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
                     return false;
                 }
             });
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(0, 9)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(0, 9)));
         }
         {
             MultiValuesSourceFieldConfig.Builder sourceBuilder1 = new MultiValuesSourceFieldConfig.Builder();
@@ -226,16 +226,16 @@ public class MultiTermsAggregationBuilderTests extends AbstractXContentSerializi
             if (randomBoolean()) {
                 terms.shardSize(randomIntBetween(1, 100));
             }
-            assertFalse(terms.supportsParallelCollection(field -> -1));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> -1));
             {
                 List<String> fields = new ArrayList<>();
-                assertTrue(terms.supportsParallelCollection(field -> {
+                assertTrue(terms.supportsParallelCollection((field, limit) -> {
                     fields.add(field);
                     return randomIntBetween(0, 50);
                 }));
                 assertEquals(List.of("field1", "field2"), fields);
             }
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(51, 100)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(51, 100)));
             terms.terms(
                 List.of(
                     sourceBuilder1.build(),
@@ -243,7 +243,7 @@ public class MultiTermsAggregationBuilderTests extends AbstractXContentSerializi
                     new MultiValuesSourceFieldConfig.Builder().setScript(new Script("id")).build()
                 )
             );
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(-1, 100)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(-1, 100)));
         }
     }
 }

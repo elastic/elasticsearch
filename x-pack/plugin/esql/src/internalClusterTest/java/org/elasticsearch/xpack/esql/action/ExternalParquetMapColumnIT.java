@@ -17,7 +17,9 @@ import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -34,6 +36,7 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -113,6 +116,26 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
             List.of("id:LONG", "answers:UNSUPPORTED"),
             List.of(Arrays.asList(0L, null), Arrays.asList(1L, null))
         );
+    }
+
+    /** The command finds the list in a real file's schema, and is refused as nothing can read the elements yet. */
+    public void testNestedExpandIsRefused() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
+
+        for (String tail : List.of("", " | KEEP answers.type", " | STATS c = COUNT(*) BY answers.type", " | SORT answers.ttl | LIMIT 1")) {
+            assertRefused(
+                "FROM lists | NESTED_EXPAND answers" + tail,
+                "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]"
+            );
+        }
+        assertRefused("FROM lists | NESTED_EXPAND m", "NESTED_EXPAND cannot read [m]: it is not a list of structs");
+    }
+
+    private void assertRefused(String query, String message) {
+        VerificationException e = expectThrows(VerificationException.class, () -> run(syncEsqlQueryRequest(query)).close());
+        assertThat(e.getMessage(), containsString(message));
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
     }
 
     private void assertColumnsAndRows(String query, List<String> columns, List<List<Object>> rows) {

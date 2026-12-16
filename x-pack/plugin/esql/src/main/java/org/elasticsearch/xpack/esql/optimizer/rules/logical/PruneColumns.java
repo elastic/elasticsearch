@@ -128,7 +128,7 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
         if (kept.size() == expand.expanded().size()) {
             return expand;
         }
-        return new NestedExpand(expand.source(), expand.child(), null, expand.path(), kept, paths);
+        return new NestedExpand(expand.source(), expand.child(), null, expand.path(), kept, paths, expand.column());
     }
 
     private static LogicalPlan pruneColumnsInAggregate(Aggregate aggregate, AttributeSet.Builder used, boolean inlineJoin) {

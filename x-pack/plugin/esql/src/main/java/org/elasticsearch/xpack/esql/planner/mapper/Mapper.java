@@ -136,6 +136,11 @@ public class Mapper {
     }
 
     private PhysicalPlan mapUnary(UnaryPlan unary) {
+        // No operator reads the elements of a dataset's list yet.
+        if (unary instanceof NestedExpand expand && expand.column() != null) {
+            throw new VerificationException("NESTED_EXPAND is not supported on a dataset yet: [{}]", expand.sourceText());
+        }
+
         PhysicalPlan mappedChild = mapInner(unary.child());
 
         if (mappedChild instanceof FragmentExec) {

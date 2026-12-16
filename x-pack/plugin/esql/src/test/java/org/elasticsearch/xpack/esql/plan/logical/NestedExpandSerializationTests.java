@@ -12,17 +12,22 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /** Only a bound {@link NestedExpand} is serialized, and it is read back without the name the user wrote. */
@@ -32,7 +37,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Source source = randomSource();
         LogicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
+        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size), null);
     }
 
     @Override
@@ -53,7 +58,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpand(instance.source(), child, null, path, expanded, paths);
+        return new NestedExpand(instance.source(), child, null, path, expanded, paths, null);
     }
 
     @Override
@@ -67,6 +72,14 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
             IOException e = expectThrows(IOException.class, () -> createTestInstance().writeTo(out));
             assertThat(e.getMessage(), containsString("NESTED_EXPAND requires nested expansion transport support"));
         }
+    }
+
+    public void testWriteToRefusesADatasetColumn() throws IOException {
+        DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
+        DatasetFieldAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, null, false);
+        NestedExpand expand = new NestedExpand(Source.EMPTY, randomChild(0), null, "answers", List.of(), List.of(), column);
+        Exception e = expectThrows(IllegalStateException.class, () -> copyInstance(expand));
+        assertThat(e.getMessage(), equalTo("NESTED_EXPAND of the dataset column [answers] cannot be serialized"));
     }
 
     public void testRoundTripsChildrenTheTypesOfTwoIndicesMerged() throws IOException {

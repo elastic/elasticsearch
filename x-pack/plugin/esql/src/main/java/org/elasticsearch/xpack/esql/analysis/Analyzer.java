@@ -273,6 +273,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -2048,8 +2050,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * Binds {@code NESTED_EXPAND} to a mapped nested collection. An unknown name stays unresolved, so the verifier
-         * reports it like any other unknown column. A name that exists but is not nested fails here.
+         * Binds {@code NESTED_EXPAND} to a mapped nested collection, or to a dataset's list column. An unknown name stays
+         * unresolved, so the verifier reports it like any other unknown column. A name that exists but is not nested fails here.
          */
         private LogicalPlan resolveNestedExpand(NestedExpand expand, List<Attribute> childrenOutput, AnalyzerContext context) {
             if (expand.bound()) {
@@ -2061,6 +2063,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
+            for (Attribute attribute : childrenOutput) {
+                if (attribute.name().equals(name) == false) {
+                    continue;
+                }
+                if (attribute instanceof DatasetFieldAttribute column) {
+                    return expandDatasetColumn(expand, column);
+                }
+                if (attribute.dataType() == UNSUPPORTED && mergesDatasetColumn(expand.child(), name)) {
+                    throw nestedExpandError(
+                        target,
+                        "NESTED_EXPAND cannot read [" + name + "] after a FORK or a union of sources; use it in each branch instead"
+                    );
+                }
+            }
             String rootName = NestedScopeField.PREFIX + name;
             FieldAttribute root = null;
             Set<String> collections = new HashSet<>();
@@ -2145,7 +2161,58 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, null);
+        }
+
+        /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
+        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
+            String name = column.name();
+            DatasetField element = column.field().element();
+            if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+                throw nestedExpandError(expand.target(), "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs");
+            }
+            checkNestedExpandReadsIndexRows(expand.child(), expand.target());
+            SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
+            collectElementFields(element, "", leaves);
+            List<Attribute> expanded = new ArrayList<>();
+            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
+                String childName = name + "." + leaf.getKey();
+                List<DatasetField> fields = leaf.getValue();
+                if (fields.size() == 1) {
+                    // Nullable whatever the field says: a row whose list has no elements is kept with nulls
+                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withName(childName).withNullability(true)));
+                    continue;
+                }
+                // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
+                // not stop, and using the name is an error
+                String message = "NESTED_EXPAND cannot read [" + childName + "]: [" + name + "] has more than one field of that name";
+                List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
+                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
+            }
+            return new NestedExpand(expand.source(), expand.child(), null, name, expanded, List.copyOf(leaves.keySet()), column);
+        }
+
+        /** Adds the fields below {@code struct} by dotted path, walking into structs but not into lists and maps. */
+        private static void collectElementFields(DatasetField struct, String prefix, Map<String, List<DatasetField>> leaves) {
+            for (DatasetField field : struct.children().values()) {
+                String path = prefix + field.name();
+                if (field.kind() == DatasetField.Kind.STRUCT) {
+                    collectElementFields(field, path + ".", leaves);
+                } else {
+                    leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(field);
+                }
+            }
+        }
+
+        /** Whether {@code name} is a dataset's list or map column in a branch that a merge in {@code plan} reads. */
+        private static boolean mergesDatasetColumn(LogicalPlan plan, String name) {
+            return plan.anyMatch(
+                p -> p instanceof MergePlan
+                    && p.children()
+                        .stream()
+                        .flatMap(branch -> branch.output().stream())
+                        .anyMatch(a -> a instanceof DatasetFieldAttribute && a.name().equals(name))
+            );
         }
 
         /**
@@ -5001,7 +5068,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 return expanded.size() == expand.expanded().size()
                     ? expand
-                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths);
+                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths, expand.column());
             });
         }
 

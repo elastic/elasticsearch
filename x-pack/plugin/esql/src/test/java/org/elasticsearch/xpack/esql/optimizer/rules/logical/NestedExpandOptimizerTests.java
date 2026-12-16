@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -44,7 +46,8 @@ import static org.hamcrest.Matchers.hasItem;
 /**
  * The logical rules that move other commands past {@code NESTED_EXPAND} or narrow it. The index is the one
  * {@link org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests} describes: {@code ne} has {@code id} and a nested
- * {@code items} with {@code sku}, {@code qty} and the {@code geo_point} {@code loc}.
+ * {@code items} with {@code sku}, {@code qty} and the {@code geo_point} {@code loc}. The dataset is the {@code ds} of
+ * {@link AnalyzerNestedExpandDatasetTests}, whose {@code items} is a list of structs.
  */
 public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTests {
     /** Leaves out the {@code geo_point} child, which the expansion cannot read. */
@@ -194,6 +197,84 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         );
     }
 
+    /** Only what the command reads is left of the dataset's columns, and the list is always one of them. */
+    public void testDatasetKeepsTheListColumn() {
+        for (String tail : List.of("KEEP items.sku", "STATS c = COUNT(*) BY items.sku")) {
+            LogicalPlan plan = datasetPlan("FROM ds | NESTED_EXPAND items | " + tail);
+            NestedExpand expand = expand(plan);
+            assertThat(tail, names(expand.expanded()), contains("items.sku"));
+            assertThat(tail, expand.paths(), contains("sku"));
+            assertThat(tail, names(relation(plan).output()), contains("items"));
+            assertThat(tail, expand.column(), equalTo(relation(plan).output().getFirst()));
+        }
+    }
+
+    /** Without any element column the expansion still repeats each row once per element, so it stays and reads the list. */
+    public void testDatasetKeepsTheListColumnWithoutElementColumns() {
+        LogicalPlan plan = datasetPlan("FROM ds | NESTED_EXPAND items | KEEP id");
+        assertThat(expand(plan).expanded(), empty());
+        assertThat(expand(plan).paths(), empty());
+        assertThat(names(relation(plan).output()), contains("id", "items"));
+
+        LogicalPlan count = datasetPlan("FROM ds | NESTED_EXPAND items | STATS c = COUNT(*)");
+        assertThat(expand(count).expanded(), empty());
+        assertThat(names(relation(count).output()), contains("items"));
+    }
+
+    /**
+     * The projection a rename leaves below the expansion keeps the list as well.
+     * {@snippet lang="text" :
+     * Project[[i.sku]]
+     * \_Limit[1000[INTEGER],true,false]
+     *   \_NestedExpand[i]
+     *     \_Project[[items AS i]]
+     *       \_Limit[1000[INTEGER],false,true]
+     *         \_ExternalRelation[ds]
+     * }
+     */
+    public void testDatasetKeepsARenamedListColumn() {
+        LogicalPlan plan = datasetPlan("FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP i.sku");
+        NestedExpand expand = expand(plan);
+        assertThat(names(expand.expanded()), contains("i.sku"));
+        assertThat(names(as(expand.child(), Project.class).output()), contains("i"));
+        assertThat(names(relation(plan).output()), contains("items"));
+    }
+
+    /**
+     * Filters and limits move as they do for an index.
+     * {@snippet lang="text" :
+     * Project[[id, items.sku]]
+     * \_Limit[5[INTEGER],false,false]
+     *   \_Filter[items.qty{r}#1 > 1[INTEGER]]
+     *     \_NestedExpand[items]
+     *       \_Filter[id{r}#2 == "1"[KEYWORD]]
+     *         \_ExternalRelation[ds]
+     * }
+     */
+    public void testDatasetFilterSplitsAtTheExpansion() {
+        LogicalPlan plan = datasetPlan(
+            "FROM ds | NESTED_EXPAND items | WHERE id == \"1\" AND items.qty > 1 | LIMIT 5 | KEEP id, items.sku"
+        );
+        var limit = asLimit(as(plan, Project.class).child(), 5, false);
+        var above = as(limit.child(), Filter.class);
+        assertThat(Expressions.name(as(above.condition(), GreaterThan.class).left()), equalTo("items.qty"));
+        var expand = as(above.child(), NestedExpand.class);
+        assertThat(names(expand.expanded()), contains("items.qty", "items.sku"));
+        assertThat(expand.paths(), contains("qty", "sku"));
+        var below = as(expand.child(), Filter.class);
+        assertThat(Expressions.name(as(below.condition(), Equals.class).left()), equalTo("id"));
+        assertThat(names(as(below.child(), ExternalRelation.class).output()), contains("id", "items"));
+    }
+
+    public void testDatasetLimitCopiedBelowAsLocal() {
+        LogicalPlan plan = datasetPlan("FROM ds | NESTED_EXPAND items | LIMIT 5 | KEEP items.sku");
+        var limit = asLimit(as(plan, Project.class).child(), 5, true, false);
+        var expand = as(limit.child(), NestedExpand.class);
+        assertThat(expand.column().name(), equalTo("items"));
+        var local = asLimit(expand.child(), 5, false, true);
+        assertThat(names(as(local.child(), ExternalRelation.class).output()), contains("items"));
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));
@@ -232,6 +313,20 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private LogicalPlan nestedPlan(String query) {
         return optimize(analyze(query));
+    }
+
+    private LogicalPlan datasetPlan(String query) {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        return optimize(AnalyzerNestedExpandDatasetTests.analyze(query, version));
+    }
+
+    private static NestedExpand expand(LogicalPlan plan) {
+        return plan.collect(NestedExpand.class).getFirst();
+    }
+
+    private static ExternalRelation relation(LogicalPlan plan) {
+        return plan.collect(ExternalRelation.class).getFirst();
     }
 
     private String error(String query) {

@@ -257,7 +257,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             allUnresolved.addAll(uas);
         }
         // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
-        // neither loaded nor nullified, and ResolveChildReads resolves it.
+        // neither loaded nor nullified. ResolveChildReads, which ran before, read it where the command takes an expression; a
+        // name that is left is in the place of a column, which a child is not.
         unresolved.removeIf(ua -> ResolveChildReads.isChildOfMapInScope(plan, ua, context));
         if (unresolved.isEmpty()) {
             return plan;

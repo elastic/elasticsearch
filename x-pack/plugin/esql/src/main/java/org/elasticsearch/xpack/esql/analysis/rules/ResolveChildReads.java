@@ -59,20 +59,14 @@ import java.util.Set;
  * A command that takes the name of a column, such as {@code KEEP}, {@code DROP}, {@code RENAME} or {@code MV_EXPAND}, does not take
  * a child, and the name stays an unknown column there. {@code EVAL h = a.host} makes the child a column.
  * <p>
- * The map in scope answers in every mode of {@code unmapped_fields}, and before it: {@link ResolveUnmapped}, which this rule wraps,
- * leaves a name under a map-like column of the input alone. Only a name with no such map is unmapped, so a name under a map is
- * never nullified and never loaded from {@code _source}.
+ * The map in scope answers in every mode of {@code unmapped_fields}, and before it: this rule runs before {@link ResolveUnmapped},
+ * which leaves a name under a map-like column of the input alone, also where this rule does not read it. Only a name with no such
+ * map is unmapped, so a name under a map is never nullified and never loaded from {@code _source}.
  */
 public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
-    private final ResolveUnmapped unmapped = new ResolveUnmapped();
-
     @Override
     public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
-        LogicalPlan afterUnmapped = unmapped.apply(plan, context);
-        if (afterUnmapped != plan) {
-            return afterUnmapped;
-        }
         if (mapChildren(context) == false) {
             return plan;
         }

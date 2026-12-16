@@ -492,12 +492,6 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
-    // --- helpers ---
-
-    /**
-     * Builds a {@link DefinitionLevelDecoder} initialized over the encoded form of {@code defs},
-     * mimicking what a parquet-mr writer would emit for a page with this set of def levels.
-     */
     /** In one run of equal levels and in a run of packed ones. */
     public void testLevelAboveTheMaximumIsRefused() throws IOException {
         for (int[] levels : List.of(new int[] { 3, 3, 3, 3, 3, 3, 3, 3 }, new int[] { 0, 1, 2, 0, 1, 2, 3, 0 })) {
@@ -509,6 +503,12 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
+    // --- helpers ---
+
+    /**
+     * Builds a {@link DefinitionLevelDecoder} initialized over the encoded form of {@code defs},
+     * mimicking what a parquet-mr writer would emit for a page with this set of def levels.
+     */
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
         return newDecoder(defs, maxDefLevel, maxDefLevel, withLengthPrefix);
     }

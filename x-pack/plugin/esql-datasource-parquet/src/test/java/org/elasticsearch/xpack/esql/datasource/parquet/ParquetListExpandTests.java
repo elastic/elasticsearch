@@ -545,6 +545,15 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    public void testOnlyAListOfStructsIsExpanded() {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        DatasetField value = DatasetField.value("element", DataType.LONG, true);
+        for (DatasetField column : List.of(value, DatasetField.list("tags", true, value))) {
+            Exception e = expectThrows(UnsupportedOperationException.class, () -> reader.withExpansion(column));
+            assertThat(e.getMessage(), containsString("only a list of structs can be expanded"));
+        }
+    }
+
     /** While a failed read of a row group is tried again, nothing of the row group before it is read. */
     public void testReadOfARowGroupIsTriedAgain() throws IOException {
         List<List<Elem>> rows = randomRows(90, true);
@@ -633,32 +642,36 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** A breaker trip at each charge an expanding read makes surfaces as itself and leaves nothing charged. */
+    /** A breaker trip at each charge an expanding read makes surfaces as itself and leaves nothing charged, also while a row is split. */
     public void testBreakerTripReleasesEverything() throws IOException {
         byte[] file = write("standard", randomRows(60, true), 20_000, 30, i -> Integer.toString(i));
-        FormatReadContext ctx = context(List.of("id", "code", "items.x", "items.s"), 11);
-        FormatReader filter = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(3, 55))));
-        for (FormatReader reader : List.of(reader(X, S), filter)) {
-            int tripped = 0;
-            for (int charge = 0;; charge++) {
-                TrippingBreaker tripping = new TrippingBreaker(charge);
-                BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
-                boolean completed = false;
-                try (CloseableIterator<Page> it = ((ParquetFormatReader) reader).withBlockFactory(factory).read(storage(file), ctx)) {
-                    while (it.hasNext()) {
-                        it.next().releaseBlocks();
-                    }
-                    completed = true;
-                } catch (CircuitBreakingException e) {
-                    tripped++;
+        assertBreakerTripsReleaseEverything(reader(X, S), file, 11);
+        assertBreakerTripsReleaseEverything(reader(X, S), file, 2);
+        ParquetPushedExpressions filter = new ParquetPushedExpressions(List.of(idIn(3, 55)));
+        assertBreakerTripsReleaseEverything(reader(X, S).withPushedFilter(filter), file, 11);
+    }
+
+    private void assertBreakerTripsReleaseEverything(ParquetFormatReader reader, byte[] file, int batchSize) throws IOException {
+        FormatReadContext ctx = context(List.of("id", "code", "items.x", "items.s"), batchSize);
+        int tripped = 0;
+        for (int charge = 0;; charge++) {
+            TrippingBreaker tripping = new TrippingBreaker(charge);
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
+            boolean completed = false;
+            try (CloseableIterator<Page> it = reader.withBlockFactory(factory).read(storage(file), ctx)) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
                 }
-                assertEquals("charge " + charge, 0, tripping.getUsed());
-                if (completed && tripping.remaining >= 0) {
-                    break;
-                }
+                completed = true;
+            } catch (CircuitBreakingException e) {
+                tripped++;
             }
-            assertThat(tripped, greaterThan(50));
+            assertEquals("batch size " + batchSize + ", charge " + charge, 0, tripping.getUsed());
+            if (completed && tripping.remaining >= 0) {
+                break;
+            }
         }
+        assertThat(tripped, greaterThan(50));
     }
 
     /** Trips once, at the {@code n}th charge. */

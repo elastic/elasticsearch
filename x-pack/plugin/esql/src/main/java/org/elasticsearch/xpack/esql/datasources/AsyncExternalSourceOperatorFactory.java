@@ -161,8 +161,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // matches the file-backed ColumnMapping even when a partition key shadows a same-named physical
     // column (see ExternalSchema#dataAttributesOf(List, Set)).
     private final ExternalSchema queryDataSchema;
-    /** Names of the {@link #queryDataSchema} columns the query has as unsupported. */
-    private final Set<String> unsupportedQueryColumns;
     /**
      * {@link #attributes} minus the synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN}, as fields, used when
      * we hand a "file's resolved schema" to a reader (e.g. {@link RangeReadContext#resolvedAttributes()}
@@ -519,7 +517,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // (a partition key may shadow a same-named physical column). See
         // ExternalSchema#dataAttributesOf(List, Set).
         this.queryDataSchema = ExternalSchema.dataAttributesOf(attributes, this.partitionColumnNames);
-        this.unsupportedQueryColumns = unsupportedColumns(this.queryDataSchema);
         this.partitionValues = partitionValues != null ? partitionValues : Map.of();
         this.renames = renames == null ? Map.of() : renames;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
@@ -1509,17 +1506,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return reader.rowPositionStrategy().apply(pages, rowPositionSlot);
     }
 
-    /** Names of the columns in {@code schema} that are unsupported. */
-    static Set<String> unsupportedColumns(ExternalSchema schema) {
-        Set<String> names = new HashSet<>();
-        for (DatasetField field : schema) {
-            if (field.dataType() == DataType.UNSUPPORTED) {
-                names.add(field.name());
-            }
-        }
-        return names;
-    }
-
     /**
      * Translates the unified query projection (column names in unified-schema shape, identical for every
      * file in the query) into a per-file query projection (the subset present in this file's schema,
@@ -1536,24 +1522,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * every name in {@code queryProjection}, so the result equals {@code queryProjection} (modulo
      * order). When {@code perFileReadSchema} is null (no pin from the coordinator), the original
      * projection passes through unchanged.
-     * <p>
-     * Under UBN a column can be unsupported in the query and have a type in this file. It is left out like a missing one:
-     * nothing casts to unsupported, so its values would be read only to be dropped.
      */
-    static List<String> perFileQueryProjection(
-        List<String> queryProjection,
-        @Nullable List<DatasetField> perFileReadSchema,
-        Set<String> unsupportedQueryColumns
-    ) {
+    static List<String> perFileQueryProjection(List<String> queryProjection, @Nullable List<DatasetField> perFileReadSchema) {
         if (perFileReadSchema == null || perFileReadSchema.isEmpty() || queryProjection == null || queryProjection.isEmpty()) {
             return queryProjection;
         }
         Set<String> wanted = new HashSet<>(queryProjection);
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
         for (DatasetField attr : perFileReadSchema) {
-            if (attr.dataType() != DataType.UNSUPPORTED && unsupportedQueryColumns.contains(attr.name())) {
-                continue;
-            }
             if (wanted.contains(attr.name())) {
                 result.add(attr.name());
             }
@@ -3111,7 +3087,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // may include columns absent from this file; perFileQueryProjection narrows to the columns
         // actually present, and the adapter (SchemaAdaptingIterator) null-fills the rest.
         List<DatasetField> perFileReadSchema = fileSplit.readSchema();
-        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, unsupportedQueryColumns);
+        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
 
         CloseableIterator<Page> pages = null;
         SharedErrorBudget splitBudget = SharedErrorBudget.forPolicy(errorPolicy, fileSplit.path().objectName());
@@ -3480,10 +3456,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
                     mapping = info.mapping();
-                    perFileReadSchema = info.fileSchema().attributes();
+                    perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
-            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, unsupportedQueryColumns);
+            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
             if (mapping != null && queryDataSchema.isEmpty() == false) {
                 mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols);
             }

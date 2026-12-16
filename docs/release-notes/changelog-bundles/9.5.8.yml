@@ -1,6 +1,6 @@
 version: 9.5.8
-released: false
-generated: 2026-12-11T00:07:24.735080298Z
+released: true
+generated: 2026-12-15T15:37:20.508604018Z
 changelogs:
   - pr: 3210
     summary: Learn a linear trend at long bucket spans

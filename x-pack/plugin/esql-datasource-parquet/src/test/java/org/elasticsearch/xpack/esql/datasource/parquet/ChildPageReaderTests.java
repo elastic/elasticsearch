@@ -335,6 +335,25 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /** The same for the levels that say which elements are missing. */
+    public void testDefinitionLevelAboveTheMaximumIsRefused() {
+        int[] reps = new int[16];
+        int[] defs = new int[16];
+        Arrays.fill(defs, VALUE);
+        defs[9] = VALUE + 1;
+        for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
+            try (
+                MissingElements missing = MissingElements.of(plan(), breaker);
+                ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", missing)
+            ) {
+                assertEquals(
+                    "Failed to read the levels of [items.x] in [" + FILE + "]: definition levels: level [5] is outside [0, 4]",
+                    expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+                );
+            }
+        }
+    }
+
     /** A page that is cut off, or whose levels are said to be longer than it is. */
     public void testTruncatedPageIsRefused() {
         byte[] tooLong = new byte[8];
@@ -351,9 +370,9 @@ public class ChildPageReaderTests extends ListReadTestCase {
             "repetition levels: Truncated padded level value",
             // Nothing after the repetition levels.
             new byte[4],
-            "Truncated level payload",
+            "definition levels: Truncated level payload",
             new byte[] { 0, 0, 0, 0, -1, -1, -1, -1 },
-            "Truncated level payload"
+            "definition levels: Truncated level payload"
         );
         pages.forEach((bytes, expected) -> {
             DataPage page = new DataPageV1(

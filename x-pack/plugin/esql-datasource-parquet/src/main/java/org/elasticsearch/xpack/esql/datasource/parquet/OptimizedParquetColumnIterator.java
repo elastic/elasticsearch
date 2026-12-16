@@ -2250,12 +2250,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Whether the current row group already has an emit-ready batch, which can be more elements of a row
-     * already counted as read. Drains leading fully-filtered
-     * two-phase batches and zeros {@link #rowsRemainingInGroup} when no batches remain, so a leftover
-     * source-row count (LIMIT-truncated two-phase) cannot look like data. Mutates the two-phase
-     * cursor. Must not read {@link DynamicThreshold#noFurtherCandidates()}: that volatile flag can
-     * flip between a caller's {@link #hasNext()} and {@link #next()}, and buffered rows must still
-     * be served.
+     * already counted as read. Drains leading fully-filtered two-phase batches and zeros
+     * {@link #rowsRemainingInGroup} when no batches remain, so a leftover source-row count
+     * (LIMIT-truncated two-phase) cannot look like data. Mutates the two-phase cursor. Must not read
+     * {@link DynamicThreshold#noFurtherCandidates()}: that volatile flag can flip between a caller's
+     * {@link #hasNext()} and {@link #next()}, and buffered rows must still be served.
      */
     private boolean hasBufferedRows() {
         if (exhausted) {

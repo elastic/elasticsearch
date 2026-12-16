@@ -5491,8 +5491,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return rows;
     }
 
-    /** What {@link #rowCount} is for a read that expands a list: the error budget counts rows after expanding. */
-    private static long entryCount(List<BlockMetaData> rowGroups, boolean[] rowGroupMask, ColumnDescriptor leaf) {
+    /**
+     * What {@link #rowCount} is for a read that expands a list: the list's entries, as the footer counts them. It counts too
+     * many when every field of the element is itself a list, because it then has only the entries of those.
+     */
+    private static long entryCount(List<BlockMetaData> rowGroups, @Nullable boolean[] rowGroupMask, ColumnDescriptor leaf) {
         ColumnPath path = ColumnPath.get(leaf.getPath());
         long entries = 0;
         for (int i = 0; i < rowGroups.size(); i++) {

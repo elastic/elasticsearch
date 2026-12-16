@@ -433,6 +433,36 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** A row group that a condition rules out is never read, so its rows are no errors. */
+    public void testErrorBudgetOfADroppedFileSkipsPrunedRowGroups() throws IOException {
+        String schema = "message m { optional int32 id; optional int32 flag; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; } } } }";
+        byte[] file = writeSchema(schema, 10, 4, (g, i) -> {
+            g.add("id", i);
+            g.add("flag", 1);
+            Group items = g.addGroup("items");
+            for (long e = 0; e < 10; e++) {
+                items.addGroup("list").addGroup("element").add("x", e);
+            }
+        });
+        ParquetFormatReader reader = (ParquetFormatReader) reader(X).withDeclaredTypeColumns(Set.of("flag"))
+            .withPruningConditions(List.of(equalsId(2)));
+        List<DatasetField> query = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("flag", DataType.IP, true),
+            DatasetField.value("items.x", DataType.LONG, true)
+        );
+        for (int maxErrors : new int[] { 39, 40 }) {
+            ErrorPolicy policy = new ErrorPolicy(maxErrors, false);
+            RangeReadContext ctx = new RangeReadContext(List.of("id", "flag", "items.x"), 7, 0, file.length, query, policy, warnings::add);
+            if (maxErrors == 40) {
+                assertEquals(List.of(), drain(reader.readRange(storage(file), ctx)));
+            } else {
+                expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
+            }
+        }
+    }
+
     /** Reads {@code id} and {@code items.x} beside a string {@code code} declared as a long. */
     private List<String> readWithDeclaredCode(byte[] file, int batchSize, ErrorPolicy policy) throws IOException {
         List<DatasetField> schema = List.of(

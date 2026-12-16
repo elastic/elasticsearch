@@ -524,7 +524,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     /**
      * Convenience ctor (no splits/fileList/schema). Use {@link #withFileList(FileList)},
      * {@link #withSplits(List)}, and the other {@code with*} builders to attach the build-time and
-     * pushdown state. Primarily for tests and the inline {@code EXTERNAL} path.
+     * pushdown state. Primarily for tests.
      */
     public ExternalSourceExec(
         Source source,
@@ -1264,7 +1264,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     /**
      * Registered dataset identifier carried from {@link org.elasticsearch.xpack.esql.plan.logical.ExternalRelation},
-     * or {@code null} if this exec came from inline {@code EXTERNAL}. See
+     * or {@code null} if this exec reads a path rather than a dataset. See
      * {@link org.elasticsearch.xpack.esql.plan.logical.ExternalRelation#datasetName()}.
      */
     @Nullable
@@ -1650,7 +1650,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     @Override
     public List<Object> nodeProperties() {
         // config and sourceMetadata may carry SecureString (dataset path) or plaintext String
-        // (inline EXTERNAL path) secrets. Keep them out of EXPLAIN /
+        // (a source read by path) secrets. Keep them out of EXPLAIN /
         // debug-log output.
         return List.of(sourcePath, sourceType, attributes);
     }

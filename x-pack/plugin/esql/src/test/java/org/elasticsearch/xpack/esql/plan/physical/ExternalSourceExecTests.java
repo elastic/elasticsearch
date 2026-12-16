@@ -218,6 +218,13 @@ public class ExternalSourceExecTests extends ESTestCase {
         e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(ITEMS.element()));
         assertEquals("a scan cannot expand [_element], which is not a list", e.getMessage());
 
+        // The list is not read as a column beside its own expansion
+        ExternalSourceExec withTheList = plainScan().withAttributes(
+            List.of(field("items", DataType.UNSUPPORTED), field("items.qty", DataType.LONG))
+        );
+        e = expectThrows(IllegalStateException.class, () -> withTheList.withExpandedList(ITEMS));
+        assertEquals("a scan that expands [items] cannot also read it as a column", e.getMessage());
+
         // A column of that name is no field of the list
         ExternalSourceExec other = plainScan().withAttributes(
             List.of(field("items.qty", DataType.LONG), field("items.sku", DataType.LONG))

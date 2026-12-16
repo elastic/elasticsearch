@@ -78,9 +78,10 @@ public final class ExpandedListFields {
     }
 
     /**
-     * Fails for a scan that would read an element field it has no column for, which no query can cause.
+     * Fails for a scan that would read an element field it has no column for, or the list itself as a column beside its
+     * expansion, which no query can cause.
      *
-     * @throws IllegalStateException when {@code expandedList} is not a list, or has such a field
+     * @throws IllegalStateException when {@code expandedList} is not a list, has such a field, or is itself a column
      */
     public static void check(@Nullable DatasetField expandedList, List<Attribute> columns, Map<String, String> renames) {
         if (expandedList == null) {
@@ -88,6 +89,11 @@ public final class ExpandedListFields {
         }
         if (expandedList.kind() != DatasetField.Kind.LIST) {
             throw new IllegalStateException("a scan cannot expand [" + expandedList.name() + "], which is not a list");
+        }
+        for (Attribute column : columns) {
+            if (PhysicalNames.translate(column.name(), renames).equals(expandedList.name())) {
+                throw new IllegalStateException("a scan that expands [" + expandedList.name() + "] cannot also read it as a column");
+            }
         }
         if (expandedList.equals(narrowTo(expandedList, columns, renames)) == false) {
             throw new IllegalStateException(

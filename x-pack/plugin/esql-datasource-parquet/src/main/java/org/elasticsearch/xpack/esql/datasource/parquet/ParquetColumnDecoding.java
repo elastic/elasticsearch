@@ -633,6 +633,17 @@ final class ParquetColumnDecoding {
     }
 
     /**
+     * Whether reading {@code info} can report a failed row position under {@code skip_row}: a declared-type block
+     * cast, or a string parse to {@code datetime}. Narrower than {@link #decodeCanFailOrWarn}, whose {@code MICROS}
+     * arm only warns and never drops the row.
+     */
+    static boolean decodeCanDropRow(ColumnInfo info) {
+        boolean blockCast = DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
+        DataType decoded = blockCast ? info.fileEsqlType() : info.esqlType();
+        return blockCast || (decoded == DataType.DATETIME && datetimeDecodeFor(info) == DatetimeDecode.STRING_PARSE);
+    }
+
+    /**
      * Whether the batch decode of {@code info} can fail or warn on a value, so it must not run over rows a filter
      * has already dropped. A {@link DeclaredTypeCoercions#needsBlockCast} column decodes at its file type and casts
      * after the filter, so only that decode counts: a string parse, or a {@code MICROS} scale to {@code date_nanos}.

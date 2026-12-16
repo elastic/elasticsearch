@@ -195,7 +195,7 @@ FROM sample_data
 ```
 
 `LIKE` compares the whole value of a column with a pattern.
-To run full-text search on `text` fields and sort results by relevance, use [search functions](functions-operators/search-functions.md) like [`MATCH`](functions-operators/search-functions/match.md).
+To run full-text search on `text` fields and sort results by relevance, use [search functions](functions-operators/search-functions.md) such as [`MATCH`](functions-operators/search-functions/match.md).
 For a walkthrough, refer to [Search and filter with {{esql}}](esql-search-tutorial.md).
 
 

@@ -22,7 +22,9 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Ceil;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Sub;
 import org.elasticsearch.xpack.esql.index.EsIndex;
@@ -166,6 +168,26 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
         assertThat(metricsRead(union.children().getLast()), equalTo(Set.of("metric_b")));
     }
 
+    /**
+     * A fold nested in the right operand names its columns apart from the enclosing fold's: reusing a name would shadow the
+     * left operand's column, which is still bound by name, and the numerator would silently read {@code metric_b}.
+     */
+    public void testNestedFoldsOverDownsampledIndex() {
+        LogicalPlan plan = planDownsampled("ceil(abs(sum(metric_a))) / (ceil(sum(metric_b)) + sum(metric_a))");
+        assertThat(outputNames(plan), equalTo(List.of("result", "step")));
+        singleOuterAggregate(plan);
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        Expression numerator = operands.getFirst();
+        assertOperand(numerator, Sum.class, "metric_a", true);
+        assertTrue(numerator.toString(), numerator.anyMatch(Abs.class::isInstance));
+        Expression denominator = operands.getLast();
+        assertThat(denominator.toString(), metricsRead(denominator), equalTo(Set.of("metric_a", "metric_b")));
+        List<Add> sums = denominator.collect(Add.class);
+        assertThat(denominator.toString(), sums, hasSize(1));
+        assertOperand(sums.getFirst().left(), Sum.class, "metric_b", true);
+        assertOperand(sums.getFirst().right(), Sum.class, "metric_a", false);
+    }
+
     private LogicalPlan planDownsampled(String promql) {
         return planDownsampled("result", promql);
     }
@@ -284,6 +306,13 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
                 expression.forEachDown(FieldAttribute.class, field -> addMetric(field, metrics));
             }
         }
+        return metrics;
+    }
+
+    /** The metrics an operand reads, once its references are inlined. */
+    private static Set<String> metricsRead(Expression operand) {
+        Set<String> metrics = new TreeSet<>();
+        operand.forEachDown(FieldAttribute.class, field -> addMetric(field, metrics));
         return metrics;
     }
 

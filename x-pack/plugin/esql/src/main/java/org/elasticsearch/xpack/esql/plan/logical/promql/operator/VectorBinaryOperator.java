@@ -678,12 +678,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * each reads the column below it under its new name, and its own value column takes a fresh name, so that it
      * cannot shadow the other operand's value once both chains are stacked over the shared aggregate.
      */
-    private static LogicalPlan rebindEvals(
-        LogicalPlan plan,
-        OperandRenames renames,
-        String valueColumnName,
-        TemporaryNameGenerator.Monotonic names
-    ) {
+    private static LogicalPlan rebindEvals(LogicalPlan plan, OperandRenames renames, String valueColumnName, TemporaryNameGenerator names) {
         if (plan instanceof Eval eval) {
             return rebindEval(eval, rebindEvals(eval.child(), renames, valueColumnName, names), renames, valueColumnName, names);
         }
@@ -695,7 +690,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         LogicalPlan child,
         OperandRenames renames,
         String valueColumnName,
-        TemporaryNameGenerator.Monotonic names
+        TemporaryNameGenerator names
     ) {
         List<Alias> fields = new ArrayList<>(eval.fields().size());
         for (Alias field : eval.fields()) {
@@ -712,7 +707,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Fold left and right aggregates into a single plan. */
     private FoldedOperands emitBinaryOperatorAggregateExpression(PromqlCommand cmd, IntermediateResult left, IntermediateResult right) {
-        var names = new TemporaryNameGenerator.Monotonic();
+        var names = uniqueNames(left.plan(), right.plan());
         var leftRenames = new OperandRenames();
         var rightRenames = new OperandRenames();
         var rightAgg = right.plan().collect(Aggregate.class).getFirst();
@@ -764,6 +759,26 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             result = rebindEval(eval, result, rightRenames, cmd.valueColumnName(), names);
         }
         return new FoldedOperands(result, leftRenames.rebind(left.value()), rightRenames.rebind(right.value()));
+    }
+
+    /**
+     * Temporary names for a fold, apart from every name the operands already define. An operand can hold a fold of its own,
+     * as in {@code a / (b + c)}, whose columns a fresh counter would name again: the copy would shadow the other column, and
+     * an unresolved reference, bound by name, would read the wrong one.
+     */
+    private static TemporaryNameGenerator uniqueNames(LogicalPlan left, LogicalPlan right) {
+        Set<String> used = new HashSet<>();
+        for (LogicalPlan plan : List.of(left, right)) {
+            plan.forEachExpressionDown(NamedExpression.class, named -> used.add(named.name()));
+        }
+        var counter = new TemporaryNameGenerator.Monotonic();
+        return prefix -> {
+            String name;
+            do {
+                name = counter.next(prefix);
+            } while (used.add(name) == false);
+            return name;
+        };
     }
 
     /** Records the operand's aggregates that took a new name in the shared aggregate. */

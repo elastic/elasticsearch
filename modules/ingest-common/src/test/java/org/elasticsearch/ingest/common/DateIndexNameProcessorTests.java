@@ -25,6 +25,24 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class DateIndexNameProcessorTests extends ESTestCase {
 
+    public void testFirstMatchingDateFormatWins() throws Exception {
+        Function<String, ZonedDateTime> seconds = DateFormat.Unix.getFunction(null, ZoneOffset.UTC, null);
+        Function<String, ZonedDateTime> millis = DateFormat.UnixMs.getFunction(null, ZoneOffset.UTC, null);
+        IngestDocument document = new IngestDocument("_index", "_id", 1, null, null, Map.of("_field", "1700000000"));
+        createProcessor("_field", List.of(seconds, millis), ZoneOffset.UTC, "events-", "d", "yyyyMMdd").execute(document);
+        assertThat(document.getMetadata().getIndex(), equalTo("<events-{20231114||/d{yyyyMMdd|UTC}}>"));
+        createProcessor("_field", List.of(millis, seconds), ZoneOffset.UTC, "events-", "d", "yyyyMMdd").execute(document);
+        assertThat(document.getMetadata().getIndex(), equalTo("<events-{19700120||/d{yyyyMMdd|UTC}}>"));
+    }
+
+    public void testFallsBackAfterDateParseFailure() throws Exception {
+        Function<String, ZonedDateTime> millis = DateFormat.UnixMs.getFunction(null, ZoneOffset.UTC, null);
+        Function<String, ZonedDateTime> seconds = DateFormat.Unix.getFunction(null, ZoneOffset.UTC, null);
+        IngestDocument document = new IngestDocument("_index", "_id", 1, null, null, Map.of("_field", "1700000000.5"));
+        createProcessor("_field", List.of(millis, seconds), ZoneOffset.UTC, "events-", "d", "yyyyMMdd").execute(document);
+        assertThat(document.getMetadata().getIndex(), equalTo("<events-{20231114||/d{yyyyMMdd|UTC}}>"));
+    }
+
     public void testJavaPattern() throws Exception {
         Function<String, ZonedDateTime> function = DateFormat.Java.getFunction("yyyy-MM-dd'T'HH:mm:ss.SSSXX", ZoneOffset.UTC, Locale.ROOT);
         DateIndexNameProcessor processor = createProcessor("_field", List.of(function), ZoneOffset.UTC, "events-", "y", "yyyyMMdd");

@@ -92,6 +92,7 @@ public class RangeHistogramAggregator extends AbstractHistogramAggregator {
                         final Double from = rangeType.doubleValue(range.getFrom());
                         // The encoding should ensure that this assert is always true.
                         assert from >= previousFrom : "Start of range not >= previous start";
+                        previousFrom = from;
                         final Double to = rangeType.doubleValue(range.getTo());
                         final double effectiveFrom = (hardBounds != null && hardBounds.getMin() != null)
                             ? Double.max(from, hardBounds.getMin())

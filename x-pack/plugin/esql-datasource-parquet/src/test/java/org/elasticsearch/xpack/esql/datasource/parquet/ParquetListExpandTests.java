@@ -252,7 +252,7 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected, read(reader, storage(file), context(List.of("outer.items.x", "tags", "outer.n"), between(2, 30))));
     }
 
-    /** Rows of only null elements, in batches too small for them: each still gives its one row, with its other columns. */
+    /** Rows of only null elements, split over batches or ending at a page end: each still gives its one row, with its other columns. */
     public void testRowOfNullElementsOverSeveralBatches() throws IOException {
         List<List<Elem>> rows = List.of(
             Arrays.asList(null, null),
@@ -399,7 +399,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 }
                 completed = true;
             } catch (CircuitBreakingException | OutOfMemoryError e) {
-                assertEquals(error, e instanceof OutOfMemoryError);
+                assertEquals("batch size " + batchSize + ", charge " + charge, error, e instanceof OutOfMemoryError);
                 tripped++;
             }
             assertEquals("batch size " + batchSize + ", charge " + charge, 0, tripping.getUsed());

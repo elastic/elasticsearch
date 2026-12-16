@@ -51,7 +51,7 @@ interface RowEmitter extends Releasable {
         public void close() {}
     };
 
-    /** @param ordinal the place of {@code rowGroup} among the row groups of the file */
+    /** @param ordinal the place of {@code rowGroup} among the row groups that the iterator reads */
     void startRowGroup(PageReadStore rowGroup, int ordinal);
 
     /** Whether there are rows to emit even when every row of the row group has been read. */

@@ -148,9 +148,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     record Demand(List<Attribute> eager, List<Attribute> deferred) {}
 
-    private sealed interface Shape permits Declined, Candidate {}
+    /** What {@link #shape} found: a plan the rule can rewrite, or why it stays eager. */
+    sealed interface Shape permits Declined, Candidate {}
 
-    private record Declined(String reason) implements Shape {}
+    record Declined(String reason) implements Shape {}
 
     /**
      * A plan the rule can rewrite.
@@ -302,7 +303,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /** The columns the query returns, and the columns the commands above the cut read. */
-    private static AttributeSet requiredAfterCut(LogicalPlan plan, UnaryPlan cut) {
+    static AttributeSet requiredAfterCut(LogicalPlan plan, UnaryPlan cut) {
         AttributeSet.Builder required = AttributeSet.builder().addAll(plan.outputSet());
         for (LogicalPlan node = plan; node != cut; node = ((UnaryPlan) node).child()) {
             required.addAll(node.references());
@@ -349,7 +350,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * A local {@code TopN} only cuts the rows of one node, so it doesn't pick the global winners. A plain {@code LIMIT}
      * is no cut, see the documentation of the class.
      */
-    private static boolean isCut(LogicalPlan node) {
+    static boolean isCut(LogicalPlan node) {
         return node instanceof TopN topN && topN.local() == false;
     }
 
@@ -357,7 +358,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * The fetch runs right above the cut, and every command after it runs on the coordinator over the rows the fetch
      * completed, so any command can follow. A command that only runs on the data nodes can't follow a cut.
      */
-    private static boolean isSupportedAfterCut(LogicalPlan command) {
+    static boolean isSupportedAfterCut(LogicalPlan command) {
         return (command instanceof ExecutesOn executesOn && executesOn.executesOn() == ExecuteLocation.REMOTE) == false;
     }
 
@@ -368,7 +369,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@code Mapper#mapUnary}: not a command that only runs on the coordinator, and no pipeline breaker but the local
      * cuts the optimizer copies there.
      */
-    private static boolean isSupportedBeforeCut(LogicalPlan command) {
+    static boolean isSupportedBeforeCut(LogicalPlan command) {
         if (command instanceof ExecutesOn executesOn && executesOn.executesOn() == ExecuteLocation.COORDINATOR) {
             return false;
         }
@@ -381,12 +382,13 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /** The rule adds a column named {@code _doc}. A column of the query with the same name would clash with it. */
-    private static boolean namesADocColumn(LogicalPlan plan) {
+    static boolean namesADocColumn(LogicalPlan plan) {
         String docName = EsQueryExec.DOC_ID_FIELD.getName();
         return plan.anyMatch(node -> node.output().stream().anyMatch(attribute -> attribute.name().equals(docName)));
     }
 
-    private static boolean isLocal(EsRelation relation) {
+    /** Whether the relation reads the local cluster only. The fetch phase loads documents from local nodes only. */
+    static boolean isLocal(EsRelation relation) {
         if (relation.concreteIndices().isEmpty()) {
             return Arrays.stream(relation.indexPattern().split(",")).map(String::trim).noneMatch(PlanFetch::isRemoteIndexExpression);
         }
@@ -401,16 +403,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate) {
         // the data drivers produce _doc next to the eager columns, and every projection before the cut keeps it
-        Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+        Attribute doc = newDocAttribute();
         UnaryPlan cut = candidate.cut();
-        LogicalPlan beforeTheCut = cut.child()
-            .transformUp(EsRelation.class, relation -> relation.withAttributes(CollectionUtils.prependToCopy(doc, relation.output())));
-        beforeTheCut = beforeTheCut.transformUp(Project.class, project -> {
-            List<NamedExpression> projections = new ArrayList<>(project.projections().size() + 1);
-            projections.add(doc);
-            projections.addAll(project.projections());
-            return project.withProjections(projections);
-        });
+        LogicalPlan beforeTheCut = carryDoc(cut.child(), doc);
         if (beforeTheCut.outputSet().contains(doc) == false) {
             assert false : "a command before the cut drops [_doc]: " + beforeTheCut;
             return declined(plan, "a command before the cut drops [_doc]");
@@ -422,25 +417,58 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             cut.replaceChild(beforeTheCut),
             CollectionUtils.prependToCopy(doc, candidate.demand().eager())
         );
-        Fetch fetch = new Fetch(
-            cut.source(),
-            narrowed,
-            doc,
-            candidate.demand().deferred(),
-            candidate.relation().indexPattern(),
-            localIndices(candidate.relation())
-        );
-
-        // the query returns what it returned before, never _doc
-        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? fetch : node);
-        if (sameIds(rewritten.output(), plan.output()) == false) {
-            rewritten = new Project(plan.source(), rewritten, plan.output());
-        }
+        LogicalPlan rewritten = fetchAfterTheCut(plan, cut, narrowed, doc, candidate.demand().deferred(), candidate.relation());
         logger.debug("fetch phase planned: eager {}, deferred {}", candidate.demand().eager(), candidate.demand().deferred());
         return rewritten;
     }
 
-    private static List<String> localIndices(EsRelation relation) {
+    /** A {@code _doc} column of its own. */
+    static Attribute newDocAttribute() {
+        return new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+    }
+
+    /**
+     * {@code plan} with {@code doc} from the relation up: the relation produces it, and every projection keeps it.
+     * {@code plan} is a chain of commands of one input down to the relation, like the commands before a cut.
+     */
+    static LogicalPlan carryDoc(LogicalPlan plan, Attribute doc) {
+        LogicalPlan carried = plan.transformUp(
+            EsRelation.class,
+            relation -> relation.withAttributes(CollectionUtils.prependToCopy(doc, relation.output()))
+        );
+        return carried.transformUp(Project.class, project -> {
+            List<NamedExpression> projections = new ArrayList<>(project.projections().size() + 1);
+            projections.add(doc);
+            projections.addAll(project.projections());
+            return project.withProjections(projections);
+        });
+    }
+
+    /**
+     * Puts the fetch of {@code fetched} above {@code rowsOfTheCut}, which takes the place of {@code originalCut} in
+     * {@code plan}. The rewritten plan returns the columns {@code plan} returned, never {@code _doc}.
+     *
+     * @param doc      the {@code _doc} column of the rows of the cut
+     * @param relation the relation the documents come from, which authorizes the fetch
+     */
+    static LogicalPlan fetchAfterTheCut(
+        LogicalPlan plan,
+        UnaryPlan originalCut,
+        LogicalPlan rowsOfTheCut,
+        Attribute doc,
+        List<Attribute> fetched,
+        EsRelation relation
+    ) {
+        Fetch fetch = new Fetch(originalCut.source(), rowsOfTheCut, doc, fetched, relation.indexPattern(), localIndices(relation));
+        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == originalCut ? fetch : node);
+        if (sameIds(rewritten.output(), plan.output()) == false) {
+            rewritten = new Project(plan.source(), rewritten, plan.output());
+        }
+        return rewritten;
+    }
+
+    /** The index expressions the query names on the local cluster, which authorize the fetch requests. */
+    static List<String> localIndices(EsRelation relation) {
         List<String> local = relation.originalIndices().get(LOCAL_CLUSTER_GROUP_KEY);
         return local == null ? List.of() : List.copyOf(local);
     }

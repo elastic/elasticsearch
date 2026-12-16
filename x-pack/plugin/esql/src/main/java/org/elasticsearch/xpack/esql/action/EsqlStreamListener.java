@@ -17,6 +17,8 @@ import org.elasticsearch.core.Nullable;
  * If the listener cancels the subscription, the stream makes no more calls to the listener.
  * If the request fails before the action starts, for example at validation, the stream makes no calls to the listener.
  * Only the {@code ActionListener} of the action gets that failure.
+ * The query releases its resources only when the {@code ActionListener} of the action completes, which is after {@link #onComplete}
+ * or {@link #onError}.
  */
 public interface EsqlStreamListener {
 
@@ -46,6 +48,7 @@ public interface EsqlStreamListener {
     /**
      * If the query fails before the stream starts, the stream calls this method without a call to {@link #onStart}.
      * The footer is null if the failure has no footer.
+     * After {@link #onStart}, {@code footer.error()} is always set if the footer is not null.
      */
     void onError(@Nullable StreamFooter footer, Throwable throwable);
 }

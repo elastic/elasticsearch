@@ -30,6 +30,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverSleeps;
+import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.RestApiVersion;
@@ -66,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
@@ -381,6 +384,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     public void testConsumerFailureAfterTheQueryFinishedFailsTheAction() throws Exception {
         AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
         AtomicReference<Throwable> streamError = new AtomicReference<>();
+        AtomicReference<StreamFooter> errorFooter = new AtomicReference<>();
         CountDownLatch firstPage = new CountDownLatch(1);
         var consumer = new EsqlStreamListener() {
             @Override
@@ -400,6 +404,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
             @Override
             public void onError(StreamFooter footer, Throwable throwable) {
+                errorFooter.set(footer);
                 streamError.set(throwable);
             }
         };
@@ -419,7 +424,75 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         subscriptionRef.get().fail(failure);
 
         assertThat(streamError.get(), sameInstance(failure));
+        assertThat(errorFooter.get().error(), sameInstance(failure));
+        assertFalse(errorFooter.get().complete());
         expectThrows(ElasticsearchException.class, containsString("the consumer failed"), () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+    }
+
+    public void testConsumerDemandHoldsBackTheQuery() throws Exception {
+        int docCount = indexDocs();
+        AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
+        AtomicInteger pages = new AtomicInteger();
+        AtomicInteger rows = new AtomicInteger();
+        CountDownLatch completed = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscriptionRef.set(subscription);
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(Page page) {
+                pages.incrementAndGet();
+                rows.addAndGet(page.getPositionCount());
+                page.releaseBlocks();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {
+                completed.countDown();
+            }
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {}
+        };
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(request, consumer, false)
+        );
+
+        assertBusy(
+            () -> assertTrue(
+                client().admin()
+                    .cluster()
+                    .prepareListTasks()
+                    .setActions(DriverTaskRunner.ACTION_NAME)
+                    .setDetailed(true)
+                    .get()
+                    .getTasks()
+                    .stream()
+                    .anyMatch(task -> waitsForTheConsumer((DriverStatus) task.status()))
+            )
+        );
+        assertThat(pages.get(), equalTo(1));
+        assertFalse(future.isDone());
+
+        subscriptionRef.get().request(Long.MAX_VALUE);
+        future.actionGet(TEST_REQUEST_TIMEOUT);
+        safeAwait(completed);
+        assertThat(rows.get(), equalTo(docCount));
+    }
+
+    private static boolean waitsForTheConsumer(DriverStatus status) {
+        List<DriverSleeps.Sleep> sleeps = status.sleeps().last();
+        if (sleeps.isEmpty()) {
+            return false;
+        }
+        DriverSleeps.Sleep sleep = sleeps.getLast();
+        return sleep.isStillSleeping() && sleep.reason().equals("streaming_page_consumer");
     }
 
     public void testStoreOverflow() throws Exception {

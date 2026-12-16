@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ToXContent;
@@ -29,4 +30,23 @@ public record StreamFooter(
     @Nullable ChunkedToXContent profile,
     boolean complete,
     long failedPeakMemoryBytes
-) {}
+) {
+    /**
+     * Turns a success footer into a failure footer for a stream that failed after the footer was published,
+     * keeping its timing, warnings, completion info, clusters and profile.
+     */
+    public StreamFooter withError(Exception e) {
+        return new StreamFooter(
+            ExceptionsHelper.status(e).getStatus(),
+            tookMillis,
+            isPartial,
+            warnings,
+            completionInfo,
+            clusters,
+            e,
+            profile,
+            false,
+            failedPeakMemoryBytes
+        );
+    }
+}

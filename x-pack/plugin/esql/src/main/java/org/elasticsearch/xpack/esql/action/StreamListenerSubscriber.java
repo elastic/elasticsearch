@@ -106,7 +106,11 @@ public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
 
     @Override
     public void onError(Throwable throwable) {
-        listener.onError(publisher.footer(), throwable);
+        StreamFooter footer = publisher.footer();
+        if (footer != null && footer.error() == null) {
+            footer = footer.withError(throwable instanceof Exception e ? e : new RuntimeException(throwable));
+        }
+        listener.onError(footer, throwable);
     }
 
     @Override

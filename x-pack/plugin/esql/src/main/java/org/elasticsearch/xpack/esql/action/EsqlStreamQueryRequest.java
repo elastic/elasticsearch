@@ -31,11 +31,16 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
     private final boolean dropNullColumns;
     private final boolean unlimitedResults;
 
-    EsqlStreamQueryRequest(EsqlQueryRequest source, EsqlStreamListener streamListener, boolean dropNullColumns) {
+    public EsqlStreamQueryRequest(EsqlQueryRequest source, EsqlStreamListener streamListener, boolean dropNullColumns) {
         this(source, streamListener, dropNullColumns, false);
     }
 
-    EsqlStreamQueryRequest(EsqlQueryRequest source, EsqlStreamListener streamListener, boolean dropNullColumns, boolean unlimitedResults) {
+    public EsqlStreamQueryRequest(
+        EsqlQueryRequest source,
+        EsqlStreamListener streamListener,
+        boolean dropNullColumns,
+        boolean unlimitedResults
+    ) {
         super(source);
         this.streamSubscriber = new StreamListenerSubscriber(streamListener);
         this.dropNullColumns = dropNullColumns;

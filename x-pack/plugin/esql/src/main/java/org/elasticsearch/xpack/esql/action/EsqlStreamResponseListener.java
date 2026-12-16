@@ -426,25 +426,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
     }
 
-    /**
-     * Turns a success footer into a failure footer for a stream that failed after the footer was published,
-     * keeping its timing, warnings, completion info, clusters and profile.
-     */
-    private static StreamFooter footerWithError(StreamFooter footer, Exception e) {
-        return new StreamFooter(
-            ExceptionsHelper.status(e).getStatus(),
-            footer.tookMillis(),
-            footer.isPartial(),
-            footer.warnings(),
-            footer.completionInfo(),
-            footer.clusters(),
-            e,
-            footer.profile(),
-            false,
-            footer.failedPeakMemoryBytes()
-        );
-    }
-
     @Override
     public void onResponse(ActionResponse.Empty empty) {
         // Compute has finished; the footer was already delivered through publisher.completeWithFooter.
@@ -726,10 +707,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             decideTermination(terminationOf(e));
             if (footer == null) {
                 footer = fallbackFailureFooter(e);
-            } else if (footer.error() == null) {
-                // completeWithFooter ran, then the stream failed: the stored footer is a success footer, but the
-                // buffered pages were dropped, so it must be reported as a failure.
-                footer = footerWithError(footer, e);
             }
             ChunkedRestResponseBodyPart footerPart = new NdjsonFooterBodyPart(footer, false);
             if (responseSent == false) {
@@ -751,7 +728,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             decideTermination(failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
             ChunkedRestResponseBodyPart footerPart = failure == null
                 ? new NdjsonFooterBodyPart(footer, footer.complete())
-                : new NdjsonFooterBodyPart(footerWithError(footer, failure), false);
+                : new NdjsonFooterBodyPart(footer.withError(failure), false);
             if (responseSent == false) {
                 responseSent = true;
                 synchronized (continuationMonitor) {

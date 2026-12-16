@@ -978,7 +978,9 @@ public final class SplitDiscoveryPhase {
         // path partition value for such a row-derived column produces silently wrong answers. Keeping only conjuncts
         // whose every attribute reference resolves by id into exec.output() drops those shadowing filters; the split
         // provider's per-file matcher then sees only genuine partition/data-column predicates.
-        List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, exec.output());
+        // The fields of an expanded list are left out: every file would look as if it lacked them, and be skipped.
+        List<Attribute> fileColumns = exec.output().stream().filter(a -> exec.isBelowExpandedList(a.name()) == false).toList();
+        List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, fileColumns);
         Set<String> metadataColumnNames = ExternalMetadataColumns.metadataNames(exec.output());
 
         return new SplitDiscoveryContext(
@@ -1011,7 +1013,7 @@ public final class SplitDiscoveryPhase {
             null,
             traversal.pagedListing(),
             traversal.reducingScan(),
-            boundPruningConditions(exec.pruningConditions(), exec.output())
+            boundPruningConditions(exec.pruningConditions(), fileColumns)
         );
     }
 

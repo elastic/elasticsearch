@@ -147,6 +147,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -494,6 +495,49 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(captured.get(), notNullValue());
         assertThat(captured.get().sliceQueue(), notNullValue());
         assertThat(captured.get().sliceQueue().totalSlices(), equalTo(1));
+    }
+
+    private static final DatasetField ITEMS = DatasetField.list(
+        "items",
+        true,
+        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
+    );
+
+    private static ExternalSourceExec scanThatExpandsItems() {
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)
+        );
+        return new ExternalSourceExec(Source.EMPTY, "s3://test-bucket/f.parquet", "file", attributes, Map.of(), Map.of(), 10)
+            .withExpandedList(ITEMS);
+    }
+
+    /** Until a reader is told of the list, the scan must not run: it would return one row per file row. */
+    public void testScanThatExpandsAListIsNotRun() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(
+            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
+        );
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> planner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                scanThatExpandsItems(),
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            )
+        );
+        assertEquals("cannot read a scan that expands [items]", e.getMessage());
+        assertThat(captured.get(), nullValue());
+    }
+
+    public void testNoThresholdOnAFieldOfAnExpandedList() {
+        ExternalSourceExec scan = scanThatExpandsItems();
+        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "id"));
+        assertFalse(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "items.qty"));
+        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedList(null), "items.qty"));
     }
 
     /**

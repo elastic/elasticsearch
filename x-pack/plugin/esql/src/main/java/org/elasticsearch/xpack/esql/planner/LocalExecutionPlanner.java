@@ -1457,10 +1457,7 @@ public class LocalExecutionPlanner {
         if (sourceKey == null) {
             return null;
         }
-        // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
-        // values above the reader, so the reader's raw/file-unit bounds do not match the published
-        // unified-unit threshold. Disable side-channel pruning when the key column needs a cast.
-        if (externalSource.reconciliationCastColumnNames(Set.of(sourceKey.name())).isEmpty() == false) {
+        if (thresholdMatchesFileColumn(externalSource, sourceKey.name()) == false) {
             return null;
         }
         SharedMinCompetitive.Supplier supplier = preexisting != null
@@ -1469,6 +1466,16 @@ public class LocalExecutionPlanner {
         externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceKey.name(), leadingElementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
+    }
+
+    /**
+     * Whether the reader can compare a Top-N threshold on {@code columnName} with the file's own values. It cannot when
+     * {@code ColumnMapping} casts the column above the reader (e.g. DATETIME widened to DATE_NANOS), since the bounds are then
+     * in different units, nor for a field of an expanded list, which is not a column of the file.
+     */
+    static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
+        return externalSource.isBelowExpandedList(columnName) == false
+            && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
     /**
@@ -1585,7 +1592,7 @@ public class LocalExecutionPlanner {
         Attribute sourceSortAttribute = sourceOutput.get(0);
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory
             && sourceSortAttribute.id().equals(sortAttribute.id())
-            && externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty()) {
+            && thresholdMatchesFileColumn(externalSource, sourceSortAttribute.name())) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
             externalSourceFactory.setNumericThresholdSupplier(
                 thresholdSupplier,
@@ -2713,6 +2720,11 @@ public class LocalExecutionPlanner {
         // dataset bypasses that gate and is stopped only here, after its planning-time source resolution and split discovery
         // have run.
         Federation.ensureEnabled(settings);
+
+        if (externalSource.expandedList() != null) {
+            // No reader is told of the list, so the scan would return one row per file row.
+            throw new IllegalStateException("cannot read a scan that expands [" + externalSource.expandedList().name() + "]");
+        }
 
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());

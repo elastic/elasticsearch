@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -327,6 +328,32 @@ public class PushFiltersToSourceTests extends ESTestCase {
 
         assertThat(result, instanceOf(FilterExec.class));
         assertEquals(like, ((FilterExec) result).condition());
+    }
+
+    /** The stub accepts every conjunct, so only the rule keeps these from the reader, which refuses them. */
+    public void testHoldsBackFiltersBelowAnExpandedList() {
+        FieldAttribute id = fieldAttr("id");
+        FieldAttribute qty = fieldAttr("items.qty");
+        // Not requested: a file can have it, and the reader refuses a filter on it as well.
+        FieldAttribute sku = fieldAttr("items.sku");
+        Expression onId = new Equals(SRC, id, intLiteral(1));
+        Expression onQty = new Equals(SRC, qty, intLiteral(2));
+        Expression onSku = new Equals(SRC, sku, intLiteral(3));
+        Expression onBoth = new Or(SRC, onId, onQty);
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.INTEGER, true)))
+        );
+        ExternalSourceExec source = parquetSourceWithSplits(List.of(id, qty, sku)).withExpandedList(items);
+
+        FilterExec filter = new FilterExec(SRC, source, Predicates.combineAnd(List.of(onId, onQty, onSku, onBoth)));
+        FilterExec kept = as(applyRule(filter, registry(true)), FilterExec.class);
+        assertEquals(Predicates.combineAnd(List.of(onQty, onSku, onBoth)), kept.condition());
+        assertEquals(List.of(onId), as(kept.child(), ExternalSourceExec.class).pushedExpressions());
+
+        FilterExec onlyBelow = new FilterExec(SRC, source, onSku);
+        assertSame(onlyBelow, applyRule(onlyBelow, registry(true)));
     }
 
     private static Expression likeOn(FieldAttribute field, String pattern) {

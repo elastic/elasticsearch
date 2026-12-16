@@ -12,9 +12,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
-import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * What a scan that expands a list keeps in step: the list it has, with the element fields to read, and its columns. Each of
@@ -42,14 +43,14 @@ public final class ExpandedListFields {
         if (expandedList == null) {
             return null;
         }
-        List<String> paths = new ArrayList<>();
+        Set<String> namesInFile = new HashSet<>();
         for (Attribute column : columns) {
-            if (isBelow(expandedList, column.name(), renames)) {
-                String nameInFile = PhysicalNames.translate(column.name(), renames);
-                paths.add(DatasetField.ELEMENT_NAME + nameInFile.substring(expandedList.name().length()));
-            }
+            namesInFile.add(PhysicalNames.translate(column.name(), renames));
         }
-        return expandedList.pruneToExisting(paths);
+        // A leaf's path starts with the element's own name, which the column's name does not have.
+        return expandedList.retainLeaves(
+            path -> namesInFile.contains(expandedList.name() + path.substring(DatasetField.ELEMENT_NAME.length()))
+        );
     }
 
     /**

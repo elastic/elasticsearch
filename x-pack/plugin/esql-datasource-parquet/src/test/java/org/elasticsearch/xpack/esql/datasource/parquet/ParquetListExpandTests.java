@@ -738,17 +738,26 @@ public class ParquetListExpandTests extends ESTestCase {
     /** A breaker trip at each charge an expanding read makes surfaces as itself and leaves nothing charged, also while a row is split. */
     public void testBreakerTripReleasesEverything() throws IOException {
         byte[] file = write("standard", randomRows(60, true), 20_000, 30, i -> Integer.toString(i));
-        assertBreakerTripsReleaseEverything(reader(X, S), file, 11);
-        assertBreakerTripsReleaseEverything(reader(X, S), file, 2);
+        assertBreakerTripsReleaseEverything(reader(X, S), file, 11, false);
+        assertBreakerTripsReleaseEverything(reader(X, S), file, 2, false);
         ParquetPushedExpressions filter = new ParquetPushedExpressions(List.of(idIn(3, 55)));
-        assertBreakerTripsReleaseEverything(reader(X, S).withPushedFilter(filter), file, 11);
+        assertBreakerTripsReleaseEverything(reader(X, S).withPushedFilter(filter), file, 11, false);
     }
 
-    private void assertBreakerTripsReleaseEverything(ParquetFormatReader reader, byte[] file, int batchSize) throws IOException {
+    /** As a breaker trip, but an Error, as when the heap is full. */
+    public void testErrorReleasesEverything() throws IOException {
+        byte[] file = write("standard", randomRows(60, true), 20_000, 30, i -> Integer.toString(i));
+        assertBreakerTripsReleaseEverything(reader(X, S), file, 2, true);
+        ParquetPushedExpressions filter = new ParquetPushedExpressions(List.of(idIn(3, 55)));
+        assertBreakerTripsReleaseEverything(reader(X, S).withPushedFilter(filter), file, 11, true);
+    }
+
+    private void assertBreakerTripsReleaseEverything(ParquetFormatReader reader, byte[] file, int batchSize, boolean error)
+        throws IOException {
         FormatReadContext ctx = context(List.of("id", "code", "items.x", "items.s"), batchSize);
         int tripped = 0;
         for (int charge = 0;; charge++) {
-            TrippingBreaker tripping = new TrippingBreaker(charge);
+            TrippingBreaker tripping = new TrippingBreaker(charge, error);
             BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
             boolean completed = false;
             try (CloseableIterator<Page> it = reader.withBlockFactory(factory).read(storage(file), ctx)) {
@@ -756,7 +765,8 @@ public class ParquetListExpandTests extends ESTestCase {
                     it.next().releaseBlocks();
                 }
                 completed = true;
-            } catch (CircuitBreakingException e) {
+            } catch (CircuitBreakingException | OutOfMemoryError e) {
+                assertEquals(error, e instanceof OutOfMemoryError);
                 tripped++;
             }
             assertEquals("batch size " + batchSize + ", charge " + charge, 0, tripping.getUsed());
@@ -767,18 +777,23 @@ public class ParquetListExpandTests extends ESTestCase {
         assertThat(tripped, greaterThan(50));
     }
 
-    /** Trips once, at the {@code n}th charge. */
+    /** Trips once, at the {@code n}th charge, or throws an Error there. */
     private static final class TrippingBreaker extends LimitedBreaker {
         private int remaining;
+        private final boolean error;
 
-        TrippingBreaker(int n) {
+        TrippingBreaker(int n, boolean error) {
             super("tripping", ByteSizeValue.ofMb(256));
             this.remaining = n;
+            this.error = error;
         }
 
         @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
             if (bytes > 0 && remaining-- == 0) {
+                if (error) {
+                    throw new OutOfMemoryError("test");
+                }
                 throw new CircuitBreakingException("tripped", bytes, 0, Durability.TRANSIENT);
             }
             super.addEstimateBytesAndMaybeBreak(bytes, label);

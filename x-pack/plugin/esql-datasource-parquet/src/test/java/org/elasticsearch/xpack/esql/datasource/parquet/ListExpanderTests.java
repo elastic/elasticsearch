@@ -267,6 +267,15 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** A level no element can have, in a child that is not the reference, would bind the next value to the wrong element. */
+    public void testLevelAboveTheMaximumInAChildFails() {
+        PageReader x = pages(page(reps(0, 1, 0), defs(VALUE, VALUE, VALUE), 1));
+        PageReader y = pages(page(reps(0, 1, 0), defs(VALUE, VALUE + 1, VALUE), 1));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(Map.of("x", x, "y", y), 2, 64));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.y] in file [" + FILE + "]"));
+        assertThat(e.getMessage(), containsString("definition levels of [items.y]: level [5] is outside [0, 4]"));
+    }
+
     public void testRowGroupStartingInsideARowFails() {
         Map<String, PageReader> pages = Map.of("x", pages(page(reps(1, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
         assertMalformed("[items.x] starts the row group after row [100] inside a row", pages, 2);

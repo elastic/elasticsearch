@@ -10,11 +10,17 @@ package org.elasticsearch.xpack.esql.eql;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.document.DocumentField;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ConstantNullBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -45,6 +51,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
@@ -58,6 +65,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Unit tests for {@link EqlPageConverter}: they build an {@link EqlSearchResponse} (with fields-API values) by
@@ -183,15 +191,71 @@ public class EqlPageConverterTests extends ESTestCase {
     public void testAbsentFieldBecomesNull() {
         List<Attribute> schema = List.of(fieldAttribute("process.name", KEYWORD), fieldAttribute("process.pid", LONG));
         Event e0 = event(Map.of("process.name", List.of("alpha"))); // no pid
+        Event e1 = event(Map.of("process.name", List.of("beta")));
 
-        Page page = convert(eventResponse(List.of(e0)), EqlRelation.Mode.EVENT, schema);
+        Page page = convert(eventResponse(List.of(e0, e1)), EqlRelation.Mode.EVENT, schema);
         try {
-            assertBytesRefColumn(page, 0, "alpha");
-            LongBlock pid = page.getBlock(1);
-            assertTrue("absent field must be null", pid.isNull(0));
+            assertBytesRefColumn(page, 0, "alpha", "beta");
+            assertThat(page.getBlock(1), instanceOf(ConstantNullBlock.class));
+            assertEquals(2, page.getBlock(1).getPositionCount());
         } finally {
             page.releaseBlocks();
         }
+    }
+
+    public void testFirstValueAfterNullRowsKeepsItsPosition() {
+        List<Attribute> schema = List.of(fieldAttribute("process.name", KEYWORD), fieldAttribute("process.pid", LONG));
+        Event e0 = event(Map.of("process.name", List.of("alpha")));
+        Event e1 = event(Map.of("process.name", List.of("beta")));
+        Event e2 = event(Map.of("process.name", List.of("gamma"), "process.pid", List.of(300, 301)));
+        Event e3 = event(Map.of("process.name", List.of("delta"), "process.pid", List.of(400)));
+
+        Page page = convert(eventResponse(List.of(e0, e1, e2, e3)), EqlRelation.Mode.EVENT, schema);
+        try {
+            LongBlock pid = page.getBlock(1);
+            assertTrue(pid.isNull(0));
+            assertTrue(pid.isNull(1));
+            assertEquals(2, pid.getValueCount(2));
+            assertEquals(300L, pid.getLong(pid.getFirstValueIndex(2)));
+            assertEquals(301L, pid.getLong(pid.getFirstValueIndex(2) + 1));
+            assertEquals(400L, pid.getLong(pid.getFirstValueIndex(3)));
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    public void testColumnsAbsentFromEveryEventReserveNoValueArrays() {
+        int columns = 1_000;
+        int rows = 1_000;
+        List<Attribute> schema = IntStream.range(0, columns).mapToObj(c -> (Attribute) fieldAttribute("f" + c, LONG)).toList();
+        List<Event> events = IntStream.range(0, rows).mapToObj(r -> event(Map.of("f0", List.of(r)))).toList();
+        BlockFactory blockFactory = limitedBlockFactory(ByteSizeValue.ofMb(1));
+
+        Page page = convert(eventResponse(events), EqlRelation.Mode.EVENT, schema, blockFactory);
+        try {
+            assertEquals(rows, page.getPositionCount());
+            LongBlock f0 = page.getBlock(0);
+            assertEquals(rows - 1L, f0.getLong(f0.getFirstValueIndex(rows - 1)));
+            for (int c = 1; c < columns; c++) {
+                assertThat(page.getBlock(c), instanceOf(ConstantNullBlock.class));
+            }
+        } finally {
+            page.releaseBlocks();
+        }
+        assertEquals(0L, blockFactory.breaker().getUsed());
+    }
+
+    public void testCircuitBreakingWhileConvertingReleasesEveryBuilder() {
+        int columns = 20;
+        int rows = 1_000;
+        List<Attribute> schema = IntStream.range(0, columns)
+            .mapToObj(c -> (Attribute) fieldAttribute("f" + c, c % 2 == 0 ? LONG : KEYWORD))
+            .toList();
+        List<Event> events = IntStream.range(0, rows).mapToObj(r -> event(Map.of("f" + (r % columns), List.of(r)))).toList();
+        BlockFactory blockFactory = limitedBlockFactory(ByteSizeValue.ofKb(100));
+
+        expectThrows(CircuitBreakingException.class, () -> convert(eventResponse(events), EqlRelation.Mode.EVENT, schema, blockFactory));
+        assertEquals(0L, blockFactory.breaker().getUsed());
     }
 
     public void testUnsupportedColumnIsAllNull() {
@@ -616,10 +680,20 @@ public class EqlPageConverterTests extends ESTestCase {
         return new Event(index, id, source, fetched, false);
     }
 
+    private static BlockFactory limitedBlockFactory(ByteSizeValue limit) {
+        return BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, limit).withCircuitBreaking()).build();
+    }
+
     private static Page convert(EqlSearchResponse response, EqlRelation.Mode mode, List<Attribute> schema) {
-        Page page = EqlPageConverter.toPage(response, mode, schema, TestBlockFactory.getNonBreakingInstance());
-        response.decRef();
-        return page;
+        return convert(response, mode, schema, TestBlockFactory.getNonBreakingInstance());
+    }
+
+    private static Page convert(EqlSearchResponse response, EqlRelation.Mode mode, List<Attribute> schema, BlockFactory blockFactory) {
+        try {
+            return EqlPageConverter.toPage(response, mode, schema, blockFactory);
+        } finally {
+            response.decRef();
+        }
     }
 
     private static Event event(Map<String, ? extends List<?>> fields) {

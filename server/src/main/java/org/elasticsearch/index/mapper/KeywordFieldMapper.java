@@ -93,6 +93,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMaxBytesRefsFro
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMaxBytesRefsFromOrdsBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMinBytesRefsFromBinaryBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMinBytesRefsFromOrdsBlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.PresenceFromBytesRefDocValuesBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.Utf8CodePointsFromOrdsBlockLoader;
 import org.elasticsearch.index.query.AutomatonQueryWithDescription;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -1200,8 +1201,9 @@ public final class KeywordFieldMapper extends FieldMapper {
                         return new BytesRefsFromOrdsBlockLoader(name(), blContext.ordinalsByteSize(), preservesArrayOrder);
                     }
                 }
-                // Null for a sorted-set field, which only LENGTH can be here for; it resolves the sorted-set column first and never
-                // reaches the branch that reads this. The rest are either binary-only or take it inside a usesBinaryDocValues() arm.
+                // Null for a sorted-set field. LENGTH resolves the sorted-set column first and never reaches the branch that reads
+                // this, and IS_NOT_NULL takes null as sorted-set. The rest are either binary-only or take it inside a
+                // usesBinaryDocValues() arm.
                 BinaryDocValuesFormat binaryFormat = binaryFormat();
                 return switch (cfg.function()) {
                     // Only pushed down for binary doc values, so the framing is always known here - see supportsBlockLoaderFunction.
@@ -1222,6 +1224,8 @@ public final class KeywordFieldMapper extends FieldMapper {
                     case MV_MIN -> usesBinaryDocValues()
                         ? new MvMinBytesRefsFromBinaryBlockLoader(name(), binaryFormat)
                         : new MvMinBytesRefsFromOrdsBlockLoader(name(), blContext.ordinalsByteSize());
+                    // binaryFormat is null for sorted or sorted-set doc values, which the loader reads by ordinals.
+                    case IS_NOT_NULL -> new PresenceFromBytesRefDocValuesBlockLoader(name(), blContext.ordinalsByteSize(), binaryFormat);
                     default -> throw new UnsupportedOperationException("unknown fusion config [" + cfg.function() + "]");
                 };
             }
@@ -1259,7 +1263,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                 return switch (config.function()) {
                     // Only push BYTE_LENGTH to load if using doc values
                     case BYTE_LENGTH -> usesBinaryDocValues();
-                    case LENGTH, MV_MAX, MV_MIN -> true;
+                    case LENGTH, MV_MAX, MV_MIN, IS_NOT_NULL -> true;
                     default -> false;
                 };
             }

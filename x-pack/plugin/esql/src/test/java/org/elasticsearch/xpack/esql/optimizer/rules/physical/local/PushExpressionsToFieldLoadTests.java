@@ -225,6 +225,84 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertThat(firstNamePushed, hasSize(1));
     }
 
+    // ---- IS NOT NULL push tests ----
+
+    public void testIsNotNullInEval() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL has = last_name IS NOT NULL
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has
+            """);
+
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat("only presence is loaded", findExtracted(plan, "last_name"), empty());
+    }
+
+    /**
+     * The shape that motivates the push: a timestamp kept only for rows where any of several fields has a value, with the
+     * fields never read otherwise.
+     */
+    public void testIsNotNullInCaseFeedingStats() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL seen = CASE(first_name IS NOT NULL OR last_name IS NOT NULL, emp_no, null)
+            | STATS m = MAX(seen) BY languages
+            """);
+
+        assertThat(findPushedFields(plan, "first_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat(findExtracted(plan, "first_name"), empty());
+        assertThat(findExtracted(plan, "last_name"), empty());
+    }
+
+    /** A field read for its values anyway gains nothing from also loading its presence. */
+    public void testIsNotNullNotPushedWhenFieldIsAlsoRead() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL has = last_name IS NOT NULL, l = last_name
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has, l
+            """);
+
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+    }
+
+    public void testIsNotNullNotPushedWhenFieldIsAlsoAggregated() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL seen = CASE(last_name IS NOT NULL, emp_no, null)
+            | STATS m = MAX(seen), v = VALUES(last_name) BY languages
+            """);
+
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+    }
+
+    /** A filter on {@code IS NOT NULL} is answered by Lucene, not by loading presence. */
+    public void testIsNotNullInWhereNotPushed() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | WHERE last_name IS NOT NULL
+            | KEEP emp_no
+            """);
+
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+    }
+
+    public void testIsNotNullOnNonKeywordNotPushed() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL has = salary IS NOT NULL
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has
+            """);
+
+        assertThat(findPushedFields(plan, "salary", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+    }
+
     // ---- ROUND_TO push tests ----
 
     public void testRoundToInEval() {
@@ -1186,6 +1264,21 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
                     }
                 }
             });
+        });
+        return result;
+    }
+
+    /** The plain loads of {@code fieldName}: extracted for its values, not through a pushed function. */
+    private List<Attribute> findExtracted(PhysicalPlan plan, String fieldName) {
+        List<Attribute> result = new ArrayList<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            for (Attribute attr : extract.attributesToExtract()) {
+                if (attr instanceof FieldAttribute fa
+                    && fa.field() instanceof FunctionEsField == false
+                    && fa.fieldName().string().equals(fieldName)) {
+                    result.add(attr);
+                }
+            }
         });
         return result;
     }

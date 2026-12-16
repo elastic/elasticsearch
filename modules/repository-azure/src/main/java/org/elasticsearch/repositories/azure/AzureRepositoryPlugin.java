@@ -102,6 +102,7 @@ public class AzureRepositoryPlugin extends Plugin implements RepositoryPlugin, R
             AzureClientProvider.MAX_OPEN_CONNECTIONS,
             AzureClientProvider.OPEN_CONNECTION_TIMEOUT,
             AzureClientProvider.MAX_IDLE_TIME,
+            AzureClientProvider.PARTNER_ATTRIBUTION_ENABLED,
             AzureStorageSettings.ACCOUNT_SETTING,
             AzureStorageSettings.KEY_SETTING,
             AzureStorageSettings.SAS_TOKEN_SETTING,

@@ -21,6 +21,7 @@ import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -35,13 +36,16 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -50,14 +54,23 @@ import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
+import org.elasticsearch.xpack.esql.expression.predicate.Range;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
@@ -72,6 +85,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -80,6 +94,8 @@ import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -1805,23 +1821,34 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     private byte[] buildParquetWithoutDictionary(MessageType schema, int rowCount, IntFunction<Group> rowFactory) throws IOException {
-        return buildParquetWithoutDictionary(schema, rowCount, ParquetWriter.DEFAULT_BLOCK_SIZE, rowFactory);
+        return buildParquetWithoutDictionary(schema, rowCount, ParquetWriter.DEFAULT_BLOCK_SIZE, 0, rowFactory);
     }
 
     private byte[] buildParquetWithoutDictionary(MessageType schema, int rowCount, long rowGroupSize, IntFunction<Group> rowFactory)
         throws IOException {
+        return buildParquetWithoutDictionary(schema, rowCount, rowGroupSize, 0, rowFactory);
+    }
+
+    private byte[] buildParquetWithoutDictionary(
+        MessageType schema,
+        int rowCount,
+        long rowGroupSize,
+        int rowsPerGroup,
+        IntFunction<Group> rowFactory
+    ) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         OutputFile out = buildOutputFile(baos);
-        try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(out)
-                .withType(schema)
-                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .withDictionaryEncoding(false)
-                .withRowGroupSize(rowGroupSize)
-                .withPageSize(256)
-                .withConf(new PlainParquetConfiguration())
-                .build()
-        ) {
+        ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(out)
+            .withType(schema)
+            .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+            .withDictionaryEncoding(false)
+            .withRowGroupSize(rowGroupSize)
+            .withPageSize(256)
+            .withConf(new PlainParquetConfiguration());
+        if (rowsPerGroup > 0) {
+            builder.withRowGroupRowCountLimit(rowsPerGroup);
+        }
+        try (ParquetWriter<Group> writer = builder.build()) {
             for (int i = 0; i < rowCount; i++) {
                 writer.write(rowFactory.apply(i));
             }
@@ -2001,6 +2028,1518 @@ public class TwoPhaseReaderTests extends ESTestCase {
         } finally {
             pages.forEach(Page::releaseBlocks);
         }
+    }
+
+    private static FormatReadContext stagedContext(
+        List<Attribute> schema,
+        int batchSize,
+        @Nullable ErrorPolicy policy,
+        @Nullable Consumer<String> warningSink
+    ) {
+        FormatReadContext.Builder b = FormatReadContext.builder()
+            .projectedColumns(schema.stream().map(Attribute::name).toList())
+            .readSchema(schema)
+            .batchSize(batchSize);
+        if (policy != null) {
+            b.errorPolicy(policy);
+        }
+        if (warningSink != null) {
+            b.informationalWarningSink(warningSink);
+        }
+        return b.build();
+    }
+
+    private List<Page> readAllPagesWithContext(
+        ParquetFormatReader reader,
+        StorageObject obj,
+        FormatReadContext context,
+        @Nullable Consumer<CloseableIterator<Page>> beforeIterate
+    ) throws IOException {
+        List<Page> pages = new ArrayList<>();
+        try (CloseableIterator<Page> it = reader.read(obj, context)) {
+            if (beforeIterate != null) {
+                beforeIterate.accept(it);
+            }
+            while (it.hasNext()) {
+                pages.add(it.next());
+            }
+            return pages;
+        } catch (Throwable t) {
+            for (Page p : pages) {
+                try {
+                    p.releaseBlocks();
+                } catch (Throwable releaseEx) {
+                    t.addSuppressed(releaseEx);
+                }
+            }
+            throw t;
+        }
+    }
+
+    public void testResidualOrPruningBoundConjunctDeclinesAllMatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("tags")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("residual_coercion_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10)
+                .append("tags", 40)
+                .append("x", "0")
+                .append("payload", "not_a_long")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tagsAttr = new ReferenceAttribute(Source.EMPTY, "tags", DataType.INTEGER);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, tagsAttr, xAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null);
+        Expression mvGreater = new MvGreater(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER));
+
+        for (List<Expression> conjuncts : List.of(List.of(codeEq10, xGte40), List.of(codeEq10, mvGreater))) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(conjuncts);
+            for (boolean nativeAsync : List.of(false, true)) {
+                ParquetFormatReader strictReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushed
+                ).withDeclaredTypeColumns(Set.of("x", "payload"));
+                AtomicReference<OptimizedParquetColumnIterator> strictIter = new AtomicReference<>();
+                List<Page> strictPages = readAllPagesWithContext(
+                    strictReader,
+                    new CountingStorageObject(data, nativeAsync),
+                    stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                    it -> strictIter.set((OptimizedParquetColumnIterator) it)
+                );
+                try {
+                    assertEquals(0L, strictIter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(0, strictPages.stream().mapToInt(Page::getPositionCount).sum());
+                } finally {
+                    strictPages.forEach(Page::releaseBlocks);
+                }
+
+                List<String> warnings = new ArrayList<>();
+                ParquetFormatReader permissiveReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushed
+                ).withDeclaredTypeColumns(Set.of("x", "payload"));
+                AtomicReference<OptimizedParquetColumnIterator> permissiveIter = new AtomicReference<>();
+                List<Page> permissivePages = readAllPagesWithContext(
+                    permissiveReader,
+                    new CountingStorageObject(data, nativeAsync),
+                    stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                    it -> permissiveIter.set((OptimizedParquetColumnIterator) it)
+                );
+                try {
+                    assertEquals(0L, permissiveIter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(0, permissivePages.stream().mapToInt(Page::getPositionCount).sum());
+                    assertTrue("no coercion warning should be emitted for rejected rows: " + warnings, warnings.isEmpty());
+                } finally {
+                    permissivePages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+    }
+
+    public void testNegatedStartsWithWithNullsDoesNotLeakNullRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("negated_prefix_nulls_schema");
+
+        int rowCount = 256;
+        List<Integer> expectedCodes = new ArrayList<>();
+        List<String> expectedPayloads = new ArrayList<>();
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            String payload = "np_" + i;
+            Group g = new SimpleGroupFactory(schema).newGroup().append("code", 10).append("payload", payload);
+            if (i % 4 != 0) {
+                g.add("url", "zzz");
+                expectedCodes.add(10);
+                expectedPayloads.add(payload);
+            }
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute urlAttr = new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression notStartsWith = new Not(
+            Source.EMPTY,
+            new StartsWith(Source.EMPTY, urlAttr, new Literal(Source.EMPTY, new BytesRef("abc"), DataType.KEYWORD))
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, notStartsWith));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, nativeAsync),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(192, expectedCodes.size());
+                assertEquals(expectedCodes, intCodesInOrder(pages));
+                assertEquals(expectedPayloads, labelsInOrder(pages));
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testNegatedStartsWithOnRawBinaryWithInvalidUtf8DoesNotLeakRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("raw_binary")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("raw_binary_negated_prefix_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            SimpleGroupFactory f = new SimpleGroupFactory(schema);
+            Group g = f.newGroup().append("code", 10).append("payload", "p_" + i);
+            g.add("raw_binary", org.apache.parquet.io.api.Binary.fromConstantByteArray(new byte[] { (byte) 0xFF }));
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute rawAttr = new ReferenceAttribute(Source.EMPTY, "raw_binary", DataType.KEYWORD);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        // 0xFF sorts above U+FFFD (0xEF 0xBF 0xBD) in raw bytes, but sanitizes to U+FFFD at decode time.
+        Expression notStartsWith = new Not(
+            Source.EMPTY,
+            new StartsWith(Source.EMPTY, rawAttr, new Literal(Source.EMPTY, new BytesRef("\uFFFD"), DataType.KEYWORD))
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, notStartsWith));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, nativeAsync),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testDoubleDefaultOrderComparisonDoesNotBypassNanRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .columnOrder(ColumnOrder.typeDefined())
+            .named("d")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("double_nan_default_order_schema");
+
+        int rowCount = 256;
+        // On 9.6 without #168373, mixed-batch readBatchFiltered casts rejected rows in `payload` before filtering.
+        // Use valid numeric sentinel "999" on NaN rows in the mixed batch and verify no 999 leaks, plus an all-NaN
+        // file with "not_a_long" where survivorCount == 0 skips payload completely under both STRICT and PERMISSIVE.
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            boolean isNan = (i % 4 == 0);
+            return new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10)
+                .append("d", isNan ? Double.NaN : 6.0d)
+                .append("payload", isNan ? "999" : "100");
+        });
+        byte[] allNanData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("d", Double.NaN).append("payload", "not_a_long")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.DOUBLE);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, dAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression dGt5 = new GreaterThan(Source.EMPTY, dAttr, new Literal(Source.EMPTY, 5.0d, DataType.DOUBLE), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, dGt5));
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            ParquetFormatReader strictReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("payload"));
+            AtomicReference<OptimizedParquetColumnIterator> strictIter = new AtomicReference<>();
+            List<Page> strictPages = readAllPagesWithContext(
+                strictReader,
+                new CountingStorageObject(data, nativeAsync),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> strictIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, strictIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(192, strictPages.stream().mapToInt(Page::getPositionCount).sum());
+                assertAllLongPayloadsEqual(strictPages, 2, 100L);
+            } finally {
+                strictPages.forEach(Page::releaseBlocks);
+            }
+
+            AtomicReference<OptimizedParquetColumnIterator> allNanStrictIter = new AtomicReference<>();
+            List<Page> allNanStrictPages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                    .withDeclaredTypeColumns(Set.of("payload")),
+                new CountingStorageObject(allNanData, nativeAsync),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> allNanStrictIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, allNanStrictIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, allNanStrictPages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                allNanStrictPages.forEach(Page::releaseBlocks);
+            }
+
+            List<String> warnings = new ArrayList<>();
+            ParquetFormatReader permissiveReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                pushed
+            ).withDeclaredTypeColumns(Set.of("payload"));
+            AtomicReference<OptimizedParquetColumnIterator> permissiveIter = new AtomicReference<>();
+            List<Page> permissivePages = readAllPagesWithContext(
+                permissiveReader,
+                new CountingStorageObject(allNanData, nativeAsync),
+                stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                it -> permissiveIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, permissiveIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, permissivePages.stream().mapToInt(Page::getPositionCount).sum());
+                assertTrue("no coercion warning should be emitted for NaN rows: " + warnings, warnings.isEmpty());
+            } finally {
+                permissivePages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testDoubleComparisonsPreserveShortcutWhenNanCountZeroAndDeclineWhenPositive() throws Exception {
+        MessageType totalOrderSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .columnOrder(ColumnOrder.ieee754TotalOrder())
+            .named("d")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("double_total_order_schema");
+        MessageType typeOrderSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .columnOrder(ColumnOrder.typeDefined())
+            .named("d")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("double_type_order_schema");
+
+        int rowCount = 256;
+        byte[] totalOrderNoNan = buildParquetWithoutDictionary(
+            totalOrderSchema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(totalOrderSchema).newGroup().append("code", 10).append("d", 6.0d + (i % 2)).append("payload", "100")
+        );
+        byte[] typeOrderNoNan = buildParquetWithoutDictionary(
+            typeOrderSchema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(typeOrderSchema).newGroup().append("code", 10).append("d", 6.0d + (i % 2)).append("payload", "100")
+        );
+        byte[] typeOrderWithNan = buildParquetWithoutDictionary(typeOrderSchema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            boolean isNan = (i % 4 == 0);
+            return new SimpleGroupFactory(typeOrderSchema).newGroup()
+                .append("code", 10)
+                .append("d", isNan ? Double.NaN : 6.0d)
+                .append("payload", isNan ? "999" : "100");
+        });
+        byte[] totalOrderWithNan = buildParquetWithoutDictionary(totalOrderSchema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            boolean isNan = (i % 4 == 0);
+            return new SimpleGroupFactory(totalOrderSchema).newGroup()
+                .append("code", 10)
+                .append("d", isNan ? Double.NaN : 6.0d)
+                .append("payload", isNan ? "999" : "100");
+        });
+
+        // Assert footer ColumnOrder and nan_count directly on the TYPE_ORDER files.
+        PlainCompressionCodecFactory codecFactory = new PlainCompressionCodecFactory();
+        try {
+            try (
+                ParquetFileReader reader = ParquetFileReader.open(
+                    new ParquetStorageObjectAdapter(
+                        new CountingStorageObject(typeOrderNoNan, false),
+                        footerByteCache,
+                        NoopCircuitBreaker.INSTANCE
+                    ),
+                    PlainParquetReadOptions.builder(codecFactory).build()
+                )
+            ) {
+                ColumnChunkMetaData dChunk = reader.getRowGroups().get(0).getColumns().get(1);
+                assertEquals(ColumnOrder.typeDefined(), dChunk.getPrimitiveType().columnOrder());
+                assertTrue(dChunk.getStatistics().isNanCountSet());
+                assertEquals(0L, dChunk.getStatistics().getNanCount());
+            }
+            try (
+                ParquetFileReader reader = ParquetFileReader.open(
+                    new ParquetStorageObjectAdapter(
+                        new CountingStorageObject(typeOrderWithNan, false),
+                        footerByteCache,
+                        NoopCircuitBreaker.INSTANCE
+                    ),
+                    PlainParquetReadOptions.builder(codecFactory).build()
+                )
+            ) {
+                ColumnChunkMetaData dChunk = reader.getRowGroups().get(0).getColumns().get(1);
+                assertEquals(ColumnOrder.typeDefined(), dChunk.getPrimitiveType().columnOrder());
+                assertTrue(dChunk.getStatistics().isNanCountSet());
+                assertEquals(64L, dChunk.getStatistics().getNanCount());
+            }
+        } finally {
+            codecFactory.release();
+        }
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.DOUBLE);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, dAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression dGt5 = new GreaterThan(Source.EMPTY, dAttr, new Literal(Source.EMPTY, 5.0d, DataType.DOUBLE), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, dGt5));
+
+        // 1. IEEE_754_TOTAL_ORDER with nan_count == 0 and non-NaN bounds keeps all-match.
+        AtomicReference<OptimizedParquetColumnIterator> totalNoNanIter = new AtomicReference<>();
+        List<Page> totalNoNanPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("payload")),
+            new CountingStorageObject(totalOrderNoNan, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> totalNoNanIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(1L, totalNoNanIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowCount, totalNoNanPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            totalNoNanPages.forEach(Page::releaseBlocks);
+        }
+
+        // 2. TYPE_ORDER with explicit nan_count == 0 and non-NaN bounds keeps all-match (passes on main).
+        AtomicReference<OptimizedParquetColumnIterator> typeNoNanIter = new AtomicReference<>();
+        List<Page> typeNoNanPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("payload")),
+            new CountingStorageObject(typeOrderNoNan, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> typeNoNanIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(1L, typeNoNanIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowCount, typeNoNanPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            typeNoNanPages.forEach(Page::releaseBlocks);
+        }
+
+        // 3. TYPE_ORDER and IEEE_754_TOTAL_ORDER with positive nan_count decline without touching NaN payloads.
+        for (byte[] nanFile : List.of(typeOrderWithNan, totalOrderWithNan)) {
+            AtomicReference<OptimizedParquetColumnIterator> nanIter = new AtomicReference<>();
+            List<Page> nanPages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                    .withDeclaredTypeColumns(Set.of("payload")),
+                new CountingStorageObject(nanFile, true),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> nanIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, nanIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(192, nanPages.stream().mapToInt(Page::getPositionCount).sum());
+                assertAllLongPayloadsEqual(nanPages, 2, 100L);
+            } finally {
+                nanPages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testScalarEqAndMvContainsPreservesTriviallyPassesShortcut() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("tags")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("scalar_eq_mv_contains_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("tags", 40).append("payload", "m_" + i)
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tagsAttr = new ReferenceAttribute(Source.EMPTY, "tags", DataType.INTEGER);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression mvContains40 = new MvContains(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, mvContains40));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Page> pages = readAllPagesWithContext(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(data, true),
+            ctx,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testMvIntersectsAndClosedMvInRangePreserveAllMatchWhileHalfOpenDeclines() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("tags")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("mv_intersects_in_range_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("tags", 40).append("payload", "mv_" + i)
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tagsAttr = new ReferenceAttribute(Source.EMPTY, "tags", DataType.INTEGER);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression mvIntersects = new MvIntersects(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, List.of(40, 41), DataType.INTEGER));
+        Expression mvInRangeClosed = new MvInRange(
+            Source.EMPTY,
+            tagsAttr,
+            new Literal(Source.EMPTY, 40, DataType.INTEGER),
+            new Literal(Source.EMPTY, 41, DataType.INTEGER)
+        );
+        Expression mvInRangeHalfOpen = new MvInRange(
+            Source.EMPTY,
+            tagsAttr,
+            new Literal(Source.EMPTY, 40, DataType.INTEGER),
+            new Literal(Source.EMPTY, 41, DataType.INTEGER),
+            new MapExpression(
+                Source.EMPTY,
+                List.of(
+                    Literal.keyword(Source.EMPTY, "include_lower"),
+                    new Literal(Source.EMPTY, false, DataType.BOOLEAN),
+                    Literal.keyword(Source.EMPTY, "include_upper"),
+                    new Literal(Source.EMPTY, true, DataType.BOOLEAN)
+                )
+            )
+        );
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (Expression exactMv : List.of(mvIntersects, mvInRangeClosed)) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, exactMv));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, true),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        ParquetPushedExpressions halfOpenPushed = new ParquetPushedExpressions(List.of(codeEq10, mvInRangeHalfOpen));
+        AtomicReference<OptimizedParquetColumnIterator> halfOpenIter = new AtomicReference<>();
+        List<Page> halfOpenPages = readAllPagesWithContext(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(halfOpenPushed),
+            new CountingStorageObject(data, true),
+            ctx,
+            it -> halfOpenIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, halfOpenIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, halfOpenPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            halfOpenPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testMvGreaterAndMvLessIncludeBoundPreservesAllMatchWhileStrictDeclines() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("tags")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("mv_compare_include_bound_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("tags", 40).append("payload", "mc_" + i)
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tagsAttr = new ReferenceAttribute(Source.EMPTY, "tags", DataType.INTEGER);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression includeBoundOpt = new MapExpression(
+            Source.EMPTY,
+            List.of(Literal.keyword(Source.EMPTY, "include_bound"), new Literal(Source.EMPTY, true, DataType.BOOLEAN))
+        );
+        Expression mvGreaterIncl = new MvGreater(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER), includeBoundOpt);
+        Expression mvLessIncl = new MvLess(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER), includeBoundOpt);
+        Expression mvGreaterStrict = new MvGreater(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER));
+        Expression mvLessStrict = new MvLess(Source.EMPTY, tagsAttr, new Literal(Source.EMPTY, 40, DataType.INTEGER));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (Expression inclusive : List.of(mvGreaterIncl, mvLessIncl)) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, inclusive));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, true),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        for (Expression strict : List.of(mvGreaterStrict, mvLessStrict)) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, strict));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, true),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testUnsignedInt32DeclaredIntegerDeclinesAllMatchAndRetainsPruning() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .as(LogicalTypeAnnotation.intType(32, false))
+            .named("u")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("uint32_declared_int_schema");
+
+        int rowsPerGroup = 256;
+        // RG 0 holds unsigned 4294967295 (raw -1); RG 1 holds 5 (out of [-2, -1] unsigned range).
+        byte[] data = buildParquetWithoutDictionary(schema, rowsPerGroup * 2, 64L * 1024 * 1024, rowsPerGroup, i -> {
+            int rg = i / rowsPerGroup;
+            return new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10)
+                .append("u", rg == 0 ? -1 : 5)
+                .append("payload", "not_a_long");
+        });
+        assertEquals(List.of(256L, 256L), readRowGroupCounts(data));
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute uAttr = new ReferenceAttribute(Source.EMPTY, "u", DataType.INTEGER);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, uAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression mvContains = new MvContains(Source.EMPTY, uAttr, new Literal(Source.EMPTY, -1, DataType.INTEGER));
+        Expression mvIntersects = new MvIntersects(Source.EMPTY, uAttr, new Literal(Source.EMPTY, List.of(-1), DataType.INTEGER));
+        Expression mvInRange = new MvInRange(
+            Source.EMPTY,
+            uAttr,
+            new Literal(Source.EMPTY, -2, DataType.INTEGER),
+            new Literal(Source.EMPTY, -1, DataType.INTEGER)
+        );
+        Expression isNotNull = new IsNotNull(Source.EMPTY, uAttr);
+
+        // Value predicates on UINT_32 declared INTEGER: all-match must decline (no payload warning),
+        // while raw-stats pruning still skips RG 1 (verified via FailingChunkPrefetchStorageObject on RG 1).
+        List<long[]> rg1Chunks = columnChunkRanges(data).subList(3, 6);
+        for (Expression pred : List.of(mvContains, mvIntersects, mvInRange)) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, pred));
+            List<String> warnings = new ArrayList<>();
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            FailingChunkPrefetchStorageObject storageObj = new FailingChunkPrefetchStorageObject(data, true, rg1Chunks, 0L);
+            List<Page> pages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                    .withDeclaredTypeColumns(Set.of("u", "payload")),
+                storageObj,
+                stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+                assertTrue("RG 1 must be pruned by raw stats without reading chunks", storageObj.attemptedAsyncRequests.isEmpty());
+                assertEquals(0L, storageObj.syncChunkReads.get());
+                assertFalse("u coercion warning expected: " + warnings, warnings.isEmpty());
+                assertTrue(
+                    "payload must not be coerced when u decodes to null: " + warnings,
+                    warnings.stream().noneMatch(w -> w.contains("payload"))
+                );
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        // IS NOT NULL on UINT_32 declared INTEGER: all-match must also decline (no payload warning on RG 0).
+        byte[] rg0Only = buildParquetWithoutDictionary(
+            schema,
+            rowsPerGroup,
+            64L * 1024 * 1024,
+            rowsPerGroup,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("u", -1).append("payload", "not_a_long")
+        );
+        List<String> isNotNullWarnings = new ArrayList<>();
+        AtomicReference<OptimizedParquetColumnIterator> isNotNullIter = new AtomicReference<>();
+        List<Page> isNotNullPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                new ParquetPushedExpressions(List.of(codeEq10, isNotNull))
+            ).withDeclaredTypeColumns(Set.of("u", "payload")),
+            new CountingStorageObject(rg0Only, true),
+            stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, isNotNullWarnings::add),
+            it -> isNotNullIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, isNotNullIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, isNotNullPages.stream().mapToInt(Page::getPositionCount).sum());
+            assertTrue(
+                "payload must not be coerced when u decodes to null: " + isNotNullWarnings,
+                isNotNullWarnings.stream().noneMatch(w -> w.contains("payload"))
+            );
+        } finally {
+            isNotNullPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testTimestampMicrosRangeKeepsAllMatchForInRangeGroupAndDeclinesOverflowGroup() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("ts_micros_range_schema");
+
+        int rowsPerGroup = 256;
+        long baseMicros = 1_704_067_200_000_000L; // 2024-01-01T00:00:00Z
+        // RG 0: in-range timestamps [baseMicros, baseMicros + 255].
+        // RG 1: mixes in-range values with Long.MAX_VALUE (overflows date_nanos to null); sentinel payload on overflow rows.
+        byte[] data = buildParquetWithoutDictionary(schema, rowsPerGroup * 2, 64L * 1024 * 1024, rowsPerGroup, i -> {
+            int rg = i / rowsPerGroup;
+            int inGroup = i % rowsPerGroup;
+            boolean overflow = rg == 1 && (inGroup % 4 == 0);
+            long micros = overflow ? Long.MAX_VALUE : baseMicros + inGroup;
+            return new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10)
+                .append("ts", micros)
+                .append("payload", overflow ? "999" : "100");
+        });
+        assertEquals(List.of(256L, 256L), readRowGroupCounts(data));
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, tsAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression tsGte = new GreaterThanOrEqual(
+            Source.EMPTY,
+            tsAttr,
+            new Literal(Source.EMPTY, baseMicros * 1_000L, DataType.DATE_NANOS),
+            null
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, tsGte));
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            List<String> infoWarnings = new ArrayList<>();
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                    .withDeclaredTypeColumns(Set.of("payload")),
+                new CountingStorageObject(data, nativeAsync),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, infoWarnings::add),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                // RG 0 is proved in-range by decodeTemporalStat and takes the shortcut; RG 1 overflows and declines.
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowsPerGroup + 192, pages.stream().mapToInt(Page::getPositionCount).sum());
+                assertAllLongPayloadsEqual(pages, 2, 100L);
+                assertTrue(
+                    "expected date_nanos overflow warning on RG 1: " + infoWarnings,
+                    infoWarnings.stream().anyMatch(w -> w.contains("date_nanos"))
+                );
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        // IS NOT NULL over TIMESTAMP(MICROS) stays declined even on an in-range group.
+        byte[] inRangeOnly = buildParquetWithoutDictionary(
+            schema,
+            rowsPerGroup,
+            64L * 1024 * 1024,
+            rowsPerGroup,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("ts", baseMicros + i).append("payload", "100")
+        );
+        ParquetPushedExpressions isNotNullPushed = new ParquetPushedExpressions(List.of(codeEq10, new IsNotNull(Source.EMPTY, tsAttr)));
+        AtomicReference<OptimizedParquetColumnIterator> isNotNullIter = new AtomicReference<>();
+        List<Page> isNotNullPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(isNotNullPushed)
+                .withDeclaredTypeColumns(Set.of("payload")),
+            new CountingStorageObject(inRangeOnly, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> isNotNullIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, isNotNullIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowsPerGroup, isNotNullPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            isNotNullPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testPositiveRawBinaryStartsWithPreservesShortcut() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("raw_binary")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("raw_binary_positive_prefix_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("raw_binary", "abc_" + i).append("payload", "p_" + i)
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute rawAttr = new ReferenceAttribute(Source.EMPTY, "raw_binary", DataType.KEYWORD);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression startsWith = new StartsWith(Source.EMPTY, rawAttr, new Literal(Source.EMPTY, new BytesRef("abc"), DataType.KEYWORD));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, startsWith));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, nativeAsync),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testNegatedReplacementPrefixOnStringAnnotatedInvalidUtf8DoesNotLeakRows() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("s")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("string_annotated_invalid_utf8_negated_prefix_schema");
+
+        int rowCount = 256;
+        byte[] data = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            SimpleGroupFactory f = new SimpleGroupFactory(schema);
+            Group g = f.newGroup().append("code", 10).append("payload", "p_" + i);
+            g.add("s", org.apache.parquet.io.api.Binary.fromConstantByteArray(new byte[] { (byte) 0xFF }));
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute sAttr = new ReferenceAttribute(Source.EMPTY, "s", DataType.KEYWORD);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        // STRING annotation does not stop UTF-8 sanitization of raw 0xFF into U+FFFD at decode time.
+        Expression notStartsWith = new Not(
+            Source.EMPTY,
+            new StartsWith(Source.EMPTY, sAttr, new Literal(Source.EMPTY, new BytesRef("\uFFFD"), DataType.KEYWORD))
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, notStartsWith));
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+                new CountingStorageObject(data, nativeAsync),
+                ctx,
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testPlainInt64AndTimestampMicrosDeclaredDatePreserveAllMatch() throws Exception {
+        MessageType plainInt64Schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("dt")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("plain_int64_declared_date_schema");
+        MessageType microsSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named("dt")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("ts_micros_declared_date_schema");
+
+        int rowCount = 256;
+        long baseMillis = 1_704_067_200_000L; // 2024-01-01T00:00:00Z
+        byte[] plainInt64Data = buildParquetWithoutDictionary(
+            plainInt64Schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(plainInt64Schema).newGroup()
+                .append("code", 10)
+                .append("dt", baseMillis + i)
+                .append("payload", "100")
+        );
+        byte[] microsData = buildParquetWithoutDictionary(
+            microsSchema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(microsSchema).newGroup()
+                .append("code", 10)
+                .append("dt", (baseMillis + i) * 1_000L)
+                .append("payload", "100")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute dtAttr = new ReferenceAttribute(Source.EMPTY, "dt", DataType.DATETIME);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, dtAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression dtGte = new GreaterThanOrEqual(Source.EMPTY, dtAttr, new Literal(Source.EMPTY, baseMillis, DataType.DATETIME), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, dtGte));
+
+        for (byte[] fileData : List.of(plainInt64Data, microsData)) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                    .withDeclaredTypeColumns(Set.of("dt", "payload")),
+                new CountingStorageObject(fileData, true),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testPlainInt64DeclaredUnsignedLongKeepsAllMatchWhenMinNonNegativeAndDeclinesNegativeMin() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("u")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("plain_int64_declared_unsigned_long_schema");
+
+        int rowCount = 256;
+        byte[] nonNegativeData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("u", 1L).append("payload", "100")
+        );
+        byte[] negativeMinData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("u", -1L).append("payload", "not_a_long")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute uAttr = new ReferenceAttribute(Source.EMPTY, "u", DataType.UNSIGNED_LONG);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, uAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression uInOne = new In(
+            Source.EMPTY,
+            uAttr,
+            List.of(new Literal(Source.EMPTY, ParquetColumnDecoding.encodeUnsignedLong(1L), DataType.UNSIGNED_LONG))
+        );
+        ParquetPushedExpressions pushedPos = new ParquetPushedExpressions(List.of(codeEq10, uInOne));
+
+        // Non-negative plain INT64 declared unsigned_long keeps the singleton IN shortcut (passes on main).
+        AtomicReference<OptimizedParquetColumnIterator> posIter = new AtomicReference<>();
+        List<Page> posPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushedPos)
+                .withDeclaredTypeColumns(Set.of("u", "payload")),
+            new CountingStorageObject(nonNegativeData, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> posIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(1L, posIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowCount, posPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            posPages.forEach(Page::releaseBlocks);
+        }
+
+        // Negative-min plain INT64 declared unsigned_long declines all-match for both EQ and IS NOT NULL
+        // (avoids touching payload on rows where exactToUnsignedLong(-1L) nulls/fails).
+        Expression uEqMax = new Equals(
+            Source.EMPTY,
+            uAttr,
+            new Literal(Source.EMPTY, ParquetColumnDecoding.encodeUnsignedLong(-1L), DataType.UNSIGNED_LONG),
+            null
+        );
+        Expression uIsNotNull = new IsNotNull(Source.EMPTY, uAttr);
+        for (Expression pred : List.of(uEqMax, uIsNotNull)) {
+            ParquetPushedExpressions pushedNeg = new ParquetPushedExpressions(List.of(codeEq10, pred));
+            List<String> warnings = new ArrayList<>();
+            AtomicReference<OptimizedParquetColumnIterator> negIter = new AtomicReference<>();
+            List<Page> negPages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushedNeg)
+                    .withDeclaredTypeColumns(Set.of("u", "payload")),
+                new CountingStorageObject(negativeMinData, true),
+                stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                it -> negIter.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, negIter.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, negPages.stream().mapToInt(Page::getPositionCount).sum());
+                assertTrue(
+                    "payload must not be coerced when u fails unsigned_long cast: " + warnings,
+                    warnings.stream().noneMatch(w -> w.contains("payload"))
+                );
+            } finally {
+                negPages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testOrderedAsciiBinaryComparisonPreservesShortcutWhileNonAsciiDeclines() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("s")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("ordered_ascii_binary_schema");
+
+        int rowCount = 256;
+        byte[] asciiData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("s", "b_" + i).append("payload", "42")
+        );
+        byte[] malformedData = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            SimpleGroupFactory f = new SimpleGroupFactory(schema);
+            Group g = f.newGroup().append("code", 10).append("payload", "not_a_long");
+            g.add("s", org.apache.parquet.io.api.Binary.fromConstantByteArray(new byte[] { (byte) 0xFF }));
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute sAttr = new ReferenceAttribute(Source.EMPTY, "s", DataType.KEYWORD);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        List<Attribute> attrs = List.of(codeAttr, sAttr, new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG));
+
+        // Pure-ASCII ordered comparisons preserve all-match on BINARY columns.
+        for (Expression asciiPred : List.of(
+            new GreaterThan(Source.EMPTY, sAttr, new Literal(Source.EMPTY, new BytesRef("a"), DataType.KEYWORD), null),
+            new Not(Source.EMPTY, new LessThan(Source.EMPTY, sAttr, new Literal(Source.EMPTY, new BytesRef("b"), DataType.KEYWORD), null)),
+            new Range(
+                Source.EMPTY,
+                sAttr,
+                new Literal(Source.EMPTY, new BytesRef("b"), DataType.KEYWORD),
+                true,
+                new Literal(Source.EMPTY, new BytesRef("c"), DataType.KEYWORD),
+                false,
+                ZoneOffset.UTC
+            )
+        )) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, asciiPred));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                    .withPushedFilter(pushed),
+                new CountingStorageObject(asciiData, true),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        // Non-ASCII ordered literal: raw 0xFF > EF BF BF (U+FFFF), while sanitized U+FFFD < U+FFFF.
+        // Declining all-match leaves the row evaluator to reject rows before payload coercion.
+        Expression nonAsciiGt = new GreaterThan(
+            Source.EMPTY,
+            sAttr,
+            new Literal(Source.EMPTY, new BytesRef("\uFFFF"), DataType.KEYWORD),
+            null
+        );
+        ParquetPushedExpressions pushedNonAscii = new ParquetPushedExpressions(List.of(codeEq10, nonAsciiGt));
+        List<String> warnings = new ArrayList<>();
+        AtomicReference<OptimizedParquetColumnIterator> nonAsciiIter = new AtomicReference<>();
+        List<Page> nonAsciiPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushedNonAscii),
+            new CountingStorageObject(malformedData, true),
+            stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+            it -> nonAsciiIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, nonAsciiIter.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, nonAsciiPages.stream().mapToInt(Page::getPositionCount).sum());
+            assertTrue(warnings.isEmpty());
+        } finally {
+            nonAsciiPages.forEach(Page::releaseBlocks);
+        }
+
+        // Mixed ASCII/non-ASCII NOT Range: pin upper-literal check; keyword Range defers row filtering to FilterExec (nonAsciiGt covers 0
+        // rows/warnings).
+        Expression notMixedRange = new Not(
+            Source.EMPTY,
+            new Range(
+                Source.EMPTY,
+                sAttr,
+                new Literal(Source.EMPTY, new BytesRef("a"), DataType.KEYWORD),
+                true,
+                new Literal(Source.EMPTY, new BytesRef("\uFFFF"), DataType.KEYWORD),
+                true,
+                ZoneOffset.UTC
+            )
+        );
+        ParquetPushedExpressions pushedNotRange = new ParquetPushedExpressions(List.of(codeEq10, notMixedRange));
+        AtomicReference<OptimizedParquetColumnIterator> notRangeIter = new AtomicReference<>();
+        List<Page> notRangePages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushedNotRange),
+            new CountingStorageObject(malformedData, true),
+            stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+            it -> notRangeIter.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, notRangeIter.get().rowGroupsWithTrivialFilter());
+            assertFalse(pushedNotRange.toTranslatedFilter(schema, java.util.Map.of()).allConjunctsExact());
+        } finally {
+            notRangePages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testPositiveReplacementCharStartsWithAndEqPreservesShortcutWhileNegatedDeclines() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("s")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("replacement_char_direction_schema");
+
+        int rowCount = 256;
+        byte[] validReplacementPrefixData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("s", "\uFFFD").append("payload", "42")
+        );
+        byte[] malformedData = buildParquetWithoutDictionary(schema, rowCount, 64L * 1024 * 1024, rowCount, i -> {
+            SimpleGroupFactory f = new SimpleGroupFactory(schema);
+            Group g = f.newGroup().append("code", 10).append("payload", "not_a_long");
+            g.add("s", org.apache.parquet.io.api.Binary.fromConstantByteArray(new byte[] { (byte) 0xFF }));
+            return g;
+        });
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute sAttr = new ReferenceAttribute(Source.EMPTY, "s", DataType.KEYWORD);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Literal replLit = new Literal(Source.EMPTY, new BytesRef("\uFFFD"), DataType.KEYWORD);
+        Literal okLit = new Literal(Source.EMPTY, new BytesRef("ok"), DataType.KEYWORD);
+        List<Attribute> attrs = List.of(codeAttr, sAttr, new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG));
+
+        for (Expression posPred : List.of(
+            new StartsWith(Source.EMPTY, sAttr, replLit),
+            new Equals(Source.EMPTY, sAttr, replLit, null),
+            new In(Source.EMPTY, sAttr, List.of(okLit, replLit)),
+            new MvContains(Source.EMPTY, sAttr, replLit),
+            new MvIntersects(
+                Source.EMPTY,
+                sAttr,
+                new Literal(Source.EMPTY, List.of(new BytesRef("ok"), new BytesRef("\uFFFD")), DataType.KEYWORD)
+            )
+        )) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, posPred));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                    .withPushedFilter(pushed),
+                new CountingStorageObject(validReplacementPrefixData, true),
+                stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(1L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        for (Expression negPred : List.of(
+            new NotEquals(Source.EMPTY, sAttr, replLit, null),
+            new Not(Source.EMPTY, new Equals(Source.EMPTY, sAttr, replLit, null)),
+            new Not(Source.EMPTY, new In(Source.EMPTY, sAttr, List.of(okLit, replLit))),
+            new Not(Source.EMPTY, new StartsWith(Source.EMPTY, sAttr, replLit))
+        )) {
+            ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, negPred));
+            List<String> warnings = new ArrayList<>();
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Page> pages = readAllPagesWithContext(
+                (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                    .withPushedFilter(pushed),
+                new CountingStorageObject(malformedData, true),
+                stagedContext(attrs, 256, ErrorPolicy.PERMISSIVE, warnings::add),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+                assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+                assertTrue(warnings.isEmpty());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    public void testOutOfRangeDateComparisonAndInDoNotWrap() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .as(LogicalTypeAnnotation.dateType())
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("out_of_range_date_schema");
+
+        int rowCount = 256;
+        byte[] dayZeroData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("ts", 0).append("payload", "not_a_long")
+        );
+
+        long twoTo32DaysMillis = 371_085_174_374_400_000L; // (1L << 32) * 86_400_000L
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression tsGteOverflow = new GreaterThanOrEqual(
+            Source.EMPTY,
+            tsAttr,
+            new Literal(Source.EMPTY, twoTo32DaysMillis, DataType.DATETIME),
+            null
+        );
+        List<Attribute> attrs = List.of(codeAttr, tsAttr, new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG));
+
+        CountingStorageObject gteStorage = new CountingStorageObject(dayZeroData, true);
+        assertNull(new ParquetPushedExpressions(List.of(tsGteOverflow)).toTranslatedFilter(schema, java.util.Map.of()).predicate());
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, tsGteOverflow));
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Page> pages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushed),
+            gteStorage,
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, pages.stream().mapToInt(Page::getPositionCount).sum());
+            assertThat(gteStorage.totalBytesRead.get(), greaterThan(0L));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+
+        // Complement: ts < 2^32 days keeps the day-0 row group and returns every day-0 row.
+        Expression tsLtOverflow = new LessThan(Source.EMPTY, tsAttr, new Literal(Source.EMPTY, twoTo32DaysMillis, DataType.DATETIME), null);
+        byte[] validPayloadData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup().append("code", 10).append("ts", 0).append("payload", "42")
+        );
+        List<Page> ltPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(new ParquetPushedExpressions(List.of(tsLtOverflow))),
+            new CountingStorageObject(validPayloadData, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> {}
+        );
+        try {
+            assertEquals(rowCount, ltPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            ltPages.forEach(Page::releaseBlocks);
+        }
+
+        // Out-of-range IN element (2^32 days) must be dropped rather than wrapping to day 0.
+        Expression tsInWrapped = new In(
+            Source.EMPTY,
+            tsAttr,
+            List.of(
+                new Literal(Source.EMPTY, 86_400_000L, DataType.DATETIME),
+                new Literal(Source.EMPTY, twoTo32DaysMillis, DataType.DATETIME)
+            )
+        );
+        ParquetPushedExpressions pushedIn = new ParquetPushedExpressions(List.of(codeEq10, tsInWrapped));
+        AtomicReference<OptimizedParquetColumnIterator> inIterRef = new AtomicReference<>();
+        List<Page> inPages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushedIn),
+            new CountingStorageObject(dayZeroData, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, null),
+            it -> inIterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, inIterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(0, inPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            inPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testInferredTimestampMicrosAsDatetimeNullFillsAndSuppressesAllMatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("inferred_micros_as_datetime_schema");
+
+        int rowCount = 256;
+        long baseMillis = 1_704_067_200_000L;
+        byte[] fileData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10)
+                .append("ts", (baseMillis + i) * 1_000L)
+                .append("payload", "100")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, tsAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression tsGte = new GreaterThanOrEqual(Source.EMPTY, tsAttr, new Literal(Source.EMPTY, baseMillis, DataType.DATETIME), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, tsGte));
+
+        assertFalse(pushed.toTranslatedFilter(schema, java.util.Map.of()).allConjunctsExact());
+        assertTrue(pushed.toTranslatedFilter(schema, java.util.Map.of(), Set.of("ts")).allConjunctsExact());
+
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> warnings = new ArrayList<>();
+        // "ts" is intentionally NOT in declaredTypeColumns: simulates first_file_wins inferred DATETIME drifting to TIMESTAMP(MICROS).
+        List<Page> pages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushed),
+            new CountingStorageObject(fileData, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, warnings::add),
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            assertFalse(warnings.isEmpty());
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    private List<Long> readRowGroupCounts(byte[] parquetData) throws IOException {
+        PlainCompressionCodecFactory codecFactory = new PlainCompressionCodecFactory();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(
+                    new CountingStorageObject(parquetData, false),
+                    footerByteCache,
+                    NoopCircuitBreaker.INSTANCE
+                ),
+                PlainParquetReadOptions.builder(codecFactory).build()
+            )
+        ) {
+            return reader.getRowGroups().stream().map(BlockMetaData::getRowCount).toList();
+        } finally {
+            codecFactory.release();
+        }
+    }
+
+    private static List<Integer> intCodesInOrder(List<Page> pages) {
+        List<Integer> codes = new ArrayList<>();
+        for (Page page : pages) {
+            IntBlock block = page.getBlock(0);
+            for (int i = 0; i < block.getPositionCount(); i++) {
+                codes.add(block.isNull(i) ? null : block.getInt(i));
+            }
+        }
+        return codes;
+    }
+
+    private static void assertAllLongPayloadsEqual(List<Page> pages, int blockIdx, long expected) {
+        for (Page page : pages) {
+            LongBlock block = page.getBlock(blockIdx);
+            for (int i = 0; i < block.getPositionCount(); i++) {
+                assertFalse(block.isNull(i));
+                assertEquals(expected, block.getLong(i));
+            }
+        }
+    }
+
+    private static List<String> labelsInOrder(List<Page> pages) {
+        List<String> labels = new ArrayList<>();
+        BytesRef scratch = new BytesRef();
+        for (Page page : pages) {
+            BytesRefBlock label = page.getBlock(1);
+            for (int i = 0; i < label.getPositionCount(); i++) {
+                if (label.isNull(i)) {
+                    labels.add(null);
+                } else {
+                    labels.add(label.getBytesRef(label.getFirstValueIndex(i), scratch).utf8ToString());
+                }
+            }
+        }
+        return labels;
     }
 
     private static String repeat(char c, int n) {

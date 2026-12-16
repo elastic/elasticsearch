@@ -86,7 +86,8 @@ import static org.elasticsearch.xpack.esql.plugin.ComputeService.LOCAL_CLUSTER;
  *     start by.
  * </pre>
  * If the query is stopped or the parent exchange is already finished ({@code LIMIT} satisfied), the visit completes the node without
- * {@code runCompute} / {@code executePlan}. Failure cancels the root task; remaining nodes observe that and fail without starting new work.
+ * {@code runCompute} / {@code executePlan}; a stopped skip marks the response partial. Failure cancels the root task; remaining nodes
+ * observe that and fail without starting new work.
  * <p>
  * When the root merge fetches, after the cut of a {@code FORK}, the leaves send the documents of their rows instead of some of their
  * columns. Every leaf tracks the contexts its data nodes keep in the one tracker the root's fetch frees them with. A leaf finishes
@@ -221,7 +222,15 @@ final class SubPlansExecutor {
     }
 
     private boolean outputFinished(ExecutionMerge parent) {
-        return execInfo.isStopped() || (parent != null && parent.exchange.isFinished());
+        if (parent != null && parent.exchange.isFinished()) {
+            return true;
+        }
+        if (execInfo.isStopped()) {
+            // marked before the skip completes the branch: STOP may find the root exchange taking no more input by then
+            execInfo.markPartial();
+            return true;
+        }
+        return false;
     }
 
     private abstract sealed class ExecutionNode permits ExecutionLeaf, ExecutionMerge {

@@ -123,7 +123,10 @@ class KibanaOwnedReservedRoleDescriptors {
                 // To cancel tasks and delete async searches
                 "cancel_task",
                 // To toggle logs streams activation
-                "cluster:admin/streams/logs/toggle" },
+                "cluster:admin/streams/logs/toggle",
+                // To write usage to the on-prem usage store, and to read its totals
+                "cluster:admin/xpack/metering/usage/write",
+                "cluster:admin/xpack/metering/usage/totals" },
             new RoleDescriptor.IndicesPrivileges[] {
                 // System indices defined in KibanaPlugin
                 RoleDescriptor.IndicesPrivileges.builder()

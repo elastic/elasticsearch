@@ -484,7 +484,8 @@ public class ScheduledUsageReporterTests extends ESTestCase {
 
     public void testTheBuilderDecidesWhetherASnapshotHasUsage() {
         ScheduledUsageReporter reporter = reporter(10);
-        // The components add up to zero, so the snapshot says it is empty, but a builder that ignores negative components has usage.
+        // A negative component counts as zero when the components are added, so this snapshot has 2 ms of usage: the reporter hands
+        // every drained snapshot to the builder, which alone decides whether it holds usage.
         accumulator.nextUsage = Map.of(Outcome.SUCCESS, new CpuComponents(-2_000_000, 0, 2_000_000, 0));
 
         reporter.tick(at("2026-11-23T10:05:00Z"));

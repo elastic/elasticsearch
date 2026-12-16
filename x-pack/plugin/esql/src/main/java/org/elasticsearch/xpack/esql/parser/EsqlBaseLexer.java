@@ -480,14 +480,14 @@ public class EsqlBaseLexer extends LexerConfig {
   private boolean DEV_LOOKUP_sempred(RuleContext _localctx, int predIndex) {
     switch (predIndex) {
     case 9:
-      return EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled();
+      return this.isDevVersion();
     }
     return true;
   }
   private boolean DEV_NESTED_EXPAND_sempred(RuleContext _localctx, int predIndex) {
     switch (predIndex) {
     case 10:
-      return this.isDevVersion();
+      return EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled();
     }
     return true;
   }

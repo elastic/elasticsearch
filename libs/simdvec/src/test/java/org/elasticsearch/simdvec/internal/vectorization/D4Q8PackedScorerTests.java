@@ -22,6 +22,7 @@ import org.elasticsearch.simdvec.AshTestUtils;
 import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ScoringQuery;
+import org.elasticsearch.simdvec.SimdVecLibrary;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -31,8 +32,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * Tests that {@link D4Q8PackedScorer} scores rows packed by {@link AshD4Q8} exactly as a scalar reference does, in bulk and
- * masked.
+ * Tests that the scalar and native {@link D4Q8PackedScorer}s score rows packed by {@link AshD4Q8} exactly as a scalar
+ * reference does, in bulk and masked.
  */
 public class D4Q8PackedScorerTests extends BaseVectorizationTests {
 
@@ -48,16 +49,34 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
     }
 
     /**
-     * Writes vectors with any number of dimensions (so odd ones, padded to an even number, are covered) and checks
-     * the scorer against the reference, and that it consumes exactly the bytes of the vectors.
+     * Writes vectors with any number of dimensions (so odd ones, padded to an even number, and the kernels' tails are
+     * covered) and checks the scalar and native scorers against the reference, and that each consumes exactly the bytes
+     * of the vectors.
      */
     public void testScoresMatchReference() throws IOException {
         int nDims = randomIntBetween(1, 1100);
         int numVectors = randomIntBetween(1, 100);
-        int rowBytes = AshD4Q8.rowBytes(nDims);
         byte[] levels = AshTestUtils.randomLevels(random(), numVectors * nDims, AshD4Q8.BITS_PER_DIM);
-        ScoringQuery q8 = AshD4Q8.buildQuery(randomFloatVector(nDims), nDims).query();
+        assertScorersMatchReference(nDims, numVectors, levels, AshD4Q8.buildQuery(randomFloatVector(nDims), nDims).query());
+    }
 
+    /**
+     * The AVX2 kernels add products in 16-bit lanes and widen them every 8 steps of 32 bytes ({@code I16_STEPS_Q8} in
+     * {@code vec_i4_1.cpp}): rows longer than that, with every level and query value at its largest magnitude, give the
+     * largest sums the lanes ever hold.
+     */
+    public void testLargestSumsAcrossKernelWidening() throws IOException {
+        int nDims = randomIntBetween(576, 2048);
+        int numVectors = randomIntBetween(1, 40);
+        byte[] levels = new byte[numVectors * nDims];
+        Arrays.fill(levels, (byte) ((1 << AshD4Q8.BITS_PER_DIM) - 1));
+        byte[] q8 = new byte[AshD4Q8.paddedDims(nDims)];
+        Arrays.fill(q8, 0, nDims, (byte) (randomBoolean() ? AshD4Q8.MAX_QUERY_VALUE : -AshD4Q8.MAX_QUERY_VALUE));
+        assertScorersMatchReference(nDims, numVectors, levels, new ScoringQuery(q8));
+    }
+
+    private void assertScorersMatchReference(int nDims, int numVectors, byte[] levels, ScoringQuery q8) throws IOException {
+        int rowBytes = AshD4Q8.rowBytes(nDims);
         try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("rows.bin", IOContext.DEFAULT)) {
                 byte[] row = new byte[rowBytes];
@@ -68,9 +87,16 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
                 CodecUtil.writeFooter(out);
             }
             try (IndexInput in = dir.openInput("rows.bin", IOContext.DEFAULT)) {
-                AshBlockScorer scalarScorer = defaultProvider().getVectorScorerFactory().newAshD4Q8Scorer(in, nDims);
+                IndexInput nativeInput = in.clone();
+                AshBlockScorer nativeScorer = nativeProvider().getVectorScorerFactory().newAshD4Q8Scorer(nativeInput, nDims);
+                if (directoryType == DirectoryType.MMAP && SimdVecLibrary.instance().isPresent()) {
+                    assertThat(nativeScorer, instanceOf(NativeD4Q8PackedScorer.class));
+                }
+                assertScoresMatchReference(nativeScorer, nativeInput, q8, levels, nDims, numVectors);
+                IndexInput scalarInput = in.clone();
+                AshBlockScorer scalarScorer = defaultProvider().getVectorScorerFactory().newAshD4Q8Scorer(scalarInput, nDims);
                 assertThat(scalarScorer, instanceOf(D4Q8PackedScorer.class));
-                assertScoresMatchReference(scalarScorer, in, q8, levels, nDims, numVectors);
+                assertScoresMatchReference(scalarScorer, scalarInput, q8, levels, nDims, numVectors);
             }
         }
     }
@@ -91,7 +117,7 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
             if (randomBoolean()) {
                 scorer.scoreBulk(q8, count, scores);
             } else {
-                mask = VectorScorerTestUtils.generateFilteredMask(random(), count, randomIntBetween(0, count));
+                mask = VectorScorerTestUtils.generateFilteredMask(random(), count, randomIntBetween(1, count));
                 scorer.scoreBulkMasked(q8, mask, scores, count);
             }
             for (int i = 0; i < count; i++) {

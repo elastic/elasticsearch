@@ -26,11 +26,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Contains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
@@ -52,6 +54,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -800,8 +803,8 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
      *
      * <p>DO NOT change this assertion without auditing every path that consumes
      * {@code ParquetPushedExpressions} — the trivially-passes shortcut in
-     * {@code OptimizedParquetColumnIterator} relies on {@code hasYesConjunctOutsideFilterPredicate}
-     * being able to detect this exact split.
+     * {@code OptimizedParquetColumnIterator} relies on {@code TranslatedFilter#allConjunctsExact()}
+     * detecting that a YES conjunct is outside the translated {@code FilterPredicate}.
      */
     public void testWildcardLikeAsSeparateConjunctWithEqualsRecheckedOnly() {
         Attribute url = attr("url", DataType.KEYWORD);
@@ -1528,6 +1531,79 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult ipResult = support.pushFilters(List.of(ipOr));
         assertTrue(ipResult.hasPushedFilter());
         assertNull(((ParquetPushedExpressions) ipResult.pushedFilter()).toFilterPredicate(schema));
+    }
+
+    // --- CIDR_MATCH pushdown (PR4a: late materialization RECHECK) ---
+
+    public void testCidrMatchPushedAsRecheck() {
+        Attribute ipCol = attr("src_ip", DataType.IP);
+        Attribute ipCol2 = attr("dst_ip", DataType.IP);
+        Attribute kwCol = attr("tag", DataType.KEYWORD);
+        Literal v4Cidr = keywordLit("10.0.0.0/8");
+        Literal v4Subnet = keywordLit("10.0.0.0/24");
+        Literal v6Cidr = keywordLit("2001:db8::/32");
+        Literal singleIp = keywordLit("10.0.0.7");
+        Literal textCidr = new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.TEXT);
+
+        List<Expression> rootCidrExprs = List.of(
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(v4Cidr)),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(v4Subnet, v6Cidr)),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(singleIp)),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(textCidr)),
+            new Not(Source.EMPTY, new CIDRMatch(Source.EMPTY, ipCol, List.of(v4Cidr)))
+        );
+        for (Expression expr : rootCidrExprs) {
+            assertEquals("Expected RECHECK for " + expr, FilterPushdownSupport.Pushability.RECHECK, support.canPush(expr));
+            assertFalse("CIDR_MATCH must stay RECHECK (not YES): " + expr, ParquetFilterPushdownSupport.isFullyEvaluable(expr));
+            assertFalse("Root CIDR must not qualify as pre-IP: " + expr, ParquetFilterPushdownSupport.canConvertWithoutIp(expr));
+            FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(expr));
+            assertTrue("Expected pushed filter for " + expr, result.hasPushedFilter());
+            assertEquals("Expected remainder for RECHECK: " + expr, List.of(expr), result.remainder());
+            assertEquals(Set.of("src_ip"), ((ParquetPushedExpressions) result.pushedFilter()).predicateColumnNames());
+        }
+
+        // Nested CIDR_MATCH inside compounds keeps parent recursive admission without pulling the CIDR column
+        Expression compoundOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new Equals(Source.EMPTY, ipCol, keywordLit("10.0.0.1"), null),
+                new CIDRMatch(Source.EMPTY, ipCol2, List.of(v4Cidr))
+            ),
+            new Equals(Source.EMPTY, kwCol, keywordLit("a"), null)
+        );
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(compoundOr));
+        FilterPushdownSupport.PushdownResult compoundResult = support.pushFilters(List.of(compoundOr));
+        assertTrue(compoundResult.hasPushedFilter());
+        assertEquals(Set.of("src_ip", "tag"), ((ParquetPushedExpressions) compoundResult.pushedFilter()).predicateColumnNames());
+    }
+
+    public void testCidrMatchDeclineGuards() {
+        Attribute ipCol = attr("src_ip", DataType.IP);
+        Attribute kwCol = attr("tag", DataType.KEYWORD);
+        List<Expression> declined = List.of(
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("::ffff:10.0.0.0/104"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.1/33"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("not-a-cidr"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit(""))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(new Literal(Source.EMPTY, null, DataType.KEYWORD))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.0/8"), keywordLit("not-a-cidr"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(new Literal(Source.EMPTY, List.of(new BytesRef("10.0.0.0/8")), DataType.KEYWORD))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(new Concat(Source.EMPTY, keywordLit("10.0.0.0"), List.of(keywordLit("/8"))))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(attr("cidr_col", DataType.KEYWORD))),
+            new CIDRMatch(Source.EMPTY, virtualAttr("_file.name", DataType.IP), List.of(keywordLit("10.0.0.0/8"))),
+            new CIDRMatch(Source.EMPTY, attr("kw", DataType.KEYWORD), List.of(keywordLit("10.0.0.0/8"))),
+            new Or(
+                Source.EMPTY,
+                new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.0/8"))),
+                new Equals(Source.EMPTY, kwCol, keywordLit("a"), null)
+            ),
+            new Not(Source.EMPTY, new Not(Source.EMPTY, new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.0/8")))))
+        );
+        for (Expression expr : declined) {
+            assertEquals("Expected NO for " + expr, FilterPushdownSupport.Pushability.NO, support.canPush(expr));
+            assertFalse("Expected no push for " + expr, support.pushFilters(List.of(expr)).hasPushedFilter());
+        }
     }
 
     // --- helpers ---

@@ -1259,6 +1259,13 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY_SHORT_FORMS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name after the
+         * join that neither side outputs is nullified or loaded on the left side only, a name inside the subquery follows the mode
+         * there, and under {@code LOAD_ALL} the {@code _unmapped_fields} column comes from the left side only.
+         */
+        JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -4694,6 +4701,14 @@ public class EsqlCapabilities {
         FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
+         * subqueries, in its warning about the columns it left unchanged. One that is always null, such as a field of a type ES|QL
+         * does not support, is still skipped without a warning.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
+         */
+        FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of
@@ -5243,7 +5258,7 @@ public class EsqlCapabilities {
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
-         * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
+         * per row and a last line (with {@code complete}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
          * Also covers the body fields {@code max_rows} and {@code max_bytes}, which end the response early, and
          * {@code store}, of which only {@code none} is accepted.
@@ -5328,9 +5343,9 @@ public class EsqlCapabilities {
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
-         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         * for "no filter on this".
          */
-        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+        PARAM_ANY_VALUE,
 
         /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
@@ -5450,6 +5465,16 @@ public class EsqlCapabilities {
          * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
          */
         FIX_SCORE_AND_OR_NULL_SIDE,
+
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
+
+        /**
+         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
+         */
+        USAGE_DIRECT_CLIENTS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

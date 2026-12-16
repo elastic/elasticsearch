@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedStar;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -1385,6 +1386,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     /**
      * Parses a {@code METADATA} clause into its declared fields, rejecting a duplicate declaration at the offending
      * field's source. Shared by {@code FROM} and the {@code EQL} source command, which declare metadata identically.
+     * Every name is left unresolved: what it means depends on the source it is read from, which the analyzer decides.
      */
     private List<NamedExpression> visitMetadataFields(EsqlBaseParser.MetadataContext metadataCtx) {
         Map<String, NamedExpression> metadataMap = new LinkedHashMap<>();
@@ -1392,7 +1394,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             for (var c : metadataCtx.UNQUOTED_SOURCE()) {
                 String id = c.getText();
                 Source src = source(c);
-                NamedExpression a = metadataMap.put(id, MetadataAttribute.create(src, id));
+                NamedExpression a = metadataMap.put(id, new UnresolvedMetadataAttributeExpression(src, id));
                 if (a != null) {
                     throw new ParsingException(src, "metadata field [" + id + "] already declared [" + a.source().source() + "]");
                 }

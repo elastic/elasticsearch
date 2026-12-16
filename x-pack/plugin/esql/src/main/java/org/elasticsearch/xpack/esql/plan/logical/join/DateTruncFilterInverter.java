@@ -36,12 +36,21 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
  * Sound inversion rule for {@link DateTrunc} under {@link ValueSet} and {@link RangeBounds} in fixed-offset zones
  * ({@link java.time.zone.ZoneRules#isFixedOffset()}).
  * <p>
- * Calendar intervals ({@code 1 day}, {@code 1 week}, months, quarters, years) are supported only for
- * {@code DATE_NANOS}: its {@code [0, DateUtils.MAX_NANOSECOND]} domain maps via {@link DateUtils#toMilliSeconds}
- * to {@code [0, 9_223_372_036_854]} ms (1970–2262), so {@code offset.utcToLocalTime} ({@code ±18h}) and
+ * Calendar intervals ({@code 1 day}, {@code 1 week}, months, quarters, years) are supported for {@code DATE_NANOS}:
+ * its {@code [0, DateUtils.MAX_NANOSECOND]} domain maps via {@link DateUtils#toMilliSeconds} to
+ * {@code [0, 9_223_372_036_854]} ms (1970–2262), so {@code offset.utcToLocalTime} ({@code ±18h}) and
  * {@code DateUtils.roundFloor} / calendar {@code DateUtils.round*} cannot wrap signed {@code long}
- * ({@code Rounding.java:992}, {@code DateUtils.java:362-520}). Calendar intervals on {@code DATETIME} are declined
- * because {@code DateUtils.roundFloor} wraps near {@code Long.MIN_VALUE}.
+ * ({@code Rounding.java:992}, {@code DateUtils.java:362-520}).
+ * <p>
+ * On {@code DATETIME}, only {@code Period.ofDays(1)} is admitted among calendar intervals. Day rounding computes
+ * {@code x - r (mod 2^64)} with {@code 0 <= r < D = 86_400_000} ({@code Rounding.java:992},
+ * {@code LocalTimeOffset.java:100-114}, {@code DateUtils.java:362-368}), so any wrapped result lands within
+ * {@code M = D + |offsetMs|} of a signed edge. Requiring both {@code RangeBounds} endpoints and every endpoint or
+ * {@code ValueSet} target in {@code (Long.MIN_VALUE + M, Long.MAX_VALUE - M)} excludes all wrapped outputs and
+ * leaves room for the endpoint floor and successor, each at most one day away including the offset conversion. The
+ * remaining calendar shapes (week, single/multi-month, quarter, year) are outside this guard; in particular,
+ * multi-month {@code DateUtils.roundIntervalMonthOfYear} computes the month index in {@code int} and overflows into
+ * the interior ({@code DateUtils.java:439-471}).
  * <p>
  * Fixed-duration intervals on {@code DATETIME} apply a conservative symmetric margin
  * {@code safeRadius = 2 * fixedMs + |offsetMs|} around {@code Long.MIN_VALUE}/{@code Long.MAX_VALUE}, declining
@@ -53,6 +62,7 @@ final class DateTruncFilterInverter implements Rule {
 
     static final DateTruncFilterInverter INSTANCE = new DateTruncFilterInverter();
     private static final long NANOS_PER_MILLI = 1_000_000L;
+    private static final long DAY_MILLIS = 86_400_000L;
     private static final long MAX_NANOS_MILLIS = DateUtils.MAX_NANOSECOND / NANOS_PER_MILLI;
 
     private DateTruncFilterInverter() {}
@@ -84,19 +94,32 @@ final class DateTruncFilterInverter implements Rule {
                 : (((Period) interval).getDays() > 1 && ((Period) interval).getDays() != 7
                     ? TimeUnit.DAYS.toMillis(((Period) interval).getDays())
                     : 0L);
-            if ((type == DATETIME && fixedMs == 0L) || fixedMs > Long.MAX_VALUE / 4) {
+            boolean isOneDayCalendar = interval instanceof Period p && Period.ofDays(1).equals(p);
+            if ((type == DATETIME && fixedMs == 0L && isOneDayCalendar == false) || fixedMs > Long.MAX_VALUE / 4) {
                 return StepResult.UNSUPPORTED;
             }
             Rounding.Prepared rounding = DateTrunc.createRounding(interval, zone, null, null);
-            long offsetMs = fixedMs > 0L ? zone.getRules().getOffset(Instant.EPOCH).getTotalSeconds() * 1000L : 0L;
-            long safeRadius = type == DATETIME ? 2L * fixedMs + (offsetMs < 0L ? -offsetMs : offsetMs) : 0L;
+            long offsetMs = type == DATETIME && (fixedMs > 0L || isOneDayCalendar)
+                ? zone.getRules().getOffset(Instant.EPOCH).getTotalSeconds() * 1000L
+                : 0L;
+            long absOffsetMs = offsetMs < 0L ? -offsetMs : offsetMs;
+            long safeRadius = type == DATETIME ? (isOneDayCalendar ? DAY_MILLIS + absOffsetMs : 2L * fixedMs + absOffsetMs) : 0L;
             return switch (constraint) {
                 case ValueSet vs -> invertValueSet(trunc.source(), operand, type, rounding, safeRadius, vs);
-                case RangeBounds rb -> invertRangeBounds(trunc.source(), operand, type, rounding, safeRadius, offsetMs, rb);
+                case RangeBounds rb -> invertRangeBounds(
+                    trunc.source(),
+                    operand,
+                    type,
+                    rounding,
+                    safeRadius,
+                    offsetMs,
+                    isOneDayCalendar,
+                    rb
+                );
             };
         } catch (IllegalArgumentException | ArithmeticException | DateTimeException e) {
             // Calendar nextRoundingValue can overflow Year (plusYears) or Instant.toEpochMilli on extreme intervals;
-            // pre-1970 truncateToMonths cases are already excluded by declining calendar intervals on DATETIME.
+            // pre-1970 truncateToMonths cases are already excluded because multi-month intervals are declined on DATETIME.
             return StepResult.UNSUPPORTED;
         }
     }
@@ -140,9 +163,10 @@ final class DateTruncFilterInverter implements Rule {
         Rounding.Prepared rounding,
         long safeRadius,
         long offsetMs,
+        boolean requireBothBounds,
         RangeBounds rb
     ) {
-        if (safeRadius > 0L && (rb.upper() == null || (rb.lower() == null && offsetMs != 0L))) {
+        if (safeRadius > 0L && (rb.upper() == null || (rb.lower() == null && (requireBothBounds || offsetMs != 0L)))) {
             return StepResult.UNSUPPORTED;
         }
         Bound newLower = null;

@@ -86,4 +86,4 @@ teardown:
       indices.get_mapping:
         index: logs-elasticsearch.querylog-default
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter: { type: date_range } }
-  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256 } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256, index: false } }

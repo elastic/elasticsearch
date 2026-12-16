@@ -321,6 +321,10 @@ public class ExpansionPlanTests extends ESTestCase {
             "Cannot expand [items] in [" + FILE + "]: the file has two columns with the path [items.list.element.a.b]",
             e.getMessage()
         );
+        // Another column of the element gives the levels.
+        MessageType withOther = MessageTypeParser.parseMessageType(collection("standard", "optional int64 z; " + fields, false));
+        ExpansionPlan counted = ExpansionPlan.resolve(withOther, request("items"), FILE).plan();
+        assertArrayEquals(new String[] { "items", "list", "element", "z" }, counted.reference().descriptor().getPath());
 
         String twice = collection("standard", "optional group twice { optional int64 x; optional int64 x; }", false);
         e = expectThrows(

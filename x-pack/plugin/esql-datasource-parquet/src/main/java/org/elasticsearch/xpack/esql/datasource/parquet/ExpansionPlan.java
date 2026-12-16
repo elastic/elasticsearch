@@ -211,13 +211,32 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
      * outside an inner list, then the narrowest.
      */
     private static ColumnInfo countLeaf(List<ColumnDescriptor> fileColumns, String[] elementPath, String column, String fileLocation) {
-        ColumnDescriptor best = fileColumns.stream()
-            .filter(desc -> isBelow(desc.getPath(), elementPath))
+        List<ColumnDescriptor> below = fileColumns.stream().filter(desc -> isBelow(desc.getPath(), elementPath)).toList();
+        if (below.isEmpty()) {
+            throw refusal(column, fileLocation, "its element has no columns");
+        }
+        // The reader finds a column by its dotted path, so one that shares its path with another cannot be read.
+        Set<String> seen = new HashSet<>();
+        Set<String> shared = new HashSet<>();
+        for (ColumnDescriptor leaf : fileColumns) {
+            String path = String.join(".", leaf.getPath());
+            if (seen.add(path) == false) {
+                shared.add(path);
+            }
+        }
+        ColumnDescriptor best = below.stream()
+            .filter(desc -> shared.contains(String.join(".", desc.getPath())) == false)
             .min(
                 Comparator.comparingInt(ColumnDescriptor::getMaxRepetitionLevel)
                     .thenComparingInt(desc -> widthRank(desc.getPrimitiveType().getPrimitiveTypeName()))
             )
-            .orElseThrow(() -> refusal(column, fileLocation, "its element has no columns"));
+            .orElseThrow(
+                () -> refusal(
+                    column,
+                    fileLocation,
+                    "the file has two columns with the path [" + String.join(".", below.get(0).getPath()) + "]"
+                )
+            );
         return ColumnInfo.of(best, ParquetFormatReader.convertParquetTypeToEsql(best.getPrimitiveType()), null);
     }
 

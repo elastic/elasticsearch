@@ -131,7 +131,7 @@ final class ListExpander implements Releasable {
                     values.skipRows(entries);
                     return null;
                 }
-                return kept.some == null
+                return kept.all()
                     ? values.readBatch(entries, blockFactory)
                     : values.readSurvivors(entries, blockFactory, kept.some, kept.count);
             } catch (RuntimeException e) {
@@ -186,8 +186,7 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * The entries of a batch that are in rows that are kept, in ascending order. One class with an array that can be absent, and
-     * not one class for each of all, some and none: {@link #entry} is asked for every entry of a batch.
+     * The entries of a batch that are in rows that are kept, in ascending order: all of them, some or none.
      */
     private static final class KeptEntries {
         static final KeptEntries NONE = new KeptEntries(new int[0], 0);
@@ -204,6 +203,10 @@ final class ListExpander implements Releasable {
 
         static KeptEntries all(int entries) {
             return new KeptEntries(null, entries);
+        }
+
+        boolean all() {
+            return some == null;
         }
 
         /** The {@code i}th kept entry, as its place in the batch. */

@@ -488,11 +488,18 @@ public class ParquetListExpandTests extends ESTestCase {
             rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem((long) e, "s")).toList());
         }
         byte[] file = write("standard", rows, 20_000, 50, i -> i == 9 ? "bad" : "1");
+        // With 3, the bad row goes over four batches.
+        for (int batchSize : new int[] { 3, 1000 }) {
+            assertErrorBudgetCountsOutputRows(file, batchSize);
+        }
+    }
+
+    private void assertErrorBudgetCountsOutputRows(byte[] file, int batchSize) throws IOException {
         for (ErrorPolicy enough : List.of(new ErrorPolicy(10, false), new ErrorPolicy(Long.MAX_VALUE, 0.1, false))) {
-            assertEquals(90, readWithDeclaredCode(file, between(1, 1000), enough).size());
+            assertEquals(90, readWithDeclaredCode(file, batchSize, enough).size());
         }
         for (ErrorPolicy tooFew : List.of(new ErrorPolicy(9, false), new ErrorPolicy(Long.MAX_VALUE, 0.09, false))) {
-            Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, between(1, 1000), tooFew));
+            Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, batchSize, tooFew));
             assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
         }
     }

@@ -143,13 +143,8 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 flatIndexThreshold,
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-                                IvfMergeConfigResolver.useCodecDefault()
-=======
                                 IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge,
                                 segmentBuildBreaker.get()
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                             );
                         }
                         IvfMergeConfigResolver nextMergeConfigResolver = diskbbq.autoCalibrate()
@@ -182,13 +177,8 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 flatIndexThreshold,
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-                                IvfMergeConfigResolver.useCodecDefault()
-=======
                                 IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge,
                                 segmentBuildBreaker.get()
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                             );
                         }
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()

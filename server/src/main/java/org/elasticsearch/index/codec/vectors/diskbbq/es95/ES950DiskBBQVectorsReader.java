@@ -9,11 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.es95;
 
-<<<<<<< HEAD
 import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
-import org.apache.lucene.index.ByteVectorValues;
-=======
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.SegmentReadState;

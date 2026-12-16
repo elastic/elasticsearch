@@ -16,14 +16,10 @@ import org.apache.lucene.codecs.hnsw.FlatVectorsFormat;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.search.TaskExecutor;
-<<<<<<< HEAD
-import org.elasticsearch.index.codec.vectors.VectorReadHints;
-import org.elasticsearch.index.codec.vectors.VectorWriteHints;
-=======
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
-import org.elasticsearch.index.codec.vectors.DirectIOCapableFlatVectorsFormat;
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
+import org.elasticsearch.index.codec.vectors.VectorReadHints;
+import org.elasticsearch.index.codec.vectors.VectorWriteHints;
 import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfFlushConfigSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
@@ -122,13 +118,8 @@ public class ES970DiskASHVectorsFormat extends KnnVectorsFormat {
             defaultFlatThreshold(DEFAULT_VECTORS_PER_CLUSTER),
             null,
             IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-            IvfMergeConfigResolver.useCodecDefault()
-=======
             IvfMergeConfigResolver.useCodecDefault(),
-            false,
             NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
         );
     }
 
@@ -144,24 +135,15 @@ public class ES970DiskASHVectorsFormat extends KnnVectorsFormat {
             defaultFlatThreshold(vectorPerCluster),
             sliceField,
             IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-            IvfMergeConfigResolver.useCodecDefault()
-=======
             IvfMergeConfigResolver.useCodecDefault(),
-            false,
             NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
         );
     }
 
     /**
      * @param ashConfigResolver supplies the ASH configuration for each field from its vector dimension
-<<<<<<< HEAD
-=======
-     * @param onDiskMerge whether merges use direct I/O for the raw vectors (the field's {@code on_disk_merge} option)
      * @param segmentBuildBreaker the breaker that flushes and merges reserve the memory of training a projection on; when it
      *        refuses, they write the segment with a projection that needs no training instead
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
      */
     public ES970DiskASHVectorsFormat(
         AshConfigResolver ashConfigResolver,
@@ -174,13 +156,8 @@ public class ES970DiskASHVectorsFormat extends KnnVectorsFormat {
         int flatVectorThreshold,
         String sliceField,
         IvfFlushConfigSource ivfFlushConfigSource,
-<<<<<<< HEAD
-        IvfMergeConfigResolver ivfMergeConfigResolver
-=======
         IvfMergeConfigResolver ivfMergeConfigResolver,
-        boolean onDiskMerge,
         CircuitBreaker segmentBuildBreaker
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
     ) {
         super(NAME);
         if (vectorPerCluster < MIN_VECTORS_PER_CLUSTER || vectorPerCluster > MAX_VECTORS_PER_CLUSTER) {

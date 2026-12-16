@@ -59,6 +59,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static org.apache.lucene.store.MMapDirectory.SHARED_ARENA_MAX_PERMITS_SYSPROP;
 
@@ -310,7 +311,7 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                     // we might run into trouble with files that are pendingDelete in one directory but still
                     // listed in listAll() from the other. We on the other hand don't want to list files from both dirs
                     // and intersect for perf reasons.
-                    IndexInput in = delegate.openInput(name, context);
+                    IndexInput in = delegate.openInput(name, confineTempStoredFieldsIndex(name, context));
                     // after a failed direct open, the input is mmap's like any other
                     return directIOException == null ? contextSpecific(name, context, in) : in;
                 } else {
@@ -419,14 +420,14 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 && context.hints().contains(FileDataHint.KNN_VECTORS);
         }
 
-<<<<<<< HEAD
         /**
          * Raw vector data, not the metadata written alongside it with the same context, which is far too small for direct I/O.
          * Compares the extension itself: files that are not Lucene's, such as recovery's temporary copies, pass through here.
          */
         static boolean isRawVectorFile(String name) {
             return LuceneFilesExtensions.VEC.getExtension().equals(getExtension(name));
-=======
+        }
+
         // LUCENE WORKAROUND (apache/lucene#16970): the sorted-flush reader of the temp stored fields index opens, reads and closes the
         // file on one thread, but its INDEX hint replaces the read-once hint, so mmap gives it a shared arena whose close is a
         // JVM-wide handshake. Restoring the hint gets a confined arena. Remove once Lucene 10.6.1 is adopted.
@@ -442,7 +443,6 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
             IOContext.FileOpenHint[] hints = Stream.concat(context.hints().stream(), Stream.of(ReadOnceHint.INSTANCE))
                 .toArray(IOContext.FileOpenHint[]::new);
             return context.withHints(hints);
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
         }
 
         static boolean useDelegate(String name, IOContext ioContext) {

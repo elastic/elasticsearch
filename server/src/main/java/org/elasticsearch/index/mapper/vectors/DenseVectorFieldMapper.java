@@ -3255,13 +3255,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         flatIndexThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-                        IvfMergeConfigResolver.useCodecDefault()
-=======
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge,
                         NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                     );
                 }
                 IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
@@ -3294,13 +3289,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         flatIndexThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-                        IvfMergeConfigResolver.useCodecDefault()
-=======
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge,
                         NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()

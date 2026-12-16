@@ -344,13 +344,8 @@ public class KnnIndexTester {
                         flatVectorThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-                        IvfMergeConfigResolver.useCodecDefault()
-=======
                         IvfMergeConfigResolver.useCodecDefault(),
-                        false,
                         NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                     );
                 } else {
                     var encoding = resolveQuantEncoding(quantizeBits, args.queryQuantizeBits());

@@ -314,10 +314,12 @@ public class StringColumnCompressionTests extends ESTestCase {
             )
         );
         final LogDocMergePolicy mergePolicy = new LogDocMergePolicy();
-        mergePolicy.setNoCFSRatio(0);
         mergePolicy.setMergeFactor(1000);
         config.setMergePolicy(mergePolicy);
         config.setUseCompoundFile(false);
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+        // forceMerge may pack .cfs under Lucene's 64MB default; need a 0-byte CompoundFormat cutoff
+        config.getCodec().compoundFormat().setShouldUseCompoundFile(false);
         return config;
     }
 

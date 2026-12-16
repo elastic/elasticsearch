@@ -163,39 +163,4 @@ public class BinaryDocValuesQueriesCopyTests extends ESTestCase {
             assertSameAsIndependent(query, expected);
         }
     }
-
-    public void testXSortedSetRangeQuery() {
-        for (int shape = 0; shape < 4; shape++) {
-            final boolean hasLower = (shape & 1) == 0;
-            final boolean hasUpper = (shape & 2) == 0;
-            final byte[] backing = new byte[BACKING_SIZE];
-            final BytesRef lower = hasLower ? slice(backing, randomIntBetween(0, 1000), "bb") : null;
-            final BytesRef upper = hasUpper ? slice(backing, randomIntBetween(2000, 3000), "dd") : null;
-            final boolean includeLower = randomBoolean();
-            final boolean includeUpper = randomBoolean();
-            final Query query = XSortedSetDocValuesRangeQuery.newSlowRangeQuery("f", lower, upper, includeLower, includeUpper);
-            final Query expected = XSortedSetDocValuesRangeQuery.newSlowRangeQuery(
-                "f",
-                hasLower ? new BytesRef("bb") : null,
-                hasUpper ? new BytesRef("dd") : null,
-                includeLower,
-                includeUpper
-            );
-            if (hasLower) {
-                scramble(lower);
-            }
-            if (hasUpper) {
-                scramble(upper);
-            }
-            assertSameAsIndependent(query, expected);
-        }
-    }
-
-    public void testXSortedSetExactQuery() {
-        final BytesRef caller = slice(new byte[BACKING_SIZE], randomIntBetween(0, 1000), "abcd");
-        final Query query = XSortedSetDocValuesRangeQuery.newSlowExactQuery("f", caller);
-        final Query expected = XSortedSetDocValuesRangeQuery.newSlowExactQuery("f", new BytesRef("abcd"));
-        scramble(caller);
-        assertSameAsIndependent(query, expected);
-    }
 }

@@ -388,13 +388,8 @@ public class LuceneSourceOperator extends LuceneOperator {
                 }
 
                 @Override
-<<<<<<< HEAD
                 public void consumeTermsMatching(Query q, String field, Supplier<ByteRunnable> automaton) {
-                    if (isCostlyToBuildScorer(q)) {
-=======
-                public void consumeTermsMatching(Query q, String field, Supplier<ByteRunAutomaton> automaton) {
                     if (predicate.test(q)) {
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
                         found[0] = true;
                     }
                 }

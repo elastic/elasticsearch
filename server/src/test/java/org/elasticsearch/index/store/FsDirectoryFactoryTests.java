@@ -8,6 +8,13 @@
  */
 package org.elasticsearch.index.store;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.StoredField;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.Directory;
@@ -25,6 +32,7 @@ import org.apache.lucene.store.NativeFSLockFactory;
 import org.apache.lucene.store.NoLockFactory;
 import org.apache.lucene.store.NoReuseHint;
 import org.apache.lucene.store.ReadAdvice;
+import org.apache.lucene.store.ReadOnceHint;
 import org.apache.lucene.store.SleepingLockWrapper;
 import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.apache.lucene.tests.mockfile.FilterPath;
@@ -125,8 +133,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         }
     }
 
-<<<<<<< HEAD
-=======
     /**
      * Sorted flushes read their temporary stored fields index on the flushing thread only, so it must be opened read-once to let
      * mmap confine it and avoid a shared arena close. This holds whether the hint comes from Lucene or from the directory.
@@ -222,7 +228,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         return failure.get();
     }
 
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
     private Directory newDirectory(Settings settings) throws IOException {
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("foo", settings);
         Path tempDir = createTempDir().resolve(idxSettings.getUUID()).resolve("0");

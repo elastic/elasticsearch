@@ -33,11 +33,8 @@ import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
-<<<<<<< HEAD
 import org.apache.lucene.util.IOFunction;
-=======
 import org.apache.lucene.util.packed.DirectWriter;
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;

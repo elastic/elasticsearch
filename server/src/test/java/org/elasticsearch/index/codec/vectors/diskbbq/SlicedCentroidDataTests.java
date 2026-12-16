@@ -14,7 +14,6 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.SortedDocValuesField;
@@ -103,9 +102,7 @@ public class SlicedCentroidDataTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(writer)) {
                 CodecReader leaf = (CodecReader) getOnlyLeafReader(reader);
                 KnnVectorsReader vectors = leaf.getVectorReader();
-                if (vectors instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                    vectors = fieldsReader.getFieldReader(VECTOR_FIELD);
-                }
+                vectors = vectors.unwrapReaderForField(VECTOR_FIELD);
                 IVFVectorsReader<?> ivf = (IVFVectorsReader<?>) vectors;
                 IVFVectorsReader.FieldEntry entry = ivf.fields.get(leaf.getFieldInfos().fieldInfo(VECTOR_FIELD).number);
                 assertEquals(SLICES, entry.numSlices());

@@ -1180,13 +1180,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             0,
             sliceField,
             IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-            IvfMergeConfigResolver.useCodecDefault()
-=======
             IvfMergeConfigResolver.useCodecDefault(),
-            false,
             NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
         );
         IndexWriterConfig iwc = segmentPerCommitConfig(localFormat);
         iwc.setIndexSort(new Sort(new SortField(sliceField, SortField.Type.STRING, false, SortField.STRING_LAST)));
@@ -1434,13 +1429,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             -1,
             null,
             IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-            IvfMergeConfigResolver.useCodecDefault()
-=======
             IvfMergeConfigResolver.useCodecDefault(),
-            false,
             NoopCircuitBreaker.INSTANCE
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
         );
     }
 

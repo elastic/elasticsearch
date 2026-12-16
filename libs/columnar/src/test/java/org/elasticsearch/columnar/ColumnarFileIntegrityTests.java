@@ -127,17 +127,12 @@ public class ColumnarFileIntegrityTests extends ESTestCase {
     /** Plain values of many lengths and several slots a document, so every file holds more than its header. */
     private static void write(Directory dir) throws IOException {
         final FieldType type = columnarBinaryFieldType();
-<<<<<<< HEAD
-        final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING)).setUseCompoundFile(false);
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
-        // forceMerge may pack .cfs under Lucene's 64MB default; need a 0-byte CompoundFormat cutoff
-        iwc.getCodec().compoundFormat().setShouldUseCompoundFile(false);
-=======
         final boolean nulls = randomBoolean();
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(formatFor(field -> ColumnarFieldType.STRING, nulls)))
             .setUseCompoundFile(false);
-        iwc.getMergePolicy().setNoCFSRatio(0.0);
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+        // forceMerge may pack .cfs under Lucene's 64MB default; need a 0-byte CompoundFormat cutoff
+        iwc.getCodec().compoundFormat().setShouldUseCompoundFile(false);
         try (IndexWriter writer = new IndexWriter(dir, iwc)) {
             for (int d = 0; d < 3000; d++) {
                 final List<BytesRef> slots = new ArrayList<>();

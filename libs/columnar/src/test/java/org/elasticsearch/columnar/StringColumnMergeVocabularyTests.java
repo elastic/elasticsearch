@@ -953,12 +953,7 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
     ) throws IOException {
         final LogDocMergePolicy mergePolicy = new LogDocMergePolicy();
         mergePolicy.setMergeFactor(mergeFactor);
-<<<<<<< HEAD
-        try (IndexWriter writer = new IndexWriter(dir, writerConfig(mergePolicy, dictionaryPolicy, summaryPolicy))) {
-=======
-        mergePolicy.setNoCFSRatio(0.0);
         try (IndexWriter writer = new IndexWriter(dir, writerConfig(mergePolicy, dictionaryPolicy, summaryPolicy, version))) {
->>>>>>> 087fd23227a6491e54938ced5360aea03d85cf52
             writer.forceMerge(1);
         }
     }

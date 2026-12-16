@@ -174,7 +174,6 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
 
     private static void merge(Directory dir, FormatVersion version, boolean[] deleted) throws IOException {
         final LogDocMergePolicy policy = new LogDocMergePolicy();
-        policy.setNoCFSRatio(0.0);
         // Merges in this thread, so a failed merge is thrown here.
         try (IndexWriter writer = new IndexWriter(dir, config(policy, version).setMergeScheduler(new SerialMergeScheduler()))) {
             for (int d = 0; d < deleted.length; d++) {
@@ -199,7 +198,11 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
                 version
             )
         );
-        return new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false).setMergePolicy(mergePolicy);
+        final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false).setMergePolicy(mergePolicy);
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+        // forceMerge may pack .cfs under Lucene's 64MB default; need a 0-byte CompoundFormat cutoff
+        iwc.getCodec().compoundFormat().setShouldUseCompoundFile(false);
+        return iwc;
     }
 
     /** The surviving documents, by their merged doc id. */

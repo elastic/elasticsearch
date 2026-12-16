@@ -512,7 +512,7 @@ public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
             }
 
             @Override
-            public void checkIntegrity() {}
+            public void checkIntegrity(org.apache.lucene.index.MergePolicy.OneMerge merge) {}
 
             @Override
             public void close() {}

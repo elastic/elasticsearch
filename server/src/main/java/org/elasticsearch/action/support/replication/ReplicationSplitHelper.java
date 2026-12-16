@@ -250,10 +250,8 @@ public class ReplicationSplitHelper<
         /**
          * Forwards {@code splitRequest} to the primary of {@code targetShardId}, retrying while the failure is retriable.
          *
-         * <p>Every attempt resolves the target from a freshly read cluster state, including its primary term: a term read once when
-         * the action started goes stale as soon as the target primary fails over, and the target then rejects every attempt with a
-         * retriable {@link org.elasticsearch.index.shard.ShardNotFoundException}, so the retry loop would never converge. Note that
-         * this takes a {@link ProjectId} rather than a {@link ProjectMetadata} so that a stale snapshot is not in scope here.
+         * <p>Each attempt resolves the target node, allocation id and primary term from the current cluster state, so retries
+         * follow the target primary across failovers.
          */
         private void delegateToTarget(
             ShardId targetShardId,

@@ -1,0 +1,162 @@
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_range_array_order ]
+      reason: "strict columnar indices keep range array order"
+
+  - do:
+      indices.create:
+        index: standard
+        body:
+          mappings:
+            properties:
+              long_range:
+                type: long_range
+              date_range:
+                type: date_range
+
+  - do:
+      indices.create:
+        index: columnar
+        body:
+          settings:
+            index.mode: columnar
+          mappings:
+            properties:
+              long_range:
+                type: long_range
+              date_range:
+                type: date_range
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "standard", "_id": "1"}}'
+          - '{"long_range": [{"gte": 20, "lte": 29}, {"gte": 4, "lte": 13}, {"gte": 20, "lte": 29}, {"gte": -3, "lte": 4}], "date_range": [{"gte": "2019-09-01", "lte": "2019-09-15"}, {"gte": "2019-07-15", "lte": "2019-08-15"}, {"gte": "2019-09-01", "lte": "2019-09-15"}]}'
+          - '{"index": {"_index": "standard", "_id": "2"}}'
+          - '{"long_range": [{"gte": 4, "lte": 13}, {"gte": 20, "lte": 29}]}'
+          - '{"index": {"_index": "standard", "_id": "3"}}'
+          - '{"long_range": [{"gte": 20, "lte": 29}, {"gte": 4, "lte": 13}, {"gte": 4, "lte": 13}]}'
+          - '{"index": {"_index": "columnar", "_id": "1"}}'
+          - '{"long_range": [{"gte": 20, "lte": 29}, {"gte": 4, "lte": 13}, {"gte": 20, "lte": 29}, {"gte": -3, "lte": 4}], "date_range": [{"gte": "2019-09-01", "lte": "2019-09-15"}, {"gte": "2019-07-15", "lte": "2019-08-15"}, {"gte": "2019-09-01", "lte": "2019-09-15"}]}'
+          - '{"index": {"_index": "columnar", "_id": "2"}}'
+          - '{"long_range": [{"gte": 4, "lte": 13}, {"gte": 20, "lte": 29}]}'
+          - '{"index": {"_index": "columnar", "_id": "3"}}'
+          - '{"long_range": [{"gte": 20, "lte": 29}, {"gte": 4, "lte": 13}, {"gte": 4, "lte": 13}]}'
+
+---
+"columnar source keeps array order":
+  - do:
+      get:
+        index: columnar
+        id: "1"
+
+  - match:
+      _source.long_range:
+        - { gte: 20, lte: 29 }
+        - { gte: 4, lte: 13 }
+        - { gte: 20, lte: 29 }
+        - { gte: -3, lte: 4 }
+
+---
+"histogram counts each document once per bucket":
+  - do:
+      search:
+        index: standard
+        body:
+          size: 0
+          aggs:
+            histo:
+              histogram:
+                field: long_range
+                interval: 5
+  - match: { aggregations.histo.buckets.0: { key: -5.0, doc_count: 1 } }
+  - match: { aggregations.histo.buckets.1: { key: 0.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.2: { key: 5.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.3: { key: 10.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.4: { key: 15.0, doc_count: 0 } }
+  - match: { aggregations.histo.buckets.5: { key: 20.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.6: { key: 25.0, doc_count: 3 } }
+  - length: { aggregations.histo.buckets: 7 }
+
+  - do:
+      search:
+        index: columnar
+        body:
+          size: 0
+          aggs:
+            histo:
+              histogram:
+                field: long_range
+                interval: 5
+  - match: { aggregations.histo.buckets.0: { key: -5.0, doc_count: 1 } }
+  - match: { aggregations.histo.buckets.1: { key: 0.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.2: { key: 5.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.3: { key: 10.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.4: { key: 15.0, doc_count: 0 } }
+  - match: { aggregations.histo.buckets.5: { key: 20.0, doc_count: 3 } }
+  - match: { aggregations.histo.buckets.6: { key: 25.0, doc_count: 3 } }
+  - length: { aggregations.histo.buckets: 7 }
+
+---
+"date_histogram counts each document once per bucket":
+  - do:
+      search:
+        index: standard
+        body:
+          size: 0
+          aggs:
+            histo:
+              date_histogram:
+                field: date_range
+                calendar_interval: month
+                format: yyyy-MM
+  - match: { aggregations.histo.buckets.0: { key_as_string: "2019-07", key: 1561939200000, doc_count: 1 } }
+  - match: { aggregations.histo.buckets.1: { key_as_string: "2019-08", key: 1564617600000, doc_count: 1 } }
+  - match: { aggregations.histo.buckets.2: { key_as_string: "2019-09", key: 1567296000000, doc_count: 1 } }
+  - length: { aggregations.histo.buckets: 3 }
+
+  - do:
+      search:
+        index: columnar
+        body:
+          size: 0
+          aggs:
+            histo:
+              date_histogram:
+                field: date_range
+                calendar_interval: month
+                format: yyyy-MM
+  - match: { aggregations.histo.buckets.0: { key_as_string: "2019-07", key: 1561939200000, doc_count: 1 } }
+  - match: { aggregations.histo.buckets.1: { key_as_string: "2019-08", key: 1564617600000, doc_count: 1 } }
+  - match: { aggregations.histo.buckets.2: { key_as_string: "2019-09", key: 1567296000000, doc_count: 1 } }
+  - length: { aggregations.histo.buckets: 3 }
+
+---
+"cardinality ignores array order and duplicates":
+  # Documents 2 and 3 hold the same ranges in a different order, and document 3 repeats one.
+  - do:
+      search:
+        index: standard
+        body:
+          size: 0
+          aggs:
+            card:
+              cardinality:
+                field: long_range
+  - match: { aggregations.card.value: 2 }
+
+  - do:
+      search:
+        index: columnar
+        body:
+          size: 0
+          aggs:
+            card:
+              cardinality:
+                field: long_range
+  - match: { aggregations.card.value: 2 }

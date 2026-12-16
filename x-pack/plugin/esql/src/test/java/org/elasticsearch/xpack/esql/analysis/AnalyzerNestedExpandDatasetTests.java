@@ -295,8 +295,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         for (String query : List.of(
             "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items",
             "FROM ds, (FROM ds | WHERE id == \"1\") | NESTED_EXPAND items",
-            "FROM ds, (FROM ds_dots) | NESTED_EXPAND items",
-            "FROM ne_orders | LEFT OUTER JOIN (FROM ds | KEEP id, items) ON id | NESTED_EXPAND items"
+            "FROM ds, (FROM ds_dots) | NESTED_EXPAND items"
         )) {
             assertError(query, equalTo("1:" + (query.lastIndexOf("items") + 1) + ": NESTED_EXPAND cannot read [items]: " + LOST));
         }
@@ -304,6 +303,12 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i",
             equalTo("1:88: NESTED_EXPAND cannot read [i]: " + LOST)
         );
+    }
+
+    public void testListFromAJoinSubquery() {
+        assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        String query = "FROM ne_orders | LEFT OUTER JOIN (FROM ds | KEEP id, items) ON id | NESTED_EXPAND items";
+        assertError(query, equalTo("1:" + (query.lastIndexOf("items") + 1) + ": NESTED_EXPAND cannot read [items]: " + LOST));
     }
 
     /** A view stays a merge of one branch under {@code unmapped_fields} or a request filter, and that merges nothing. */

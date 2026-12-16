@@ -279,14 +279,19 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     /** Refused before a subquery of the query runs. */
     public void testDatasetIsRefused() {
-        for (String tail : List.of(
-            "",
-            " | KEEP id",
-            " | STATS c = COUNT(*) BY items.sku",
-            " | WHERE id IN (FROM ne_orders | KEEP id)",
-            " | LEFT OUTER JOIN (FROM ne_orders) ON id",
-            " | LOOKUP JOIN ne_lookup_note ON id"
-        )) {
+        List<String> tails = new ArrayList<>(
+            List.of(
+                "",
+                " | KEEP id",
+                " | STATS c = COUNT(*) BY items.sku",
+                " | WHERE id IN (FROM ne_orders | KEEP id)",
+                " | LOOKUP JOIN ne_lookup_note ON id"
+            )
+        );
+        if (EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled()) {
+            tails.add(" | LEFT OUTER JOIN (FROM ne_orders) ON id");
+        }
+        for (String tail : tails) {
             LogicalPlan plan = analyzeDataset("FROM ds | NESTED_EXPAND items" + tail);
             VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
             assertThat(

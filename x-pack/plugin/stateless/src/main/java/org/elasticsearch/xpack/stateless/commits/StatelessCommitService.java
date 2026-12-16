@@ -1009,8 +1009,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 // 1. Publish the commit (latestUploadedBcc) without releasing the next upload.
                 // 2. Queue this generation's copy to the split targets, if there are any.
                 // 3. Release the next upload.
-                // We release only after the copy is queued so that later generation cannot enter the FIFO copy
-                // runner first. The next upload still runs concurrently with the copy.
+                // We release the next upload only after the copy is queued so that a later generation cannot
+                // enter the FIFO copy runner first. The next upload still runs concurrently with the copy.
                 try {
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
                     commitState.markBccUploadedDeferringNextUpload(uploadedBcc, translogReleaseEndFile);
@@ -1077,7 +1077,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 Set<ShardId> splitTargets
             ) {
                 // Acquire a permit so that objectStoreService.doClose() waits for in-flight copies before
-                // closing the blob store, mirroring the implicit drain the old synchronous copy code provided.
+                // closing the blob store.
                 final Releasable copyPermit;
                 try {
                     copyPermit = objectStoreService.acquireCopyPermit();
@@ -1984,7 +1984,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // * We cannot use the translog start file as the release file, as it may have the HOLLOW_TRANSLOG_RECOVERY_START_FILE value.
             // * There should be no translog files to release for a recovering shard.
             // * We do not need to get the translog release end file from the commit user data.
-            handleUploadedBcc(recoveredBcc, false, -1, true);
+            // A recovered commit was not uploaded by this node, so it has no split-target copy to queue and
+            // nothing calls releaseNextUpload for it. handleUploadedBcc therefore releases the next upload itself.
+            handleUploadedBcc(recoveredBcc, false, -1);
             // Recovered commits are already fully present in the object store; fire generation
             // listeners immediately so that callers of addListenerForUploadedGeneration do not
             // wait indefinitely for an upload that will never happen for these generations.
@@ -2480,15 +2482,18 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
          * generation's split-target copy, if there is one, then call {@link #releaseNextUpload(long)}.
          */
         void markBccUploadedDeferringNextUpload(BatchedCompoundCommit batchedCompoundCommit, final long translogReleaseEndFile) {
-            handleUploadedBcc(batchedCompoundCommit, true, translogReleaseEndFile, false);
+            handleUploadedBcc(batchedCompoundCommit, true, translogReleaseEndFile);
         }
 
-        private void handleUploadedBcc(
-            BatchedCompoundCommit uploadedBcc,
-            boolean isUpload,
-            final long translogReleaseEndFile,
-            boolean releaseNextUpload
-        ) {
+        /**
+         * Publishes a commit that is now in the object store as {@link #latestUploadedBcc}.
+         *
+         * @param isUpload {@code true} for a commit this node just uploaded, {@code false} for a commit found by
+         *                 recovery. The two differ in when the next upload is released: an upload leaves that to
+         *                 {@link #releaseNextUpload(long)}, which its caller invokes once any split-target copy is
+         *                 queued, while a recovered commit has no copy to wait for and releases here.
+         */
+        private void handleUploadedBcc(BatchedCompoundCommit uploadedBcc, boolean isUpload, final long translogReleaseEndFile) {
             assert isDeleted == false : "shard " + shardId + " is deleted when trying to handle uploaded commit " + uploadedBcc;
             final long newBccGeneration = uploadedBcc.primaryTermAndGeneration().generation(); // for managing pending uploads
             final long newGeneration = uploadedBcc.lastCompoundCommit().generation(); // for notifying generation listeners
@@ -2499,8 +2504,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // 3. latestUploadedBcc and pendingUploadBccGenerations are updated in a single synchronized block
             // 4. latestReleasedForNextUploadCcGeneration and localUploadedGenerationListeners are always updated
             // together under the lock, so a waiter cannot observe the release generation and miss the listener
-            // drain. Recovery (releaseNextUpload is true) does that in the same block as point 3. Uploads
-            // (releaseNextUpload is false) do it later in releaseNextUpload, once any split-target copy is queued.
+            // drain. Recovery (isUpload is false) does that in the same block as point 3. Uploads (isUpload is
+            // true) do it later in releaseNextUpload, once any split-target copy is queued.
 
             final List<ActionListener<UploadedBccInfo>> listenersToFire = new ArrayList<>();
             synchronized (this) {
@@ -2593,7 +2598,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         oldestCommitUploadStartTime = null;
                     }
                 }
-                if (releaseNextUpload) {
+                if (isUpload == false) {
+                    // Recovery only: an upload is released by releaseNextUpload, after its split-target copy is queued.
                     for (ActionListener<Void> listener : drainReleasedLocalUploadListeners(newGeneration)) {
                         listenersToFire.add(listener.map(ignored -> null));
                     }

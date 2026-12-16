@@ -952,10 +952,10 @@ public class SubPlansExecutorTests extends ESTestCase {
     }
 
     /**
-     * The root merge fetches after the cut of a {@code FORK}. Every leaf tracks the contexts of its data nodes in the
-     * tracker of the query, and only the root merge gets the fetch operators.
+     * The root merge fetches after the cut of a {@code FORK}. Every leaf tracks the contexts of its data nodes in a branch of
+     * its own of the tracker of the query, and only the root merge gets the fetch operators.
      */
-    public void testTheLeavesShareTheTrackerOfTheFetchAfterTheRootMerge() throws Exception {
+    public void testEveryLeafTracksItsContextsInABranchOfTheTrackerOfTheFetch() throws Exception {
         FetchOperatorProvider rootFetch = (exec, docChannel) -> { throw new AssertionError("runCompute is stubbed and plans nothing"); };
         when(computeService.forkFetchOperators(any())).thenReturn(rootFetch);
         Map<String, FetchOperatorProvider> mergeFetches = Collections.synchronizedMap(new HashMap<>());
@@ -1016,7 +1016,8 @@ public class SubPlansExecutorTests extends ESTestCase {
 
                 assertThat(mergeFetches, equalTo(Map.of("main.final", rootFetch)));
                 assertThat(leafTrackers, hasSize(3));
-                assertThat(leafTrackers, everyItem(sameInstance(tracker)));
+                assertThat(leafTrackers, everyItem(not(sameInstance(tracker))));
+                assertThat("a branch for each leaf", leafTrackers.stream().distinct().count(), equalTo(3L));
             }
         } finally {
             IOUtils.close(clusterService, transportService);

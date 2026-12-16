@@ -29,6 +29,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.async.AsyncStopRequest;
 import org.elasticsearch.xpack.esql.fetch.FetchRequest;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 import org.junit.Before;
@@ -66,6 +67,10 @@ import static org.hamcrest.Matchers.notNullValue;
 public class FetchContextsIT extends AbstractEsqlIntegTestCase {
     private static final String INDEX = "fetch_contexts";
     private static final String QUERY = "FROM " + INDEX + " | SORT ts DESC | LIMIT 10 | KEEP a, b, ts";
+    /**
+     * A value no document has, which a filter of the second branch of a {@code FORK} names so its data node requests show it.
+     */
+    private static final String SECOND_BRANCH = "second-branch";
 
     private final AtomicInteger registered = new AtomicInteger();
     private final Set<ShardSearchContextId> registeredIds = ConcurrentHashMap.newKeySet();
@@ -257,8 +262,8 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Every branch of a {@code FORK} keeps the contexts of its rows until the cut after the merge ended. The ones no row of
-     * that cut reads are freed before the fetch loads the rows, whatever branch registered them.
+     * Every branch of a {@code FORK} hands the contexts of the rows it sent to the fetch after the merge. The ones no row of
+     * the cut after the merge reads are freed before the fetch loads the rows, whatever branch registered them.
      */
     public void testTheLosersOfEveryForkBranchAreFreedBeforeTheFetch() throws Exception {
         Set<ShardSearchContextId> fetched = ConcurrentHashMap.newKeySet();
@@ -291,6 +296,56 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
             assertThat(getValuesList(result), equalTo(List.of(List.of("a-58", 580L, 58L))));
         }
         assertThat(fetched, hasSize(1));
+        assertThat("a registered context per shard and branch", registered.get(), equalTo(2 * shards));
+        assertBusy(() -> assertThat(freed.get(), equalTo(registered.get())));
+    }
+
+    /**
+     * A branch of a {@code FORK} frees the contexts that only its losers read once it ended, not once the fetch after the
+     * merge ended. With one branch at a time, the second branch starts after the first one ended. By then only the context
+     * of the row that the first branch sent is still open.
+     */
+    public void testABranchFreesTheContextsOfItsLosersOnceItEnded() throws Exception {
+        CountDownLatch secondBranchArrived = new CountDownLatch(1);
+        CountDownLatch releaseSecondBranch = new CountDownLatch(1);
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<TransportRequest>addRequestHandlingBehavior(
+                ComputeService.DATA_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    // the plan of a data node request names the literal of the filter of its branch
+                    if (request.toString().contains(SECOND_BRANCH)) {
+                        secondBranchArrived.countDown();
+                        safeAwait(releaseSecondBranch);
+                    }
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        // each data node sends the coordinator one row of each branch, and the cut of the branch keeps one of them
+        String query = "FROM "
+            + INDEX
+            + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 1)"
+            + " (WHERE ts % 3 == 0 AND a != \""
+            + SECOND_BRANCH
+            + "\" | SORT ts DESC | LIMIT 1)"
+            + " | SORT ts DESC | LIMIT 2 | KEEP a, b, ts";
+        QueryPragmas oneBranchAtATime = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build()
+        );
+        ActionFuture<EsqlQueryResponse> response = client().execute(
+            EsqlQueryAction.INSTANCE,
+            syncEsqlQueryRequest(query).pragmas(oneBranchAtATime)
+        );
+        try {
+            safeAwait(secondBranchArrived);
+            assertThat("the first branch registered a context per shard", registered.get(), equalTo(shards));
+            assertBusy(() -> assertThat("the context of the row the first branch sent", registeredIds, hasSize(1)));
+        } finally {
+            releaseSecondBranch.countDown();
+        }
+        try (EsqlQueryResponse result = response.actionGet(30, TimeUnit.SECONDS)) {
+            assertThat(getValuesList(result), equalTo(List.of(List.of("a-58", 580L, 58L), List.of("a-57", 570L, 57L))));
+        }
         assertThat("a registered context per shard and branch", registered.get(), equalTo(2 * shards));
         assertBusy(() -> assertThat(freed.get(), equalTo(registered.get())));
     }

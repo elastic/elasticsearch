@@ -90,8 +90,9 @@ import static org.elasticsearch.xpack.esql.plugin.ComputeService.LOCAL_CLUSTER;
  * observe that and fail without starting new work.
  * <p>
  * When the root merge fetches, after the cut of a {@code FORK}, the leaves send the documents of their rows instead of some of their
- * columns. Every leaf tracks the contexts its data nodes keep in the one tracker the root's fetch frees them with. A leaf finishes
- * before the root cut ends, so it must not free them itself.
+ * columns. Every leaf tracks the contexts its data nodes keep in a branch of the tracker the root's fetch frees them with. Once the leaf
+ * succeeded, its branch frees the contexts that no row the leaf sent reads, and hands the others to that tracker. A leaf hands them
+ * over before it lets the exchange of its merge finish, so before the root cut can end.
  */
 final class SubPlansExecutor {
     private final ComputeService computeService;
@@ -106,8 +107,8 @@ final class SubPlansExecutor {
     private final QueryPragmas queryPragmas;
     private final Runnable cancelOnFailure;
     /**
-     * The fetch contexts of every leaf, when the root merge fetches the documents of the rows they send. {@code null}
-     * otherwise.
+     * The fetch contexts that the root merge reads, when it fetches the documents of the rows the leaves send. Each leaf
+     * tracks its own in a branch of it. {@code null} otherwise.
      */
     @Nullable
     private final FetchContextTracker fetchContexts;
@@ -128,7 +129,7 @@ final class SubPlansExecutor {
     /**
      * @param maxResultSize limit on the root's collected result pages, or {@code null} for no limit, see
      *                      {@link BoundedPageCollector}
-     * @param fetchContexts the fetch contexts the leaves share when the root merge fetches the documents of their rows, or
+     * @param fetchContexts the fetch contexts the root merge reads when it fetches the documents of the rows of the leaves, or
      *                      {@code null}. The caller closes it once {@code listener} completes.
      */
     SubPlansExecutor(
@@ -466,7 +467,12 @@ final class SubPlansExecutor {
         }
 
         private void startLeaf() {
-            final ActionListener<DriverCompletionInfo> resultListener = ActionListener.runAfter(leafListener, this::after);
+            final FetchContextTracker branchFetchContexts = fetchContexts == null ? null : fetchContexts.newBranch();
+            // the branch hands its contexts over before after() lets the exchange of the merge finish
+            final ActionListener<DriverCompletionInfo> resultListener = ActionListener.runAfter(
+                endingBranch(leafListener, branchFetchContexts),
+                this::after
+            );
             if (rootTask.isCancelled()) {
                 resultListener.onFailure(rootTask.getTaskCancelledException());
                 return;
@@ -486,17 +492,45 @@ final class SubPlansExecutor {
                     execInfo,
                     path,
                     resultListener.safeMap(Result::completionInfo),
-                    () -> parent.exchange.exchangeSink(() -> {}),
+                    branchFetchContexts == null
+                        ? () -> parent.exchange.exchangeSink(() -> {})
+                        : () -> branchFetchContexts.leavingThrough(parent.exchange.exchangeSink(() -> {})),
                     initialClusterStatuses,
                     configuration.profile() ? new PlanTimeProfile() : null,
                     warnIndexCoordinatorOnce,
                     SiblingPlacement.forMerge(mergeKind, siblingIndex, siblingCount),
                     null,
-                    fetchContexts
+                    branchFetchContexts
                 );
             } catch (Exception e) {
                 resultListener.onFailure(e);
             }
         }
+    }
+
+    /**
+     * Once a branch succeeded, its tracker frees the contexts that no row it sent reads, and hands the others to the fetch
+     * after the root merge. A branch that failed frees them all, since the query fails too.
+     */
+    private static ActionListener<DriverCompletionInfo> endingBranch(
+        ActionListener<DriverCompletionInfo> listener,
+        @Nullable FetchContextTracker branchFetchContexts
+    ) {
+        if (branchFetchContexts == null) {
+            return listener;
+        }
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(DriverCompletionInfo info) {
+                branchFetchContexts.branchEnded();
+                listener.onResponse(info);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                branchFetchContexts.close();
+                listener.onFailure(e);
+            }
+        };
     }
 }

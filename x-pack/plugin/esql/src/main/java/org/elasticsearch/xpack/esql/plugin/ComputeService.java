@@ -1722,8 +1722,9 @@ public class ComputeService {
         if (completeIfStopped(execInfo, physicalPlan, configuration, null, dispatchListener)) {
             return;
         }
-        // the fetch after the merge of a FORK reads the documents of every branch, so the branches share one tracker of the
-        // contexts their data nodes keep. It is created here, on the thread of the query, to free them as its user.
+        // the fetch after the merge of a FORK reads the documents of every branch, so the FORK has one tracker of the contexts
+        // their data nodes keep, which each branch hands its own to once it ended. It is created here, on the thread of the
+        // query, to free them as its user.
         FetchContextTracker forkFetchContexts = null;
         if (executionPlan instanceof SubPlan.Merge fork && fork.plan().anyMatch(FetchExec.class::isInstance)) {
             forkFetchContexts = new FetchContextTracker(searchTransportService, clusterService);
@@ -1806,10 +1807,11 @@ public class ComputeService {
      * Runs one producer after split discovery, placing it with {@code placement} so sibling
      * UNION leaves rotate and hop instead of stacking on the coordinator.
      *
-     * @param maxResultSize     limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
-     *                          {@code null} for no limit, see {@link BoundedPageCollector}
-     * @param forkFetchContexts the fetch contexts of every branch of a {@code FORK} whose fetch runs after the merge, when this
-     *                          is one of the branches. {@code null} when the execution tracks the contexts it reads itself.
+     * @param maxResultSize       limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
+     *                            {@code null} for no limit, see {@link BoundedPageCollector}
+     * @param branchFetchContexts the fetch contexts of this branch of a {@code FORK} whose fetch runs after the merge, when this
+     *                            is one of its branches. The caller ends or closes it. {@code null} when the execution tracks
+     *                            the contexts it reads itself.
      */
     public void executePlan(
         String sessionId,
@@ -1827,7 +1829,7 @@ public class ComputeService {
         Runnable warnIndexCoordinatorOnce,
         SiblingPlacement placement,
         @Nullable ByteSizeValue maxResultSize,
-        @Nullable FetchContextTracker forkFetchContexts
+        @Nullable FetchContextTracker branchFetchContexts
     ) {
         final long splitDiscoveryStart = System.nanoTime();
         ExternalPlanningReservation reservation = execInfo == null ? null : execInfo.externalPlanning();
@@ -1867,7 +1869,7 @@ public class ComputeService {
                     splitDiscoveryStart + waitedNanos,
                     placement,
                     maxResultSize,
-                    forkFetchContexts
+                    branchFetchContexts
                 ),
                 ActionListener.wrap(ignored -> {}, e -> {
                     SplitDiscoveryPhase.closeContinuations(collected.plan());
@@ -2014,7 +2016,7 @@ public class ComputeService {
         long splitDiscoveryStart,
         SiblingPlacement placement,
         @Nullable ByteSizeValue maxResultSize,
-        @Nullable FetchContextTracker forkFetchContexts
+        @Nullable FetchContextTracker branchFetchContexts
     ) {
         final ExternalDistributionResult distributionResult;
         try {
@@ -2149,15 +2151,15 @@ public class ComputeService {
         Map<String, OriginalIndices> clusterToOriginalIndices = getIndices(resolvedPlan, EsRelation::originalIndices);
         // documents that leave the data nodes name the contexts they keep open for the fetch phase, which this execution
         // frees once it no longer reads them, and at the latest once its computes ended. A branch of a FORK leaves that to
-        // the fetch after the merge, which reads the documents of every branch.
+        // its caller, which hands the contexts of the rows the branch sends to the fetch after the merge.
         final FetchContextTracker fetchContexts;
         final FetchContextTracker ownFetchContexts;
         if (dataNodePlan.output().stream().anyMatch(EsQueryExec::isDocAttribute) == false) {
             fetchContexts = null;
             ownFetchContexts = null;
-        } else if (forkFetchContexts != null) {
+        } else if (branchFetchContexts != null) {
             assert coordinatorPlan.anyMatch(FetchExec.class::isInstance) == false : "a branch fetches itself: " + coordinatorPlan;
-            fetchContexts = forkFetchContexts;
+            fetchContexts = branchFetchContexts;
             ownFetchContexts = null;
         } else {
             fetchContexts = new FetchContextTracker(searchTransportService, clusterService);

@@ -20,6 +20,9 @@ import org.elasticsearch.compute.data.DocOrigin;
 import org.elasticsearch.compute.data.DocOrigins;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.exchange.ExchangeSink;
+import org.elasticsearch.compute.operator.exchange.ExchangeSource;
+import org.elasticsearch.compute.operator.exchange.LocalExchange;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.TimeValue;
@@ -274,6 +277,117 @@ public class FetchContextTrackerTests extends ESSingleNodeTestCase {
         free(kept);
     }
 
+    /**
+     * Once a branch of a {@code FORK} ended, it frees the contexts that no row it sent to the merge reads. The tracker of the
+     * {@code FORK} holds the others until the fetch after the merge ended.
+     */
+    public void testTheEndOfABranchFreesTheContextsNoRowItSentReads() throws Exception {
+        createIndexWithDocs();
+        List<DocOrigin> kept = keepEveryShard();
+        FetchContextTracker fork = tracker();
+        FetchContextTracker branch = fork.newBranch();
+        track(branch, kept);
+        leave(branch, pageReadingOnly(kept, kept.getFirst()));
+
+        branch.branchEnded();
+
+        assertBusy(() -> assertThat(searchService().getActiveContexts(), equalTo(1)));
+        assertTrue("a row the branch sent reads it", isOpen(kept.getFirst().contextId()));
+        fork.close();
+        assertAllFreed();
+    }
+
+    /**
+     * The cut after the merge of a {@code FORK} frees the contexts that the branches handed over and its rows don't read.
+     */
+    public void testTheCutAfterTheMergeFreesTheContextsOfTheBranchesItsRowsDontRead() throws Exception {
+        createIndexWithDocs();
+        List<DocOrigin> kept = keepEveryShard();
+        FetchContextTracker fork = tracker();
+        FetchContextTracker first = fork.newBranch();
+        FetchContextTracker second = fork.newBranch();
+        track(first, kept.subList(0, 1));
+        track(second, kept.subList(1, SHARDS));
+        leave(first, pageReadingOnly(kept.subList(0, 1), kept.getFirst()));
+        leave(second, pageReadingOnly(kept.subList(1, SHARDS), kept.subList(1, SHARDS).toArray(DocOrigin[]::new)));
+        first.branchEnded();
+        second.branchEnded();
+        assertThat("every row the branches sent reads them", searchService().getActiveContexts(), equalTo(SHARDS));
+
+        fork.cutEnded(Set.of(kept.getLast().contextId()));
+
+        assertBusy(() -> assertThat(searchService().getActiveContexts(), equalTo(1)));
+        assertTrue("the rows of the cut read it", isOpen(kept.getLast().contextId()));
+        fork.close();
+        assertAllFreed();
+    }
+
+    /**
+     * A branch that failed frees every context it tracked, since the query fails too. It handed nothing to its
+     * {@code FORK}, which frees nothing then.
+     */
+    public void testABranchThatFailedFreesEveryContext() throws Exception {
+        createIndexWithDocs();
+        List<DocOrigin> kept = keepEveryShard();
+        FetchContextTracker fork = tracker();
+        FetchContextTracker branch = fork.newBranch();
+        track(branch, kept);
+        leave(branch, pageReadingOnly(kept, kept.getFirst()));
+        AtomicInteger freeRequests = countFreeRequests();
+
+        branch.close();
+        branch.branchEnded();
+        fork.close();
+
+        assertAllFreed();
+        assertThat(freeRequests.get(), equalTo(SHARDS));
+    }
+
+    /**
+     * A page that reaches a branch after it ended has none of its rows leave the branch. Its contexts are freed at once,
+     * except those the branch handed to its {@code FORK} for the rows that left before.
+     */
+    public void testContextsThatArriveAfterTheBranchEndedAreFreedUnlessItHandedThemOver() throws Exception {
+        createIndexWithDocs();
+        List<DocOrigin> kept = keepEveryShard();
+        FetchContextTracker fork = tracker();
+        FetchContextTracker branch = fork.newBranch();
+        track(branch, kept.subList(0, 1));
+        leave(branch, pageReadingOnly(kept.subList(0, 1), kept.getFirst()));
+        branch.branchEnded();
+
+        track(branch, kept);
+
+        assertBusy(() -> assertThat(searchService().getActiveContexts(), equalTo(1)));
+        assertTrue("the branch handed it to its FORK", isOpen(kept.getFirst().contextId()));
+        fork.close();
+        assertAllFreed();
+    }
+
+    /**
+     * A branch can start on any thread, also after an administrator cancelled the query. It still frees its contexts as the
+     * user who ran the query.
+     */
+    public void testABranchFreesAsTheUserWhoRanTheQuery() throws Exception {
+        createIndexWithDocs();
+        List<String> authentications = captureFreeAuthentications();
+        Authentication owner = AuthenticationTestHelper.builder().user(new User("owner")).build();
+        Authentication administrator = AuthenticationTestHelper.builder().user(new User("administrator")).build();
+        FetchContextTracker fork = as(owner, this::tracker);
+        FetchContextTracker branch = as(administrator, fork::newBranch);
+        track(branch, keepEveryShard());
+
+        as(administrator, () -> {
+            branch.close();
+            return null;
+        });
+
+        assertAllFreed();
+        assertBusy(() -> assertThat(authentications, hasSize(SHARDS)));
+        assertThat(authentications, everyItem(equalTo(owner.encode())));
+        fork.close();
+    }
+
     private FetchContextTracker tracker() {
         return new FetchContextTracker(getInstanceFromNode(SearchTransportService.class), getInstanceFromNode(ClusterService.class));
     }
@@ -288,6 +402,19 @@ public class FetchContextTrackerTests extends ESSingleNodeTestCase {
         } finally {
             page.releaseBlocks();
         }
+    }
+
+    /**
+     * The rows of {@code page} leave {@code branch} for the merge of its {@code FORK}, which takes them and drops them.
+     */
+    private static void leave(FetchContextTracker branch, Page page) {
+        LocalExchange merge = new LocalExchange(1);
+        ExchangeSource source = merge.exchangeSource();
+        ExchangeSink sink = branch.leavingThrough(merge.exchangeSink(() -> {}));
+        sink.addPage(page);
+        sink.finish();
+        source.pollPage().releaseBlocks();
+        source.finish();
     }
 
     /**

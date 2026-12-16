@@ -727,6 +727,8 @@ public final class MapStringTermsAggregator extends AbstractStringTermsAggregato
 
         @Override
         void buildSubAggs(ObjectArray<SignificantStringTerms.Bucket[]> topBucketsPerOrd, LongArray ordsArray) throws IOException {
+            // Called after the frequencies of every bucket are looked up.
+            backgroundFrequencies.releaseBackgroundFilterMatches();
             buildSubAggsForAllBuckets(topBucketsPerOrd, ordsArray, (b, a) -> b.aggregations = a);
         }
 

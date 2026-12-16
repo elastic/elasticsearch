@@ -248,7 +248,10 @@ public class ExpansionPlanTests extends ESTestCase {
 
     public void testTopLevelNameWithDotsResolvesLiterally() {
         Type items = Types.optionalList().optionalGroupElement().optional(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("a.b");
-        ExpansionPlan plan = ExpansionPlan.resolve(new MessageType("m", items), request("a.b", value("x", DataType.LONG)), FILE).plan();
+        Type other = Types.optionalList().optionalGroupElement().optional(PrimitiveType.PrimitiveTypeName.INT64).named("y").named("b");
+        Type struct = Types.optionalGroup().addField(other).named("a");
+        MessageType schema = new MessageType("m", struct, items);
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, request("a.b", value("x", DataType.LONG)), FILE).plan();
         assertEquals(Set.of("a.b.list.element.x"), plan.leafPaths());
         assertArrayEquals(new String[] { "a.b", "list", "element", "x" }, plan.fields().get(0).info().descriptor().getPath());
     }

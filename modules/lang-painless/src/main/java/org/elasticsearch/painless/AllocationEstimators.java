@@ -188,10 +188,13 @@ public final class AllocationEstimators {
      * wrapper. A missing field also pays for its path.
      */
     public static long writeFieldDocBytes(WriteField receiver, int index) {
-        boolean missing = receiver == null || receiver.exists() == false;
+        // No field means the real call fails by itself.
+        if (receiver == null) {
+            return 0;
+        }
+        boolean missing = receiver.exists() == false;
         Object value = missing ? null : receiver.get(null);
-        long size = receiver == null ? 0 : receiver.size();
-        long added = Math.max(0L, index + 1L - size);
+        long added = Math.max(0L, index + 1L - receiver.size());
         long bytes = AllocSizes.addSat(NESTED_DOCUMENT_BYTES, AllocSizes.mulSat(added, hashMapShellBytes() + LIST_ADD_BYTES));
         bytes = AllocSizes.addSat(bytes, missingPathBytes(receiver));
         // A single map is wrapped in a list first. A missing field gets a list unless it takes the one document as is.
@@ -201,7 +204,7 @@ public final class AllocationEstimators {
 
     /** Cost of {@code WriteField.doc()}: one new document at the end, so the same as {@code doc(size)}. */
     public static long writeFieldDocBytes(WriteField receiver) {
-        return writeFieldDocBytes(receiver, receiver == null ? 0 : receiver.size());
+        return receiver == null ? 0 : writeFieldDocBytes(receiver, receiver.size());
     }
 
     /** Cost of {@code BaseStream.iterator()}: the adapter over the stream's spliterator. */

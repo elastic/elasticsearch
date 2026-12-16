@@ -412,7 +412,7 @@ public class AllocationEsFieldTests extends AllocationTestCase {
         // Values the call itself rejects must not throw or overflow.
         assertEquals(wrapper, AllocationEstimators.writeFieldDocBytes(field, -5));
         assertEquals(wrapper + (Integer.MAX_VALUE - 2L) * slot, AllocationEstimators.writeFieldDocBytes(field, Integer.MAX_VALUE));
-        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(null, 0));
+        assertEquals(0, AllocationEstimators.writeFieldDocBytes(null, 0));
     }
 
     public void testWriteFieldDocChargedInScript() {
@@ -448,7 +448,7 @@ public class AllocationEsFieldTests extends AllocationTestCase {
         // A single map is wrapped in a list before the new one is added.
         root.put("a", new HashMap<>());
         assertEquals(wrapper + slot + AllocationEstimators.NESTED_DOCUMENT_LIST_BYTES, AllocationEstimators.writeFieldDocBytes(field));
-        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes((WriteField) null));
+        assertEquals(0, AllocationEstimators.writeFieldDocBytes((WriteField) null));
         assertTripsLimit("params.field.doc(); return null;", "100b", Map.of("field", field));
         assertEquals(1, field.size());
     }

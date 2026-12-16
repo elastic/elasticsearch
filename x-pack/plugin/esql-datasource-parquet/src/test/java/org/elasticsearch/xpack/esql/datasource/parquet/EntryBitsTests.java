@@ -73,6 +73,17 @@ public class EntryBitsTests extends ESTestCase {
         }
     }
 
+    /** The difference is past the count, but in the same 64 bits. */
+    public void testFirstDifferenceEndsAtTheCount() {
+        try (EntryBits a = new EntryBits(breaker); EntryBits b = new EntryBits(breaker)) {
+            int at = between(2, 63);
+            a.append(0, 64);
+            b.append(1L << at, 64);
+            assertEquals(at, a.firstDifference(b, 64));
+            assertEquals(at - 1, a.firstDifference(b, at - 1));
+        }
+    }
+
     public void testGrowthIsCharged() {
         CircuitBreaker limited = new LimitedBreaker("limited", ByteSizeValue.ofBytes(4096));
         try (EntryBits bits = new EntryBits(limited)) {

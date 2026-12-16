@@ -43,6 +43,7 @@ import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 
 public class ListExpanderTests extends ListReadTestCase {
@@ -455,6 +456,80 @@ public class ListExpanderTests extends ListReadTestCase {
             }
         }
         assertTrue("several limits must trip, tripped " + tripped, tripped >= 5);
+    }
+
+    /** Pages of the two children end at any entry, also inside a row, and at different ones. */
+    public void testPagesThatEndAnywhere() {
+        int rows = between(1, 60);
+        List<Integer> reps = new ArrayList<>();
+        List<Integer> defs = new ArrayList<>();
+        List<String> expected = new ArrayList<>();
+        long value = 1;
+        for (int r = 0; r < rows; r++) {
+            int elements = rarely() ? 0 : between(1, 8);
+            boolean given = false;
+            for (int e = 0; e < Math.max(1, elements); e++) {
+                reps.add(e == 0 ? 0 : 1);
+                defs.add(elements == 0 ? randomFrom(NULL_LIST, EMPTY_LIST) : randomIntBetween(0, 3) == 0 ? NULL_ELEMENT : VALUE);
+                if (defs.getLast() == VALUE) {
+                    expected.add(r + ": [" + value + ", " + value + "]");
+                    value++;
+                    given = true;
+                }
+            }
+            if (given == false) {
+                expected.add(r + ": [null, null]");
+            }
+        }
+        for (int batch : new int[] { 1, between(2, 9), 1000 }) {
+            assertEquals(expected, expandFake(Map.of("x", cutAnywhere(reps, defs), "y", cutAnywhere(reps, defs)), rows, batch));
+        }
+    }
+
+    private static PageReader cutAnywhere(List<Integer> reps, List<Integer> defs) {
+        List<DataPage> pages = new ArrayList<>();
+        long firstValue = 1;
+        for (int from = 0; from < reps.size();) {
+            int to = Math.min(reps.size(), from + between(1, 7));
+            List<Integer> pageDefs = defs.subList(from, to);
+            pages.add(page(toArray(reps.subList(from, to)), toArray(pageDefs), firstValue));
+            firstValue += pageDefs.stream().filter(def -> def == VALUE).count();
+            from = to;
+        }
+        return pages(pages.toArray(DataPage[]::new));
+    }
+
+    private static int[] toArray(List<Integer> levels) {
+        return levels.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    /** A read that fails gives no answer, so it does not warn of what it would have left out. */
+    public void testNoWarningFromAReadThatFails() {
+        for (int nth = 0;; nth++) {
+            warnings.clear();
+            AtomicInteger untilTrip = new AtomicInteger(nth);
+            CircuitBreaker tripping = new LimitedBreaker("nth", ByteSizeValue.ofMb(64)) {
+                @Override
+                public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                    boolean trip = untilTrip.getAndDecrement() == 0;
+                    super.addEstimateBytesAndMaybeBreak(trip ? ByteSizeValue.ofGb(1).getBytes() : bytes, label);
+                }
+            };
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
+            PageReader x = pages(page(reps(0, 1, 1), defs(VALUE, NULL_ELEMENT, VALUE), 1));
+            PageReader y = pages(page(reps(0, 1, 1), defs(VALUE, NULL_ELEMENT, VALUE), 1));
+            try {
+                assertEquals(
+                    List.of("0: [1, 1]", "0: [2, 2]"),
+                    expand(plan(), Map.of("x", x, "y", y)::get, 1, 0, 64, row -> true, factory)
+                );
+                assertTrue(warnings.contains(NULL_ELEMENTS));
+                assertThat("charges that tripped", nth, greaterThan(2));
+                return;
+            } catch (CircuitBreakingException e) {
+                assertEquals("charge " + nth, List.of(), warnings);
+            }
+        }
     }
 
     /** A row of only null elements at a page end is given by a batch without entries; every charge of the read trips once. */

@@ -1016,8 +1016,10 @@ public class ExternalSourceCacheService implements Closeable {
      *   <li>one with no version joins its source's group when that source read one version, and is dropped when it
      *       read several;</li>
      *   <li>an unstamped one (an older node) joins the path's only stamped group, is reconciled on its own when there
-     *       is none, and is dropped when there are several.</li>
+     *       is none, and is dropped when there are several or a source was poisoned. A group it joins matches as
+     *       unstamped (see {@link #collectMatchingEntries}).</li>
      * </ul>
+     * A source that read several versions marks its groups {@link Provenance#rewritten}.
      * A poison marker that cannot be placed poisons every group it might belong to.
      */
     private static Map<Provenance, List<Map<String, Object>>> groupByProvenance(List<Map<String, Object>> contributions) {
@@ -1040,8 +1042,8 @@ public class ExternalSourceCacheService implements Closeable {
                 unstamped.add(raw);
                 continue;
             }
+            Set<String> versions = versionsBySource.getOrDefault(provenance.source(), Set.of());
             if (provenance.version() == null) {
-                Set<String> versions = versionsBySource.getOrDefault(provenance.source(), Set.of());
                 if (versions.size() > 1) {
                     if (poison) {
                         poisonedSources.add(provenance.source());
@@ -1049,23 +1051,30 @@ public class ExternalSourceCacheService implements Closeable {
                     continue;
                 }
                 if (versions.size() == 1) {
-                    provenance = new Provenance(provenance.source(), versions.iterator().next());
+                    provenance = new Provenance(provenance.source(), versions.iterator().next(), false);
                 }
+            } else if (versions.size() > 1) {
+                provenance = new Provenance(provenance.source(), provenance.version(), true);
             }
             groups.computeIfAbsent(provenance, k -> new ArrayList<>()).add(raw);
         }
-        if (unstampedPoison && groups.size() != 1) {
+        if (unstampedPoison) {
             return Map.of(); // cannot say which group it belongs to, so it may belong to any
         }
         groups.keySet().removeIf(provenance -> poisonedSources.contains(provenance.source()));
-        if (unstamped.isEmpty() == false) {
-            if (groups.isEmpty()) {
-                groups.put(Provenance.UNKNOWN, unstamped);
-            } else if (groups.size() == 1) {
-                groups.values().iterator().next().addAll(unstamped);
-            }
+        // Unstamped contributions might come from a poisoned source, so they go with it.
+        if (unstamped.isEmpty() || groups.size() > 1 || poisonedSources.isEmpty() == false) {
+            return groups;
         }
-        return groups;
+        // The unstamped part may come from any source, so the group no longer vouches for one: it matches as
+        // unstamped, under the cross-store ambiguity check, narrowed only by the stamped part's version.
+        if (groups.isEmpty()) {
+            return Map.of(Provenance.UNKNOWN, unstamped);
+        }
+        Map.Entry<Provenance, List<Map<String, Object>>> only = groups.entrySet().iterator().next();
+        List<Map<String, Object>> joined = new ArrayList<>(only.getValue());
+        joined.addAll(unstamped);
+        return Map.of(new Provenance(null, only.getKey().version(), false), joined);
     }
 
     private void reconcileGroup(
@@ -1319,24 +1328,29 @@ public class ExternalSourceCacheService implements Closeable {
 
     /**
      * The stats {@code producer} measured, else those of an unstamped (older) producer, else {@code null}. The promise
-     * records no object version, so on this tier a rewrite that keeps the mtime is still caught only by the mtime.
+     * records no object version, so when {@code producer} read several versions, completed or not, none of them can be
+     * told to be the listed one: {@code null}. An unstamped candidate is unattributed, as before provenance was carried,
+     * even when part of it was stamped by another source.
      */
     @Nullable
     private static Map<String, Object> statsFrom(String producer, @Nullable List<FileStats> completed) {
         if (completed == null) {
             return null;
         }
+        Map<String, Object> own = null;
         Map<String, Object> unstamped = null;
         for (FileStats candidate : completed) {
             String source = candidate.provenance().source();
             if (producer.equals(source)) {
-                return candidate.stats();
-            }
-            if (source == null && unstamped == null) {
+                if (candidate.provenance().rewritten()) {
+                    return null;
+                }
+                own = candidate.stats();
+            } else if (source == null) {
                 unstamped = candidate.stats();
             }
         }
-        return unstamped;
+        return own != null ? own : unstamped;
     }
 
     /**

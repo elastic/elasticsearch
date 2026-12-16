@@ -2748,6 +2748,93 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * An unstamped harvest beside one stamped group may come from another store: joined to that group, it still meets the
+     * cross-store check, so it enriches neither of two stores' records.
+     */
+    public void testUnstampedHarvestBesideOneStampedGroupKeepsTheCrossStoreCheck() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            SchemaCacheKey storeB = storeKey(path, mtime, null, "endpoint=b");
+            seedSchemaCache(service, storeA, path, "fp");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            Map<String, Object> fromA = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(fromA, wholeFileStats(mtime, "fp", 20L))));
+
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** Several versions of one source cannot all claim a record that knows no version: it is left unenriched. */
+    public void testRewrittenSourceDoesNotEnrichAnUnversionedRecord() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey unversioned = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, unversioned, path, "fp");
+
+            List<Map<String, Object>> contributions = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")
+                )
+            );
+            Collections.shuffle(contributions, random());
+            service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
+
+            assertNull(warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A dataset promise records no version, so a path its source read at two versions leaves it unfulfilled, even when
+     * only one of them was read whole.
+     */
+    public void testDatasetAggregateIsNotFulfilledFromTwoVersionsOfOnePath() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String pathA = "s3://bucket/data/a.csv";
+            String pathB = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=a", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, mtime, pathB, mtime),
+                2,
+                "fp",
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+
+            List<Map<String, Object>> a = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(
+                        randomBoolean()
+                            ? wholeFileStats(mtime, "fp", 20L)
+                            : stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false),
+                        "endpoint=a",
+                        "v2"
+                    )
+                )
+            );
+            Collections.shuffle(a, random());
+            service.reconcileSourceStatsFromContributions(
+                Map.of(pathA, a, pathB, List.of(stamped(wholeFileStats(mtime, "fp", 5L), "endpoint=a", "v1")))
+            );
+
+            assertNull(service.getDatasetAggregate(key));
+        }
+    }
+
     /** A poison marker from a node that stamps nothing cannot be attributed, so it discards every source's harvest. */
     public void testUnstampedPoisonDiscardsEveryGroup() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
@@ -2771,6 +2858,31 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 Map.of(other.location(), List.of(stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null), poison))
             );
             assertNull(warm(service, other).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** An unstamped harvest might come from a source that was poisoned, so it is discarded with that source's. */
+    public void testUnstampedHarvestBesideAPoisonedSourceIsDiscarded() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, storeA, path, "fp");
+
+            Map<String, Object> poison = new LinkedHashMap<>();
+            poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+            List<Map<String, Object>> contributions = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2"),
+                    stamped(poison, "endpoint=a", null),
+                    wholeFileStats(mtime, "fp", 30L)
+                )
+            );
+            Collections.shuffle(contributions, random());
+            service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
+
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
         }
     }
 

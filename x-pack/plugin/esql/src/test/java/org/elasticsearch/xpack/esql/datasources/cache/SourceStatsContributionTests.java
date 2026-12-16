@@ -75,7 +75,7 @@ public class SourceStatsContributionTests extends ESTestCase {
         raw.put(ExternalStats.SOURCE_IDENTITY_KEY, producerA);
         raw.put(ExternalStats.OBJECT_VERSION_KEY, "v1");
         SourceStatsContribution.Provenance provenance = SourceStatsContribution.Provenance.of(raw);
-        assertEquals(new SourceStatsContribution.Provenance(producerA, "v1"), provenance);
+        assertEquals(new SourceStatsContribution.Provenance(producerA, "v1", false), provenance);
 
         DatasetIdentity storeA = TestDatasetIdentities.identity(".csv", "endpoint=a", Map.of());
         DatasetIdentity storeB = TestDatasetIdentities.identity(".csv", "endpoint=b", Map.of());
@@ -84,6 +84,12 @@ public class SourceStatsContributionTests extends ESTestCase {
         assertFalse(provenance.matches(SchemaCacheKey.build("p", 1L, "v2", storeA, false)));
         assertFalse(provenance.matches(SchemaCacheKey.build("p", 1L, "v1", storeB, false)));
         assertTrue(SourceStatsContribution.Provenance.UNKNOWN.matches(SchemaCacheKey.build("p", 1L, "v2", storeB, false)));
+        SourceStatsContribution.Provenance rewritten = new SourceStatsContribution.Provenance(producerA, "v1", true);
+        assertTrue(rewritten.matches(SchemaCacheKey.build("p", 1L, "v1", storeA, false)));
+        assertFalse(
+            "one of several versions cannot claim a record with none",
+            rewritten.matches(SchemaCacheKey.build("p", 1L, storeA, false))
+        );
     }
 
     public void testClassifyWholeFileIsTheDefault() {

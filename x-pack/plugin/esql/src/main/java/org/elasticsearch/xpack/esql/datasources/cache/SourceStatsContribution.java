@@ -101,26 +101,29 @@ sealed interface SourceStatsContribution {
     /**
      * Which source produced a contribution and which object version it read, as the data node stamped them
      * ({@link ExternalStats#SOURCE_IDENTITY_KEY}, {@link ExternalStats#OBJECT_VERSION_KEY}). Either is {@code null} when
-     * not known: an older node stamps neither, and a read with no listed version stamps no version.
+     * not known: an older node stamps neither, and a read with no listed version stamps no version. {@code rewritten} is
+     * set by the reconcile when the source read several versions of the path.
      */
-    record Provenance(@Nullable String source, @Nullable String version) {
-        static final Provenance UNKNOWN = new Provenance(null, null);
+    record Provenance(@Nullable String source, @Nullable String version, boolean rewritten) {
+        static final Provenance UNKNOWN = new Provenance(null, null, false);
 
         static Provenance of(Map<String, Object> raw) {
             return new Provenance(
                 raw.get(ExternalStats.SOURCE_IDENTITY_KEY) instanceof String s ? s : null,
-                raw.get(ExternalStats.OBJECT_VERSION_KEY) instanceof String v ? v : null
+                raw.get(ExternalStats.OBJECT_VERSION_KEY) instanceof String v ? v : null,
+                false
             );
         }
 
         /**
          * Whether a contribution with this provenance may describe the record at {@code key}: a known source must be
          * the record's, and a version known on both sides must be the same. Unknown on either side matches, as before
-         * provenance was carried.
+         * provenance was carried, except a record with no version when the source read several: each of them would
+         * match it, and the last one filed would win.
          */
         boolean matches(SchemaCacheKey key) {
             return (source == null || source.equals(key.dataset().producer()))
-                && (version == null || key.version() == null || version.equals(key.version()));
+                && (version == null || (key.version() == null ? rewritten == false : version.equals(key.version())));
         }
     }
 

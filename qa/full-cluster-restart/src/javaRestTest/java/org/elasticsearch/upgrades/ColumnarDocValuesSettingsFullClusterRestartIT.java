@@ -14,16 +14,12 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.junit.ClassRule;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
@@ -66,8 +62,7 @@ public class ColumnarDocValuesSettingsFullClusterRestartIT extends Parameterized
     public static final ElasticsearchCluster cluster = ElasticsearchCluster.local()
         .distribution(DistributionType.DEFAULT)
         .version(OLD_CLUSTER_VERSION, isOldClusterDetachedVersion())
-        .setting("xpack.security.enabled", "true")
-        .setting("xpack.license.self_generated.type", "trial")
+        .setting("xpack.security.enabled", "false")
         .setting("xpack.ml.enabled", "false")
         .build();
 
@@ -78,12 +73,6 @@ public class ColumnarDocValuesSettingsFullClusterRestartIT extends Parameterized
     @Override
     protected ElasticsearchCluster getUpgradeCluster() {
         return cluster;
-    }
-
-    @Override
-    protected Settings restClientSettings() {
-        String token = "Basic " + Base64.getEncoder().encodeToString("test_user:x-pack-test-password".getBytes(StandardCharsets.UTF_8));
-        return Settings.builder().put(ThreadContext.PREFIX + ".Authorization", token).build();
     }
 
     /** A single index template sets both the strict columnar mode and the guarded setting. */
@@ -211,7 +200,7 @@ public class ColumnarDocValuesSettingsFullClusterRestartIT extends Parameterized
         return allCombinations(shape).stream().filter(c -> supportedModes.contains(c.mode())).toList();
     }
 
-    /** Probes with a template that only sets the mode, which the old cluster rejects when it does not know the mode. */
+    /** Check that the old cluster can handle the specified mode */
     private static boolean oldClusterSupportsMode(String mode) throws IOException {
         String probe = "fcr-dv-probe-" + mode;
         Request request = new Request("PUT", "/_index_template/" + probe);

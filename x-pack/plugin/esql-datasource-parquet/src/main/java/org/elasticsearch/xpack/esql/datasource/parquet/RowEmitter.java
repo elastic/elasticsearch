@@ -17,7 +17,8 @@ import org.elasticsearch.core.Releasable;
  * How the rows that {@link OptimizedParquetColumnIterator} decodes become the rows of its pages: {@link #AS_READ as they are},
  * or one per element of a list, which is {@link RowExpansion}.
  * <p>
- * Closing it lets go of the current row group, and another can be started then.
+ * For each batch of a row group: {@link #nextBatch}, then {@link #restOfLastRow}, and only if that gives no page, the rows are
+ * read and given to {@link #emit}. Closing it lets go of the current row group, and another can be started then.
  */
 interface RowEmitter extends Releasable {
 
@@ -50,6 +51,7 @@ interface RowEmitter extends Releasable {
         public void close() {}
     };
 
+    /** @param ordinal the place of {@code rowGroup} among the row groups of the file */
     void startRowGroup(PageReadStore rowGroup, int ordinal);
 
     /** Whether there are rows to emit even when every row of the row group has been read. */

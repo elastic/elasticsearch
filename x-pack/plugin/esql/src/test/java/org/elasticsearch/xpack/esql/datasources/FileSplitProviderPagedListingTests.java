@@ -1874,6 +1874,15 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         String pattern = "s3://bucket/logs/date=2024-01-0*/*.csv";
         List<StorageEntry> files = paddedDateFolderFiles(0, 4, 2);
         ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        // Each slot reads max_listed_objects once, after its LIST returns, while the listed count is shared across slots.
+        // Holding slots 1..3 here until the cap changes keeps a prefetched slot from enforcing the cap it read before the
+        // change against objects counted after it.
+        AtomicReference<CountDownLatch> capChanged = new AtomicReference<>(new CountDownLatch(0));
+        harness.setOnListObjectsPageExit(prefix -> {
+            if (prefix.contains("date=2024-01-01") == false) {
+                awaitQuietly(capChanged.get());
+            }
+        });
         ExecutorService io = Executors.newFixedThreadPool(2);
         try (StorageProviderRegistry registry = registry(harness, startup)) {
             FileSplitProvider provider = new FileSplitProvider(
@@ -1888,8 +1897,9 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             );
             SplitDiscoveryContext ctx = reducingPagedContext(pattern);
 
-            // 1. Raising max_listed_objects after page 1 allows slot 3 (objects 7..8) to pass despite initial cap 6.
+            // 1. Raising max_listed_objects after page 1 lets slots 1..3 list 8 objects in total despite initial cap 6.
             List<String> raisedCollected = new ArrayList<>();
+            capChanged.set(new CountDownLatch(1));
             PlainActionFuture<SplitDiscoveryResult> f1 = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, f1);
             SplitDiscoveryResult page = f1.actionGet(10, TimeUnit.SECONDS);
@@ -1898,6 +1908,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             Releasable fanOut = page.resume().fanOut();
             try {
                 liveListed.set(100);
+                capChanged.get().countDown();
                 while (page.resume() != null) {
                     PlainActionFuture<SplitDiscoveryResult> next = new PlainActionFuture<>();
                     provider.discoverSplitsAsync(ctx.withResume(page.resume()), io, next);
@@ -1906,12 +1917,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     Releasables.close(page.planningReservation());
                 }
             } finally {
+                capChanged.get().countDown();
                 Releasables.close(fanOut);
             }
             assertEquals(8, raisedCollected.size());
 
-            // 2. Lowering max_listed_objects after page 1 rejects slot 3 (objects 7..8) under the lowered cap 7.
+            // 2. Lowering max_listed_objects after page 1 rejects the 8th listed object under the lowered cap 7.
             liveListed.set(100);
+            capChanged.set(new CountDownLatch(1));
             PlainActionFuture<SplitDiscoveryResult> f2 = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, f2);
             SplitDiscoveryResult pageTwo = f2.actionGet(10, TimeUnit.SECONDS);
@@ -1919,6 +1932,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             Releasable fanOutLower = pageTwo.resume().fanOut();
             try {
                 liveListed.set(7);
+                capChanged.get().countDown();
                 Exception lowerEx = expectThrows(Exception.class, () -> {
                     SplitDiscoveryResult cur = pageTwo;
                     while (cur.resume() != null) {
@@ -1930,6 +1944,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 });
                 assertTrue(lowerEx instanceof ListedObjectsLimitException || lowerEx.getCause() instanceof ListedObjectsLimitException);
             } finally {
+                capChanged.get().countDown();
                 Releasables.close(fanOutLower);
             }
         } finally {

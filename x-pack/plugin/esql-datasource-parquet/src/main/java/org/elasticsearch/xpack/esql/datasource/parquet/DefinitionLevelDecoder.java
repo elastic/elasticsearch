@@ -27,7 +27,7 @@ import java.nio.ByteOrder;
  * a bit-packed group of 8 def levels is exactly one byte. The general path handles
  * {@code maxDefLevel > 1} (e.g. nested types reaching this code via the flat-column read path).
  */
-final class DefinitionLevelDecoder {
+class DefinitionLevelDecoder {
 
     private boolean nonNullable;
     private int threshold;
@@ -48,6 +48,32 @@ final class DefinitionLevelDecoder {
     private int groupNext = 8;
 
     DefinitionLevelDecoder() {}
+
+    /**
+     * A decoder of the definition levels of {@code column} that refuses a level above the maximum, which only a damaged
+     * file has. For a child of a list, where such a level would attach a value to the wrong element.
+     */
+    static DefinitionLevelDecoder checking(String column) {
+        return new Checking(column);
+    }
+
+    private static final class Checking extends DefinitionLevelDecoder {
+        private final String column;
+
+        Checking(String column) {
+            this.column = column;
+        }
+
+        @Override
+        void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
+            init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
+        }
+
+        @Override
+        IllegalArgumentException outside(int level, int largest) {
+            return new IllegalArgumentException("definition levels of [" + column + "]: " + super.outside(level, largest).getMessage());
+        }
+    }
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
         init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
@@ -330,6 +356,11 @@ final class DefinitionLevelDecoder {
                 loadPackedGroup();
             }
             int inGroup = Math.min(8 - groupNext, remaining);
+            if (largestLevel != Integer.MAX_VALUE) {
+                for (int i = 0; i < inGroup; i++) {
+                    checkLevel(groupValues[groupNext + i]);
+                }
+            }
             for (int i = 0; i < inGroup; i++) {
                 if (groupValues[groupNext + i] < threshold) {
                     nullCount++;
@@ -376,8 +407,12 @@ final class DefinitionLevelDecoder {
 
     private void checkLevel(int level) {
         if (level > largestLevel) {
-            throw new IllegalArgumentException("level [" + level + "] is outside [0, " + largestLevel + "]");
+            throw outside(level, largestLevel);
         }
+    }
+
+    IllegalArgumentException outside(int level, int largest) {
+        return new IllegalArgumentException("level [" + level + "] is outside [0, " + largest + "]");
     }
 
     private void loadPackedGroup() {

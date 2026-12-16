@@ -4457,7 +4457,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (pushedExpressions != null) {
             for (String name : pushedExpressions.predicateColumnNames()) {
-                boolean unrequestedChild = name.startsWith(list + ".") && fileSchema.containsField(name) == false;
+                boolean unrequestedChild = name.startsWith(list + ".") && ExpansionPlan.find(fileSchema, name, Type::isPrimitive) == null;
                 if (isExpanded(name) || unrequestedChild) {
                     throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands it");
                 }
@@ -5211,7 +5211,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return single(keyAndValue.getType(0)) && single(keyAndValue.getType(1)) ? keyAndValue : null;
     }
 
-    private static boolean single(Type field) {
+    static boolean single(Type field) {
         return field.isRepetition(Type.Repetition.REPEATED) == false;
     }
 

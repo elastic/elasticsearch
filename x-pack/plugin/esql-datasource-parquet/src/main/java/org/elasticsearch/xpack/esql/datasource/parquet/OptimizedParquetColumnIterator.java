@@ -4871,7 +4871,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     if (producedRows < 0) {
                         producedRows = blocks[col].getPositionCount();
                     }
-                } catch (CircuitBreakingException | Error e) {
+                } catch (CircuitBreakingException e) {
                     // Let breaker exceptions flow through unwrapped: callers (and tests) match
                     // on the exact type to distinguish memory-pressure failures from data errors.
                     throw e;
@@ -4901,7 +4901,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
             return counted(emitter.emit(blocks, keptRows, producedRows));
-        } catch (CircuitBreakingException e) {
+        } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
         } catch (Exception e) {

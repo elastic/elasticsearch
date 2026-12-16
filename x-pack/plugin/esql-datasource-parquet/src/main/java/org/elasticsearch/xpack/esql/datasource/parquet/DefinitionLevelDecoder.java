@@ -17,7 +17,7 @@ import java.nio.ByteOrder;
  * for nullable flat columns. Implements the Parquet RLE/BitPacked hybrid format directly so
  * runs of all-null or all-present values can be applied to the output bitmask in O(1) per run
  * instead of O(N) per value. With a threshold it marks the levels below that one instead, also of repetition levels, which have
- * the same format.
+ * the same format. With a threshold, and in {@link #checking}, it also refuses a level above the maximum.
  *
  * <p>For non-nullable columns ({@code maxDefLevel == 0}), no def-level section exists in the
  * page and all operations are no-ops.

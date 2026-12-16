@@ -205,6 +205,34 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * The first write adds the fields to the mapping, as objects for the types that are written as objects, and the same query
+     * must then be able to write them again.
+     */
+    public void testEveryTypeIsWrittenTwiceToADynamicDestination() {
+        Map<String, String> problems = new LinkedHashMap<>();
+        for (String indexMode : List.of("standard", "columnar")) {
+            for (TypeCase type : TYPES) {
+                if (indexMode.equals("columnar") && WITHOUT_BATCH_SUPPORT.contains(type.type())) {
+                    continue;
+                }
+                String destination = "types-twice-" + indexMode + "-" + type.name();
+                try {
+                    assertAcked(
+                        indicesAdmin().prepareCreate(destination)
+                            .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
+                            .setMapping(mapping("true", List.of()))
+                    );
+                    writeColumns(destination, type.name());
+                    writeColumns(destination, type.name());
+                } catch (Exception | AssertionError e) {
+                    problems.put(indexMode + " " + type.name(), ExceptionsHelper.stackTrace(e));
+                }
+            }
+        }
+        assertThat(problems, equalTo(Map.of()));
+    }
+
     private static String mappingJson(TypeCase type) {
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
             return Strings.toString(builder.map(type.mapping()));

@@ -71,6 +71,28 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(mapping, column("o", SOURCE), column("o.x", KEYWORD)), empty());
     }
 
+    /** A destination that maps a column of such a type on its own maps it as an object, which the same query then writes again. */
+    public void testColumnThatIsWrittenAsAnObjectIsWrittenToAnObject() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"p": {"properties": {"lat": {"type": "float"}, "lon": {"type": "float"}}}}}""");
+        for (DataType type : List.of(
+            DataType.GEO_POINT,
+            DataType.DATE_RANGE,
+            DataType.DOUBLE_RANGE,
+            DataType.AGGREGATE_METRIC_DOUBLE,
+            DataType.HISTOGRAM,
+            DataType.EXPONENTIAL_HISTOGRAM,
+            DataType.TDIGEST,
+            DataType.FLATTENED
+        )) {
+            assertThat(type.typeName(), failures(mapping, column("p", type)), empty());
+        }
+        assertThat(
+            failures(mapping, column("p", DataType.CARTESIAN_POINT)),
+            contains("INTO cannot write column [p] of type [cartesian_point] to object field [p] in [dest]")
+        );
+    }
+
     // A prefix only carries the settings of the flattened fields below it, so a leaf of the same name may sit next to them
     public void testScalarNamedAsAPrefixIsNotWrittenToAnObject() {
         IntoDestinationMapping mapping = mapping("""

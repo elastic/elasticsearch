@@ -683,7 +683,18 @@ final class PageToEscfBatch {
                 continue;
             }
             fields.row = firstRow + i;
-            BytesRef histogram = block.getBytesRef(block.getFirstValueIndex(position), scratch.bytes);
+            int start = block.getFirstValueIndex(position);
+            int values = block.getValueCount(position);
+            if (values > 1) {
+                Object[] objects = new Object[values];
+                for (int v = 0; v < values; v++) {
+                    String json = EsqlDataTypeConverter.histogramToString(block.getBytesRef(start + v, scratch.bytes));
+                    objects[v] = packObject(DataType.HISTOGRAM, new BytesRef(json));
+                }
+                addObjects(fields.whole(), objects);
+                continue;
+            }
+            BytesRef histogram = block.getBytesRef(start, scratch.bytes);
             // A bucket takes at least a byte for its count and eight for its value
             int capacity = histogram.length / (1 + Long.BYTES);
             long[] valueBits = scratch.numeric(capacity);
@@ -731,9 +742,17 @@ final class PageToEscfBatch {
             }
             fields.row = firstRow + i;
             int index = block.getFirstValueIndex(position);
-            BytesRef json = extractor == null
-                ? ((BytesRefBlock) block).getBytesRef(index, scratch.bytes)
-                : new BytesRef(extractor.extract(block, index, scratch.bytes).toString());
+            int values = block.getValueCount(position);
+            if (values > 1) {
+                // An array of objects, as for the other types whose values are objects
+                Object[] objects = new Object[values];
+                for (int v = 0; v < values; v++) {
+                    objects[v] = packObject(type, json(block, index + v, extractor, scratch));
+                }
+                addObjects(fields.whole(), objects);
+                continue;
+            }
+            BytesRef json = json(block, index, extractor, scratch);
             Map<String, Object> object = parseObject(json);
             if (object.isEmpty() || hasFields(object) == false) {
                 addWholeObject(fields.whole(), type, json);
@@ -743,12 +762,23 @@ final class PageToEscfBatch {
         }
     }
 
+    /** The JSON of the value at {@code index}: the value itself if it is JSON already, and how ES|QL renders it otherwise. */
+    private static BytesRef json(Block block, int index, @Nullable ResponseValueUtils.BlockValueExtractor extractor, Scratch scratch) {
+        return extractor == null
+            ? ((BytesRefBlock) block).getBytesRef(index, scratch.bytes)
+            : new BytesRef(extractor.extract(block, index, scratch.bytes).toString());
+    }
+
     private static void addWholeObject(EscfColumnBuilder column, DataType type, BytesRef json) {
+        column.addKeyValue(packObject(type, json));
+    }
+
+    private static byte[] packObject(DataType type, BytesRef json) {
         byte[] packed = keyValue(json);
         if (packed == null) {
             throw new EsqlIllegalArgumentException("INTO cannot write a [{}] value that contains a big integer or big decimal", type);
         }
-        column.addKeyValue(packed);
+        return packed;
     }
 
     private static Map<String, Object> parseObject(BytesRef json) {
@@ -898,6 +928,17 @@ final class PageToEscfBatch {
         AGGREGATE_METRIC_DOUBLE,
         HISTOGRAM,
         JSON_OBJECT
+    }
+
+    /**
+     * Whether the values of {@code type} are written as objects, with a column for each of their fields. A destination that maps
+     * such a column on its own maps it as an object, which the column is then written to again.
+     */
+    static boolean writesObjects(DataType type) {
+        return switch (toKind(type)) {
+            case SOURCE, GEO_POINT, DATE_RANGE, DOUBLE_RANGE, AGGREGATE_METRIC_DOUBLE, HISTOGRAM, JSON_OBJECT -> true;
+            case LONG, INT, DOUBLE, DENSE_VECTOR, BOOLEAN, UNSIGNED_LONG, KEYWORD, STRINGIFIED -> false;
+        };
     }
 
     private static Kind toKind(DataType type) {

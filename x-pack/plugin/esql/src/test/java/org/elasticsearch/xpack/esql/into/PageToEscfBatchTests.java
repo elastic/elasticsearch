@@ -506,6 +506,30 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
+    public void testMultiValuedFlattenedIsAnArrayOfObjects() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.beginPositionEntry()
+                .appendBytesRef(new BytesRef("{\"a\":\"b\"}"))
+                .appendBytesRef(new BytesRef("{\"c\":1}"))
+                .endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.FLATTENED), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(Map.of("a", "b"), Map.of("c", 1)))))
+            );
+        }
+    }
+
+    public void testMultiValuedHistogramIsAnArrayOfObjects() throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput(); BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            out.writeVLong(3);
+            out.writeLong(Double.doubleToRawLongBits(0.1));
+            BytesRef histogram = out.bytes().toBytesRef();
+            b.beginPositionEntry().appendBytesRef(histogram).appendBytesRef(histogram).endPositionEntry();
+            Map<String, Object> expected = Map.of("values", List.of(0.1), "counts", List.of(3));
+            assertThat(rows(List.of(DataType.HISTOGRAM), b.build()), equalTo(List.of(Map.of("c0", List.of(expected, expected)))));
+        }
+    }
+
     private Block flattened(String json) {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
             b.appendBytesRef(new BytesRef(json));

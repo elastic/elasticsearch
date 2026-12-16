@@ -62,7 +62,7 @@ interface RowEmitter extends Releasable {
     };
 
     /**
-     * @param ordinal  the place of {@code rowGroup} among the row groups of the file
+     * @param ordinal  the place of {@code rowGroup} among the row groups that the iterator reads
      * @param allPages whether {@code rowGroup} has every page, and not only the first ones that a limit needs
      */
     void startRowGroup(PageReadStore rowGroup, int ordinal, boolean allPages);

@@ -78,7 +78,8 @@ public class StringColumnTempFileTests extends ColumnarStringTestCase {
                 dir,
                 IOContext.DEFAULT,
                 out.outputs(),
-                out.skipIndex()
+                out.skipIndex(),
+                ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE
             );
         }
     }

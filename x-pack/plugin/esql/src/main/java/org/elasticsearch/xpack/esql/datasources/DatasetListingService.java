@@ -361,7 +361,28 @@ public final class DatasetListingService {
         }, listener::onFailure));
     }
 
-    private static ListingCacheKey listingCacheKey(
+    /**
+     * Observationally checks whether an unexpired {@link ListingExtents#UNBOUNDED} listing is already
+     * completed in cache without issuing object-store I/O, blocking on in-flight loads, renewing TTL,
+     * or updating cache statistics.
+     */
+    public boolean hasCachedUnboundedListing(
+        String path,
+        StoragePath storagePath,
+        StorageProvider provider,
+        String storageIdentity,
+        String secretIdentity,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        return isCacheable(provider)
+            && cacheService.getListingIfPresent(
+                listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
+            ) != null;
+    }
+
+    static ListingCacheKey listingCacheKey(
         String path,
         StoragePath storagePath,
         String storageIdentity,

@@ -168,7 +168,7 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
         FileSplit split = new FileSplit("test", PATH, 0, 100, "parquet", Map.of(), Map.of());
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(split), continuation, 1, 0);
         AtomicReference<BooleanSupplier> prefetchCancelled = new AtomicReference<>();
-        queue.setPrefetch((cont, cancelled, listener) -> prefetchCancelled.set(cancelled));
+        queue.setPrefetch((cont, abortBeforeList, listener) -> prefetchCancelled.set(abortBeforeList));
 
         AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
             new TestStorageProvider(),

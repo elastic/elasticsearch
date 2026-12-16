@@ -14,7 +14,9 @@ import com.fasterxml.jackson.core.StreamReadFeature;
 
 class NdJsonUtils {
     /**
-     * Shared {@link JsonFactory} for all NDJSON parsing. Tuned for high-throughput streaming reads.
+     * {@link JsonFactory} for NDJSON schema inference ({@link NdJsonSchemaInferrer}), tuned for
+     * high-throughput streaming reads with Jackson's {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}
+     * enabled. {@link NdJsonPageDecoder} uses {@link #DECODER_JSON_FACTORY} instead.
      * <p>
      * We deliberately do <b>not</b> reuse {@code org.elasticsearch.xcontent.provider.json.ESJsonFactory}
      * from {@code libs/x-content/impl}: that factory lives in a JPMS package which the
@@ -43,7 +45,11 @@ class NdJsonUtils {
      *       The cost is a per-name insert into a per-object seen-set, paid on every read. That is the
      *       price of agreeing with ingest; the alternative, tracking only projected names, is cheaper
      *       but would both miss duplicates confined to unprojected fields and make the drop depend on
-     *       the projection.</li>
+     *       the projection. To keep ingest agreement without Jackson's per-object {@code HashSet}
+     *       allocation and resize overhead on wide records, {@link NdJsonPageDecoder} uses
+     *       {@link #DECODER_JSON_FACTORY} (which disables Jackson's {@code STRICT_DUPLICATE_DETECTION})
+     *       together with a reusable generation-stamped {@code ObjectSeenSet} stack that polices both
+     *       decoded objects and skipped subtrees.</li>
      *   <li>{@link StreamReadFeature#AUTO_CLOSE_SOURCE} disabled - schema inference may call
      *       {@link JsonParser#close()} while recovering from malformed JSON; that must not close a
      *       wrapping codec stream (e.g. bzip2) that is still being read.</li>
@@ -78,6 +84,13 @@ class NdJsonUtils {
         .disable(StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION)
         .disable(JsonFactory.Feature.INTERN_FIELD_NAMES)
         .build();
+
+    /**
+     * Decoder-only twin of {@link #JSON_FACTORY} with Jackson's {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}
+     * disabled so {@link NdJsonPageDecoder} can replace Jackson's per-object {@code DupDetector}
+     * ({@code HashSet}) with its own reusable generation-stamped {@code ObjectSeenSet} stack.
+     */
+    static final JsonFactory DECODER_JSON_FACTORY = JSON_FACTORY.rebuild().disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
 
     /**
      * Whether {@code name} addresses a path of nested field names rather than one literal name, which is to say

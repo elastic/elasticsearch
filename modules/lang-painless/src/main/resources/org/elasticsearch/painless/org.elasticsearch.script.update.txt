@@ -51,8 +51,8 @@ class org.elasticsearch.script.field.WriteField {
     WriteField deduplicate()
     WriteField removeValuesIf(Predicate)
     WriteField removeValue(int)
-    NestedDocument doc()
-    NestedDocument doc(int)
+    NestedDocument doc() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="writeFieldDocBytes"]
+    NestedDocument doc(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="writeFieldDocBytes"]
     Iterable docs()
 }
 

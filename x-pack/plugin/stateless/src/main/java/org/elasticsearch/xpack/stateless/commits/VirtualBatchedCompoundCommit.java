@@ -12,6 +12,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.blobcache.BlobCacheUtils;
 import org.elasticsearch.blobcache.shared.SharedBytes;
@@ -36,6 +37,7 @@ import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
+import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 
 import java.io.ByteArrayInputStream;
@@ -251,11 +253,14 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             // even after StatelessCommitService calls updateCommit (which calls markAsUploaded), so that getBytesByRange
             // can serve BCC chunk requests directly from local disk during the search-tier notification window.
             // Files from older BCCs that have already been freed from disk get a no-op releasable.
-            localFileRefs = slices.readers()
-                .stream()
-                .filter(r -> r instanceof FileSliceReader)
-                .map(r -> ((FileSliceReader) r).acquireLocalRef())
-                .toList();
+            final var indexDirectory = unwrapIndexDirectory(directory);
+            localFileRefs = indexDirectory == null
+                ? List.of()
+                : slices.readers()
+                    .stream()
+                    .filter(r -> r instanceof FileSliceReader)
+                    .map(r -> indexDirectory.tryAcquireLocalFileRef(((FileSliceReader) r).filename()))
+                    .toList();
             logger.debug("VBCC is successfully frozen");
             return true;
         } finally {
@@ -288,6 +293,14 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         } finally {
             assert assertCompareAndSetFreezeOrAppendingCommitThread(Thread.currentThread(), null);
         }
+    }
+
+    private static @Nullable IndexDirectory unwrapIndexDirectory(Directory directory) {
+        Directory dir = directory;
+        while (dir instanceof IndexDirectory == false && dir instanceof FilterDirectory filterDirectory) {
+            dir = filterDirectory.getDelegate();
+        }
+        return dir instanceof IndexDirectory indexDirectory ? indexDirectory : null;
     }
 
     public boolean isFrozen() {

@@ -9,13 +9,11 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.ReadOnceHint;
 import org.elasticsearch.common.lucene.store.InputStreamIndexInput;
 import org.elasticsearch.core.IOUtils;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -30,19 +28,6 @@ import java.io.InputStream;
 record FileSliceReader(String filename, Directory directory, long length) implements BlobSliceReader {
 
     private static final Logger logger = LogManager.getLogger(FileSliceReader.class);
-
-    /// Acquires a reference to the local copy of the file, which keeps it on disk until the reference is released, if [#directory] is, or
-    /// wraps, an [IndexDirectory] (see [IndexDirectory#tryAcquireLocalFileRef]). Otherwise the reference does nothing.
-    Releasable acquireLocalRef() {
-        Directory dir = directory;
-        while (dir instanceof IndexDirectory == false && dir instanceof FilterDirectory filterDirectory) {
-            dir = filterDirectory.getDelegate();
-        }
-        if (dir instanceof IndexDirectory indexDir) {
-            return indexDir.tryAcquireLocalFileRef(filename);
-        }
-        return () -> {};
-    }
 
     @Override
     public InputStream getInputStream(long offset, long maxLength) throws IOException {

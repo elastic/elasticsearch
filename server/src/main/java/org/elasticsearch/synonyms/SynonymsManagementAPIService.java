@@ -50,7 +50,6 @@ import org.elasticsearch.search.aggregations.bucket.filter.FiltersAggregationBui
 import org.elasticsearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
-import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -249,20 +248,18 @@ public class SynonymsManagementAPIService {
      * @param listener
      */
     public void getSynonymSetRules(String synonymSetId, ActionListener<PagedResult<SynonymRule>> listener) {
-        // Check the number of synonym sets, and issue a warning in case there are more than the maximum allowed
-        client.prepareSearch(SYNONYMS_ALIAS_NAME)
-            .setSource(new SearchSourceBuilder().size(0).trackTotalHits(true))
-            .execute(listener.delegateFailureAndWrap((searchListener, countResponse) -> {
-                long totalSynonymRules = countResponse.getHits().getTotalHits().value;
-                if (totalSynonymRules > maxSynonymsSets) {
-                    logger.warn(
-                        "The number of synonym rules in the synonym set [{}] exceeds the maximum allowed."
-                            + " Inconsistent synonyms results may occur",
-                        synonymSetId
-                    );
-                }
-                getSynonymSetRules(synonymSetId, 0, MAX_SYNONYMS_SETS, listener);
-            }));
+        // Issue a warning in case the synonym set has more rules than the maximum allowed. The total is the number of rules
+        // in this synonym set only, as rules from other synonym sets are not loaded.
+        getSynonymSetRules(synonymSetId, 0, MAX_SYNONYMS_SETS, listener.delegateFailureAndWrap((l, synonymRules) -> {
+            if (synonymRules.totalResults() > maxSynonymsSets) {
+                logger.warn(
+                    "The number of synonym rules in the synonym set [{}] exceeds the maximum allowed."
+                        + " Inconsistent synonyms results may occur",
+                    synonymSetId
+                );
+            }
+            l.onResponse(synonymRules);
+        }));
     }
 
     /**

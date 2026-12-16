@@ -196,7 +196,6 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
                 policy,
                 StringColumnOptions.DEFAULT_SUMMARY,
                 chunkCodec,
-                ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                 sizes,
                 StringColumnOptions.DEFAULT_SINGLE_VALUED,
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
@@ -240,6 +239,16 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
         );
     }
 
+    private int blockWindowSize;
+
+    /** Documents in a block window of the columns this test writes: a random power of two, chosen once for each test. */
+    protected int blockWindowSize() {
+        if (blockWindowSize == 0) {
+            blockWindowSize = 1 << between(0, 14);
+        }
+        return blockWindowSize;
+    }
+
     /** What a test does with the column it asked for and the file its skip index was written to. */
     protected interface SkipIndexCheck {
         void check(StringColumnMetadata metadata, StringColumnReader reader, IndexInput skipIndex) throws IOException;
@@ -271,7 +280,7 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
         final byte[] segmentId = new byte[16];
         random().nextBytes(segmentId);
         try (Directory dir = newDirectory()) {
-            final StringColumnMetadata metadata = writeColumn(dir, segmentId, docSlots, cursors, options);
+            final StringColumnMetadata metadata = writeColumn(dir, segmentId, docSlots, cursors, options, blockWindowSize());
             try (ColumnTestFiles.Inputs inputs = ColumnTestFiles.open(readThrough.apply(dir), COLUMN_FILES, segmentId)) {
                 check.check(metadata, StringColumnReader.open(metadata, inputs.inputs(), inputs.skipIndex()), inputs.skipIndex());
             }
@@ -441,7 +450,8 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
         final byte[] segmentId,
         final BytesRef[][] docSlots,
         final IOSupplier<StringColumnValues> cursors,
-        final StringColumnOptions options
+        final StringColumnOptions options,
+        final int blockWindowSize
     ) throws IOException {
         final StringColumnMetadata written;
         try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, COLUMN_FILES, segmentId)) {
@@ -456,7 +466,8 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
                 dir,
                 IOContext.DEFAULT,
                 out.outputs(),
-                out.skipIndex()
+                out.skipIndex(),
+                blockWindowSize
             );
         }
         final FormatVersion writeVersion = ColumnarTestUtils.writeVersionFor(written.hasNullSlots());

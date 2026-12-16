@@ -442,7 +442,12 @@ public class HierarchyCircuitBreakerService extends CircuitBreakerService {
             this.parentTripCount.incrementAndGet();
             this.parentTripCountTotalMetric.incrementBy(
                 1L,
-                Map.of(ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE, CircuitBreaker.PARENT)
+                Map.of(
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE,
+                    CircuitBreaker.PARENT,
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE,
+                    ChildMemoryCircuitBreaker.categoryFor(label)
+                )
             );
             final String messageString = buildParentTripMessage(
                 newBytesReserved,

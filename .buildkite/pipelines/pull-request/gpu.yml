@@ -21,11 +21,4 @@ steps:
         matrix:
           setup:
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS

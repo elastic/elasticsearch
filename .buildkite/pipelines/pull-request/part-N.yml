@@ -1,7 +1,8 @@
+# Template of one pipeline per check part, part-1 to part-<parts> of .ci/test-parts/check.json, with $PART the
+# part number. See .buildkite/scripts/pull-request/pipeline.ts.
 steps:
-  - label: part-6
-    command: |
-      .ci/scripts/run-gradle.sh -Dignore.tests.seed checkPart6
+  - label: part-$PART
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed checkPart$PART
     timeout_in_minutes: 300
     agents:
       provider: gcp

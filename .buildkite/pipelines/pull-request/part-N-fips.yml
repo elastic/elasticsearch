@@ -1,9 +1,11 @@
+# Template of one pipeline per check part, part-1 to part-<parts> of .ci/test-parts/check.json, with $PART the
+# part number. See .buildkite/scripts/pull-request/pipeline.ts.
 config:
   allow-labels:
     - test-fips
 steps:
-  - label: part-5-fips
-    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.fips.enabled=true -Dtests.fips.mode=140-2 checkPart5
+  - label: part-$PART-fips
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.fips.enabled=true -Dtests.fips.mode=140-2 checkPart$PART
     timeout_in_minutes: 300
     agents:
       provider: gcp

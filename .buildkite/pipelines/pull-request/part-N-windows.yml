@@ -1,7 +1,9 @@
+# Template of one pipeline per check part, part-1 to part-<parts> of .ci/test-parts/check.json, with $PART the
+# part number. See .buildkite/scripts/pull-request/pipeline.ts.
 config:
   allow-labels: "test-windows"
 steps:
-  - label: part-8-windows
+  - label: part-$PART-windows
     command: .\.buildkite\scripts\run-script.ps1 bash .buildkite/scripts/windows-run-gradle.sh
     timeout_in_minutes: 300
     agents:
@@ -11,4 +13,4 @@ steps:
       diskType: hyperdisk-balanced
       diskSizeGb: 350
     env:
-      GRADLE_TASK: checkPart8
+      GRADLE_TASK: checkPart$PART

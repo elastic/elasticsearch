@@ -241,7 +241,8 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             deposited += flush.size();
         }
         assertThat(batch.get().size(), equalTo(deposited));
-        long building = SHALLOW_BYTES + buildingBytes(batch.get());
+        // the sum is allocated as the first batch is taken
+        long building = SHALLOW_BYTES + SUM_BYTES + buildingBytes(batch.get());
         assertThat(accumulator.ramBytesUsed(), equalTo(building));
 
         int buffered = 0;
@@ -258,7 +259,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
 
         if (randomBoolean()) {
             accumulator.discard();
-            assertThat("the batch building only", accumulator.ramBytesUsed(), equalTo(building));
+            assertThat("the batch building only", accumulator.ramBytesUsed(), equalTo(building - SUM_BYTES));
             accumulator.sum(quantizer, batch.get());
             assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
             assertThat(Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer), isEmpty());
@@ -566,8 +567,8 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     }
 
     /**
-     * A flush whose contribution the breaker refuses learns the W {@link AsymmetricHashingQuantizer#train} learns, and the
-     * accumulator, discarded, holds nothing on the breaker that its training shares.
+     * A flush whose contribution would take the breaker beyond half its limit learns the W
+     * {@link AsymmetricHashingQuantizer#train} learns, without tripping the breaker, and the discarded accumulator holds nothing.
      */
     public void testFlushWhoseContributionIsRefusedTrainsAsUsual() throws IOException {
         AsymmetricHashingQuantizer unrestricted = quantizer();
@@ -576,11 +577,11 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         // too small to learn W from, so it deposits rows, or large enough to, so it adds its matrix
         boolean learns = randomBoolean();
         Flush flush = Flush.planted(planted, learns ? randomIntBetween(2 * nDims, MAX_FLUSH_ROWS) : randomIntBetween(1, 2 * nDims - 1));
-        // room for the flush's own training, if any, but not for the accumulator's sum or buffer
-        long training = learns
-            ? AsymmetricHashingQuantizer.trainingBytes(flush.size(), DIM, nDims, unrestricted.trainingSize(flush.size(), DIM), 0)
-            : 0;
-        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(training + 1);
+        // more than half the breaker used by others, leaving room for the flush's own training
+        long limit = 64L * 1024 * 1024;
+        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(limit);
+        long others = randomLongBetween(limit / 2 + 1, limit / 2 + 1024 * 1024);
+        breaker.addEstimateBytesAndMaybeBreak(others, "others");
         AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
             0.5f,
             Integer.MAX_VALUE,
@@ -604,8 +605,37 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(trained.wT(), equalTo(expected.wT()));
         assertThat(trained.learned(), equalTo(learns));
         assertThat(accumulator.refused(), is(true));
-        assertThat(breaker.getTrippedCount(), equalTo(1L));
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
+        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+        assertThat(breaker.getUsed(), equalTo(others));
+    }
+
+    /**
+     * The sum is reserved up front, when a batch is taken or a matrix added, so a refusal of it comes from that call, before
+     * any build, and leaves nothing reserved.
+     */
+    public void testSumIsRefusedUpFront() {
+        AsymmetricHashingQuantizer quantizer = quantizer();
+        int first = randomIntBetween(1, MAX_FLUSH_ROWS);
+        int second = randomIntBetween(1, MAX_FLUSH_ROWS);
+        int grown = Math.min(BUFFER_ROWS, Math.max(first + second, 2 * first));
+        boolean batch = randomBoolean();
+        // half the limit fits the buffer, with the old one held while it grows, but not the sum on top of it
+        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(
+            batch ? 2 * (bufferBytes(first) + bufferBytes(grown)) : 2 * SUM_BYTES - 2
+        );
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, first + second, sum -> fail("handed off"), breaker);
+        if (batch) {
+            assertThat(Flush.ofRandom(first).depositIn(accumulator, quantizer), isEmpty());
+            expectThrows(CircuitBreakingException.class, () -> Flush.ofRandom(second).depositIn(accumulator, quantizer));
+        } else {
+            Flush flush = Flush.ofRandom(first);
+            float[] secondMoment = flush.secondMoment(quantizer);
+            expectThrows(CircuitBreakingException.class, () -> accumulator.addSecondMoment(quantizer, secondMoment, flush.size()));
+        }
+        assertThat(accumulator.refused(), is(true));
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
     }
 }

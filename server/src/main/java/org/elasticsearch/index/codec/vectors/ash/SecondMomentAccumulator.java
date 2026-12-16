@@ -51,11 +51,14 @@ import java.util.function.Consumer;
  * <p>
  * The memory used, all counted in {@link #ramBytesUsed}, from the first deposit until the sum is handed off or the
  * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768), from
- * the first batch summed; the buffer, which grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims}
+ * the first batch taken or matrix added; the buffer, which grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims}
  * floats (12.6 MB at 3072 dimensions); and while a batch builds, its rows, their transpose and their {@code dims x dims}
  * matrix. All of it is reserved on the breaker before it is allocated, and released as it is dropped; a completed sum
- * keeps its matrix's reservation until it is closed. If the breaker refuses, the accumulator discards itself, and the
- * flush trains as without it. A field whose flushes never complete the sample, as in a small shard, holds its sum and
+ * keeps its matrix's reservation until it is closed. The sum is reserved and allocated when the first batch is taken or
+ * matrix added, before it is built, so that a refusal comes before any work. The accumulator reserves nothing that would
+ * take the breaker's used bytes beyond {@link #MAX_BREAKER_SHARE} of its limit, as the sum is optional while the training
+ * of flushes and merges, which shares the breaker, is not: it keeps at least half the breaker. If the breaker refuses, or
+ * the reservation would go beyond that share, the accumulator discards itself, and the flush trains as without it. A field whose flushes never complete the sample, as in a small shard, holds its sum and
  * buffer until the shard goes inactive or closes, which discards the accumulator. A matrix a flush adds is the flush's
  * own, as in training.
  */
@@ -68,6 +71,8 @@ public final class SecondMomentAccumulator implements Accountable {
     static final int BATCH_ROWS = 512;
     /** Two batches' worth, so that a flush of up to {@link #BATCH_ROWS} rows always fits when no batch is building. */
     static final int BUFFER_ROWS = 2 * BATCH_ROWS;
+    /** The share of the breaker's limit beyond which the accumulator reserves nothing, see the class Javadoc. */
+    static final double MAX_BREAKER_SHARE = 0.5;
 
     private final String field;
     private final int originalDim;
@@ -96,7 +101,7 @@ public final class SecondMomentAccumulator implements Accountable {
      * @param requiredSampleSize the rows to sum before the sum is handed off
      * @param onComplete         called once, by the flush that completed it, with the completed sum, which it must close
      * @param breaker            the breaker the sum, the buffer and a batch building are reserved on before they are
-     *                           allocated; if it refuses, the accumulator discards itself and the call adding to it throws
+     *                           allocated; if it refuses, or would be over half used, the accumulator discards itself and the call adding to it throws
      *                           {@link CircuitBreakingException}
      */
     public SecondMomentAccumulator(
@@ -214,7 +219,8 @@ public final class SecondMomentAccumulator implements Accountable {
         long transposeBytes = floatArrayBytes((long) batch.size() * originalDim);
         long matrixBytes = floatArrayBytes((long) originalDim * originalDim);
         // the rows are reserved as the buffer
-        reserve(transposeBytes + matrixBytes);
+        reserve(sumBytesToAllocate() + transposeBytes + matrixBytes);
+        allocateSum();
         building = true;
         inFlightBytes = RamUsageEstimator.sizeOf(batch.rows()) + transposeBytes + matrixBytes;
         buffer = null;
@@ -237,21 +243,30 @@ public final class SecondMomentAccumulator implements Accountable {
         Optional<Batch> taken = Optional.of(first);
         while (taken.isPresent()) {
             Batch batch = taken.get();
-            float[] secondMoment = null;
-            Optional<Batch> next = Optional.empty();
+            float[] secondMoment;
             try {
                 secondMoment = quantizer.secondMoment(batch.rows(), batch.size(), originalDim);
-            } finally {
+            } catch (Throwable t) {
                 synchronized (mutex) {
                     building = false;
                     inFlightBytes = 0;
-                    // dropped if discarded meanwhile, or if the build failed
-                    if (secondMoment != null && done == false) {
+                    updateRamBytesUsed();
+                }
+                throw t;
+            }
+            Optional<Batch> next = Optional.empty();
+            synchronized (mutex) {
+                building = false;
+                inFlightBytes = 0;
+                try {
+                    // dropped if discarded meanwhile
+                    if (done == false) {
                         complete = addToSum(secondMoment, batch.size());
                         if (complete == null) {
                             next = takeCompletingBatch();
                         }
                     }
+                } finally {
                     updateRamBytesUsed();
                 }
             }
@@ -276,11 +291,16 @@ public final class SecondMomentAccumulator implements Accountable {
             if (done) {
                 return;
             }
-            complete = addToSum(secondMoment, sampleSize);
-            if (complete == null) {
-                next = takeCompletingBatch();
+            try {
+                reserve(sumBytesToAllocate());
+                allocateSum();
+                complete = addToSum(secondMoment, sampleSize);
+                if (complete == null) {
+                    next = takeCompletingBatch();
+                }
+            } finally {
+                updateRamBytesUsed();
             }
-            updateRamBytesUsed();
         }
         handOff(complete);
         next.ifPresent(batch -> sum(quantizer, batch));
@@ -294,10 +314,7 @@ public final class SecondMomentAccumulator implements Accountable {
      */
     private Completed addToSum(float[] secondMoment, int rows) {
         assert Thread.holdsLock(mutex);
-        if (sum == null) {
-            reserve(floatArrayBytes((long) originalDim * originalDim));
-            sum = new float[originalDim * originalDim];
-        }
+        assert sum != null : "the sum is allocated before a batch is built or a matrix added";
         ESVectorUtil.linearCombination(1f, secondMoment, sum);
         sampleSize += rows;
         if (sampleSize < requiredSampleSize) {
@@ -314,6 +331,18 @@ public final class SecondMomentAccumulator implements Accountable {
         return complete;
     }
 
+    /** The bytes {@link #allocateSum} allocates: none once the sum is allocated. */
+    private long sumBytesToAllocate() {
+        return sum == null ? floatArrayBytes((long) originalDim * originalDim) : 0;
+    }
+
+    /** Allocates the sum, reserved by the caller, if it isn't yet. */
+    private void allocateSum() {
+        if (sum == null) {
+            sum = new float[originalDim * originalDim];
+        }
+    }
+
     /** Hands a completed sum off, outside the lock, unless it has no variance; does nothing if {@code complete} is null. */
     private void handOff(Completed complete) {
         if (complete == null) {
@@ -328,12 +357,26 @@ public final class SecondMomentAccumulator implements Accountable {
     }
 
     /**
-     * Reserves {@code bytes} on the breaker before they are allocated; if it refuses, discards the accumulator, releasing
+     * Reserves {@code bytes} on the breaker before they are allocated; if it refuses, or they would take it beyond
+     * {@link #MAX_BREAKER_SHARE} of its limit, discards the accumulator, releasing
      * its reservations but a batch building's, and throws {@link CircuitBreakingException}.
      */
     private void reserve(long bytes) {
         assert Thread.holdsLock(mutex);
+        if (bytes == 0) {
+            return;
+        }
         try {
+            long limit = breaker.getLimit();
+            long cap = (long) (limit * MAX_BREAKER_SHARE);
+            if (limit > 0 && breaker.getUsed() + bytes > cap) {
+                throw new CircuitBreakingException(
+                    "ASH flush sample sum would use more than [" + MAX_BREAKER_SHARE + "] of breaker [" + breaker.getName() + "]",
+                    bytes,
+                    cap,
+                    breaker.getDurability()
+                );
+            }
             breaker.addEstimateBytesAndMaybeBreak(bytes, "ash_accumulator");
         } catch (CircuitBreakingException e) {
             logger.warn("ASH flush sample sum for field [{}] refused by circuit breaker [{}], discarding it", field, breaker.getName());
@@ -378,7 +421,7 @@ public final class SecondMomentAccumulator implements Accountable {
         updateRamBytesUsed();
     }
 
-    /** Whether the breaker refused a reservation, discarding the accumulator; a new one may take its place. */
+    /** Whether the breaker refused a reservation, discarding the accumulator. */
     public boolean refused() {
         return refused;
     }

@@ -120,7 +120,9 @@ final class AshProjectionRegistry implements ShardCodecState {
      * pending sum, see {@link #takePendingSum}, and once any W is shared, the accumulator is discarded. An accumulator that
      * discards its sum, which has no variance, stays registered, so the field's flushes train as before, until a W is
      * shared by a merge or a large flush, which removes it, or the shard restarts. A new accumulator reserves its memory on
-     * {@code breaker}; one the breaker refused is replaced by a new one. A registry that isn't the shard's, whose directory
+     * {@code breaker}. One the breaker refused stays registered too, holding nothing, and none is returned, so that under
+     * sustained pressure the field's flushes train as before without reserving again, until {@link #releaseTransientState}
+     * or a shared W removes it. A registry that isn't the shard's, whose directory
      * isn't wrapped, starts none: no other flush would add to it, and no merge would learn from its sum.
      */
     Optional<SecondMomentAccumulator> accumulator(
@@ -137,11 +139,11 @@ final class AshProjectionRegistry implements ShardCodecState {
         return Optional.ofNullable(
             accumulators.compute(
                 field,
-                (f, current) -> current != null && current.refused() == false ? current
+                (f, current) -> current != null ? current
                     : shared(f, originalDim, nDims).isPresent() || pendingSums.containsKey(f) ? null
                     : newAccumulator(f, originalDim, nDims, requiredSampleSize, breaker)
             )
-        );
+        ).filter(accumulator -> accumulator.refused() == false);
     }
 
     private SecondMomentAccumulator newAccumulator(

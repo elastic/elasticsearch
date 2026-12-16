@@ -49,6 +49,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.LambdaMatchers.transformedMatch;
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -301,6 +302,36 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
                 assertThat(breaker.getUsed(), equalTo(0L));
             }
         }
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
+    }
+
+    /**
+     * Once the breaker refuses a field's sum, its flushes train without one, reserving nothing, until the shard goes
+     * inactive, after which a flush starts a new sum.
+     */
+    public void testRefusedSumIsNotRetriedUntilTheTransientStateIsReleased() throws IOException {
+        long limit = 256L * 1024 * 1024;
+        CircuitBreaker breaker = segmentBuildBreaker(limit);
+        // more than half the breaker used by others, so the sum is refused but the flushes' training fits
+        long others = limit / 2 + 1;
+        breaker.addEstimateBytesAndMaybeBreak(others, "others");
+        ShardCodecStateDirectory dir = (ShardCodecStateDirectory) ShardCodecStateDirectory.wrap(newDirectory());
+        try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
+            AshProjectionRegistry registry = AshProjectionRegistry.of(dir);
+            int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(DIMS);
+            for (int i = 0; i < randomIntBetween(1, 3); i++) {
+                flush(w, SHAREABLE_SAMPLE / 4 + randomIntBetween(1, 100));
+                assertThat("the sum is refused", breaker.getUsed(), equalTo(others));
+                assertThat(registry.accumulator(FIELD, DIMS, nDims, SHAREABLE_SAMPLE, breaker), isEmpty());
+            }
+            breaker.addWithoutBreaking(-others);
+            dir.releaseTransientState();
+            flush(w, SHAREABLE_SAMPLE / 4 + randomIntBetween(1, 100));
+            assertThat("a new sum", breaker.getUsed(), greaterThan(0L));
+        } finally {
+            dir.close();
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
         assertThat(breaker.getTrippedCount(), equalTo(0L));
     }
 

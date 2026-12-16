@@ -13,10 +13,12 @@ import org.apache.http.HttpHost;
 import org.elasticsearch.Version;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
@@ -236,24 +238,26 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 assertEquals("distribution modes must return identical columns", projectionResult.columns(), coordinatorOnly.columns());
                 assertEquals("distribution modes must return identical rows", projectionResult.values(), coordinatorOnly.values());
 
-                int logsBefore = getRequestLogs().size();
-                Map<String, Object> credentialed = runQuery(
-                    coordinatorClient,
-                    "FROM " + CREDENTIALED_DATASET + " | KEEP id, name, value | SORT id | LIMIT 10",
-                    "round_robin"
-                );
-                QueryResult credentialedResult = QueryResult.from(credentialed);
-                assertEquals("stored credentials must read the same rows", projectionResult.columns(), credentialedResult.columns());
-                assertEquals("stored credentials must read the same rows", projectionResult.values(), credentialedResult.values());
-                assertDistributedProfile(credentialed, "csv", oldNodes, currentNodes);
-                List<S3RequestLog> logs = getRequestLogs();
-                List<S3RequestLog> credentialedReads = logs.subList(logsBefore, logs.size())
-                    .stream()
-                    .filter(log -> log.getRequestType().equals("GET_OBJECT") && log.getPath().contains(CREDENTIALED_PREFIX))
-                    .toList();
-                assertFalse("the credentialed query must read its files", credentialedReads.isEmpty());
-                for (S3RequestLog read : credentialedReads) {
-                    assertTrue("read without the stored credentials: " + read, read.isSigned());
+                if (canStoreSecrets()) {
+                    int logsBefore = getRequestLogs().size();
+                    Map<String, Object> credentialed = runQuery(
+                        coordinatorClient,
+                        "FROM " + CREDENTIALED_DATASET + " | KEEP id, name, value | SORT id | LIMIT 10",
+                        "round_robin"
+                    );
+                    QueryResult credentialedResult = QueryResult.from(credentialed);
+                    assertEquals("stored credentials must read the same rows", projectionResult.columns(), credentialedResult.columns());
+                    assertEquals("stored credentials must read the same rows", projectionResult.values(), credentialedResult.values());
+                    assertDistributedProfile(credentialed, "csv", oldNodes, currentNodes);
+                    List<S3RequestLog> logs = getRequestLogs();
+                    List<S3RequestLog> credentialedReads = logs.subList(logsBefore, logs.size())
+                        .stream()
+                        .filter(log -> log.getRequestType().equals("GET_OBJECT") && log.getPath().contains(CREDENTIALED_PREFIX))
+                        .toList();
+                    assertFalse("the credentialed query must read its files", credentialedReads.isEmpty());
+                    for (S3RequestLog read : credentialedReads) {
+                        assertTrue("read without the stored credentials: " + read, read.isSigned());
+                    }
                 }
 
                 String distributedAggregateQuery = "FROM "
@@ -302,7 +306,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
      * reconciles files that order their columns differently and disagree on which are nullable. Each is read through an old
      * and a current coordinator with round-robin distribution, so each version writes the schema and the other reads it.
      */
-    public void testDatasetSchemaAcrossVersions() throws IOException {
+    public void testDatasetSchemaAcrossVersions() throws Exception {
         registerDatasets();
         ObjectPath nodesInfo = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
         List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
@@ -431,7 +435,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
      * Round-robin distribution sends the scan to every old node, so the old nodes really do receive the plan. Once every node
      * is on 9.6.0 or later the filter applies.
      */
-    public void testRequestFilterOnDatasetAcrossVersions() throws IOException {
+    public void testRequestFilterOnDatasetAcrossVersions() throws Exception {
         registerDatasets();
         ObjectPath nodesInfo = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
         List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
@@ -520,16 +524,28 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
         return new FilteredResult(body, ids, response.getWarnings());
     }
 
-    private static void registerDatasets() throws IOException {
+    private static void registerDatasets() throws Exception {
         DatasetRegistry.ensureDataSource(client(), DATA_SOURCE, "s3", Map.of("endpoint", s3Fixture.getAddress(), "auth", "anonymous"));
         DatasetRegistry.ensureDataset(client(), PROJECTION_DATASET, DATA_SOURCE, s3Glob(PROJECTION_PREFIX), null);
-        DatasetRegistry.ensureDataSource(
-            client(),
-            CREDENTIALED_DATA_SOURCE,
-            "s3",
-            Map.of("endpoint", s3Fixture.getAddress(), "access_key", ACCESS_KEY, "secret_key", SECRET_KEY)
-        );
-        DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(CREDENTIALED_PREFIX), null);
+        if (canStoreSecrets()) {
+            // the key is created shortly after the master has checked that every node can persist it
+            assertBusy(() -> {
+                try {
+                    DatasetRegistry.ensureDataSource(
+                        client(),
+                        CREDENTIALED_DATA_SOURCE,
+                        "s3",
+                        Map.of("endpoint", s3Fixture.getAddress(), "access_key", ACCESS_KEY, "secret_key", SECRET_KEY)
+                    );
+                } catch (ResponseException e) {
+                    if (e.getResponse().getStatusLine().getStatusCode() != RestStatus.SERVICE_UNAVAILABLE.getStatus()) {
+                        throw e;
+                    }
+                    throw new AssertionError(e);
+                }
+            }, 30, TimeUnit.SECONDS);
+            DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(CREDENTIALED_PREFIX), null);
+        }
         DatasetRegistry.ensureDataset(client(), DISTRIBUTED_AGGREGATE_DATASET, DATA_SOURCE, s3Glob(AGGREGATE_PREFIX), null);
         DatasetRegistry.ensureDataset(
             client(),
@@ -552,6 +568,14 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
             {"partition_detection": "hive"}""");
         DatasetRegistry.ensureDataset(client(), UNION_DATASET, DATA_SOURCE, "s3://" + BUCKET + "/" + UNION_PREFIX + "/*.ndjson", """
             {"schema_resolution": "union_by_name"}""");
+    }
+
+    /**
+     * Whether the cluster gets a key to encrypt data source secrets with. A current master creates it only once every node can
+     * report that it can persist it, which nodes on versions without {@code encryption.can_persist_key_check} can't.
+     */
+    private static boolean canStoreSecrets() {
+        return clusterHasFeature("encryption.can_persist_key_check");
     }
 
     private static String s3Glob(String prefix) {

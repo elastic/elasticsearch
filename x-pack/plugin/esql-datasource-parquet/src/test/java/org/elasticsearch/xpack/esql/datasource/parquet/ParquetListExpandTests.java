@@ -607,12 +607,12 @@ public class ParquetListExpandTests extends ESTestCase {
             Arrays.asList(new Elem(2L, "b"), null, null)
         );
         List<String> columns = List.of("id", "items.x");
-        assertEquals(List.of("0,null", "1,1", "2,null", "3,2"), expected(rows, columns));
+        assertEquals(List.of("0,null", "1,1", "2,null", "3,2"), expected(rows, columns, i -> true));
         for (int pageRows : new int[] { 1, 20_000 }) {
             byte[] file = write("standard", rows, pageRows, 4, i -> "c" + i);
             for (int batchSize : new int[] { 1, 2 }) {
                 warnings.clear();
-                assertEquals(expected(rows, columns), read(reader(X), storage(file), context(columns, batchSize)));
+                assertEquals(expected(rows, columns, i -> true), read(reader(X), storage(file), context(columns, batchSize)));
                 assertEquals(
                     List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"),
                     warnings

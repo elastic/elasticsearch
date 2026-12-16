@@ -283,6 +283,12 @@ tests:
 - class: org.elasticsearch.xpack.stateless.lucene.GenerationalDocValuesIT
   method: testBackgroundMergeCanRetainDeletedGenerationalFile
   issue: https://github.com/elastic/elasticsearch/issues/163787
+# Lucene 11 scores 8.x int8 segments that hold a single vector wrong (#163788).
+- class: org.elasticsearch.upgrades.VectorSearchIT
+  methods:
+    - testQuantizedVectorSearch
+    - testFlatQuantizedVectorSearch
+  issue: https://github.com/elastic/elasticsearch/issues/163788
 # Lucene 11 force-merge packs .cfs; index.compound_format: false is a no-op until
 # CompoundFormat is wired, so _stats file_sizes hide cnd.
 - class: org.elasticsearch.upgrades.ColumnarIndexModeRollingUpgradeIT

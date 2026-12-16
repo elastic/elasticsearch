@@ -1,0 +1,411 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasources;
+
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Element;
+import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Row;
+import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
+
+/**
+ * A reader that honours {@link FormatReader#withExpansion} over rows held in memory, so that the planning side has a reader
+ * that expands before any real format does. It reads only the files {@link RowsObject} writes, with the columns of
+ * {@link ListExpansionContractTestCase#FILE_SCHEMA}, and applies by itself a pushed filter of the one shape
+ * {@code <long column> == <long>}.
+ */
+final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
+
+    /**
+     * A file of this format: one line per row, its values separated by tabs and {@code \N} for a null. {@code items} is
+     * {@code []} when empty, else its elements separated by {@code |}, each {@code \N} or {@code <qty>,<sku>}.
+     */
+    static final class RowsObject extends AbstractTestStorageObject {
+        private final byte[] bytes;
+
+        RowsObject(List<Row> rows) {
+            this.bytes = encode(rows).getBytes(StandardCharsets.UTF_8);
+        }
+
+        @Override
+        public InputStream newStream() {
+            return new ByteArrayInputStream(bytes);
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) {
+            return new ByteArrayInputStream(bytes, (int) position, (int) Math.min(length, bytes.length - position));
+        }
+
+        @Override
+        public long length() {
+            return bytes.length;
+        }
+
+        @Override
+        public Instant lastModified() {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        public boolean exists() {
+            return true;
+        }
+
+        @Override
+        public StoragePath path() {
+            return StoragePath.of("s3://bucket/data.mem");
+        }
+    }
+
+    private static final String NULL = "\\N";
+
+    static String encode(List<Row> rows) {
+        StringBuilder out = new StringBuilder();
+        for (Row row : rows) {
+            out.append(row.id()).append('\t').append(text(row.name())).append('\t');
+            if (row.items() == null) {
+                out.append(NULL);
+            } else if (row.items().isEmpty()) {
+                out.append("[]");
+            } else {
+                List<String> elements = new ArrayList<>();
+                for (Element element : row.items()) {
+                    elements.add(element == null ? NULL : text(element.qty()) + "," + text(element.sku()));
+                }
+                out.append(String.join("|", elements));
+            }
+            out.append('\n');
+        }
+        return out.toString();
+    }
+
+    private static String text(@Nullable Object value) {
+        return value == null ? NULL : value.toString();
+    }
+
+    private static List<Row> decode(StorageObject object) throws IOException {
+        String text;
+        try (InputStream in = object.newStream()) {
+            text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        List<Row> rows = new ArrayList<>();
+        for (String line : text.split("\n")) {
+            if (line.isEmpty()) {
+                continue;
+            }
+            String[] values = line.split("\t", -1);
+            List<Element> items = null;
+            if (values[2].equals("[]")) {
+                items = List.of();
+            } else if (values[2].equals(NULL) == false) {
+                items = new ArrayList<>();
+                for (String element : values[2].split("\\|", -1)) {
+                    if (element.equals(NULL)) {
+                        items.add(null);
+                    } else {
+                        String[] children = element.split(",", -1);
+                        items.add(new Element(children[0].equals(NULL) ? null : Long.valueOf(children[0]), nullable(children[1])));
+                    }
+                }
+            }
+            rows.add(new Row(Long.parseLong(values[0]), nullable(values[1]), items));
+        }
+        return rows;
+    }
+
+    @Nullable
+    private static String nullable(String value) {
+        return value.equals(NULL) ? null : value;
+    }
+
+    /** The pushed filter: keep the rows whose {@code column} is {@code value}. */
+    record KeepWhere(String column, long value) {}
+
+    private final BlockFactory blockFactory;
+    @Nullable
+    private final ExpansionRequest expansion;
+    @Nullable
+    private final KeepWhere filter;
+
+    InMemoryExpandingFormatReader(BlockFactory blockFactory) {
+        this(blockFactory, null, null);
+    }
+
+    private InMemoryExpandingFormatReader(BlockFactory blockFactory, @Nullable ExpansionRequest expansion, @Nullable KeepWhere filter) {
+        this.blockFactory = blockFactory;
+        this.expansion = expansion;
+        this.filter = filter;
+    }
+
+    @Override
+    public FormatReader withExpansion(List<DatasetField> columns) {
+        if (columns.isEmpty()) {
+            return this;
+        }
+        if (columns.size() > 1) {
+            throw new IllegalArgumentException("cannot expand more than one column, got " + columns.size());
+        }
+        return new InMemoryExpandingFormatReader(blockFactory, ExpansionRequest.of(columns.getFirst()), filter);
+    }
+
+    @Override
+    public FormatReader withPushedFilter(Object pushedFilter) {
+        if (pushedFilter instanceof KeepWhere keep) {
+            return new InMemoryExpandingFormatReader(blockFactory, expansion, keep);
+        }
+        return pushedFilter == null && filter != null ? new InMemoryExpandingFormatReader(blockFactory, expansion, null) : this;
+    }
+
+    @Override
+    public FilterPushdownSupport filterPushdownSupport() {
+        return new FilterPushdownSupport() {
+            @Override
+            public PushdownResult pushFilters(List<Expression> filters) {
+                for (Expression filter : filters) {
+                    if (canPush(filter) == Pushability.YES) {
+                        Equals equals = (Equals) filter;
+                        KeepWhere keep = new KeepWhere(((Attribute) equals.left()).name(), (Long) ((Literal) equals.right()).value());
+                        List<Expression> remainder = filters.stream().filter(f -> f != filter).toList();
+                        return new PushdownResult(keep, List.of(filter), remainder);
+                    }
+                }
+                return PushdownResult.none(filters);
+            }
+
+            @Override
+            public Pushability canPush(Expression expr) {
+                return expr instanceof Equals equals
+                    && equals.left() instanceof Attribute column
+                    && fileColumn(column.name()) != null
+                    && fileColumn(column.name()).dataType() == DataType.LONG
+                    && equals.right() instanceof Literal literal
+                    && literal.value() instanceof Long ? Pushability.YES : Pushability.NO;
+            }
+        };
+    }
+
+    @Override
+    public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+        List<String> projection = context.projectedColumns();
+        List<DataType> types = new ArrayList<>(projection.size());
+        for (String name : projection) {
+            types.add(typeOf(name));
+        }
+        List<List<Object>> rows = new ArrayList<>();
+        for (Row row : decode(object)) {
+            if (filter != null && ((Long) fileValue(row, filter.column)) != filter.value) {
+                continue;
+            }
+            if (expansion == null) {
+                rows.add(project(projection, row, null));
+                continue;
+            }
+            // A null or empty list gives one row, as a null element does: with null children.
+            List<Element> elements = row.items() == null || row.items().isEmpty() ? Arrays.asList((Element) null) : row.items();
+            for (Element element : elements) {
+                rows.add(project(projection, row, element));
+            }
+        }
+        if (context.rowLimit() != FormatReader.NO_LIMIT && rows.size() > context.rowLimit()) {
+            rows = rows.subList(0, context.rowLimit());
+        }
+        return pages(rows, types, context.batchSize());
+    }
+
+    private DataType typeOf(String name) {
+        if (expansion != null && name.equals(expansion.column())) {
+            throw new IllegalStateException("[" + name + "] is expanded, so it cannot be read as a column");
+        }
+        if (expansion != null && expansion.children().containsKey(name)) {
+            return expansion.children().get(name).dataType();
+        }
+        DatasetField column = fileColumn(name);
+        if (column == null || column.kind() != DatasetField.Kind.VALUE) {
+            throw new IllegalArgumentException("no column [" + name + "]");
+        }
+        return column.dataType();
+    }
+
+    private List<Object> project(List<String> projection, Row row, @Nullable Element element) {
+        List<Object> values = new ArrayList<>(projection.size());
+        for (String name : projection) {
+            if (expansion != null && expansion.children().containsKey(name)) {
+                values.add(childValue(element, name.substring(expansion.column().length() + 1)));
+            } else {
+                values.add(fileValue(row, name));
+            }
+        }
+        return values;
+    }
+
+    /** A child the file's elements do not have is null. */
+    @Nullable
+    private static Object childValue(@Nullable Element element, String path) {
+        if (element == null) {
+            return null;
+        }
+        return switch (path) {
+            case "qty" -> element.qty();
+            case "sku" -> element.sku();
+            default -> null;
+        };
+    }
+
+    private static Object fileValue(Row row, String column) {
+        return switch (column) {
+            case "id" -> row.id();
+            case "name" -> row.name();
+            default -> throw new IllegalArgumentException("no column [" + column + "]");
+        };
+    }
+
+    @Nullable
+    private static DatasetField fileColumn(String name) {
+        for (DatasetField column : ListExpansionContractTestCase.FILE_SCHEMA) {
+            if (column.name().equals(name)) {
+                return column;
+            }
+        }
+        return null;
+    }
+
+    private CloseableIterator<Page> pages(List<List<Object>> rows, List<DataType> types, int batchSize) {
+        Iterator<List<List<Object>>> batches = batches(rows, Math.max(1, batchSize)).iterator();
+        return new CloseableIterator<>() {
+            @Override
+            public boolean hasNext() {
+                return batches.hasNext();
+            }
+
+            @Override
+            public Page next() {
+                if (hasNext() == false) {
+                    throw new NoSuchElementException();
+                }
+                return page(batches.next(), types);
+            }
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    private static List<List<List<Object>>> batches(List<List<Object>> rows, int batchSize) {
+        List<List<List<Object>>> batches = new ArrayList<>();
+        for (int from = 0; from < rows.size(); from += batchSize) {
+            batches.add(rows.subList(from, Math.min(rows.size(), from + batchSize)));
+        }
+        return batches;
+    }
+
+    private Page page(List<List<Object>> rows, List<DataType> types) {
+        Block[] blocks = new Block[types.size()];
+        boolean built = false;
+        try {
+            for (int c = 0; c < types.size(); c++) {
+                blocks[c] = block(rows, c, types.get(c));
+            }
+            built = true;
+            return new Page(rows.size(), blocks);
+        } finally {
+            if (built == false) {
+                Releasables.closeExpectNoException(blocks);
+            }
+        }
+    }
+
+    private Block block(List<List<Object>> rows, int column, DataType type) {
+        switch (type) {
+            case LONG -> {
+                try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(rows.size())) {
+                    for (List<Object> row : rows) {
+                        if (row.get(column) == null) {
+                            builder.appendNull();
+                        } else {
+                            builder.appendLong((Long) row.get(column));
+                        }
+                    }
+                    return builder.build();
+                }
+            }
+            case KEYWORD -> {
+                try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(rows.size())) {
+                    for (List<Object> row : rows) {
+                        if (row.get(column) == null) {
+                            builder.appendNull();
+                        } else {
+                            builder.appendBytesRef(new BytesRef((String) row.get(column)));
+                        }
+                    }
+                    return builder.build();
+                }
+            }
+            default -> throw new IllegalArgumentException("cannot read a column of type [" + type + "]");
+        }
+    }
+
+    @Override
+    public SourceMetadata metadata(StorageObject object) {
+        return new SimpleSourceMetadata(ListExpansionContractTestCase.FILE_SCHEMA, formatName(), object.path().toString());
+    }
+
+    @Override
+    public String formatName() {
+        return "in-memory";
+    }
+
+    @Override
+    public List<String> fileExtensions() {
+        return List.of(".mem");
+    }
+
+    @Override
+    public RowPositionStrategy rowPositionStrategy() {
+        return PassThroughRowPositionStrategy.INSTANCE;
+    }
+
+    @Override
+    public void close() {}
+}

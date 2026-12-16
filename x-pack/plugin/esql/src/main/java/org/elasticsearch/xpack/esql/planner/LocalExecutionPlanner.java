@@ -2954,11 +2954,15 @@ public class LocalExecutionPlanner {
         return source.with(new ProjectOperatorFactory(projectionList), layout.build());
     }
 
-    private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
-        NestedChildSearch.Search search = NestedChildSearch.of(filter);
-        if (search == null) {
-            return planFilter(filter, plan(filter.child(), context), context);
-        }
+    /**
+     * Plans a filter that searches children of the expansion below it, see {@link NestedChildSearch}: the expansion also gives the
+     * child document of each row, which the searches read, and the filter drops that column.
+     */
+    private PhysicalOperation planChildSearchFilter(
+        FilterExec filter,
+        NestedChildSearch.Search search,
+        LocalExecutionPlannerContext context
+    ) {
         ReferenceAttribute childDocs = new ReferenceAttribute(
             Source.EMPTY,
             null,
@@ -2966,14 +2970,18 @@ public class LocalExecutionPlanner {
             DataType.DOC_DATA_TYPE
         );
         context.childDocsByExpansion().put(search.expand(), childDocs);
-        PhysicalOperation source = plan(filter.child(), context);
         FilterExec childSearch = new FilterExec(filter.source(), filter.child(), search.wrap(filter.condition(), childDocs));
-        PhysicalOperation filtered = planFilter(childSearch, source, context);
+        PhysicalOperation filtered = planFilter(childSearch, context);
         List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
         return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
     }
 
-    private PhysicalOperation planFilter(FilterExec filter, PhysicalOperation source, LocalExecutionPlannerContext context) {
+    private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
+        NestedChildSearch.Search search = NestedChildSearch.of(filter);
+        if (search != null) {
+            return planChildSearchFilter(filter, search, context);
+        }
+        PhysicalOperation source = plan(filter.child(), context);
         // Scoring normally needs a data node, which can run the query against the resulting docs. A runtime search is the
         // exception: it scores per row from the values in the page, so it also contributes on the coordinator.
         if (PlannerUtils.usesScoring(filter) == false

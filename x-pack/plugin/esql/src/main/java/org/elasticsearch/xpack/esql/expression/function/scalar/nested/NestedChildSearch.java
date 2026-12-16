@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.score.ExpressionScoreMapper;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Runs the full-text functions of a condition over the children of an expanded nested field as a search of the child documents the
@@ -75,11 +76,6 @@ public final class NestedChildSearch {
             && columns.contains(field.id());
     }
 
-    /** Whether {@code condition} holds a full-text function that searches one of {@code columns}. */
-    public static boolean hasSearchOfChildColumn(Expression condition, Set<NameId> columns) {
-        return condition.anyMatch(expression -> isSearchOfChildColumn(expression, columns));
-    }
-
     /** The expansion a filter's searches of child columns read, and the columns of it that the child documents hold. */
     public record Search(NestedExpandExec expand, Set<NameId> columns) {
         /**
@@ -102,13 +98,23 @@ public final class NestedChildSearch {
      */
     @Nullable
     public static Search of(FilterExec filter) {
-        if (filter.condition().anyMatch(NestedChildSearch::isIndexSearch) == false) {
+        if (anyUnwrapped(filter.condition(), NestedChildSearch::isIndexSearch) == false) {
             return null;
         }
         NestedExpandExec expand = expansionBelow(filter.child());
         Set<NameId> columns = expand == null ? Set.of() : childDocumentColumnIds(expand);
         rejectSearchOfUnreadableColumns(filter, columns);
-        return hasSearchOfChildColumn(filter.condition(), columns) ? new Search(expand, columns) : null;
+        return anyUnwrapped(filter.condition(), expression -> isSearchOfChildColumn(expression, columns))
+            ? new Search(expand, columns)
+            : null;
+    }
+
+    /** Whether {@code test} holds for an expression of {@code condition}, not looking into a search that is already of child documents. */
+    private static boolean anyUnwrapped(Expression condition, Predicate<Expression> test) {
+        if (condition instanceof ChildDocSearch) {
+            return false;
+        }
+        return test.test(condition) || condition.children().stream().anyMatch(child -> anyUnwrapped(child, test));
     }
 
     private static boolean isIndexSearch(Expression expression) {

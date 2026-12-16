@@ -20,6 +20,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.health.HealthIndicatorService;
+import org.elasticsearch.monitor.NodeHealthService;
+import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.node.PluginComponentBinding;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ClusterCoordinationPlugin;
@@ -39,6 +41,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -56,6 +59,11 @@ public class EncryptionPlugin extends Plugin
         ReloadablePlugin,
         HealthPlugin,
         ClusterCoordinationPlugin {
+
+    private static final StatusInfo CAN_PERSIST_KEY = new StatusInfo(
+        StatusInfo.Status.HEALTHY,
+        "can persist the cluster state encryption key"
+    );
 
     private final List<EncryptedDataHandlerProvider> encryptedDataHandlerProviders = new ArrayList<>();
     private final SetOnce<KeyRotationCoordinator> coordinator = new SetOnce<>();
@@ -163,6 +171,29 @@ public class EncryptionPlugin extends Plugin
         if (localCoordinator != null) {
             localCoordinator.reload();
         }
+    }
+
+    /**
+     * Reports this node as unhealthy once it has failed to persist a cluster state with the key, so that it leaves the cluster and stops
+     * trying to join until its secure settings change, rather than failing every cluster state update.
+     */
+    @Override
+    public Optional<NodeHealthService> getNodeHealthService() {
+        return Optional.of(this::keyPersistHealth);
+    }
+
+    private StatusInfo keyPersistHealth() {
+        String failure = pekEncryption.keyPersistFailure();
+        if (failure == null) {
+            return CAN_PERSIST_KEY;
+        }
+        return new StatusInfo(
+            StatusInfo.Status.UNHEALTHY,
+            "this node cannot persist the cluster state encryption key ("
+                + failure
+                + "). "
+                + ProjectEncryptionKeyPasswordSettings.CHECK_PASSWORD
+        );
     }
 
     /**

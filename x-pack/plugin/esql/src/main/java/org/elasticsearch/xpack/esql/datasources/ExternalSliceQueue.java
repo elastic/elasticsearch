@@ -12,7 +12,10 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -29,6 +32,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -48,7 +52,11 @@ import java.util.function.Predicate;
  */
 public final class ExternalSliceQueue {
 
+    private static final Logger logger = LogManager.getLogger(ExternalSliceQueue.class);
+
     /** Lock-free path: data nodes, and coordinator scans that listed eagerly. */
+    private static final PrefetchedPage NOT_ABANDONED = new PrefetchedPage(FileList.EMPTY, null, List.of(), null, null, null, null);
+
     @Nullable
     private final ExternalSplit[] splits;
     @Nullable
@@ -71,6 +79,8 @@ public final class ExternalSliceQueue {
      */
     @Nullable
     private SubscribableListener<Void> prefetchInFlight;
+    @Nullable
+    private Releasable prefetchCancel;
     @Nullable
     private PrefetchedPage prefetched;
     @Nullable
@@ -104,6 +114,8 @@ public final class ExternalSliceQueue {
     private final int coalesceFloor;
     private final Set<PageLease> pageLeases;
     private int residentFiles;
+    @Nullable
+    private final BooleanSupplier seedCancelSignal;
     /**
      * Task-level cancel for fire-and-forget low-water kicks. First writer wins so a later
      * waiter {@link #refill(BooleanSupplier)} cannot wrap this supplier or swap in a
@@ -116,32 +128,107 @@ public final class ExternalSliceQueue {
     private volatile Exception failure;
     /** Set by {@link #close()} and {@link #failRefill}; {@link #finishAppend} must not append. */
     private volatile boolean closed;
-    /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, or queue close. */
+    /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, transition off fan-out, or queue close. */
     @Nullable
     private final Releasable fanOut;
     private boolean fanOutClosed;
     @Nullable
     private final ExternalPlanningIo planningIo;
+    @Nullable
+    private volatile Consumer<PrefetchedPage> prefetchPublisher;
+
+    /** Payload carried across the page boundary only when an eligible listing reaches EOF. */
+    public record EofPromotion(ListingCacheKey key, long listedSoFar, long startGen, @Nullable String listedFromToken, long chainId) {}
 
     /**
-     * One LIST+filter page that has not been planned yet. {@code resume} is the token
-     * for the page after this one; {@code null} means this was the last listing page.
-     * {@code listedFrom} is the continuation token this LIST used; a later refill discards
-     * the page when it does not match, so a raced load cannot append the same page twice.
+     * One prefetched LIST+filter page awaiting consumption on {@link #refill}. {@code resume} is
+     * the token for the page after this one ({@code null} means this was the last listing page);
+     * {@code listedFrom} is the continuation token this LIST used so a raced load cannot append
+     * the same page twice. Clears {@link #files} via {@link #releaseFiles()} once split planning
+     * takes ownership so shrinking retries do not retain the old slice after refunding its lease.
      */
-    public record PrefetchedPage(
-        FileList files,
-        @Nullable ListingResume resume,
-        List<String> warnings,
-        @Nullable ListingResume listedFrom,
-        @Nullable Releasable listingReservation
-    ) {
-        public PrefetchedPage {
-            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+    public static final class PrefetchedPage {
+        @Nullable
+        private FileList files;
+        @Nullable
+        private final ListingResume resume;
+        private final List<String> warnings;
+        @Nullable
+        private final ListingResume listedFrom;
+        @Nullable
+        private final Releasable listingReservation;
+        @Nullable
+        private final ListingCacheKey prefixKey;
+        @Nullable
+        private final EofPromotion eof;
+
+        public PrefetchedPage(
+            FileList files,
+            @Nullable ListingResume resume,
+            List<String> warnings,
+            @Nullable ListingResume listedFrom,
+            @Nullable Releasable listingReservation,
+            @Nullable ListingCacheKey prefixKey,
+            @Nullable EofPromotion eof
+        ) {
+            this.files = files;
+            this.resume = resume;
+            this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+            this.listedFrom = listedFrom;
+            this.listingReservation = listingReservation;
+            this.prefixKey = prefixKey;
+            this.eof = eof;
+        }
+
+        public PrefetchedPage(
+            FileList files,
+            @Nullable ListingResume resume,
+            List<String> warnings,
+            @Nullable ListingResume listedFrom,
+            @Nullable Releasable listingReservation
+        ) {
+            this(files, resume, warnings, listedFrom, listingReservation, null, null);
         }
 
         public PrefetchedPage(FileList files, @Nullable ListingResume resume, List<String> warnings, @Nullable ListingResume listedFrom) {
-            this(files, resume, warnings, listedFrom, null);
+            this(files, resume, warnings, listedFrom, null, null, null);
+        }
+
+        public FileList files() {
+            return files;
+        }
+
+        @Nullable
+        public ListingResume resume() {
+            return resume;
+        }
+
+        public List<String> warnings() {
+            return warnings;
+        }
+
+        @Nullable
+        public ListingResume listedFrom() {
+            return listedFrom;
+        }
+
+        @Nullable
+        public Releasable listingReservation() {
+            return listingReservation;
+        }
+
+        @Nullable
+        public ListingCacheKey prefixKey() {
+            return prefixKey;
+        }
+
+        @Nullable
+        public EofPromotion eof() {
+            return eof;
+        }
+
+        void releaseFiles() {
+            files = null;
         }
     }
 
@@ -178,6 +265,7 @@ public final class ExternalSliceQueue {
             this.continuation = null;
             this.fanOut = null;
             this.planningIo = null;
+            this.seedCancelSignal = null;
             this.discovered = this.splits.length;
             this.residentFiles = 0;
         } else {
@@ -189,7 +277,7 @@ public final class ExternalSliceQueue {
             this.continuation = firstPage == null ? continuation : continuation.withoutPlanningReservation();
             this.fanOut = continuation.resume().fanOut();
             this.planningIo = continuation.planningIo();
-            this.cancelSignal = continuation.seed().isCancelled();
+            this.seedCancelSignal = continuation.seed().isCancelled();
             this.discovered = splits.size();
             int files = fileCount(splits);
             this.residentFiles = files;
@@ -216,10 +304,11 @@ public final class ExternalSliceQueue {
 
     /**
      * LIST+filter of the next page. Does not plan survivors. At most one call is outstanding.
+     * {@code abortBeforeList} covers pre-HTTP stop (task cancel, drop, close, or skip-plan).
      */
     @FunctionalInterface
     public interface Prefetch {
-        void load(ListingContinuation continuation, BooleanSupplier isCancelled, ActionListener<PrefetchedPage> listener);
+        void load(ListingContinuation continuation, BooleanSupplier abortBeforeList, ActionListener<PrefetchedPage> listener);
     }
 
     /**
@@ -376,7 +465,7 @@ public final class ExternalSliceQueue {
             cont = continuation;
             loader = prefetch;
         }
-        startPrefetch(cont, this::cancelledNow, started, loader);
+        startPrefetch(cont, started, loader);
     }
 
     /**
@@ -398,6 +487,19 @@ public final class ExternalSliceQueue {
     public void setSkipPlan(BooleanSupplier skipPlan) {
         if (this.skipPlan == null) {
             this.skipPlan = skipPlan;
+        }
+    }
+
+    void setPrefetchPublisher(Consumer<PrefetchedPage> prefetchPublisher) {
+        if (this.prefetchPublisher == null) {
+            this.prefetchPublisher = prefetchPublisher;
+        }
+    }
+
+    private void publishDroppedPrefetch(@Nullable PrefetchedPage page) {
+        Consumer<PrefetchedPage> publisher = prefetchPublisher;
+        if (page != null && publisher != null) {
+            publisher.accept(page);
         }
     }
 
@@ -499,18 +601,23 @@ public final class ExternalSliceQueue {
             planner = planPage;
             loader = refill;
         }
-        closeListing(discarded);
+        disposePrefetched(discarded, false);
         if (ready != null && planner != null) {
             consumePrefetch(ready, cont, isCancelled, listener, planner);
             return listener;
         }
         if (waitingPrefetch != null) {
             waitingPrefetch.addListener(ActionListener.wrap(v -> onPrefetchSlotDone(isCancelled, listener, loader), e -> {
-                if (abandonPrefetch(listener)) {
-                    listener.onResponse(null);
+                final PrefetchedPage detached;
+                final ListingContinuation still;
+                synchronized (lock) {
+                    detached = detachAbandonedIfAbandonedLocked(listener);
+                    still = detached != NOT_ABANDONED ? null : continuation;
+                }
+                if (detached != NOT_ABANDONED) {
+                    completeAbandoned(detached, listener);
                     return;
                 }
-                ListingContinuation still = continuation;
                 if (still == null) {
                     succeedRefill(listener);
                     return;
@@ -523,10 +630,31 @@ public final class ExternalSliceQueue {
         return listener;
     }
 
+    Releasable registerPrefetchCancel(Releasable cancel) {
+        if (lock == null || cancel == null) {
+            return () -> {};
+        }
+        synchronized (lock) {
+            if (stopPrefetch() == false) {
+                prefetchCancel = cancel;
+                return () -> {
+                    synchronized (lock) {
+                        if (prefetchCancel == cancel) {
+                            prefetchCancel = null;
+                        }
+                    }
+                };
+            }
+        }
+        StorageRetryCancellation.closeAbortBestEffort(cancel);
+        return () -> {};
+    }
+
     /**
      * Drops a stored or in-flight prefetch without planning. Idempotent. Called when the last
      * operator hold is released so a satisfied LIMIT does not plan the extra LIST page.
-     * Completes an in-flight prefetch listener so a waiter does not hang.
+     * Cancels any in-flight provider LIST and completes an in-flight prefetch listener so a waiter
+     * does not hang.
      */
     public void dropPrefetch() {
         if (lock == null) {
@@ -534,17 +662,32 @@ public final class ExternalSliceQueue {
         }
         final SubscribableListener<Void> inflight;
         final PrefetchedPage dropped;
+        final boolean shouldPublish;
+        final Releasable cancel;
         synchronized (lock) {
             prefetchDropped = true;
             dropped = prefetched;
             prefetched = null;
             inflight = prefetchInFlight;
             prefetchInFlight = null;
+            shouldPublish = dropped != null && failure == null && taskCancelled() == false;
+            cancel = prefetchCancel;
+            prefetchCancel = null;
         }
-        closeListing(dropped);
-        closeFanOut();
-        if (inflight != null && inflight.isDone() == false) {
-            inflight.onResponse(null);
+        try {
+            StorageRetryCancellation.closeAbortBestEffort(cancel);
+        } finally {
+            try {
+                disposePrefetched(dropped, shouldPublish);
+            } finally {
+                try {
+                    closeFanOut();
+                } finally {
+                    if (inflight != null && inflight.isDone() == false) {
+                        inflight.onResponse(null);
+                    }
+                }
+            }
         }
     }
 
@@ -566,17 +709,19 @@ public final class ExternalSliceQueue {
      * hold calls this so a cancel or LIMIT stop does not keep page-N split shells on the breaker.
      */
     public void close() {
-        dropPrefetch();
-        if (lock == null) {
-            return;
+        try {
+            dropPrefetch();
+        } finally {
+            if (lock != null) {
+                final List<Releasable> refunds;
+                synchronized (lock) {
+                    closed = true;
+                    continuation = null;
+                    refunds = takeAllPageLeasesLocked();
+                }
+                Releasables.close(refunds);
+            }
         }
-        final List<Releasable> refunds;
-        synchronized (lock) {
-            closed = true;
-            continuation = null;
-            refunds = takeAllPageLeasesLocked();
-        }
-        Releasables.close(refunds);
     }
 
     /**
@@ -592,9 +737,18 @@ public final class ExternalSliceQueue {
         }
     }
 
-    private boolean cancelledNow() {
-        BooleanSupplier signal = cancelSignal;
-        return prefetchDropped || closed || (signal != null && signal.getAsBoolean());
+    private boolean taskCancelled() {
+        BooleanSupplier seed = seedCancelSignal;
+        BooleanSupplier extra = cancelSignal;
+        return (seed != null && seed.getAsBoolean()) || (extra != null && extra.getAsBoolean());
+    }
+
+    private boolean stopPrefetch() {
+        return kickCancelled() || skipPlan();
+    }
+
+    private boolean kickCancelled() {
+        return taskCancelled() || prefetchDropped || closed;
     }
 
     public int lowWater() {
@@ -630,35 +784,40 @@ public final class ExternalSliceQueue {
     }
 
     private void onPrefetchSlotDone(BooleanSupplier isCancelled, SubscribableListener<Void> listener, Refill loader) {
+        final PrefetchedPage detached;
         final PrefetchedPage landed;
         final ListingContinuation still;
         final PlanPage stillPlanner;
-        final List<Releasable> refunds = new ArrayList<>(1);
+        final PrefetchedPage mismatched;
         synchronized (lock) {
-            if (abandonLocked(listener, refunds)) {
-                landed = null;
-                still = null;
-                stillPlanner = null;
-            } else if (continuation == null) {
-                if (inFlight == listener) {
+            detached = detachAbandonedIfAbandonedLocked(listener);
+            if (detached != NOT_ABANDONED || continuation == null) {
+                if (detached == NOT_ABANDONED && inFlight == listener) {
                     inFlight = null;
                 }
                 landed = null;
                 still = null;
                 stillPlanner = null;
+                mismatched = null;
             } else {
                 PrefetchedPage stored = prefetched;
+                PrefetchedPage bad = null;
                 if (stored != null && matchesContinuation(stored, continuation) == false) {
-                    refunds.add(stored.listingReservation());
+                    bad = stored;
                     prefetched = null;
                     stored = null;
                 }
+                mismatched = bad;
                 landed = stored;
                 still = continuation;
                 stillPlanner = planPage;
             }
         }
-        Releasables.close(refunds);
+        if (detached != NOT_ABANDONED) {
+            completeAbandoned(detached, listener);
+            return;
+        }
+        disposePrefetched(mismatched, false);
         if (still == null && landed == null) {
             succeedRefill(listener);
             return;
@@ -681,32 +840,31 @@ public final class ExternalSliceQueue {
             failRefill(listener, new TaskCancelledException("cancelled"));
             return;
         }
-        final boolean abandoned;
-        final List<Releasable> refunds = new ArrayList<>(1);
+        final PrefetchedPage detached;
         synchronized (lock) {
-            abandoned = abandonLocked(listener, refunds);
-            if (abandoned == false && prefetched == page) {
+            detached = detachAbandonedIfAbandonedLocked(listener);
+            if (detached == NOT_ABANDONED && prefetched == page) {
                 prefetched = null;
             }
         }
-        Releasables.close(refunds);
-        if (abandoned) {
-            listener.onResponse(null);
+        if (detached != NOT_ABANDONED) {
+            completeAbandoned(detached, listener);
             return;
         }
+        Releasable listingReservation = page.listingReservation();
         try {
             planner.plan(page, cont, isCancelled, ActionListener.wrap(result -> {
                 try {
-                    finishAppend(result, isCancelled, listener);
+                    finishAppend(result, listener);
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
             }, e -> {
-                closeListing(page);
+                Releasables.close(listingReservation);
                 failRefill(listener, e);
             }));
         } catch (Exception e) {
-            closeListing(page);
+            Releasables.close(listingReservation);
             failRefill(listener, e);
         }
     }
@@ -723,7 +881,7 @@ public final class ExternalSliceQueue {
         try {
             loader.load(cont, isCancelled, ActionListener.wrap(result -> {
                 try {
-                    finishAppend(result, isCancelled, listener);
+                    finishAppend(result, listener);
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
@@ -733,14 +891,14 @@ public final class ExternalSliceQueue {
         }
     }
 
-    private void finishAppend(SplitDiscoveryResult result, BooleanSupplier isCancelled, SubscribableListener<Void> listener) {
+    private void finishAppend(SplitDiscoveryResult result, SubscribableListener<Void> listener) {
         final ListingContinuation prefetchCont;
         final Prefetch loader;
         final SubscribableListener<Void> started;
         final Releasable leftover;
         final boolean drop;
         final Exception storedFailure;
-        final boolean exhausted;
+        final boolean fanOutDone;
         boolean owned = false;
         try {
             SplitThresholdSkip.SplitOrder order = this.splitOrder;
@@ -756,7 +914,7 @@ public final class ExternalSliceQueue {
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
-                    exhausted = false;
+                    fanOutDone = false;
                     storedFailure = failure;
                     started = null;
                     prefetchCont = null;
@@ -765,7 +923,7 @@ public final class ExternalSliceQueue {
                     leftover = appendPage(result, sortedPage, order, preCoalesce);
                     owned = true;
                     drop = false;
-                    exhausted = continuation == null;
+                    fanOutDone = continuation == null || (fanOut != null && continuation.resume().fanOut() != fanOut);
                     storedFailure = null;
                     if (canStartPrefetchLocked()) {
                         started = new SubscribableListener<>();
@@ -786,7 +944,7 @@ public final class ExternalSliceQueue {
             throw e;
         }
         Releasables.close(leftover);
-        if (exhausted) {
+        if (fanOutDone) {
             closeFanOut();
         }
         if (drop) {
@@ -800,17 +958,19 @@ public final class ExternalSliceQueue {
             return;
         }
         if (started != null) {
-            startPrefetch(prefetchCont, isCancelled, started, loader);
+            startPrefetch(prefetchCont, started, loader);
         }
         succeedRefill(listener);
     }
 
     private boolean canStartPrefetchLocked() {
         return prefetchDropped == false
+            && closed == false
             && skipPlan() == false
             && prefetch != null
             && continuation != null
             && prefetched == null
+            && (inFlight == null || inFlight.isDone())
             && (prefetchInFlight == null || prefetchInFlight.isDone());
     }
 
@@ -820,50 +980,54 @@ public final class ExternalSliceQueue {
      * is claimed under the same lock as {@link #appendPage} so a concurrent refill cannot
      * LIST the same continuation.
      */
-    private void startPrefetch(ListingContinuation cont, BooleanSupplier isCancelled, SubscribableListener<Void> started, Prefetch loader) {
-        BooleanSupplier cancelled = () -> isCancelled.getAsBoolean() || prefetchDropped || skipPlan();
+    private void startPrefetch(ListingContinuation cont, SubscribableListener<Void> started, Prefetch loader) {
         try {
-            loader.load(cont, cancelled, ActionListener.wrap(page -> {
-                synchronized (lock) {
-                    if (prefetchInFlight == started) {
-                        prefetchInFlight = null;
+            loader.load(cont, this::stopPrefetch, ActionListener.wrap(page -> {
+                PrefetchedPage toDispose = null;
+                boolean publish = false;
+                try {
+                    synchronized (lock) {
+                        if (prefetchInFlight == started) {
+                            prefetchInFlight = null;
+                        }
+                        if (prefetchDropped == false
+                            && closed == false
+                            && skipPlan() == false
+                            && taskCancelled() == false
+                            && failure == null) {
+                            prefetched = withListedFrom(page, cont.resume());
+                        } else {
+                            toDispose = withListedFrom(page, cont.resume());
+                            publish = prefetchDropped == false && closed == false && failure == null && taskCancelled() == false;
+                        }
                     }
-                    if (prefetchDropped == false && skipPlan() == false && cancelled.getAsBoolean() == false) {
-                        prefetched = withListedFrom(page, cont.resume());
-                    } else {
-                        closeListing(page);
-                    }
-                }
-                started.onResponse(null);
-            }, e -> {
-                synchronized (lock) {
-                    if (prefetchInFlight == started) {
-                        prefetchInFlight = null;
-                    }
-                }
-                if (prefetchDropped || skipPlan()) {
+                    disposePrefetched(toDispose, publish);
+                } finally {
                     started.onResponse(null);
-                } else {
-                    started.onFailure(e);
                 }
-            }));
+            }, e -> failPrefetch(started, e)));
         } catch (Exception e) {
-            synchronized (lock) {
-                if (prefetchInFlight == started) {
-                    prefetchInFlight = null;
-                }
+            failPrefetch(started, e);
+        }
+    }
+
+    private void failPrefetch(SubscribableListener<Void> started, Exception e) {
+        synchronized (lock) {
+            if (prefetchInFlight == started) {
+                prefetchInFlight = null;
             }
-            if (prefetchDropped || skipPlan()) {
-                started.onResponse(null);
-            } else {
-                started.onFailure(e);
-            }
+        }
+        if (prefetchDropped || closed || skipPlan()) {
+            started.onResponse(null);
+        } else {
+            started.onFailure(e);
         }
     }
 
     private void failRefill(SubscribableListener<Void> listener, Exception e) {
         final SubscribableListener<Void> inflight;
         final List<Releasable> refunds;
+        final Releasable cancel;
         final PrefetchedPage dropped;
         synchronized (lock) {
             closed = true;
@@ -879,15 +1043,30 @@ public final class ExternalSliceQueue {
                 inFlight = null;
             }
             refunds = takeAllPageLeasesLocked();
+            cancel = prefetchCancel;
+            prefetchCancel = null;
         }
-        closeListing(dropped);
-        Releasables.close(refunds);
-        closeFanOut();
-        if (inflight != null && inflight.isDone() == false) {
-            inflight.onFailure(e);
-        }
-        if (listener.isDone() == false) {
-            listener.onFailure(e);
+        try {
+            StorageRetryCancellation.closeAbortBestEffort(cancel);
+        } finally {
+            try {
+                disposePrefetched(dropped, false);
+            } finally {
+                try {
+                    Releasables.close(refunds);
+                } finally {
+                    try {
+                        closeFanOut();
+                    } finally {
+                        if (inflight != null && inflight.isDone() == false) {
+                            inflight.onFailure(e);
+                        }
+                        if (listener.isDone() == false) {
+                            listener.onFailure(e);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -902,28 +1081,44 @@ public final class ExternalSliceQueue {
         }
     }
 
-    private boolean abandonPrefetch(SubscribableListener<Void> listener) {
-        final List<Releasable> refunds = new ArrayList<>(1);
-        final boolean abandoned;
-        synchronized (lock) {
-            abandoned = abandonLocked(listener, refunds);
+    @Nullable
+    private PrefetchedPage detachAbandonedIfAbandonedLocked(SubscribableListener<Void> listener) {
+        if ((prefetchDropped || skipPlan()) == false) {
+            return NOT_ABANDONED;
         }
-        Releasables.close(refunds);
+        PrefetchedPage abandoned = prefetched;
+        prefetched = null;
+        if (inFlight == listener) {
+            inFlight = null;
+        }
         return abandoned;
     }
 
-    private boolean abandonLocked(SubscribableListener<Void> listener, List<Releasable> refunds) {
-        if (prefetchDropped || skipPlan()) {
-            if (prefetched != null) {
-                refunds.add(prefetched.listingReservation());
-                prefetched = null;
+    private void completeAbandoned(@Nullable PrefetchedPage abandoned, SubscribableListener<Void> listener) {
+        try {
+            disposePrefetched(abandoned, failure == null && taskCancelled() == false);
+        } finally {
+            if (listener.isDone() == false) {
+                listener.onResponse(null);
             }
-            if (inFlight == listener) {
-                inFlight = null;
-            }
-            return true;
         }
-        return false;
+    }
+
+    private void disposePrefetched(@Nullable PrefetchedPage page, boolean publish) {
+        if (page == null) {
+            return;
+        }
+        try {
+            if (publish) {
+                try {
+                    publishDroppedPrefetch(page);
+                } catch (Exception e) {
+                    logger.debug("failed to publish dropped prefetched page", e);
+                }
+            }
+        } finally {
+            closeListing(page);
+        }
     }
 
     private static void closeListing(PrefetchedPage page) {
@@ -945,7 +1140,15 @@ public final class ExternalSliceQueue {
         if (page == null || Objects.equals(page.listedFrom(), listedFrom)) {
             return page;
         }
-        return new PrefetchedPage(page.files(), page.resume(), page.warnings(), listedFrom, page.listingReservation());
+        return new PrefetchedPage(
+            page.files(),
+            page.resume(),
+            page.warnings(),
+            listedFrom,
+            page.listingReservation(),
+            page.prefixKey(),
+            page.eof()
+        );
     }
 
     void appendPageForTest(SplitDiscoveryResult result) {
@@ -1106,7 +1309,7 @@ public final class ExternalSliceQueue {
         }
         closeRefunds(refunds);
         if (kick) {
-            refill(this::cancelledNow);
+            refill(this::kickCancelled);
         }
         return claimedSplit;
     }
@@ -1250,7 +1453,7 @@ public final class ExternalSliceQueue {
         }
         closeRefunds(refunds);
         if (kick) {
-            refill(this::cancelledNow);
+            refill(this::kickCancelled);
         }
         return taken;
     }

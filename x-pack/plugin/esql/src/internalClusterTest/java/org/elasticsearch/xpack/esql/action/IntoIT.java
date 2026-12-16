@@ -30,7 +30,6 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -84,6 +83,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     private static final String DESTINATION = "dest-into";
     private static final String SOURCE = "src-into";
+    private static final String TS_SOURCE = "src-into-ts";
     private static final String FAILING_SOURCE = "src-into-failing";
     private static final String RETRY_SOURCE = "src-into-retry";
     private static final String DATA_STREAM_PREFIX = "into-ds-";
@@ -293,7 +293,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     // TODO: write a _slice column as the slice of the document, like _id. Until then a slice-enabled destination refuses every row
     public void testSliceEnabledDestinationIsNotSupportedYet() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         assumeTrue("_slice metadata required", EsqlCapabilities.Cap.METADATA_SLICE.isEnabled());
         String sliced = "dest-into-sliced";
         assertAcked(
@@ -428,13 +427,92 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertReadBack("KEEP k, l | SORT k", List.of(List.of("false", 2L), List.of("true", 4L)));
     }
 
-    public void testManyRowsFromManyShardsAreAllWritten() {
-        String wide = "x".repeat(4096);
-        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(5, 0)).setMapping(MAPPING));
-        indexRandom(
-            true,
-            IntStream.range(0, 2000).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", wide + i)).collect(Collectors.toList())
+    public void testForkWithAnAggregatingBranch() {
+        createSource();
+        assertIntoThenReadBack(
+            "FROM " + SOURCE + " | FORK (STATS l = SUM(l)) (WHERE l > 2) | KEEP k, l",
+            "KEEP k, l | SORT l",
+            List.of(Arrays.asList("c", 3L), Arrays.asList(null, 6L))
         );
+    }
+
+    public void testForkBranchColumnIsWrittenToADynamicDestination() {
+        String dynamic = createDynamicDestination();
+        createSource();
+        assertIntoTarget("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, _fork", dynamic, 2);
+        assertReadBackFrom(dynamic, "KEEP k, _fork | SORT k", List.of(List.of("a", "fork1"), List.of("c", "fork2")));
+    }
+
+    public void testTimeSeriesSource() {
+        createTimeSeriesSource();
+        assertIntoThenReadBack(
+            "TS " + TS_SOURCE + " | STATS cpu = AVG(cpu) BY host | EVAL k = host, l = TO_LONG(cpu * 2) | KEEP k, l",
+            "KEEP k, l | SORT k",
+            List.of(List.of("a", 5L), List.of("b", 7L))
+        );
+    }
+
+    public void testRawTimeSeriesSource() {
+        String dynamic = createDynamicDestination();
+        createTimeSeriesSource();
+        assertIntoTarget("TS " + TS_SOURCE + " | KEEP host, cpu", dynamic, 3);
+        assertReadBackFrom(dynamic, "KEEP host, cpu | SORT host, cpu", List.of(List.of("a", 1.5), List.of("a", 2.5), List.of("b", 3.5)));
+    }
+
+    public void testPromqlSource() {
+        assumeTrue("requires PROMQL command", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
+        String dynamic = createDynamicDestination();
+        createTimeSeriesSource();
+        assertIntoTarget(
+            "PROMQL index="
+                + TS_SOURCE
+                + " step=1m start=\"2024-01-01T00:00:00Z\" end=\"2024-01-01T00:05:00Z\" avg(cpu) | RENAME `avg(cpu)` AS cpu_avg",
+            dynamic,
+            2
+        );
+        assertReadBackFrom(dynamic, "KEEP cpu_avg | SORT cpu_avg", List.of(List.of(2.5), List.of(2.5)));
+    }
+
+    public void testPromqlOverNoIndicesWritesNothing() {
+        assumeTrue("requires PROMQL command", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
+        assertIntoTarget(
+            "PROMQL index=nomatch* step=1m start=\"2024-01-01T00:00:00Z\" end=\"2024-01-01T00:05:00Z\" avg(cpu)",
+            createDynamicDestination(),
+            0
+        );
+    }
+
+    public void testShowSource() {
+        String dynamic = createDynamicDestination();
+        assertIntoTarget("SHOW INFO", dynamic, 1);
+    }
+
+    public void testSubqueryWritesTheRowsOfEveryBranch() {
+        createSource();
+        assertIntoThenReadBack(
+            "FROM " + SOURCE + ", (FROM " + SOURCE + " | WHERE l > 1) | KEEP k, l",
+            "KEEP k, l | SORT k, l",
+            List.of(List.of("a", 1L), List.of("b", 2L), List.of("b", 2L), List.of("c", 3L), List.of("c", 3L))
+        );
+    }
+
+    public void testForkBranchesAreNotCappedByTheImplicitLimit() {
+        createSourceWithRows(between(2, 5), 1500, "r");
+        // Each branch has more rows than the default limit of 1000. INTO adds no limit, so none is pushed into the branches.
+        assertInto("FROM " + SOURCE + " | FORK (WHERE true) (WHERE true) | KEEP k", 3000);
+    }
+
+    public void testDestinationCannotAlsoBeReadInASubquery() {
+        createSource();
+        expectThrows(
+            VerificationException.class,
+            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]"),
+            () -> run("FROM " + SOURCE + ", (FROM " + DESTINATION + ") | INTO " + DESTINATION).close()
+        );
+    }
+
+    public void testManyRowsFromManyShardsAreAllWritten() {
+        createSourceWithRows(5, 2000, "x".repeat(4096));
         try (EsqlQueryResponse response = run(requestWithManyWriters("FROM " + SOURCE + " | KEEP k | INTO " + DESTINATION))) {
             assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(2000L, 2000L, 0L, 0L, 0L, null))));
             assertThat(countWriters(response), greaterThan(1L));
@@ -998,6 +1076,52 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createSource(indexSettings(between(2, 5), 0), MAPPING);
     }
 
+    private void createSourceWithRows(int shards, int rows, String keyPrefix) {
+        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(shards, 0)).setMapping(MAPPING));
+        indexRandom(
+            true,
+            IntStream.range(0, rows).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", keyPrefix + i)).collect(Collectors.toList())
+        );
+    }
+
+    /** Creates a destination without mappings, which accepts any field. */
+    private String createDynamicDestination() {
+        String name = "dest-into-dynamic";
+        assertAcked(indicesAdmin().prepareCreate(name));
+        return name;
+    }
+
+    private void createTimeSeriesSource() {
+        assertAcked(
+            indicesAdmin().prepareCreate(TS_SOURCE)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", List.of("host"))
+                        .put("index.time_series.start_time", "2020-01-01T00:00:00Z")
+                        .put("index.time_series.end_time", "2030-01-01T00:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "cpu",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        // indexRandom adds routed bogus documents, which time series indices reject
+        var bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        Object[][] points = {
+            { "2024-01-01T00:00:00Z", "a", 1.5 },
+            { "2024-01-01T00:01:00Z", "a", 2.5 },
+            { "2024-01-01T00:00:00Z", "b", 3.5 } };
+        for (Object[] point : points) {
+            bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", point[0], "host", point[1], "cpu", point[2]));
+        }
+        assertFalse(bulk.get().hasFailures());
+    }
+
     private void createSource(Settings.Builder settings, String mapping) {
         assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(settings).setMapping(mapping));
         indexRandom(
@@ -1086,6 +1210,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertIntoTarget(producer, DESTINATION, rows);
     }
 
+    private void assertIntoThenReadBack(String producer, String readBack, List<List<Object>> expected) {
+        assertInto(producer, expected.size());
+        assertReadBack(readBack, expected);
+    }
+
     private void assertIntoTarget(String producer, String target, long rows) {
         try (EsqlQueryResponse response = run(producer + " | INTO " + target)) {
             assertStats(response, IntoStats.builder().total(rows).created(rows).build());
@@ -1116,8 +1245,12 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertReadBack(String commands, List<List<Object>> expected) {
-        refresh(DESTINATION);
-        String query = commands.isEmpty() ? "FROM " + DESTINATION : "FROM " + DESTINATION + " | " + commands;
+        assertReadBackFrom(DESTINATION, commands, expected);
+    }
+
+    private void assertReadBackFrom(String index, String commands, List<List<Object>> expected) {
+        refresh(index);
+        String query = commands.isEmpty() ? "FROM " + index : "FROM " + index + " | " + commands;
         try (EsqlQueryResponse response = run(query)) {
             assertThat(getValuesList(response), equalTo(expected));
         }

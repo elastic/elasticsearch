@@ -454,6 +454,13 @@ public final class ExternalSourceSettings {
      * An explicit value overrides the formula and is not clipped by heap; planning memory for the kept
      * files is charged to the request breaker, so a cap the node cannot hold fails with a
      * circuit-breaking exception instead of exhausting the heap.
+     * <p>
+     * Under streamed reducer paging the cap is resident unclaimed files, decremented as splits
+     * are claimed, plus an in-flight refill page once planned. Low-water overlap can hold two
+     * planned pages, so a user cap near one LIST page (the default S3 page is 1,000 keys) may
+     * trip on page 2. Prefetch LIST+filter of the next page is checked against this page alone
+     * because those files are not resident until planned. {@link #MAX_LISTED_OBJECTS} stays
+     * cumulative for every listing.
      */
     public static final Setting<Integer> MAX_DISCOVERED_FILES = Setting.intSetting(
         "esql.external.max_discovered_files",

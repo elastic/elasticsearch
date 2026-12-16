@@ -56,6 +56,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -1719,6 +1720,37 @@ public class BatchBulkIT extends ESIntegTestCase {
             bulkRequest.add(new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE).source(malformed, XContentType.JSON));
         }
         return bulkRequest;
+    }
+
+    public void testMalformedStringAfterAFloatVectorFailsOnlyThatItem() {
+        String index = "test-batch-float-vector-malformed";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true)
+                )
+                .setMapping("""
+                    {"properties":{"v":{"type":"dense_vector","dims":16},"s":{"type":"keyword"}}}""")
+        );
+        ensureGreen(index);
+        String vector = "[" + "0.5,".repeat(15) + "0.5]";
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < 5; i++) {
+            String s = i == 2 ? "bad\\qescape" : "ok-" + i;
+            bulkRequest.add(
+                new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE)
+                    .source("{\"v\":" + vector + ",\"s\":\"" + s + "\"}", XContentType.JSON)
+            );
+        }
+        BulkItemResponse[] items = client(findCoordinatingNode()).bulk(bulkRequest).actionGet().getItems();
+        for (int i = 0; i < items.length; i++) {
+            assertEquals(items[i].getFailureMessage(), i == 2, items[i].isFailed());
+        }
+        assertThat(items[2].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
     }
 
     public void testBatchModeWithParseFailures() throws IOException {
@@ -4857,8 +4889,197 @@ public class BatchBulkIT extends ESIntegTestCase {
         assertThat(getResponse.getSourceAsMap().get("n"), equalTo(List.of(3, 1, 3, 2, 0)));
     }
 
+    private static final List<String> MALFORMED_NUMBER_FIELDS = List.of("n_byte", "n_int", "n_long", "n_float", "n_half", "n_double");
+
+    private void createMalformedNumbersIndex(String index) throws IOException {
+        createMalformedNumbersIndex(index, false);
+    }
+
     /**
-     * Fields with {@code ignore_malformed} are outside what the columnar batch path indexes, so the batch falls back to the row path,
+     * With {@code recordOffsets}, the fields allow multiple values and so record offsets, which sends a malformed value to the row path.
+     */
+    private void createMalformedNumbersIndex(String index, boolean recordOffsets) throws IOException {
+        final XContentBuilder mapping = JsonXContent.contentBuilder().startObject().startObject("_doc").field("dynamic", "strict");
+        mapping.startObject("properties");
+        final Map<String, String> types = Map.of(
+            "n_byte",
+            "byte",
+            "n_int",
+            "integer",
+            "n_long",
+            "long",
+            "n_float",
+            "float",
+            "n_half",
+            "half_float",
+            "n_double",
+            "double"
+        );
+        for (String field : MALFORMED_NUMBER_FIELDS) {
+            mapping.startObject(field).field("type", types.get(field)).field("ignore_malformed", true).endObject();
+        }
+        mapping.endObject().endObject().endObject();
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.getKey(), recordOffsets)
+                )
+                .setMapping(mapping)
+        );
+        ensureGreen(index);
+    }
+
+    /**
+     * Malformed numbers in a columnar index are ignored by the batch path itself, not by a fallback to the row path: the same documents
+     * indexed with batch indexing on and off agree on what is ignored, what is indexed and what synthetic {@code _source} gives back.
+     * The fields see numbers, quoted numbers, text, values out of range and a number too large for a long, so that their columns are a
+     * mix of the kinds the batch converts row by row.
+     */
+    public void testMalformedNumbersBatchMatchesRowPath() throws IOException {
+        final String batched = "test-malformed-numbers-batched";
+        final String sequential = "test-malformed-numbers-sequential";
+        createMalformedNumbersIndex(batched);
+        createMalformedNumbersIndex(sequential);
+
+        final Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("valid", """
+            {"n_byte":3,"n_int":2,"n_long":1,"n_float":1.5,"n_half":1.5,"n_double":1.5}""");
+        sources.put("text", """
+            {"n_byte":"z","n_int":"x","n_long":"N/A","n_float":"abc","n_half":"?","n_double":"junk"}""");
+        sources.put("out_of_range", """
+            {"n_byte":300,"n_int":3000000000,"n_long":1e30,"n_half":70000.5,"n_double":1.5}""");
+        // The JSON path keeps what a float or half_float field ignores as a float, which loses it; the batch keeps the double, as the
+        // fallback row path does. The batch indexing that is switched off below parses the JSON, so it is no oracle for this document.
+        sources.put("exact_double", """
+            {"n_float":1e50,"n_half":70000.123456789}""");
+        sources.put("too_big_for_long", """
+            {"n_long":9223372036854775808,"n_byte":1.5,"n_int":1e30}""");
+        sources.put("quoted", """
+            {"n_byte":"7","n_int":"6","n_long":"5","n_float":"2.5","n_half":"2.5","n_double":"3.5"}""");
+        sources.put("one_field", """
+            {"n_byte":4}""");
+        final String coordinatingNode = findCoordinatingNode();
+
+        final Logger indexerLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Logger mapperLogger = LogManager.getLogger(ShardBatchMapper.class);
+        final Level origIndexerLevel = indexerLogger.getLevel();
+        final Level origMapperLevel = mapperLogger.getLevel();
+        Loggers.setLevel(indexerLogger, Level.TRACE);
+        Loggers.setLevel(mapperLogger, Level.DEBUG);
+        try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "batch indexed on primary",
+                    ShardBatchIndexer.class.getName(),
+                    Level.TRACE,
+                    "batch indexed * operations on primary shard *"
+                )
+            );
+            // A fallback would index the documents on the row path, which would make the comparison below prove nothing.
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "malformed numbers do not disable batch mapping",
+                    ShardBatchMapper.class.getName(),
+                    Level.DEBUG,
+                    "columnar batch mapping disabled*"
+                )
+            );
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no batch mapping fallback",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed*"
+                )
+            );
+            assertNoFailures(client(coordinatingNode).bulk(bulkOf(batched, sources)).actionGet());
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(indexerLogger, origIndexerLevel);
+            Loggers.setLevel(mapperLogger, origMapperLevel);
+        }
+
+        // The same documents again with batch indexing off, so the row path is the oracle.
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
+        try {
+            assertNoFailures(client(coordinatingNode).bulk(bulkOf(sequential, sources)).actionGet());
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+        refresh(batched, sequential);
+
+        // Something was ignored, so the comparison is not between two indices that ignored nothing.
+        assertHitCount(prepareSearch(batched).setQuery(QueryBuilders.termQuery("_ignored", "n_long")).setSize(0), 3);
+        for (String id : sources.keySet()) {
+            if (id.equals("exact_double")) {
+                continue;
+            }
+            final Map<String, Object> expected = new LinkedHashMap<>(sourceOf(sequential, id));
+            if (id.equals("too_big_for_long")) {
+                // The encoder holds a number too large for a long as a string, so the batch and the fallback row path give it back as
+                // text where the JSON gives a number. Until the encoder tells the two apart
+                // (https://github.com/elastic/elasticsearch/issues/169525), the value is compared by its digits.
+                expected.computeIfPresent("n_long", (field, value) -> value.toString());
+            }
+            assertThat("_source of [" + id + "]", sourceOf(batched, id), equalTo(expected));
+        }
+        assertThat(sourceOf(batched, "exact_double"), equalTo(Map.of("n_float", 1e50, "n_half", 70000.123456789)));
+        for (String field : MALFORMED_NUMBER_FIELDS) {
+            assertSameHits(batched, sequential, QueryBuilders.termQuery("_ignored", field), "ignored " + field);
+            assertSameHits(batched, sequential, QueryBuilders.existsQuery(field), "exists " + field);
+            assertSameHits(batched, sequential, QueryBuilders.rangeQuery(field).gte(-100).lte(100), "range " + field);
+        }
+        assertSameHits(batched, sequential, QueryBuilders.termQuery("n_half", 1.5), "half_float term");
+        assertSameHits(batched, sequential, QueryBuilders.termQuery("n_long", 5), "long term from a quoted number");
+    }
+
+    /**
+     * The same malformed floating point numbers as {@code exact_double} of {@link #testMalformedNumbersBatchMatchesRowPath}, in a chunk
+     * that really falls back, which is what the batch path is held to: the field records offsets, which a batch cannot record for a
+     * malformed value, so the shard refuses the batch and indexes each document on the row path from its row. The fallback keeps the
+     * numbers as doubles, where the JSON path would keep a float, which loses them.
+     */
+    public void testMalformedFloatsOnAFallbackAreKeptAsDoubles() throws IOException {
+        final String index = "test-malformed-floats-fallback";
+        createMalformedNumbersIndex(index, true);
+
+        final Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("exact_double", """
+            {"n_float":1e50,"n_half":70000.123456789}""");
+        sources.put("text", """
+            {"n_float":"abc","n_half":"?"}""");
+
+        final Logger mapperLogger = LogManager.getLogger(ShardBatchMapper.class);
+        final Level origMapperLevel = mapperLogger.getLevel();
+        Loggers.setLevel(mapperLogger, Level.DEBUG);
+        try (var mockLog = MockLog.capture(ShardBatchMapper.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "the batch is refused",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed on *, falling back"
+                )
+            );
+            assertNoFailures(client(findCoordinatingNode()).bulk(bulkOf(index, sources)).actionGet());
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(mapperLogger, origMapperLevel);
+        }
+        refresh(index);
+
+        assertThat(sourceOf(index, "exact_double"), equalTo(Map.of("n_float", 1e50, "n_half", 70000.123456789)));
+        assertThat(sourceOf(index, "text"), equalTo(Map.of("n_float", "abc", "n_half", "?")));
+        assertHitIds(index, QueryBuilders.termQuery("_ignored", "n_float"), "exact_double", "text");
+        assertHitIds(index, QueryBuilders.termQuery("_ignored", "n_half"), "exact_double", "text");
+    }
+
+    /**
+     * An index that is neither columnar nor time-series is not indexed by the columnar batch path, so the batch falls back to the row path,
      * which parses each document in place from its row with {@code SourceRowXContentParser}. That parser must treat a value a mapper
      * cannot use the way the JSON parser does: the mapper ignores it when it is a scalar, and the document is rejected when it is not.
      * The wrong answer was to hand the mapper a value left over from an earlier token, or a number wrapped around by a narrowing cast.

@@ -1061,8 +1061,8 @@ public class SharedBlobCacheWarmingService {
                                 );
                                 var offset = byteRangeToWarmForCC(warmingRatioProvider, referencedCompoundCommit, resolvedTs).end();
                                 // blobSize is 0 as a sentinel until the bccBlobSizeConsumer fills it in;
-                                // We use unknown timestamps here: timestamps are only relevant when the cache boost preference
-                                // feature is enabled, which requires internal files replicated content for search shards.
+                                // We use unknown timestamps here: timestamps are only relevant to timestamp-based eviction
+                                // policies, which rely on internal files replicated content for search shards.
                                 // This branch is only taken when replicated content is disabled.
                                 targetsToWarm.merge(
                                     referencedCompoundCommit.statelessCompoundCommitReference().bccBlob(),

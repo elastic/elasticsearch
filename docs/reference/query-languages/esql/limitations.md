@@ -269,10 +269,9 @@ Runtime search has these limitations:
   branches contain a command such as `LIMIT` or `STATS`, can't be searched directly. Declare an analyzer for it
   with `TO_TEXT`, or search it inside the branches. Refer to
   [Indexed `text` fields searched at runtime](/reference/query-languages/esql/esql-runtime-search.md#esql-runtime-search-analyzers-indexed).
-* {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` A runtime search can't be used after
-  [`FUSE`](/reference/query-languages/esql/commands/fuse.md), because it can't add to the fused `_score`
-  ([#169499](https://github.com/elastic/elasticsearch/issues/169499)). Search before `FUSE` instead, for example in
-  the `FORK` branches.
+* {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` A runtime search isn't supported after
+  [`FUSE`](/reference/query-languages/esql/commands/fuse.md), because it can't add to the fused `_score`. Search
+  before `FUSE` instead, for example in the `FORK` branches.
 * [`QSTR`](/reference/query-languages/esql/functions-operators/search-functions/qstr.md) and
   [`KQL`](/reference/query-languages/esql/functions-operators/search-functions/kql.md) don't support
   runtime search.

@@ -88,9 +88,9 @@ A runtime search can appear anywhere in the query except after
 [position restriction](/reference/query-languages/esql/limitations.md#esql-limitations-full-text-search-position)
 on searches of indexed fields doesn't apply to it.
 
-A search after `FUSE` is rejected, because `FUSE` replaces `_score` with a fused score that a later search can't
-add to ([#169499](https://github.com/elastic/elasticsearch/issues/169499)). Search before `FUSE` instead, for
-example in the `FORK` branches. To filter the fused rows, use a condition that is not a search, such as
+A search after `FUSE` isn't supported, because `FUSE` replaces `_score` with a fused score that a later search can't
+add to. Search before `FUSE` instead, for example in the `FORK` branches. To filter the fused rows, use a condition
+that is not a search, such as
 [`LIKE`](/reference/query-languages/esql/functions-operators/operators.md#esql-like). To filter or rank them by
 vector similarity, compute it with a
 [vector similarity function](/reference/query-languages/esql/functions-operators/dense-vector-functions.md), such as

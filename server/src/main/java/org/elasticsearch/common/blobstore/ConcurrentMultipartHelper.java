@@ -45,6 +45,31 @@ public class ConcurrentMultipartHelper {
     }
 
     /**
+     * Returns the part size to use for a multipart operation on a blob of {@code blobSize} bytes: {@code preferredPartSize}, unless
+     * the blob is too large to fit in {@code maxParts} parts of that size, in which case it is the smallest part size that does fit.
+     * <p>
+     * Object stores limit the number of parts of a multipart upload, so a fixed part size puts a ceiling on the size of a blob. Growing
+     * the part size with the blob removes that ceiling. The caller is responsible for checking the returned size against the largest
+     * part that the object store accepts.
+     *
+     * @param blobSize          total size of the blob in bytes
+     * @param preferredPartSize size in bytes of each part if the blob fits in {@code maxParts} parts of that size
+     * @param maxParts          the largest number of parts that the object store accepts for one multipart operation
+     */
+    public static long partSize(long blobSize, long preferredPartSize, int maxParts) {
+        if (preferredPartSize <= 0) {
+            throw new IllegalArgumentException("Part size must be greater than zero");
+        }
+        if (maxParts <= 0) {
+            throw new IllegalArgumentException("Maximum number of parts must be greater than zero");
+        }
+        // The blob size divided by the largest number of parts, rounded up: with parts of this size the blob fits in exactly maxParts
+        // parts or fewer, and with parts any smaller it would need more. Rounding down would leave some bytes over for an extra part.
+        final long smallestPartSizeForMaxParts = blobSize / maxParts + (blobSize % maxParts == 0 ? 0 : 1);
+        return Math.max(preferredPartSize, smallestPartSizeForMaxParts);
+    }
+
+    /**
      * Executes a multipart operation concurrently. The calling thread also participates
      *
      * @param blobSize     total size of the blob in bytes

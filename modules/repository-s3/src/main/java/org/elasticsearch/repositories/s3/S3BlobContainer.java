@@ -92,6 +92,7 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.common.blobstore.support.BlobContainerUtils.getRegisterUsingConsistentRead;
 import static org.elasticsearch.repositories.s3.S3Repository.MAX_FILE_SIZE;
 import static org.elasticsearch.repositories.s3.S3Repository.MAX_FILE_SIZE_USING_MULTIPART;
+import static org.elasticsearch.repositories.s3.S3Repository.MAX_PART_SIZE_USING_MULTIPART;
 import static org.elasticsearch.repositories.s3.S3Repository.MIN_PART_SIZE_USING_MULTIPART;
 
 class S3BlobContainer extends AbstractBlobContainer {
@@ -384,7 +385,7 @@ class S3BlobContainer extends AbstractBlobContainer {
             return;
         }
         ensureMultiPartUploadSize(blobSize);
-        final long chunkSize = blobStore.bufferSizeInBytes();
+        final long chunkSize = multipartUploadPartSize(blobStore, blobSize);
         final int nbParts = ConcurrentMultipartHelper.numberOfParts(blobSize, chunkSize);
         boolean succeeded = false;
         final String uploadId;
@@ -810,7 +811,7 @@ class S3BlobContainer extends AbstractBlobContainer {
             Operation.PUT_MULTIPART_OBJECT,
             s3BlobStore,
             blobName,
-            s3BlobStore.bufferSizeInBytes(),
+            multipartUploadPartSize(s3BlobStore, blobSize),
             blobSize,
             (uploadId, partNum, partSize, lastPart) -> {
                 final UploadPartRequest uploadRequest = createPartUploadRequest(purpose, uploadId, partNum, blobName, partSize, lastPart);
@@ -876,6 +877,29 @@ class S3BlobContainer extends AbstractBlobContainer {
             ConditionalOperation.NONE,
             executor
         );
+    }
+
+    /**
+     * Returns the size of the parts of a multipart upload of a blob of {@code blobSize} bytes. It is the buffer size of the store, unless
+     * the blob needs more parts of that size than a multipart upload may have, in which case the parts are as large as it takes to fit.
+     *
+     * @throws IllegalArgumentException if the parts would have to be larger than S3 accepts
+     */
+    // package private for testing
+    static long multipartUploadPartSize(final S3BlobStore s3BlobStore, final long blobSize) {
+        final int maxParts = s3BlobStore.maxMultipartParts();
+        final long partSize = ConcurrentMultipartHelper.partSize(blobSize, s3BlobStore.bufferSizeInBytes(), maxParts);
+        if (partSize > MAX_PART_SIZE_USING_MULTIPART.getBytes()) {
+            throw new IllegalArgumentException(
+                "Multipart upload request size ["
+                    + blobSize
+                    + "] can't be uploaded in at most ["
+                    + maxParts
+                    + "] parts no larger than "
+                    + MAX_PART_SIZE_USING_MULTIPART
+            );
+        }
+        return partSize;
     }
 
     // non-static, package private for testing

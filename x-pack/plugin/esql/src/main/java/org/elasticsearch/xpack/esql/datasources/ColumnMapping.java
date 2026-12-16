@@ -301,7 +301,7 @@ public final class ColumnMapping implements Writeable {
         DataType[] casts = new DataType[width];
         boolean anyCasts = false;
 
-        Map<String, DataType> fileTypes = typesByName(perFileReadSchema);
+        Map<String, DataType> fileTypes = perFileReadSchema == null ? Map.of() : ExternalSchema.typesByName(perFileReadSchema);
         Map<String, Integer> colIndex = Maps.newHashMapWithExpectedSize(perFileCols.size());
         for (int c = 0; c < perFileCols.size(); c++) {
             colIndex.putIfAbsent(perFileCols.get(c), c);
@@ -454,21 +454,10 @@ public final class ColumnMapping implements Writeable {
         if (perFileReadSchema == null || perFileReadSchema.isEmpty() || perFileCols == null || perFileCols.isEmpty()) {
             return null;
         }
-        Map<String, DataType> nameToType = typesByName(perFileReadSchema);
+        Map<String, DataType> nameToType = ExternalSchema.typesByName(perFileReadSchema);
         DataType[] types = new DataType[perFileCols.size()];
         for (int i = 0; i < perFileCols.size(); i++) {
             types[i] = nameToType.get(perFileCols.get(i));
-        }
-        return types;
-    }
-
-    private static Map<String, DataType> typesByName(@Nullable List<DatasetField> schema) {
-        if (schema == null || schema.isEmpty()) {
-            return Map.of();
-        }
-        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(schema.size());
-        for (DatasetField attr : schema) {
-            types.put(attr.name(), attr.dataType());
         }
         return types;
     }

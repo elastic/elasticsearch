@@ -138,14 +138,14 @@ public final class SchemaReconciliation {
         ExternalSchema fileSchema,
         @Nullable ColumnMapping mapping,
         @Nullable SourceStatistics statistics,
-        // PRE-retype file types, physical-keyed; null means fileSchema IS the inferred schema,
+        // The file's schema before any retype, under physical names; null means fileSchema IS the inferred schema,
         // except on an inferred FIRST_FILE_WINS glob where a missing snapshot means the native
         // types were never obtained and must not be filled from the pinned read schema.
         // Populated by the UNION_BY_NAME pin, the declared overlay, and FIRST_FILE_WINS (which
         // snapshots every file's own footer types when known, including files that agree with
         // the anchor). Lets stats boundaries normalize footer stats with the real inferred types
         // and identify pinned columns to safe-miss on the read-schema-blind cache.
-        @Nullable Map<String, DataType> inferredTypes
+        @Nullable ExternalSchema inferredSchema
     ) {
         public FileSchemaInfo(ExternalSchema fileSchema, @Nullable ColumnMapping mapping, @Nullable SourceStatistics statistics) {
             this(fileSchema, mapping, statistics, null);
@@ -595,7 +595,7 @@ public final class SchemaReconciliation {
             StoragePath filePath = entry.getKey();
             SourceMetadata meta = entry.getValue();
             List<DatasetField> fileSchema = meta.schema();
-            Map<String, DataType> inferredTypes = null;
+            ExternalSchema inferredSchema = null;
             if (readsColumnsAtReconciledType(meta.sourceType())) {
                 // Text readers parse each token at the pinned read type, so pin every widened column
                 // to its reconciled type. The reader then reads at the wider type directly (raw text
@@ -606,20 +606,21 @@ public final class SchemaReconciliation {
                 List<DatasetField> prePin = fileSchema;
                 fileSchema = pinToReconciledTypes(fileSchema, unified);
                 if (fileSchema != prePin) {
-                    // At least one column was pinned above its inferred type. Carry the pre-pin (inferred) types
+                    // At least one column was pinned above its inferred type. Carry the pre-pin (inferred) schema
                     // so the resolve-side stats boundary can identify the pinned columns: their per-file stats were
                     // harvested at the narrower read type but the cache identity is read-schema-blind, so they must
                     // safe-miss rather than fold a stale count/extremum.
-                    // The fan-out already interned the inferred shape. The pinned list is a second shape charge.
+                    // The fan-out already interned the inferred shape, so files of one shape share one inferred schema
+                    // and its name-to-type index, charged once. The pinned list is a second shape charge.
                     // That extra charge is not refunded.
-                    inferredTypes = typeMap(prePin);
+                    inferredSchema = interner.intern(interner.canonicalize(prePin));
                 }
             }
             SourceStatistics stats = SourceStatisticsSerializer.fromSource(meta);
 
             List<DatasetField> canonical = interner.canonicalize(fileSchema);
             ColumnMapping mapping = interner.intern(computeMapping(unifiedSchema, canonical));
-            perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats, inferredTypes));
+            perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats, inferredSchema));
         }
 
         return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
@@ -700,19 +701,6 @@ public final class SchemaReconciliation {
             }
         }
         return pinned != null ? pinned : fileSchema;
-    }
-
-    /**
-     * Physical-name-keyed type map of the given schema attributes. Used to snapshot a file's pre-pin
-     * (inferred) column types before {@link #pinToReconciledTypes} retypes them, so downstream code can
-     * recover which columns were pinned.
-     */
-    private static Map<String, DataType> typeMap(List<DatasetField> schema) {
-        Map<String, DataType> types = new HashMap<>(schema.size());
-        for (DatasetField attr : schema) {
-            types.put(attr.name(), attr.dataType());
-        }
-        return types;
     }
 
     /**

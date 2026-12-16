@@ -6285,12 +6285,11 @@ public class FileSplitProviderTests extends ESTestCase {
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
         List<DatasetField> attributes = List.of(datasetColumn("id", DataType.LONG, false));
-        Map<String, DataType> types = Map.of("id", DataType.LONG);
         ExternalSchema schema = new ExternalSchema(attributes);
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             null,
             fileList,
-            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, types)),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, new ExternalSchema(attributes))),
             Map.of(),
             PartitionMetadata.EMPTY,
             List.of(),
@@ -6310,7 +6309,15 @@ public class FileSplitProviderTests extends ESTestCase {
         SplitDiscoveryContext declaredCtx = new SplitDiscoveryContext(
             null,
             fileList,
-            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, Map.of("id", DataType.LONG))),
+            Map.of(
+                entry.path(),
+                new SchemaReconciliation.FileSchemaInfo(
+                    schema,
+                    null,
+                    null,
+                    new ExternalSchema(List.of(DatasetField.value("id", DataType.LONG, true)))
+                )
+            ),
             Map.of(),
             PartitionMetadata.EMPTY,
             List.of(),
@@ -6415,7 +6422,10 @@ public class FileSplitProviderTests extends ESTestCase {
             new SplitDiscoveryContext(
                 metadata,
                 fileList,
-                Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(fileAttrs), null, null, inferred)),
+                Map.of(
+                    entry.path(),
+                    new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(fileAttrs), null, null, fieldsTyped(inferred))
+                ),
                 Map.of(),
                 PartitionMetadata.EMPTY,
                 List.of(),
@@ -6464,10 +6474,13 @@ public class FileSplitProviderTests extends ESTestCase {
             datasetColumn("emp_id", DataType.LONG, false),
             datasetColumn("price", DataType.KEYWORD, false)
         );
-        Map<String, DataType> inferredTypes = Map.of("id", DataType.LONG, "amount", DataType.LONG);
+        List<DatasetField> inferredSchema = List.of(
+            DatasetField.value("id", DataType.LONG, true),
+            DatasetField.value("amount", DataType.LONG, true)
+        );
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(overlaid), null, null, inferredTypes)
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(overlaid), null, null, new ExternalSchema(inferredSchema))
         );
         DeclaredReadSpec spec = DeclaredReadSpec.of(
             Map.of("emp_id", "id", "price", "amount"), // logical -> physical
@@ -6530,7 +6543,12 @@ public class FileSplitProviderTests extends ESTestCase {
         ExternalSchema schema = new ExternalSchema(overlaid);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(schema, null, null, Map.of("start", DataType.LONG))
+            new SchemaReconciliation.FileSchemaInfo(
+                schema,
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("start", DataType.LONG, true)))
+            )
         );
         DeclaredReadSpec spec = DeclaredReadSpec.of(
             Map.of("@timestamp", "start"),
@@ -6594,7 +6612,12 @@ public class FileSplitProviderTests extends ESTestCase {
         ExternalSchema schema = new ExternalSchema(overlaid);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(schema, null, null, Map.of("start", DataType.LONG))
+            new SchemaReconciliation.FileSchemaInfo(
+                schema,
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("start", DataType.LONG, true)))
+            )
         );
         DeclaredReadSpec spec = DeclaredReadSpec.of(
             Map.of("@timestamp", "start"),
@@ -6645,7 +6668,12 @@ public class FileSplitProviderTests extends ESTestCase {
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(overlaid), null, null, Map.of("start", DataType.LONG))
+            new SchemaReconciliation.FileSchemaInfo(
+                new ExternalSchema(overlaid),
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("start", DataType.LONG, true)))
+            )
         );
         DeclaredReadSpec spec = DeclaredReadSpec.of(
             Map.of("@timestamp", "start"),
@@ -6685,7 +6713,12 @@ public class FileSplitProviderTests extends ESTestCase {
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(schema, null, null, Map.of("start", DataType.LONG))
+            new SchemaReconciliation.FileSchemaInfo(
+                schema,
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("start", DataType.LONG, true)))
+            )
         );
         DeclaredReadSpec spec = DeclaredReadSpec.of(Map.of("@timestamp", "start"), Map.of("@timestamp", "yyyyMMdd"), Set.of("@timestamp"));
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
@@ -6779,7 +6812,7 @@ public class FileSplitProviderTests extends ESTestCase {
             schema,
             null,
             null,
-            Map.of("start", DataType.LONG)
+            new ExternalSchema(List.of(DatasetField.value("start", DataType.LONG, true)))
         );
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(goodPath, info, badPath, info);
         DeclaredReadSpec spec = DeclaredReadSpec.of(
@@ -6841,7 +6874,12 @@ public class FileSplitProviderTests extends ESTestCase {
         ExternalSchema unified = new ExternalSchema(pinned);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(unified, null, null, Map.of("v", DataType.LONG))
+            new SchemaReconciliation.FileSchemaInfo(
+                unified,
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("v", DataType.LONG, true)))
+            )
         );
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             null,
@@ -7161,10 +7199,13 @@ public class FileSplitProviderTests extends ESTestCase {
             datasetColumn("emp_id", DataType.LONG, false),
             datasetColumn("price", DataType.KEYWORD, false)
         );
-        Map<String, DataType> inferredTypes = Map.of("id", DataType.LONG, "amount", DataType.LONG);
+        List<DatasetField> inferredSchema = List.of(
+            DatasetField.value("id", DataType.LONG, true),
+            DatasetField.value("amount", DataType.LONG, true)
+        );
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(overlaid), null, harvested, inferredTypes)
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(overlaid), null, harvested, new ExternalSchema(inferredSchema))
         );
         DeclaredReadSpec spec = DeclaredReadSpec.of(Map.of("emp_id", "id", "price", "amount"), Map.of(), Set.of("emp_id", "price"));
         ExternalSchema schema = new ExternalSchema(overlaid);
@@ -7212,7 +7253,12 @@ public class FileSplitProviderTests extends ESTestCase {
         SourceStatistics harvested = statsWithColumns(1L, 1, Map.of("v", columnStats(notExactDouble, notExactDouble, 1L)));
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
-            new SchemaReconciliation.FileSchemaInfo(unified, null, harvested, Map.of("v", DataType.LONG))
+            new SchemaReconciliation.FileSchemaInfo(
+                unified,
+                null,
+                harvested,
+                new ExternalSchema(List.of(DatasetField.value("v", DataType.LONG, true)))
+            )
         );
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             null,
@@ -7250,7 +7296,12 @@ public class FileSplitProviderTests extends ESTestCase {
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-a.parquet",
             "s3://b/*.parquet",
-            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(fileSchema), null, null, Map.of("ts", DataType.DATETIME)),
+            new SchemaReconciliation.FileSchemaInfo(
+                new ExternalSchema(fileSchema),
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("ts", DataType.DATETIME, true)))
+            ),
             unified,
             Map.of()
         );
@@ -7273,7 +7324,12 @@ public class FileSplitProviderTests extends ESTestCase {
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/*.parquet",
-            new SchemaReconciliation.FileSchemaInfo(unified, null, null, Map.of("x", DataType.LONG)),
+            new SchemaReconciliation.FileSchemaInfo(
+                unified,
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("x", DataType.LONG, true)))
+            ),
             unified,
             Map.of("schema_resolution", "first_file_wins")
         );
@@ -7530,7 +7586,7 @@ public class FileSplitProviderTests extends ESTestCase {
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             metadata,
             GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
-            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, capturedTypes)),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, fieldsTyped(capturedTypes))),
             Map.of("schema_resolution", "first_file_wins"),
             PartitionMetadata.EMPTY,
             List.of(),
@@ -7617,7 +7673,12 @@ public class FileSplitProviderTests extends ESTestCase {
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b",
             "s3://b/part-b",
-            new SchemaReconciliation.FileSchemaInfo(unified, null, null, Map.of("x", DataType.LONG)),
+            new SchemaReconciliation.FileSchemaInfo(
+                unified,
+                null,
+                null,
+                new ExternalSchema(List.of(DatasetField.value("x", DataType.LONG, true)))
+            ),
             unified,
             Map.of(FormatNameResolver.CONFIG_FORMAT, "parquet")
         );
@@ -12020,6 +12081,17 @@ public class FileSplitProviderTests extends ESTestCase {
 
     private static Literal intLiteral(int value) {
         return new Literal(SRC, value, DataType.INTEGER);
+    }
+
+    /** One nullable field per entry, or {@code null} for no types. */
+    @Nullable
+    private static ExternalSchema fieldsTyped(@Nullable Map<String, DataType> types) {
+        if (types == null) {
+            return null;
+        }
+        List<DatasetField> fields = new ArrayList<>(types.size());
+        types.forEach((name, type) -> fields.add(DatasetField.value(name, type, true)));
+        return new ExternalSchema(fields);
     }
 
     private static DatasetField refAttr(String name) {

@@ -179,8 +179,8 @@ public final class TransportSqlQueryAction extends HandledTransportAction<SqlQue
     ) {
         activityInterceptor.wrapAndRun(
             operationListener,
-            () -> new SqlCaptureContextBuilder(task, request),
-            (l, builder) -> operation(
+            new SqlCaptureContextBuilder(task, request),
+            (l) -> operation(
                 planExecutor,
                 task,
                 request,

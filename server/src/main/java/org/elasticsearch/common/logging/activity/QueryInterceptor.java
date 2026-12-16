@@ -16,7 +16,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
 import java.util.List;
-import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -108,21 +108,19 @@ public final class QueryInterceptor<Context extends QueryCaptureContext> {
 
     /**
      * Wrap the listener to capture the query response and execute the {@code action}.
-     * The context builder is only created if the listener is going to be wrapped. The {@code action} receives the builder so it can
-     * refine what is captured as the query progresses, or {@code null} if no sink is enabled and the listener is not wrapped.
+     * If no sink is enabled the action is run without any wrapping
      */
-    public <Req, R, B extends QueryCaptureContextBuilder<Context, Req, R>> void wrapAndRun(
+    public <Req, R> void wrapAndRun(
         ActionListener<R> listener,
-        Supplier<B> contextBuilderSupplier,
-        BiConsumer<ActionListener<R>, B> action
+        QueryCaptureContextBuilder<Context, Req, R> contextBuilder,
+        Consumer<ActionListener<R>> action
     ) {
         if (anySinkEnabled() == false) {
-            action.accept(listener, null);
+            action.accept(listener);
             return;
         }
-        final B contextBuilder = contextBuilderSupplier.get();
         try {
-            action.accept(wrap(listener, contextBuilder), contextBuilder);
+            action.accept(wrap(listener, contextBuilder));
         } catch (Exception e) {
             capture(() -> contextBuilder.build(e));
             throw e;

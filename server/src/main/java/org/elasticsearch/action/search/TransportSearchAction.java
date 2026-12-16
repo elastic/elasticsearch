@@ -143,6 +143,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -423,23 +424,34 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
+        var captureContextBuilder = new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest);
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
         // Close before the caller listener. A multi-search starts its next item from that listener.
+        var coordinatedListener = ActionListener.releaseBefore(coordination, listener);
         queryInterceptor.wrapAndRun(
-            ActionListener.releaseBefore(coordination, listener),
-            () -> new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest),
-            (l, captureContextBuilder) -> ActionListener.run(
-                l.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
-                inner -> executeRequest(
-                    (SearchTask) task,
-                    searchRequest,
-                    inner,
-                    responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
-                    true,
-                    coordination.breaker(),
-                    // Null when no query sink is enabled, as there are then no consumers to retain the capture for.
-                    captureContextBuilder
-                )
+            coordinatedListener,
+            captureContextBuilder,
+            l -> executeCoordinated((SearchTask) task, searchRequest, l, coordination, captureContextBuilder::setRewrittenSource)
+        );
+    }
+
+    private void executeCoordinated(
+        SearchTask task,
+        SearchRequest searchRequest,
+        ActionListener<SearchResponse> listener,
+        QueryScheduler.QueryPart coordination,
+        Consumer<SearchSourceBuilder> onRewritten
+    ) {
+        ActionListener.run(
+            listener.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
+            inner -> executeRequest(
+                task,
+                searchRequest,
+                inner,
+                responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
+                true,
+                coordination.breaker(),
+                onRewritten
             )
         );
     }
@@ -459,7 +471,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider
     ) {
         // Open point in time does not coordinate, so there is no query breaker. It does not minimize roundtrips.
-        executeRequest(task, original, originalListener, searchPhaseProvider, false, circuitBreaker, null);
+        executeRequest(task, original, originalListener, searchPhaseProvider, false, circuitBreaker, source -> {});
     }
 
     private void executeRequest(
@@ -469,7 +481,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider,
         boolean collectSearchTelemetry,
         CircuitBreaker coordinationBreaker,
-        @Nullable SearchCaptureContextBuilder captureContextBuilder
+        Consumer<SearchSourceBuilder> onRewritten
     ) {
         boolean resolvesCrossProject = crossProjectModeDecider.resolvesCrossProject(original);
         final long relativeStartNanos = System.nanoTime();
@@ -550,7 +562,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                             closePIT(client, original.source().pointInTimeBuilder(), () -> delegate.onFailure(e));
                         }
                     };
-                    executeRequest(task, original, pitListener, searchPhaseProvider, true, coordinationBreaker, captureContextBuilder);
+                    executeRequest(task, original, pitListener, searchPhaseProvider, true, coordinationBreaker, onRewritten);
                 })
             );
             return;
@@ -595,9 +607,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         });
         ActionListener<SearchRequest> rewriteListener = listenerWithRewriteFailures.delegateFailureAndWrap((delegate, rewritten) -> {
             // Semantic query builders now hold inference results, before shard rewrites turn them into native vector queries.
-            if (captureContextBuilder != null && rewritten.source() != null) {
-                captureContextBuilder.setRewrittenSource(rewritten.source());
-            }
+            onRewritten.accept(rewritten.source());
             if (ccsCheckCompatibility) {
                 checkCCSVersionCompatibility(rewritten);
             }

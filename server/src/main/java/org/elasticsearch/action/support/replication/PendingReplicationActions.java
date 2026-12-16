@@ -86,6 +86,10 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
 
     // Visible for testing
     synchronized void acceptNewTrackedAllocationIds(Set<String> trackedAllocationIds) {
+        // Re-creating entries after close() cleared the map would leave later requests registered but never cancelled.
+        if (primaryClosed) {
+            return;
+        }
         for (String targetAllocationId : trackedAllocationIds) {
             onGoingReplicationActions.computeIfAbsent(targetAllocationId, k -> ConcurrentCollections.newConcurrentSet());
         }

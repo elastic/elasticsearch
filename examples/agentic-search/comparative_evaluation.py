@@ -132,6 +132,8 @@ def evaluate_and_promote(call, evaluation_index, policy_index, policy_id,
     candidate = copy.deepcopy(candidate)
     result = compare(call, evaluation_index, baseline, candidate, **constraints)
     result["promoted"] = False
+    if result["baseline_fingerprint"] == result["candidate_fingerprint"]:
+        return result  # No policy change: retain the last real rollback target.
     if approve and result["accepted"]:
         query = urllib.parse.urlencode({
             "if_seq_no": current["_seq_no"],

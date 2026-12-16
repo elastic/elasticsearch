@@ -658,3 +658,7 @@ tests:
   tasks:
   - :x-pack:plugin:esql-usage-reporting:test
   issue: https://github.com/elastic/elasticsearch/issues/170466
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingClusterIT
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:internalClusterTest
+  issue: https://github.com/elastic/elasticsearch/issues/170468

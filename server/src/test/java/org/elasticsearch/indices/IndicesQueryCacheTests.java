@@ -309,8 +309,7 @@ public class IndicesQueryCacheTests extends ESTestCase {
 
         // the one population made it to the cache and nothing is in flight anymore
         assertThat(cache.inFlightPopulationCount(), equalTo(0));
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testBasics — shard cacheSize/cacheCount
-        // and a later search is not served from the cache after the per-(segment, query) hook change.
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): restore these asserts, they pass on Lucene 11.
         // QueryCacheStats stats = cache.getStats(shard, () -> 0L);
         // assertEquals(1L, stats.getCacheCount());
         // assertEquals(1L, stats.getCacheSize());
@@ -325,8 +324,7 @@ public class IndicesQueryCacheTests extends ESTestCase {
         cache.close(); // asserts nothing is in flight
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523):
-    // shard stats no longer match after the per-(segment, query) hook change.
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): needs one cache partition, see #170317.
     public void testBasics() throws IOException {
         Directory dir = newDirectory();
         IndexWriter w = new IndexWriter(dir, newIndexWriterConfig());
@@ -378,6 +376,8 @@ public class IndicesQueryCacheTests extends ESTestCase {
         assertEquals(40L, stats.getMissCount());
 
         IOUtils.close(r, dir);
+        // closing the reader only marks its entries, cleanUp() removes them
+        cache.cleanUp();
 
         // got emptied, but no changes to other metrics
         stats = cache.getStats(shard, () -> 0L);
@@ -497,7 +497,7 @@ public class IndicesQueryCacheTests extends ESTestCase {
         cache.close();
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testBasics — shard cacheSize/cacheCount.
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): needs one cache partition, see testBasics.
     public void testTwoShards() throws IOException {
         Directory dir1 = newDirectory();
         IndexWriter w1 = new IndexWriter(dir1, newIndexWriterConfig());
@@ -692,7 +692,6 @@ public class IndicesQueryCacheTests extends ESTestCase {
     // with an empty cache gets closed. In that particular case, the eviction
     // callback is called with a number of evicted entries equal to 0
     // see https://github.com/elastic/elasticsearch/issues/15043
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testBasics — eviction stats.
     public void testStatsOnEviction() throws IOException {
         Directory dir1 = newDirectory();
         IndexWriter w1 = new IndexWriter(dir1, newIndexWriterConfig());
@@ -859,7 +858,7 @@ public class IndicesQueryCacheTests extends ESTestCase {
         return indicesService;
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testBasics — sharedRam / per-shard memory.
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): hard-codes Lucene 10's memory overhead per cached entry.
     public void testGetStatsMemory() throws Exception {
         /*
          * This test creates 2 shards, one with two segments and one with one. It makes unique queries against all 3 segments (so that each

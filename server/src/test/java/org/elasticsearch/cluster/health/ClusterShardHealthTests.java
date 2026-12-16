@@ -146,45 +146,23 @@ public class ClusterShardHealthTests extends AbstractXContentSerializingTestCase
         );
     }
 
-    public void testInactivePrimaryHealthWithoutLocalRecoveryRetries() {
+    public void testInactivePrimaryHealth() {
         for (var recoverySource : List.of(
             RecoverySource.EmptyStoreRecoverySource.INSTANCE,
             RecoverySource.LocalShardsRecoverySource.INSTANCE
         )) {
             var routing = inactivePrimary(recoverySource, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null));
-            assertThat(ClusterShardHealth.getInactivePrimaryHealth(routing, false), equalTo(ClusterHealthStatus.YELLOW));
             assertThat(ClusterShardHealth.getInactivePrimaryHealth(routing), equalTo(ClusterHealthStatus.YELLOW));
         }
         var existingStore = inactivePrimary(
             RecoverySource.ExistingStoreRecoverySource.INSTANCE,
             new UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, null)
         );
-        assertThat(ClusterShardHealth.getInactivePrimaryHealth(existingStore, false), equalTo(ClusterHealthStatus.RED));
         assertThat(ClusterShardHealth.getInactivePrimaryHealth(existingStore), equalTo(ClusterHealthStatus.RED));
     }
 
-    /// Local recovery retries are considered equivalent to failed allocations, so an inactive primary which would otherwise be `YELLOW`
-    /// (because it is in an unexceptional recovery) becomes `RED`.
-    public void testInactivePrimaryHealthWithLocalRecoveryRetries() {
-        List<ShardRouting> shardRoutings = List.of(
-            inactivePrimary(
-                RecoverySource.EmptyStoreRecoverySource.INSTANCE,
-                new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null)
-            ),
-            inactivePrimary(
-                RecoverySource.LocalShardsRecoverySource.INSTANCE,
-                new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null)
-            ),
-            inactivePrimary(RecoverySource.ExistingStoreRecoverySource.INSTANCE, new UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, null))
-        );
-        for (ShardRouting shardRouting : shardRoutings) {
-            assertThat(ClusterShardHealth.getInactivePrimaryHealth(shardRouting, true), equalTo(ClusterHealthStatus.RED));
-        }
-    }
-
-    /// Local recovery retries must have exactly the same effect as failed allocations on a reshard-split target, i.e. no effect, since it
-    /// stays `YELLOW` either way.
-    public void testInactivePrimaryHealthOfReshardSplitTargetIgnoresRetriesAndFailures() {
+    /// A reshard-split target stays `YELLOW` even after failed allocation attempts.
+    public void testInactivePrimaryHealthOfReshardSplitTargetIgnoresFailures() {
         var recoverySource = new RecoverySource.ReshardSplitRecoverySource(new ShardId("index", "_na_", 1));
         var unassignedInfos = List.of(
             new UnassignedInfo(UnassignedInfo.Reason.RESHARD_ADDED, null),
@@ -203,7 +181,7 @@ public class ClusterShardHealthTests extends AbstractXContentSerializingTestCase
         );
         for (var unassignedInfo : unassignedInfos) {
             var routing = inactivePrimary(recoverySource, unassignedInfo);
-            assertThat(ClusterShardHealth.getInactivePrimaryHealth(routing, randomBoolean()), equalTo(ClusterHealthStatus.YELLOW));
+            assertThat(ClusterShardHealth.getInactivePrimaryHealth(routing), equalTo(ClusterHealthStatus.YELLOW));
         }
     }
 
@@ -234,7 +212,7 @@ public class ClusterShardHealthTests extends AbstractXContentSerializingTestCase
         );
         for (var unassignedInfo : List.of(failedAllocations, decidersNo)) {
             var routing = inactivePrimary(RecoverySource.EmptyStoreRecoverySource.INSTANCE, unassignedInfo);
-            assertThat(ClusterShardHealth.getInactivePrimaryHealth(routing, randomBoolean()), equalTo(ClusterHealthStatus.RED));
+            assertThat(ClusterShardHealth.getInactivePrimaryHealth(routing), equalTo(ClusterHealthStatus.RED));
         }
     }
 

@@ -178,18 +178,8 @@ public final class ClusterShardHealth implements Writeable, ToXContentFragment {
     /// relocates and cancels an in-flight start-split). The source still serves the data until handoff. Once the target moves to `STARTED`,
     /// its recovery source is cleared; later failures use other recovery types and follow the normal `RED` rules.
     ///
-    /// This variant does not take account of recovery failures which were retried locally on the data node. See
-    /// [#getInactivePrimaryHealth(ShardRouting, boolean)] for one that does.
-    ///
     /// NB: this method should \*not\* be called on active shards nor on non-primary shards.
     public static ClusterHealthStatus getInactivePrimaryHealth(final ShardRouting shardRouting) {
-        return getInactivePrimaryHealth(shardRouting, false);
-    }
-
-    /// Like [#getInactivePrimaryHealth(ShardRouting)], except that it considers recovery failures which were retried locally on the data
-    /// node (indicated by the `hasLocalRecoveryRetries` parameter) to be equivalent to failed allocation attempts recorded in the
-    /// [ShardRouting].
-    public static ClusterHealthStatus getInactivePrimaryHealth(final ShardRouting shardRouting, boolean hasLocalRecoveryRetries) {
         assert shardRouting.primary() : "cannot invoke on a replica shard: " + shardRouting;
         assert shardRouting.active() == false : "cannot invoke on an active shard: " + shardRouting;
         assert shardRouting.unassignedInfo() != null : "cannot invoke on a shard with no UnassignedInfo: " + shardRouting;
@@ -201,8 +191,6 @@ public final class ClusterShardHealth implements Writeable, ToXContentFragment {
         } else if (unassignedInfo.lastAllocationStatus() == AllocationStatus.DECIDERS_NO) {
             return ClusterHealthStatus.RED;
         } else if (unassignedInfo.failedAllocations() != 0) {
-            return ClusterHealthStatus.RED;
-        } else if (hasLocalRecoveryRetries) {
             return ClusterHealthStatus.RED;
         } else return switch (recoveryType) {
             case EXISTING_STORE, PEER -> ClusterHealthStatus.RED;

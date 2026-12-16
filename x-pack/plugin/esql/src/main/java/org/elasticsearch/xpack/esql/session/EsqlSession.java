@@ -155,6 +155,7 @@ import java.util.function.Consumer;
 
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.sendableBlockFactory;
 
 /**
  * Combines all components necessary for the coordinating node to plan and execute an ESQL query,
@@ -962,7 +963,12 @@ public class EsqlSession {
             if (subPlans != null) {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.stubReplacedSubPlan(), result -> {
-                    LocalRelation resultWrapper = resultToPlan(subPlans.stubReplacedSubPlan().source(), result);
+                    // The second phase's join may run on the data nodes, which get this result inside the plan.
+                    LocalRelation resultWrapper = resultToPlan(
+                        subPlans.stubReplacedSubPlan().source(),
+                        result,
+                        sendableBlockFactory(blockFactory)
+                    );
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return InlineJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
@@ -1108,6 +1114,10 @@ public class EsqlSession {
     }
 
     private LocalRelation resultToPlan(Source planSource, Result result) {
+        return resultToPlan(planSource, result, blockFactory);
+    }
+
+    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory) {
         List<Page> pages = result.pages();
         checkPagesBelowSize(
             pages,
@@ -1119,7 +1129,7 @@ public class EsqlSession {
         );
         List<Attribute> schema = result.schema();
 
-        Block[] blocks = SessionUtils.fromPages(schema, pages, blockFactory);
+        Block[] blocks = SessionUtils.fromPages(schema, pages, factory);
         return new LocalRelation(planSource, schema, LocalSupplier.of(blocks.length == 0 ? new Page(0) : new Page(blocks)));
     }
 

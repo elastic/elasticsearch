@@ -16,6 +16,8 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.LongBigArrayBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -32,8 +34,11 @@ import static org.elasticsearch.common.unit.ByteSizeUnit.GB;
 import static org.elasticsearch.xpack.esql.plan.AbstractNodeSerializationTests.randomSource;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPages;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.sendableBlockFactory;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class SessionUtilsTests extends ESTestCase {
 
@@ -91,6 +96,43 @@ public class SessionUtilsTests extends ESTestCase {
             // pages are mocked, their size is considerably larger than dataLen
             long pagesRamSize = pagesRec.pages.stream().mapToLong(Page::ramBytesUsedByBlocks).sum();
             assertThat(ex.getMessage(), containsString(message + pagesRamSize));
+        }
+    }
+
+    /**
+     * A column over the primitive array limit that has a null is a block backed by big arrays, which a plan can't send to
+     * another node. The sendable factory must build it as plain arrays, and charge the same breaker.
+     */
+    public void testSendableBlockFactoryBuildsNoBigArrayBlocks() {
+        Attribute key = new ReferenceAttribute(randomSource(), randomAlphaOfLength(10), DataType.LONG);
+        int positions = Math.toIntExact(BlockFactory.DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE.getBytes() / Long.BYTES) + between(1, 1000);
+        Page page;
+        try (LongBlock.Builder builder = BLOCK_FACTORY_1GB.newLongBlockBuilder(positions)) {
+            builder.appendNull();
+            for (int i = 1; i < positions; i++) {
+                builder.appendLong(i);
+            }
+            page = new Page(builder.build());
+        }
+        try {
+            long usedByPage = BLOCK_FACTORY_1GB.breaker().getUsed();
+            Block[] plain = fromPages(List.of(key), List.of(page), BLOCK_FACTORY_1GB);
+            try {
+                assertThat(plain[0], instanceOf(LongBigArrayBlock.class));
+            } finally {
+                Releasables.close(plain);
+            }
+            Block[] sendable = fromPages(List.of(key), List.of(page), sendableBlockFactory(BLOCK_FACTORY_1GB));
+            try {
+                assertThat(sendable[0], not(instanceOf(LongBigArrayBlock.class)));
+                assertThat(sendable[0].getPositionCount(), is(positions));
+                assertThat(BLOCK_FACTORY_1GB.breaker().getUsed(), is(usedByPage + sendable[0].ramBytesUsed()));
+            } finally {
+                Releasables.close(sendable);
+            }
+            assertThat(BLOCK_FACTORY_1GB.breaker().getUsed(), is(usedByPage));
+        } finally {
+            page.releaseBlocks();
         }
     }
 

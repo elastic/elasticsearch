@@ -27,8 +27,8 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnKind;
-import org.elasticsearch.escf.EscfIntoBatchBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -113,7 +113,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
      * mappers take, and not a union. Its rows without a value stay absent.
      */
     public void testMultiValueInALaterPageMakesAnArrayColumn() throws IOException {
-        try (EscfIntoBatchBuilder builder = new EscfIntoBatchBuilder(bigArrays.bytesRefRecycler())) {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
             try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
                 b.appendLong(1L);
                 b.appendNull();
@@ -129,6 +129,29 @@ public class PageToEscfBatchTests extends ComputeTestCase {
                 assertThat(
                     toMaps(batch),
                     equalTo(List.of(Map.of("c0", List.of(1)), Map.of(), Map.of("c0", List.of(2, 3)), Map.of("c0", List.of(4))))
+                );
+            }
+        }
+    }
+
+    /** Booleans have no array column, so a boolean column with a multi-value in a later page is still a union. */
+    public void testBooleanMultiValueInALaterPageMakesAUnion() throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+            try (BooleanBlock.Builder b = blockFactory().newBooleanBlockBuilder(2)) {
+                b.appendBoolean(true);
+                b.appendNull();
+                appendPage(builder, List.of(DataType.BOOLEAN), b.build());
+            }
+            try (BooleanBlock.Builder b = blockFactory().newBooleanBlockBuilder(2)) {
+                b.beginPositionEntry().appendBoolean(true).appendBoolean(false).endPositionEntry();
+                b.appendBoolean(false);
+                appendPage(builder, List.of(DataType.BOOLEAN), b.build());
+            }
+            try (EscfBatch batch = builder.build()) {
+                assertThat(EscfColumnKind.name(batch.column(0).kind()), equalTo(EscfColumnKind.name(EscfColumnKind.UNION)));
+                assertThat(
+                    toMaps(batch),
+                    equalTo(List.of(Map.of("c0", true), Map.of(), Map.of("c0", List.of(true, false)), Map.of("c0", false)))
                 );
             }
         }
@@ -387,7 +410,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         int skipped = randomBoolean() ? -1 : between(0, types.size() - 1);
         List<Map<String, Object>> expected = new ArrayList<>();
-        try (EscfIntoBatchBuilder builder = new EscfIntoBatchBuilder(bigArrays.bytesRefRecycler())) {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
             int pages = between(1, 4);
             for (int p = 0; p < pages; p++) {
                 int positions = between(1, 50);
@@ -512,14 +535,14 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {
-        try (EscfIntoBatchBuilder builder = new EscfIntoBatchBuilder(bigArrays.bytesRefRecycler())) {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
             appendPage(builder, types, blocks);
             return builder.docCount() == 0 ? List.of() : toMaps(builder);
         }
     }
 
     /** Appends the page of {@code blocks}, with columns named {@code c0}, {@code c1}..., and releases it. */
-    private static void appendPage(EscfIntoBatchBuilder builder, List<DataType> types, Block... blocks) {
+    private static void appendPage(EscfColumnBatchBuilder builder, List<DataType> types, Block... blocks) {
         Page page = new Page(blocks);
         List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         try {
@@ -529,7 +552,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    private static List<Map<String, Object>> toMaps(EscfIntoBatchBuilder builder) throws IOException {
+    private static List<Map<String, Object>> toMaps(EscfColumnBatchBuilder builder) throws IOException {
         try (EscfBatch batch = builder.build()) {
             return toMaps(batch);
         }

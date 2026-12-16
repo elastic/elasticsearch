@@ -1030,6 +1030,39 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(3.5, readArrayDouble(data, 1, 1), 0.0);
     }
 
+    /**
+     * MERGE_PRESERVE_ABSENTS: a dense column that becomes an array starts without validity, so its first absent row has to
+     * create it, with every earlier row present.
+     */
+    public void testMergePreservingAbsentsDensePromotionThenAbsents() {
+        EscfColumnBuilder b = mergePreservingAbsentsBuilder();
+        b.addLong(1);
+        b.addLong(2);
+        b.addLongArray(new long[] { 3, 4 }, 2);
+        b.addAbsent();
+        b.addLong(5);
+        b.addAbsent();
+        b.addAbsent();
+        b.addLongArray(new long[] { 6, 7 }, 2);
+        EscfColumnData data = b.finish(8);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.LONG, data.child().kind());
+        assertNotNull(data.validity());
+        EscfColumn col = EscfColumn.from(data);
+        long[][] expected = { { 1 }, { 2 }, { 3, 4 }, null, { 5 }, null, null, { 6, 7 } };
+        for (int row = 0; row < expected.length; row++) {
+            if (expected[row] == null) {
+                assertTrue("row " + row, col.isAbsent(row));
+                continue;
+            }
+            assertFalse("row " + row, col.isAbsent(row));
+            assertEquals("row " + row, expected[row].length, elemCount(data, row));
+            for (int e = 0; e < expected[row].length; e++) {
+                assertEquals("row " + row, expected[row][e], readArrayLong(data, row, e));
+            }
+        }
+    }
+
     /** A column of only empty arrays and absents finishes as UNION. */
     public void testOnlyEmptyArraysFinishesAsUnion() {
         EscfColumnBuilder b = builder();

@@ -14,7 +14,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -28,10 +30,10 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
-public class EscfIntoBatchBuilderTests extends ESTestCase {
+public class EscfColumnBatchBuilderTests extends ESTestCase {
 
     public void testColumns() throws IOException {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfColumnBuilder a = builder.column("a");
             a.addLong(1L);
             a.addAbsent();
@@ -57,7 +59,7 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
      * single value reads back as an array of one. An absent row stays absent and does not become an empty array.
      */
     public void testSingleValuesAndArraysShareAnArrayColumn() throws IOException {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfColumnBuilder longs = builder.column("l");
             longs.addLong(1L);
             longs.addAbsent();
@@ -86,8 +88,49 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Booleans have no {@link EscfColumnKind#ARRAY} column, so single booleans and an array of booleans in a later run of rows
+     * make a {@link EscfColumnKind#UNION}, whose single values stay single values.
+     */
+    public void testSingleBooleansAndAnArrayOfBooleansAreAUnion() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfColumnBuilder bools = builder.column("b");
+            bools.addBoolean(true);
+            bools.addAbsent();
+            builder.commitRows(2);
+            bools = builder.column("b");
+            addPacked(bools, new byte[] { SourceValueType.TRUE, SourceValueType.FALSE }, new Object[2]);
+            bools.addBoolean(false);
+            builder.commitRows(2);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(EscfColumnKind.UNION, batch.column(0).kind());
+                assertEquals(asMap("{\"b\":true}"), reconstruct(batch, 0));
+                assertEquals(asMap("{}"), reconstruct(batch, 1));
+                assertEquals(asMap("{\"b\":[true,false]}"), reconstruct(batch, 2));
+                assertEquals(asMap("{\"b\":false}"), reconstruct(batch, 3));
+            }
+        }
+    }
+
+    /** An array whose elements are of different kinds makes a {@link EscfColumnKind#UNION}, even next to values of one of them. */
+    public void testArrayOfMixedKindsIsAUnion() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfColumnBuilder column = builder.column("m");
+            column.addLong(1L);
+            addPacked(column, new byte[] { SourceValueType.LONG, SourceValueType.STRING }, new Object[] { null, utf8("big") });
+            builder.commitRows(2);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(EscfColumnKind.UNION, batch.column(0).kind());
+                assertEquals(asMap("{\"m\":1}"), reconstruct(batch, 0));
+                assertEquals(asMap("{\"m\":[0,\"big\"]}"), reconstruct(batch, 1));
+            }
+        }
+    }
+
     public void testColumnAddedAfterRowsWereCommittedIsAbsentInThem() throws IOException {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             builder.column("a").addLong(1L);
             builder.commitRows(1);
             // "a" is not written for these rows and "b" is new
@@ -107,7 +150,7 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
 
     /** A row that is skipped, and not written as absent, leaves the values after it one row early. */
     public void testColumnWithFewerRowsThanCommittedTripsAnAssertion() {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfColumnBuilder a = builder.column("a");
             a.addLong(1L);
             a.addLong(3L);
@@ -117,7 +160,7 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
     }
 
     public void testColumnWithMoreRowsThanCommittedIsRejected() {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfColumnBuilder a = builder.column("a");
             a.addLong(1L);
             a.addLong(2L);
@@ -127,7 +170,7 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
     }
 
     public void testBuildTwiceIsRejected() {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             builder.column("a").addLong(1L);
             builder.commitRows(1);
             builder.build().close();
@@ -138,7 +181,7 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
     }
 
     public void testRamBytesUsedCoversTheBuiltBatch() {
-        try (EscfIntoBatchBuilder builder = newBuilder()) {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
             int runs = between(1, 5);
             for (int r = 0; r < runs; r++) {
                 int rows = between(1, 500);
@@ -167,8 +210,20 @@ public class EscfIntoBatchBuilderTests extends ESTestCase {
         }
     }
 
-    private static EscfIntoBatchBuilder newBuilder() {
-        return new EscfIntoBatchBuilder(new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)));
+    private static EscfColumnBatchBuilder newBuilder() {
+        return new EscfColumnBatchBuilder(new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)));
+    }
+
+    /** Adds an array of elements of {@code types}, packed as a caller with values of mixed or boolean kinds packs them. */
+    private static void addPacked(EscfColumnBuilder column, byte[] types, Object[] vars) {
+        SourceBatchEncodeHelper.PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(
+            types,
+            new long[types.length],
+            vars,
+            types.length,
+            false
+        );
+        column.addArray(packed.arrayType(), packed.packed());
     }
 
     private static XContentString.UTF8Bytes utf8(String value) {

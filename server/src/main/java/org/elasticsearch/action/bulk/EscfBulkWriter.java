@@ -25,7 +25,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
-import org.elasticsearch.escf.EscfIntoBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -136,7 +136,7 @@ public final class EscfBulkWriter implements Releasable {
         @Nullable
         private EscfBatchBuilder byRow;
         @Nullable
-        private EscfIntoBatchBuilder byColumn;
+        private EscfColumnBatchBuilder byColumn;
 
         Batch(Recycler<BytesRef> recycler) {
             this.recycler = recycler;
@@ -156,14 +156,14 @@ public final class EscfBulkWriter implements Releasable {
         }
 
         /**
-         * The builder for rows that are held by column, which only keeps their values, see {@link EscfIntoBatchBuilder}.
+         * The builder for rows that are held by column, which only keeps their values, see {@link EscfColumnBatchBuilder}.
          */
-        public EscfIntoBatchBuilder byColumn() {
+        public EscfColumnBatchBuilder byColumn() {
             if (byRow != null) {
                 throw new IllegalStateException("rows written by column to a batch written by row");
             }
             if (byColumn == null) {
-                byColumn = new EscfIntoBatchBuilder(recycler);
+                byColumn = new EscfColumnBatchBuilder(recycler);
             }
             return byColumn;
         }

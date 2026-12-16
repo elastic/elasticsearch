@@ -30,10 +30,15 @@ import java.util.List;
  * kind is one {@link EscfColumnKind#ARRAY} column, which the batch mappers take, rather than a {@link EscfColumnKind#UNION},
  * whichever order the rows come in. A stored {@code _source} then shows a single value of such a column as an array of one.
  *
+ * <p>Only {@link EscfColumnKind#LONG}, {@link EscfColumnKind#DOUBLE}, {@link EscfColumnKind#STRING} and
+ * {@link EscfColumnKind#BINARY} values merge, as those are the kinds an {@link EscfColumnKind#ARRAY} column holds. A column
+ * that holds an array of another kind, such as an array of booleans, or an array whose elements are of different kinds, such
+ * as longs and strings, is a {@link EscfColumnKind#UNION}.
+ *
  * <p>Usage: write each column of a run of rows into the builder that {@link #column(String)} returns, then call
  * {@link #commitRows(int)}. Repeat for further runs, then call {@link #build()} once.
  */
-public final class EscfIntoBatchBuilder implements Releasable {
+public final class EscfColumnBatchBuilder implements Releasable {
 
     /** Parent index of top-level fields. */
     private static final int ROOT = 0;
@@ -48,12 +53,12 @@ public final class EscfIntoBatchBuilder implements Releasable {
     private boolean built;
 
     /** Creates a builder using the non-recycling recycler (suitable for tests). */
-    public EscfIntoBatchBuilder() {
+    public EscfColumnBatchBuilder() {
         this(BytesRefRecycler.NON_RECYCLING_INSTANCE);
     }
 
     /** Creates a builder using {@code recycler} to back column byte buffers. */
-    public EscfIntoBatchBuilder(Recycler<BytesRef> recycler) {
+    public EscfColumnBatchBuilder(Recycler<BytesRef> recycler) {
         this.recycler = recycler;
     }
 

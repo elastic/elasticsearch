@@ -722,25 +722,20 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         boolean succeeded = false;
         try {
             final CompletedPart[] completedParts = new CompletedPart[nbParts];
-            ConcurrentMultipartHelper.runConcurrentParts(
-                blobSize,
-                partSize,
-                executor,
-                (partNum, offset, currentPartSize, lastPart) -> {
-                    final var partRequest = UploadPartRequest.builder()
-                        .bucket(bucketName)
-                        .key(blobName)
-                        .uploadId(uploadId)
-                        .partNumber(partNum + 1)
-                        .build();
-                    try (var stream = provider.apply(offset, currentPartSize); var storageRef = client()) {
-                        final byte[] partBytes = stream.readNBytes(Math.toIntExact(currentPartSize));
-                        final var partResponse = storageRef.storage()
-                            .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
-                        completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
-                    }
+            ConcurrentMultipartHelper.runConcurrentParts(blobSize, partSize, executor, (partNum, offset, currentPartSize, lastPart) -> {
+                final var partRequest = UploadPartRequest.builder()
+                    .bucket(bucketName)
+                    .key(blobName)
+                    .uploadId(uploadId)
+                    .partNumber(partNum + 1)
+                    .build();
+                try (var stream = provider.apply(offset, currentPartSize); var storageRef = client()) {
+                    final byte[] partBytes = stream.readNBytes(Math.toIntExact(currentPartSize));
+                    final var partResponse = storageRef.storage()
+                        .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
+                    completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
                 }
-            );
+            });
             try (var storageRef = client()) {
                 storageRef.storage()
                     .meteredCompleteMultipartUpload(

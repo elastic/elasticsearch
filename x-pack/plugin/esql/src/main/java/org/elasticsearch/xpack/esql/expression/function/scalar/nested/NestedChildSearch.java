@@ -47,17 +47,17 @@ public final class NestedChildSearch {
      * column that holds converted values, because the field is mapped as different types, or is not supported, is not a field of
      * the child documents.
      */
-    public static Set<NameId> searchable(NestedExpandExec expand) {
-        Set<NameId> searchable = new HashSet<>();
+    public static Set<NameId> childDocumentColumnIds(NestedExpandExec expand) {
+        Set<NameId> ids = new HashSet<>();
         for (Attribute column : expand.expanded()) {
             if (column instanceof FieldAttribute field
                 && field.field() instanceof UnionTypeEsField == false
                 && field.dataType() != DataType.UNSUPPORTED
                 && field.name().startsWith("$$") == false) {
-                searchable.add(column.id());
+                ids.add(column.id());
             }
         }
-        return searchable;
+        return ids;
     }
 
     /** Whether {@code expression} is a full-text function that searches one of {@code columns}. */
@@ -77,7 +77,7 @@ public final class NestedChildSearch {
      * An evaluator of {@code condition} over {@code layout}, in which a full-text function over a column named by {@code columns}
      * searches the child document each row holds in {@code childDocChannel}, and the rest of the condition reads the page as usual.
      */
-    public static ExpressionEvaluator.Factory evaluator(
+    public static ExpressionEvaluator.Factory evaluatorFactory(
         Expression condition,
         Set<NameId> columns,
         int childDocChannel,
@@ -86,14 +86,14 @@ public final class NestedChildSearch {
         EvaluatorMapper.ToEvaluator parents
     ) {
         checkSearchesIndexedChildren(condition, columns, parents);
-        return childAware(columns, childDocChannel, path, layout, parents).apply(condition);
+        return childDocAwareToEvaluator(columns, childDocChannel, path, layout, parents).apply(condition);
     }
 
     /**
      * The scorer of {@code condition} over {@code layout}, in which a full-text function over a column named by {@code columns}
      * scores the child document each row holds in {@code childDocChannel}, and the rest of the condition scores as usual.
      */
-    public static ExpressionEvaluator.Factory scorer(
+    public static ExpressionEvaluator.Factory scorerFactory(
         Expression condition,
         Set<NameId> columns,
         int childDocChannel,
@@ -102,21 +102,28 @@ public final class NestedChildSearch {
         EvaluatorMapper.ToEvaluator parents
     ) {
         checkSearchesIndexedChildren(condition, columns, parents);
-        return scorer(condition, columns, childDocChannel, path, childAware(columns, childDocChannel, path, layout, parents), parents);
+        return scorerFactory(
+            condition,
+            columns,
+            childDocChannel,
+            path,
+            childDocAwareToEvaluator(columns, childDocChannel, path, layout, parents),
+            parents
+        );
     }
 
-    private static ExpressionEvaluator.Factory scorer(
+    private static ExpressionEvaluator.Factory scorerFactory(
         Expression expression,
         Set<NameId> columns,
         int childDocChannel,
         String path,
-        EvaluatorMapper.ToEvaluator childAware,
+        EvaluatorMapper.ToEvaluator childDocAware,
         EvaluatorMapper.ToEvaluator parents
     ) {
         if (isSearchOfChildColumn(expression, columns)) {
             ExpressionScoreMapper function = (ExpressionScoreMapper) expression;
             EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents, path);
-            return searchingChildDocs(function.toScorer(new ExpressionScoreMapper.ToScorer() {
+            return onChildDocs(function.toScorer(new ExpressionScoreMapper.ToScorer() {
                 @Override
                 public ExpressionEvaluator.Factory toScorer(Expression expression) {
                     throw new UnsupportedOperationException("a full-text function over a child scores no other expression");
@@ -137,12 +144,12 @@ public final class NestedChildSearch {
             return mapper.toScorer(new ExpressionScoreMapper.ToScorer() {
                 @Override
                 public ExpressionEvaluator.Factory toScorer(Expression nested) {
-                    return scorer(nested, columns, childDocChannel, path, childAware, parents);
+                    return scorerFactory(nested, columns, childDocChannel, path, childDocAware, parents);
                 }
 
                 @Override
                 public EvaluatorMapper.ToEvaluator toEvaluator() {
-                    return childAware;
+                    return childDocAware;
                 }
 
                 @Override
@@ -176,7 +183,7 @@ public final class NestedChildSearch {
         });
     }
 
-    private static EvaluatorMapper.ToEvaluator childAware(
+    private static EvaluatorMapper.ToEvaluator childDocAwareToEvaluator(
         Set<NameId> columns,
         int childDocChannel,
         String path,
@@ -189,7 +196,7 @@ public final class NestedChildSearch {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {
                 if (isSearchOfChildColumn(expression, columns)) {
-                    return searchingChildDocs(((EvaluatorMapper) expression).toEvaluator(onChildren), childDocChannel);
+                    return onChildDocs(((EvaluatorMapper) expression).toEvaluator(onChildren), childDocChannel);
                 }
                 if (expression instanceof EvaluatorMapper mapper) {
                     return mapper.toEvaluator(this);
@@ -223,7 +230,7 @@ public final class NestedChildSearch {
      * Runs {@code search} over a page that holds only the child documents of the rows of the page it is given: a Lucene query
      * evaluator reads the first document block of its page, which in the page of an expansion holds the parents.
      */
-    private static ExpressionEvaluator.Factory searchingChildDocs(ExpressionEvaluator.Factory search, int childDocChannel) {
+    private static ExpressionEvaluator.Factory onChildDocs(ExpressionEvaluator.Factory search, int childDocChannel) {
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {

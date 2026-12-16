@@ -888,8 +888,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         private final UnmappedFields.Walk sourceWalk;
         private final LongAdder rowsEmitted;
         /** Whether this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
-        private final boolean childDocuments;
-        /** The nested path whose child documents a query of {@link #childDocuments} is kept to, or {@code null} for every one. */
+        private final boolean selectsChildDocuments;
+        /** The nested path whose child documents a query of {@link #selectsChildDocuments} is kept to, or {@code null} for every one. */
         @Nullable
         private final String childPath;
 
@@ -913,14 +913,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = ctx.stats();
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
-            this.childDocuments = false;
+            this.selectsChildDocuments = false;
             this.childPath = null;
         }
 
         private DefaultShardContext(
             DefaultShardContext context,
             UnmappedFields.Walk sourceWalk,
-            boolean childDocuments,
+            boolean selectsChildDocuments,
             @Nullable String childPath
         ) {
             this.index = context.index;
@@ -931,13 +931,13 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = context.shardSearchStats;
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
-            this.childDocuments = childDocuments;
+            this.selectsChildDocuments = selectsChildDocuments;
             this.childPath = childPath;
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
         DefaultShardContext withSourceWalk(@Nullable UnmappedFields.Walk sourceWalk) {
-            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, childDocuments, childPath);
+            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, selectsChildDocuments, childPath);
         }
 
         /**
@@ -946,7 +946,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * match the children of parents that were already selected.
          */
         public DefaultShardContext childDocuments() {
-            return childDocuments && childPath == null ? this : new DefaultShardContext(this, sourceWalk, true, null);
+            return selectsChildDocuments && childPath == null ? this : new DefaultShardContext(this, sourceWalk, true, null);
         }
 
         /**
@@ -1122,7 +1122,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Query toQuery(QueryBuilder queryBuilder) {
             Query query = ctx.toQuery(queryBuilder).query();
-            if (childDocuments) {
+            if (selectsChildDocuments) {
                 if (childPath == null) {
                     return query;
                 }

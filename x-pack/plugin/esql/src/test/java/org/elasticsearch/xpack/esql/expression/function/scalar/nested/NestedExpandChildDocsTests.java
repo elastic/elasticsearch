@@ -23,7 +23,7 @@ import static org.hamcrest.Matchers.equalTo;
  */
 public class NestedExpandChildDocsTests extends NestedExpandOperatorTests {
     @Override
-    protected boolean childDocs() {
+    protected boolean appendsChildDocs() {
         return true;
     }
 
@@ -42,7 +42,7 @@ public class NestedExpandChildDocsTests extends NestedExpandOperatorTests {
                 expected.add(Arrays.stream(childDoc(parent, child)).boxed().toList());
             }
         }
-        assertThat(documents(results), equalTo(expected));
+        assertThat(docIdsOf(results), equalTo(expected));
         for (Page page : results) {
             page.releaseBlocks();
         }
@@ -60,7 +60,7 @@ public class NestedExpandChildDocsTests extends NestedExpandOperatorTests {
                 expected.add(Arrays.stream(childDoc(parent, child)).boxed().toList());
             }
         }
-        assertThat(documents(results), equalTo(expected));
+        assertThat(docIdsOf(results), equalTo(expected));
         for (Page page : results) {
             page.releaseBlocks();
         }
@@ -68,7 +68,7 @@ public class NestedExpandChildDocsTests extends NestedExpandOperatorTests {
     }
 
     /** The shard, segment and doc id of each row, read from the block after the fields. */
-    private static List<List<Integer>> documents(List<Page> results) {
+    private static List<List<Integer>> docIdsOf(List<Page> results) {
         List<List<Integer>> documents = new ArrayList<>();
         for (Page page : results) {
             DocVector docs = page.<DocBlock>getBlock(3).asVector();

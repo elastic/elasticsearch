@@ -413,8 +413,8 @@ public final class NestedChildren implements Releasable {
         return expand(parents, maxRows, false);
     }
 
-    /** As above, and each {@link Rows} also gives the document each row reads when {@code childDocs} is set. */
-    Expansion expand(DocVector parents, int maxRows, boolean childDocs) {
+    /** As above, and each {@link Rows} also gives the document each row reads when {@code appendChildDocs} is set. */
+    Expansion expand(DocVector parents, int maxRows, boolean appendChildDocs) {
         parents.ensureAttached("NESTED");
         if (maxRows < 1) {
             throw new IllegalArgumentException("maxRows must be positive but was [" + maxRows + "]");
@@ -429,7 +429,7 @@ public final class NestedChildren implements Releasable {
             buffers = new Buffers();
         }
         expanding = true;
-        return new Expansion(parents, maxRows, childDocs, buffers);
+        return new Expansion(parents, maxRows, appendChildDocs, buffers);
     }
 
     /** The arrays an {@link Expansion} fills, which grow with the rows it takes and stay reserved on the breaker until this is closed. */
@@ -486,7 +486,7 @@ public final class NestedChildren implements Releasable {
     final class Expansion implements Releasable {
         private DocVector parents;
         private final int maxRows;
-        private final boolean childDocs;
+        private final boolean appendChildDocs;
         private final Buffers buffers;
         private int[] rowParents;
         private int[] rowChildren;
@@ -508,10 +508,10 @@ public final class NestedChildren implements Releasable {
         private int shardId;
         private int segment;
 
-        private Expansion(DocVector parents, int maxRows, boolean childDocs, Buffers buffers) {
+        private Expansion(DocVector parents, int maxRows, boolean appendChildDocs, Buffers buffers) {
             this.parents = parents;
             this.maxRows = maxRows;
-            this.childDocs = childDocs;
+            this.appendChildDocs = appendChildDocs;
             this.buffers = buffers;
             useBuffers();
         }
@@ -570,7 +570,7 @@ public final class NestedChildren implements Releasable {
             Block docs = null;
             boolean built = false;
             try {
-                if (childDocs) {
+                if (appendChildDocs) {
                     docs = childDocBlock(start, end);
                 }
                 built = true;

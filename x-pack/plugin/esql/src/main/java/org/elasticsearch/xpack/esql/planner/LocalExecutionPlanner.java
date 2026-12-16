@@ -2969,8 +2969,8 @@ public class LocalExecutionPlanner {
         if (filter.condition().anyMatch(LocalExecutionPlanner::isIndexSearch) == false) {
             return planFilter(filter, plan(filter.child(), context), null, context);
         }
-        NestedExpandExec expand = expansionUnder(filter.child());
-        Set<NameId> columns = expand == null ? Set.of() : NestedChildSearch.searchable(expand);
+        NestedExpandExec expand = findExpansionBelow(filter.child());
+        Set<NameId> columns = expand == null ? Set.of() : NestedChildSearch.childDocumentColumnIds(expand);
         rejectSearchOfUnreadableColumns(filter, columns);
         if (NestedChildSearch.hasSearchOfChildColumn(filter.condition(), columns)) {
             ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
@@ -3069,7 +3069,7 @@ public class LocalExecutionPlanner {
         );
         ExpressionEvaluator.Factory scorer = childSearch == null
             ? ScoreMapper.toScorer(condition, context.shardContexts, toEvaluator)
-            : NestedChildSearch.scorer(
+            : NestedChildSearch.scorerFactory(
                 condition,
                 childSearch.columns(),
                 childSearch.channel(),
@@ -3084,10 +3084,10 @@ public class LocalExecutionPlanner {
      * Only the expansion that directly precedes a filter gives the child documents its rows read, and only for the fields it
      * maps as one type, so a search of any other column of an expansion would search the parents of its rows.
      */
-    private static void rejectSearchOfUnreadableColumns(FilterExec filter, Set<NameId> searchable) {
+    private static void rejectSearchOfUnreadableColumns(FilterExec filter, Set<NameId> childDocumentColumns) {
         Set<NameId> unreadable = new HashSet<>();
         filter.forEachDown(NestedExpandExec.class, other -> other.expanded().forEach(column -> unreadable.add(column.id())));
-        unreadable.removeAll(searchable);
+        unreadable.removeAll(childDocumentColumns);
         filter.condition().forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (isIndexSearch(function)
                 && function instanceof Knn == false
@@ -3105,7 +3105,7 @@ public class LocalExecutionPlanner {
 
     /** The expansion {@code node} reads its rows from, when only field extractions and evaluations separate them. */
     @Nullable
-    private static NestedExpandExec expansionUnder(PhysicalPlan node) {
+    private static NestedExpandExec findExpansionBelow(PhysicalPlan node) {
         while (true) {
             if (node instanceof FieldExtractExec extract) {
                 node = extract.child();
@@ -3155,7 +3155,7 @@ public class LocalExecutionPlanner {
             );
             return source.with(
                 new FilterOperatorFactory(
-                    NestedChildSearch.evaluator(
+                    NestedChildSearch.evaluatorFactory(
                         condition,
                         childSearch.columns(),
                         childSearch.channel(),

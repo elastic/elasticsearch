@@ -706,7 +706,7 @@ public abstract class FullTextFunction extends Function
             }
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
-            if (NestedExpand.expands(plan, fieldAttribute)) {
+            if (NestedExpand.isExpandedChild(plan, fieldAttribute)) {
                 Failure failure = expandedChildFailure(plan, function, field);
                 if (failure != null) {
                     failures.add(failure);
@@ -772,7 +772,7 @@ public abstract class FullTextFunction extends Function
             return;
         }
         FieldAttribute child = resolveSearchedColumn(plan, field).field();
-        if (child == null || NestedExpand.expands(plan, child) == false) {
+        if (child == null || NestedExpand.isExpandedChild(plan, child) == false) {
             return;
         }
         LogicalPlan below = plan.children().get(0);

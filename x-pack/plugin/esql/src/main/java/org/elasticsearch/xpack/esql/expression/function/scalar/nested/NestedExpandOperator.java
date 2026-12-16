@@ -22,7 +22,7 @@ import org.elasticsearch.core.Releasables;
  * of at most {@code pageSize} rows, so a parent with many objects does not need all of them in one page.
  */
 public final class NestedExpandOperator extends AbstractPageMappingToIteratorOperator {
-    public record Factory(int docChannel, NestedChildren.Factory children, String path, int pageSize, boolean childDocs)
+    public record Factory(int docChannel, NestedChildren.Factory children, String path, int pageSize, boolean appendChildDocs)
         implements
             Operator.OperatorFactory {
         public Factory {
@@ -53,7 +53,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
     @Override
     protected ReleasableIterator<Page> receive(Page page) {
         DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
-        return new Expanded(page, children.expand(docs, factory.pageSize(), factory.childDocs()));
+        return new Expanded(page, children.expand(docs, factory.pageSize(), factory.appendChildDocs()));
     }
 
     /** Pages of the rows of {@code page} with its objects. Owns {@code page} until the last rows are given or it is closed. */

@@ -144,7 +144,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     /**
      * Whether {@code attribute} is one of the child columns a {@link NestedExpand} in {@code plan} produces.
      */
-    public static boolean expands(LogicalPlan plan, Attribute attribute) {
+    public static boolean isExpandedChild(LogicalPlan plan, Attribute attribute) {
         return plan.anyMatch(
             p -> p instanceof NestedExpand expand && expand.expanded().stream().anyMatch(a -> a.id().equals(attribute.id()))
         );

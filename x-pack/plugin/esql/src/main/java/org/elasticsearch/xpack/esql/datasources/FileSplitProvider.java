@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversi
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
@@ -138,6 +139,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
@@ -4144,31 +4146,7 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
-        if (ranges.isEmpty()) {
-            // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
-            // the whole-file fallback carries no count, so a partition aggregate would scan the file.
-            if (zeroRows(file.statistics())) {
-                return new PlanResult.Splits(
-                    List.of(
-                        harvestSplit(
-                            file.filePath(),
-                            file.fileLength(),
-                            file.format(),
-                            file.config(),
-                            file.partitionValues(),
-                            file.columnMapping(),
-                            file.readSchema(),
-                            file.reconciledTypes(),
-                            file.declaredReadSpec(),
-                            file.inferredFileTypes(),
-                            file.statistics(),
-                            file.foldedSourceMetadata(),
-                            implicitNullsFor(file),
-                            file.unknownNativeTypes()
-                        )
-                    )
-                );
-            }
+        if (ranges.isEmpty() && zeroRows(file.statistics()) == false) {
             return new PlanResult.Splits(
                 List.of(
                     wholeFileSplit(
@@ -4179,6 +4157,34 @@ public class FileSplitProvider implements SplitProvider {
                         file.partitionValues(),
                         file.columnMapping(),
                         file.readSchema()
+                    )
+                )
+            );
+        }
+        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
+        boolean implicitNulls = reader != null && implicitNullsFor(reader);
+        BiPredicate<DataType, DataType> coercionSupport = declaredCoercionSupport(reader);
+        if (ranges.isEmpty()) {
+            // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
+            // the whole-file fallback carries no count, so a partition aggregate would scan the file.
+            return new PlanResult.Splits(
+                List.of(
+                    harvestSplit(
+                        file.filePath(),
+                        file.fileLength(),
+                        file.format(),
+                        file.config(),
+                        file.partitionValues(),
+                        file.columnMapping(),
+                        file.readSchema(),
+                        file.reconciledTypes(),
+                        file.declaredReadSpec(),
+                        file.inferredFileTypes(),
+                        file.statistics(),
+                        file.foldedSourceMetadata(),
+                        implicitNulls,
+                        file.unknownNativeTypes(),
+                        coercionSupport
                     )
                 )
             );
@@ -4198,15 +4204,15 @@ public class FileSplitProvider implements SplitProvider {
             ranges,
             splits,
             file.foldedSourceMetadata(),
-            implicitNullsFor(file),
-            file.unknownNativeTypes()
+            implicitNulls,
+            file.unknownNativeTypes(),
+            coercionSupport
         );
         return new PlanResult.Splits(splits);
     }
 
-    private boolean implicitNullsFor(ResolvedFile file) {
-        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
-        return reader != null && implicitNullsFor(reader);
+    private static BiPredicate<DataType, DataType> declaredCoercionSupport(@Nullable FormatReader reader) {
+        return reader != null ? reader::supportsDeclaredCoercion : DeclaredTypeCoercions::supports;
     }
 
     /**
@@ -5690,7 +5696,8 @@ public class FileSplitProvider implements SplitProvider {
                         fileStatistics,
                         foldedSourceMetadata,
                         implicitNullsFor(reader),
-                        unknownNativeTypes
+                        unknownNativeTypes,
+                        declaredCoercionSupport(reader)
                     )
                 );
                 return true;
@@ -5719,7 +5726,8 @@ public class FileSplitProvider implements SplitProvider {
                     splits,
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
-                    unknownNativeTypes
+                    unknownNativeTypes,
+                    declaredCoercionSupport(reader)
                 );
                 return true;
             } catch (IOException e) {
@@ -5755,7 +5763,8 @@ public class FileSplitProvider implements SplitProvider {
         SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> stats = normalizeSplitStats(
             SourceStatisticsSerializer.embedStatistics(Map.of(), fileStatistics),
@@ -5765,7 +5774,8 @@ public class FileSplitProvider implements SplitProvider {
             inferredFileTypes,
             foldedSourceMetadata,
             implicitNulls,
-            unknownNativeTypes
+            unknownNativeTypes,
+            coercionSupport
         );
         return FileSplit.withStatisticsAndReadSchema(
             "file",
@@ -5835,7 +5845,8 @@ public class FileSplitProvider implements SplitProvider {
                         task.statistics(),
                         task.foldedSourceMetadata(),
                         implicitNullsFor(reader),
-                        task.unknownNativeTypes()
+                        task.unknownNativeTypes(),
+                        declaredCoercionSupport(reader)
                     )
                 )
             );
@@ -5867,7 +5878,8 @@ public class FileSplitProvider implements SplitProvider {
                             splits,
                             task.foldedSourceMetadata(),
                             implicitNullsFor(reader),
-                            task.unknownNativeTypes()
+                            task.unknownNativeTypes(),
+                            declaredCoercionSupport(reader)
                         );
                         closing.onResponse(splits);
                     } catch (Exception e) {
@@ -5903,7 +5915,8 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> splitConfig = new HashMap<>(config);
         splitConfig.put(RANGE_SPLIT_KEY, "true");
@@ -5923,7 +5936,8 @@ public class FileSplitProvider implements SplitProvider {
                 fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes && fileTypes == null
+                unknownNativeTypes && fileTypes == null,
+                coercionSupport
             );
             // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
             // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
@@ -5978,7 +5992,8 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> inferredFileTypes,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> stats = rawStats == null || rawStats.isEmpty() ? null : rawStats;
         if (stats == null) {
@@ -5999,7 +6014,8 @@ public class FileSplitProvider implements SplitProvider {
                 inferredFileTypes,
                 readSchema != null ? attributesToTypeMap(readSchema) : null,
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                declaredReadSpec.declaredTypeColumns(),
+                coercionSupport
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
@@ -6066,7 +6082,8 @@ public class FileSplitProvider implements SplitProvider {
                 statsFileTypes,
                 attributesToTypeMap(readSchema),
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                declaredReadSpec.declaredTypeColumns(),
+                coercionSupport
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
@@ -6089,7 +6106,8 @@ public class FileSplitProvider implements SplitProvider {
             statsFileTypes,
             attributesToTypeMap(readSchema),
             implicitNulls,
-            declaredReadSpec.declaredTypeColumns()
+            declaredReadSpec.declaredTypeColumns(),
+            coercionSupport
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
     }

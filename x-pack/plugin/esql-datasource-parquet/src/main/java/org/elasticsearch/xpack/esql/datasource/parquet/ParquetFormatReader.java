@@ -2656,7 +2656,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             DataType actualInFile = convertParquetTypeToEsql(resolved);
             boolean declared = declaredTypeColumns.contains(name);
-            boolean declaredCoercible = declared && DeclaredTypeCoercions.supports(actualInFile, attr.dataType());
+            boolean declaredCoercible = declared && supportsDeclaredCoercion(actualInFile, attr.dataType());
             if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
                 boundPhysicalPaths.put(name, null);
             }
@@ -2742,6 +2742,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     @Override
     public List<String> fileExtensions() {
         return FILE_EXTENSIONS;
+    }
+
+    static boolean supportsParquetDeclaredCoercion(DataType from, DataType to) {
+        return DeclaredTypeCoercions.supports(from, to) || (from == DataType.LONG && to == DataType.IP);
+    }
+
+    @Override
+    public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+        return supportsParquetDeclaredCoercion(from, to);
     }
 
     @Override
@@ -5296,7 +5305,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             DataType actualInFile = convertParquetTypeToEsql(resolved);
             // The lossy-narrowing coercion escape is reserved for DECLARED columns; an inferred target may only widen.
             boolean declared = declaredTypeColumns.contains(attr.name());
-            boolean declaredCoercible = declared && DeclaredTypeCoercions.supports(actualInFile, attr.dataType());
+            boolean declaredCoercible = declared && supportsParquetDeclaredCoercion(actualInFile, attr.dataType());
             if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
                 String outcome = "returning null";
                 if (declared && errorPolicy.isStrict()) {
@@ -5878,7 +5887,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // response Warning, fail_fast fails the read (null sink from coercionWarnings()).
             DataType declared = info.esqlType();
             DataType fileType = info.fileEsqlType();
-            if (DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
+            if (ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
                 Block physical = readColumnBlock(cr, listReader, info.fileTyped(), rowsToRead, colIndex, null);
                 try {
                     return DeclaredTypeCoercions.castBlock(

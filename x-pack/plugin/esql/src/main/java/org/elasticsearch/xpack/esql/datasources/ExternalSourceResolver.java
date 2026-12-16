@@ -92,6 +92,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
@@ -1805,7 +1806,8 @@ public class ExternalSourceResolver {
                 RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
                     attributesToTypeMap(base.schema()),
                     implicitNulls,
-                    declaredTypeColumns
+                    declaredTypeColumns,
+                    supportsDeclaredCoercion(base.sourceType())
                 );
                 ActionListener<Map<String, Object>> statsListener = ActionListener.wrap(aggregatedStats -> {
                     try {
@@ -3987,10 +3989,35 @@ public class ExternalSourceResolver {
         boolean implicitNullsForAbsentColumn,
         Set<String> declaredTypeColumns
     ) {
+        return alignHarvestWithAnchorTypes(
+            harvest,
+            fileTypes,
+            plannerTypes,
+            implicitNullsForAbsentColumn,
+            declaredTypeColumns,
+            DeclaredTypeCoercions::supports
+        );
+    }
+
+    @Nullable
+    static Map<String, Object> alignHarvestWithAnchorTypes(
+        @Nullable Map<String, Object> harvest,
+        @Nullable Map<String, DataType> fileTypes,
+        @Nullable Map<String, DataType> plannerTypes,
+        boolean implicitNullsForAbsentColumn,
+        Set<String> declaredTypeColumns,
+        BiPredicate<DataType, DataType> coercionSupport
+    ) {
         if (harvest == null || harvest.isEmpty()) {
             return harvest;
         }
-        AnchorAlignment alignment = classifyAnchorAlignment(fileTypes, plannerTypes, implicitNullsForAbsentColumn, declaredTypeColumns);
+        AnchorAlignment alignment = classifyAnchorAlignment(
+            fileTypes,
+            plannerTypes,
+            implicitNullsForAbsentColumn,
+            declaredTypeColumns,
+            coercionSupport
+        );
         if (alignment == null) {
             return harvest;
         }
@@ -4018,7 +4045,8 @@ public class ExternalSourceResolver {
         @Nullable Map<String, DataType> fileTypes,
         @Nullable Map<String, DataType> plannerTypes,
         boolean implicitNullsForAbsentColumn,
-        @Nullable Set<String> declaredTypeColumns
+        @Nullable Set<String> declaredTypeColumns,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         if (fileTypes == null || fileTypes.isEmpty() || plannerTypes == null || plannerTypes.isEmpty()) {
             return null;
@@ -4031,7 +4059,7 @@ public class ExternalSourceResolver {
             DataType plannerType = plannerTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(plannerType, fileType)) {
-                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, plannerType)) {
+                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, plannerType, coercionSupport)) {
                     continue;
                 }
                 if (implicitNullsForAbsentColumn) {
@@ -4083,8 +4111,14 @@ public class ExternalSourceResolver {
         return fileType == DataType.UNSIGNED_LONG && anchorType != null && anchorType != DataType.UNSIGNED_LONG;
     }
 
-    private static boolean declaredCoercible(Set<String> declaredTypeColumns, String name, DataType fileType, DataType plannerType) {
-        return declaredTypeColumns.contains(name) && DeclaredTypeCoercions.supports(fileType, plannerType);
+    private static boolean declaredCoercible(
+        Set<String> declaredTypeColumns,
+        String name,
+        DataType fileType,
+        DataType plannerType,
+        BiPredicate<DataType, DataType> coercionSupport
+    ) {
+        return declaredTypeColumns.contains(name) && coercionSupport.test(fileType, plannerType);
     }
 
     /**
@@ -4101,13 +4135,35 @@ public class ExternalSourceResolver {
         Set<String> invalidCountColumns,
         Set<String> unsignedForeignDomainColumns
     ) {
+        return rewriteNonAnchorHarvest(
+            flat,
+            fileTypes,
+            anchorTypes,
+            implicitNullsForAbsentColumn,
+            declaredColumns,
+            invalidCountColumns,
+            unsignedForeignDomainColumns,
+            DeclaredTypeCoercions::supports
+        );
+    }
+
+    static Map<String, Object> rewriteNonAnchorHarvest(
+        Map<String, Object> flat,
+        Map<String, DataType> fileTypes,
+        Map<String, DataType> anchorTypes,
+        boolean implicitNullsForAbsentColumn,
+        Set<String> declaredColumns,
+        Set<String> invalidCountColumns,
+        Set<String> unsignedForeignDomainColumns,
+        BiPredicate<DataType, DataType> coercionSupport
+    ) {
         List<String> rewriteColumns = null;
         List<String> encodeColumns = null;
         for (Map.Entry<String, DataType> entry : fileTypes.entrySet()) {
             DataType anchorType = anchorTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(anchorType, fileType)) {
-                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, anchorType)) {
+                if (declaredCoercible(declaredColumns, entry.getKey(), fileType, anchorType, coercionSupport)) {
                     // The scan still coerces this column per value, so its harvest describes neither an
                     // all-null read nor the coerced one: drop extrema and counts after the merge.
                     invalidCountColumns.add(entry.getKey());
@@ -5776,14 +5832,21 @@ public class ExternalSourceResolver {
         return probeConfig;
     }
 
+    /** Returns the per-format read-time coercion predicate, falling back to {@link DeclaredTypeCoercions#supports}. */
+    private BiPredicate<DataType, DataType> supportsDeclaredCoercion(@Nullable String sourceType) {
+        FormatReader reader = sourceType == null ? null : dataSourceModule.formatReaderRegistry().findByName(sourceType);
+        return reader != null ? reader::supportsDeclaredCoercion : DeclaredTypeCoercions::supports;
+    }
+
     /**
      * For a file-typed format, every declared column's type must either equal the reconciled (inferred) type of the
      * physical column it reads, or be a type the reader can coerce it into at decode time
-     * ({@link DeclaredTypeCoercions#supports} — the field mappers' bulk-ingest coercion set: e.g. a {@code long}
-     * column declared {@code double}, a string column declared {@code long}/{@code ip}, a string column declared
-     * {@code datetime} parsed with the column's declared {@code format}). The rare pair even ingest cannot coerce
-     * (e.g. a timestamp column declared {@code ip}) would surface as an internal block type mismatch deep in the
-     * engine or as silent nulls; reject it here, at resolution, with an actionable message instead.
+     * ({@link FormatReader#supportsDeclaredCoercion}, defaulting to {@link DeclaredTypeCoercions#supports} — the
+     * field mappers' bulk-ingest coercion set: e.g. a {@code long} column declared {@code double}, a string column
+     * declared {@code long}/{@code ip}, a string column declared {@code datetime} parsed with the column's declared
+     * {@code format}). The rare pair even the reader cannot coerce (e.g. a timestamp column declared {@code ip})
+     * would surface as an internal block type mismatch deep in the engine or as silent nulls; reject it here, at
+     * resolution, with an actionable message instead.
      * <p>
      * The same walk polices a declared date {@code format}: on a file-typed format it takes effect either as the
      * string&rarr;date parse pattern or as the epoch unit / parse dialect of a numeric column ({@code epoch_second} on
@@ -5793,11 +5856,7 @@ public class ExternalSourceResolver {
      * identity coercion — is caught here. (On text formats the format is always honored — the parse IS the coercion —
      * so text never reaches this check.)
      */
-    private static void rejectUncoercibleFileTypedRetypes(
-        List<DatasetField> inferredSchema,
-        String sourceType,
-        DatasetMapping declaredMapping
-    ) {
+    private void rejectUncoercibleFileTypedRetypes(List<DatasetField> inferredSchema, String sourceType, DatasetMapping declaredMapping) {
         rejectUncoercibleFileTypedRetypes(attributesToTypeMap(inferredSchema), sourceType, declaredMapping, null);
     }
 
@@ -5807,13 +5866,14 @@ public class ExternalSourceResolver {
      * @param fileName the one file these types are from, named in the message; {@code null} when they are a
      *                 schema's rather than one file's
      */
-    private static void rejectUncoercibleFileTypedRetypes(
+    private void rejectUncoercibleFileTypedRetypes(
         Map<String, DataType> inferredTypes,
         String sourceType,
         DatasetMapping declaredMapping,
         @Nullable String fileName
     ) {
         boolean coercing = COERCING_FILE_TYPED_FORMATS.contains(sourceType);
+        BiPredicate<DataType, DataType> coercionSupport = coercing ? supportsDeclaredCoercion(sourceType) : null;
         for (Map.Entry<String, DatasetFieldMapping> e : declaredMapping.mappings().properties().entrySet()) {
             String physical = e.getValue().path() != null ? e.getValue().path() : e.getKey();
             DataType inferredType = inferredTypes.get(physical);
@@ -5823,7 +5883,7 @@ public class ExternalSourceResolver {
             // Through the resolver, not DataType.fromNameOrAlias: a stored `text` reads as keyword, so it is the
             // keyword pair that has to be coercible here.
             DataType declaredType = DeclaredSchemaResolver.declaredTypeAsRead(e.getValue().type());
-            boolean coercible = coercing ? DeclaredTypeCoercions.supports(inferredType, declaredType) : declaredType == inferredType;
+            boolean coercible = coercing ? coercionSupport.test(inferredType, declaredType) : declaredType == inferredType;
             if (coercible == false) {
                 if (fileName != null) {
                     // An IllegalArgumentException, not the readers' InvalidArgumentException: resolution reports only

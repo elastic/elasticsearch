@@ -308,10 +308,23 @@ public final class DeclaredTypeCoercions {
      * @param fileType the stored type, or {@code null} from a caller with no stored type, which declines
      */
     public static boolean needsBlockCast(@Nullable DataType fileType, DataType declared, boolean hasDeclaredFormat) {
+        return needsBlockCast(fileType, declared, hasDeclaredFormat, supports(fileType, declared));
+    }
+
+    /**
+     * Format-aware overload of {@link #needsBlockCast(DataType, DataType, boolean)} where {@code coercionSupported}
+     * supplies the format reader's {@link FormatReader#supportsDeclaredCoercion(DataType, DataType)} decision.
+     */
+    public static boolean needsBlockCast(
+        @Nullable DataType fileType,
+        DataType declared,
+        boolean hasDeclaredFormat,
+        boolean coercionSupported
+    ) {
         return fileType != null
             && declared != fileType
             && fusedInDecode(fileType, declared, hasDeclaredFormat) == false
-            && supports(fileType, declared);
+            && coercionSupported;
     }
 
     /**
@@ -689,11 +702,38 @@ public final class DeclaredTypeCoercions {
                     "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
                 );
             }
-            case IP -> v -> StringUtils.parseIP((String) v);
+            case IP -> {
+                if (from == DataType.LONG) {
+                    yield v -> encodeIpv4Long((Long) v);
+                }
+                if (fromString) {
+                    yield v -> StringUtils.parseIP((String) v);
+                }
+                throw new IllegalArgumentException(
+                    "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
+                );
+            }
             default -> throw new IllegalArgumentException(
                 "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
             );
         };
+    }
+
+    private static BytesRef encodeIpv4Long(long value) {
+        if (value < 0 || value > 0xFFFF_FFFFL) {
+            throw new InvalidArgumentException(
+                "Cannot convert [{}] to ip; value must be an unsigned 32-bit integer [0..4294967295]",
+                value
+            );
+        }
+        byte[] bytes = new byte[16];
+        bytes[10] = (byte) 0xFF;
+        bytes[11] = (byte) 0xFF;
+        bytes[12] = (byte) (value >>> 24);
+        bytes[13] = (byte) (value >>> 16);
+        bytes[14] = (byte) (value >>> 8);
+        bytes[15] = (byte) value;
+        return new BytesRef(bytes);
     }
 
     /**

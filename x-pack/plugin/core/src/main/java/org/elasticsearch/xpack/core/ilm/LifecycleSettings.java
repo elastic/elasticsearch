@@ -12,7 +12,10 @@ import org.elasticsearch.common.scheduler.SchedulerEngine;
 import org.elasticsearch.common.scheduler.TimeValueSchedule;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.core.scheduler.Cron;
 import org.elasticsearch.xpack.core.scheduler.CronSchedule;
+
+import java.util.StringTokenizer;
 
 /**
  * Class encapsulating settings related to Index Lifecycle Management X-Pack Plugin
@@ -118,20 +121,26 @@ public class LifecycleSettings {
     );
 
     /**
-     * A cron expression has at least this many whitespace-separated fields (seconds, minutes, hours, day-of-month, month, day-of-week).
-     * An interval has at most two (a number and a unit, e.g. {@code 30 m}), so the field count tells the two apart.
+     * A cron expression has at least this many fields (seconds, minutes, hours, day-of-month, month, day-of-week), and the cron parser
+     * rejects anything shorter. An interval has at most two (a number and a unit, e.g. {@code 30 m}), so the field count tells the two
+     * apart.
      */
     private static final int MIN_CRON_FIELDS = 6;
 
     /**
      * Parses a value of {@link #SLM_RETENTION_SCHEDULE_SETTING}: a cron expression if it has at least {@link #MIN_CRON_FIELDS}
-     * whitespace-separated fields, otherwise an interval such as {@code 1h}, mirroring how the schedule of an SLM policy is
-     * interpreted. Whichever it is decided to be, only that parser's error is reported.
+     * fields, otherwise an interval such as {@code 1h}, mirroring how the schedule of an SLM policy is interpreted. Whichever it is
+     * decided to be, only that parser's error is reported.
+     * <p>
+     * Fields are counted with {@link Cron#FIELD_SEPARATORS}, exactly as the cron parser splits them. This must stay so: every value
+     * that was accepted as a cron expression before intervals were supported (e.g. one with a trailing newline as its last field) has
+     * to keep being accepted, because a setting that is already in the cluster state and later fails validation stops a node from
+     * applying cluster states.
      *
      * @throws IllegalArgumentException if the value is not a valid cron expression or a positive interval
      */
     public static SchedulerEngine.Schedule parseRetentionSchedule(String schedule) {
-        if (schedule.trim().split("\\s+").length >= MIN_CRON_FIELDS) {
+        if (new StringTokenizer(schedule, Cron.FIELD_SEPARATORS).countTokens() >= MIN_CRON_FIELDS) {
             return new CronSchedule(schedule);
         }
         return new TimeValueSchedule(TimeValue.parseTimeValue(schedule, SLM_RETENTION_SCHEDULE));

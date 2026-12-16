@@ -98,7 +98,17 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
     }
 
     public void testRetentionScheduleSettingValidation() {
-        for (String valid : List.of("0 30 1 * * ?", "0 0/30 * * * ?", "1h", "30m", "30 m", "90s", "")) {
+        for (String valid : List.of(
+            "0 30 1 * * ?",
+            "0 0/30 * * * ?",
+            "0\t0/30\t*\t*\t*\t?",
+            "0 30 1 ? * \n",
+            "1h",
+            "30m",
+            "30 m",
+            "90s",
+            ""
+        )) {
             Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, valid).build();
             assertThat(LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(settings), equalTo(valid));
         }

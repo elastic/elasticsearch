@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
@@ -64,7 +66,7 @@ public class PrometheusSeriesResponseListenerTests extends ESTestCase {
     public void testOnFailureBadRequest() throws Exception {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        PrometheusSeriesResponseListener listener = new PrometheusSeriesResponseListener(channel, 0);
+        PrometheusSeriesResponseListener listener = new PrometheusSeriesResponseListener(channel, 0, new ThreadContext(Settings.EMPTY));
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("bad selector syntax", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);
@@ -76,7 +78,7 @@ public class PrometheusSeriesResponseListenerTests extends ESTestCase {
     public void testOnFailureInternalError() throws Exception {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        PrometheusSeriesResponseListener listener = new PrometheusSeriesResponseListener(channel, 0);
+        PrometheusSeriesResponseListener listener = new PrometheusSeriesResponseListener(channel, 0, new ThreadContext(Settings.EMPTY));
 
         listener.onFailure(new RuntimeException("something went wrong"));
 
@@ -87,7 +89,7 @@ public class PrometheusSeriesResponseListenerTests extends ESTestCase {
     public void testOnFailureResponseBodyContainsErrorType() throws Exception {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        PrometheusSeriesResponseListener listener = new PrometheusSeriesResponseListener(channel, 0);
+        PrometheusSeriesResponseListener listener = new PrometheusSeriesResponseListener(channel, 0, new ThreadContext(Settings.EMPTY));
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("invalid parameter", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);
@@ -104,7 +106,7 @@ public class PrometheusSeriesResponseListenerTests extends ESTestCase {
         // limit=2, 2 rows returned → not truncated (sentinel threshold is 3)
         Map<String, String> row1 = Map.of("__name__", "up", "job", "prometheus");
         Map<String, String> row2 = Map.of("__name__", "node_cpu", "job", "node");
-        String body = PrometheusSeriesResponseListener.buildSuccessResponse(List.of(row1, row2), 2).content().utf8ToString();
+        String body = PrometheusSeriesResponseListener.buildSuccessResponse(List.of(row1, row2), 2, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
     }
 
@@ -114,7 +116,9 @@ public class PrometheusSeriesResponseListenerTests extends ESTestCase {
         Map<String, String> row1 = Map.of("__name__", "up");
         Map<String, String> row2 = Map.of("__name__", "node_cpu");
         Map<String, String> sentinel = Map.of("__name__", "sentinel_metric");
-        String body = PrometheusSeriesResponseListener.buildSuccessResponse(List.of(row1, row2, sentinel), 2).content().utf8ToString();
+        String body = PrometheusSeriesResponseListener.buildSuccessResponse(List.of(row1, row2, sentinel), 2, List.of())
+            .content()
+            .utf8ToString();
         assertThat(body, containsString("warnings"));
         assertThat(body, containsString("results truncated due to limit"));
         // sentinel row must not appear in the output
@@ -124,7 +128,7 @@ public class PrometheusSeriesResponseListenerTests extends ESTestCase {
     public void testNoWarningWhenLimitIsZero() throws Exception {
         // limit=0 means unlimited — truncation check is skipped regardless of row count
         Map<String, String> row1 = Map.of("__name__", "up");
-        String body = PrometheusSeriesResponseListener.buildSuccessResponse(List.of(row1), 0).content().utf8ToString();
+        String body = PrometheusSeriesResponseListener.buildSuccessResponse(List.of(row1), 0, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
     }
 

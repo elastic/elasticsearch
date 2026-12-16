@@ -32,6 +32,8 @@ public class IndexFieldCapabilitiesBuilder {
     private @Nullable String indexAnalyzer;
     private int indexAnalyzerPositionIncrementGap = TextFieldMapper.Defaults.POSITION_INCREMENT_GAP;
     private boolean indexLocalAnalyzer;
+    private boolean isStaticallySingleValued;
+    private boolean isRuntimeField;
 
     public IndexFieldCapabilitiesBuilder(String name, String type) {
         this.name = name;
@@ -100,6 +102,18 @@ public class IndexFieldCapabilitiesBuilder {
         return this;
     }
 
+    /** Whether the mapping guarantees at most one value per document; {@code false} (the default) means not guaranteed. */
+    public IndexFieldCapabilitiesBuilder isStaticallySingleValued(boolean isStaticallySingleValued) {
+        this.isStaticallySingleValued = isStaticallySingleValued;
+        return this;
+    }
+
+    /** Whether the field is defined in the {@code runtime} section of the mapping; {@code false} is the default. */
+    public IndexFieldCapabilitiesBuilder isRuntimeField(boolean isRuntimeField) {
+        this.isRuntimeField = isRuntimeField;
+        return this;
+    }
+
     public IndexFieldCapabilities build() {
         return new IndexFieldCapabilities(
             name,
@@ -114,7 +128,9 @@ public class IndexFieldCapabilitiesBuilder {
             meta,
             indexAnalyzer,
             indexAnalyzerPositionIncrementGap,
-            indexLocalAnalyzer
+            indexLocalAnalyzer,
+            isStaticallySingleValued,
+            isRuntimeField
         );
     }
 }

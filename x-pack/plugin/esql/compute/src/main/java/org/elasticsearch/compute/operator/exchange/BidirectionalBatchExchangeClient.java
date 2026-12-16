@@ -104,6 +104,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     // Track batch counts to ensure all batches complete before closing
     private int startedBatchCount = 0;
     private int completedBatchCount = 0;
+    private int abandonedBatchCount = 0;
 
     // Track pending worker connections to prevent finishing client-to-server exchanges prematurely
     // This ensures workers can't finish before all connections are established
@@ -755,6 +756,21 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     }
 
     /**
+     * Mark a batch as abandoned: the consumer is closing before it consumed the batch's results, for example
+     * because a downstream {@code LIMIT} finished and the driver closed the consumer early. Abandoned batches
+     * are expected on close and are not reported as incomplete.
+     * Called only from the single-threaded Driver, so no synchronization needed.
+     * @param batchId the abandoned batch ID
+     */
+    public void markBatchAbandoned(long batchId) {
+        abandonedBatchCount++;
+        Worker worker = batchToWorker.remove(batchId);
+        if (worker != null) {
+            worker.pendingBatches--;
+        }
+    }
+
+    /**
      * Finish all client-to-server exchanges (no more batches will be sent to any worker).
      * <p>
      * If there are pending worker connections (setup request sent but connection not yet established),
@@ -887,11 +903,13 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         // Only warn about incomplete batches when there is no recorded failure.
         // On the failure/cancellation path this is expected: cleanupBatchResources() discards
         // active batches without calling markBatchCompleted, and the real error has already
-        // propagated via batchExchangeStatusListener.onFailure().
+        // propagated via batchExchangeStatusListener.onFailure(). Batches the consumer abandoned via
+        // markBatchAbandoned() are expected as well.
         int started = startedBatchCount;
         int completed = completedBatchCount;
-        if (started > 0 && completed < started && primaryFailure.get() == null) {
-            logger.warn("Closing with incomplete batches: started={}, completed={}", started, completed);
+        int abandoned = abandonedBatchCount;
+        if (started > 0 && completed + abandoned < started && primaryFailure.get() == null) {
+            logger.warn("Closing with incomplete batches: started={}, completed={}, abandoned={}", started, completed, abandoned);
         }
 
         // Finish the shared server-to-client source handler to signal completion

@@ -40,6 +40,7 @@ import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.routing.RoutingNodesHelper.shardsWithState;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.INITIALIZING;
+import static org.elasticsearch.cluster.routing.ShardRoutingState.RELOCATING;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.UNASSIGNED;
 import static org.hamcrest.Matchers.containsString;
@@ -446,6 +447,87 @@ public class RoutingTableTests extends ESAllocationTestCase {
         }
     }
 
+    public void testValidateReshardSplitRecoverySource() {
+        final int numSourceShards = randomIntBetween(2, 4);
+        final var reshardingMetadata = IndexReshardingMetadata.newSplitByMultiple(numSourceShards, 2);
+        final var split = reshardingMetadata.getSplit();
+        final IndexMetadata indexMetadata = IndexMetadata.builder("test")
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(reshardingMetadata.shardCountAfter())
+            .numberOfReplicas(1)
+            .reshardingMetadata(reshardingMetadata)
+            .build();
+        final var projectId = randomUniqueProjectId();
+        final IndexRoutingTable indexRoutingTable = new RoutingTable.Builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+            .addAsRecovery(indexMetadata)
+            .build()
+            .index(indexMetadata.getIndex());
+
+        assertTrue(indexRoutingTable.validate(ProjectMetadata.builder(projectId).put(indexMetadata, false).build()));
+
+        // resharding metadata is missing
+        final var metadataWithoutResharding = ProjectMetadata.builder(projectId)
+            .put(IndexMetadata.builder(indexMetadata).reshardingMetadata(null).build(), false)
+            .build();
+        assertThat(
+            expectThrows(IllegalStateException.class, () -> indexRoutingTable.validate(metadataWithoutResharding)).getMessage(),
+            containsString("has a reshard split recovery source but is not a split target")
+        );
+
+        final var metadata = ProjectMetadata.builder(projectId).put(indexMetadata, false).build();
+        final int targetShard = randomIntBetween(numSourceShards, reshardingMetadata.shardCountAfter() - 1);
+        final var targetPrimary = indexRoutingTable.shard(targetShard).primaryShard();
+
+        // primary recovers from the wrong source shard
+        final var wrongSourceShardId = new ShardId(indexMetadata.getIndex(), (split.sourceShard(targetShard) + 1) % numSourceShards);
+        final var wrongSourceRoutingTable = withReshardSplitPrimary(indexRoutingTable, targetPrimary, wrongSourceShardId);
+        assertThat(
+            expectThrows(IllegalStateException.class, () -> wrongSourceRoutingTable.validate(metadata)).getMessage(),
+            containsString("has a reshard split recovery source with source shard " + wrongSourceShardId + " but")
+        );
+
+        // primary recovers from another index
+        final var otherIndexSourceShardId = new ShardId(new Index("other", randomUUID()), split.sourceShard(targetShard));
+        final var otherIndexRoutingTable = withReshardSplitPrimary(indexRoutingTable, targetPrimary, otherIndexSourceShardId);
+        assertThat(
+            expectThrows(IllegalStateException.class, () -> otherIndexRoutingTable.validate(metadata)).getMessage(),
+            containsString("has a reshard split recovery source with source shard " + otherIndexSourceShardId + " but")
+        );
+
+        // a split source shard primary has a reshard split recovery source
+        final int sourceShard = randomIntBetween(0, numSourceShards - 1);
+        final var sourcePrimary = indexRoutingTable.shard(sourceShard).primaryShard();
+        final var splitSourceRoutingTable = withReshardSplitPrimary(
+            indexRoutingTable,
+            sourcePrimary,
+            new ShardId(indexMetadata.getIndex(), sourceShard)
+        );
+        assertThat(
+            expectThrows(IllegalStateException.class, () -> splitSourceRoutingTable.validate(metadata)).getMessage(),
+            containsString("has a reshard split recovery source but is not a split target")
+        );
+    }
+
+    private static IndexRoutingTable withReshardSplitPrimary(
+        IndexRoutingTable indexRoutingTable,
+        ShardRouting primary,
+        ShardId sourceShardId
+    ) {
+        final var newPrimary = ShardRouting.newUnassigned(
+            primary.shardId(),
+            true,
+            new RecoverySource.ReshardSplitRecoverySource(sourceShardId),
+            primary.unassignedInfo(),
+            primary.role(),
+            primary.recoveryPriority()
+        );
+        final var builder = new IndexRoutingTable.Builder(ShardRoutingRoleStrategy.NO_SHARD_CREATION, indexRoutingTable.getIndex());
+        indexRoutingTable.allShards()
+            .flatMap(IndexShardRoutingTable::allShards)
+            .forEach(shardRouting -> builder.addShard(shardRouting == primary ? newPrimary : shardRouting));
+        return builder.build();
+    }
+
     public void testRemoveReplicasInRightOrder() {
         final List<ShardRoutingState> rightRemoveOrder = List.of(UNASSIGNED, INITIALIZING, STARTED);
         Index index = new Index("index", "uuid");
@@ -518,8 +600,8 @@ public class RoutingTableTests extends ESAllocationTestCase {
             addedReplica.recoveryPriority(),
             equalTo(
                 existingReplica != null && existingReplica.started()
-                    ? ShardRouting.RecoveryPriority.UNASSIGNED_PERFORMANCE_SCALING
-                    : ShardRouting.RecoveryPriority.UNASSIGNED_EXPECTED
+                    ? RecoveryPriority.UNASSIGNED_PERFORMANCE_SCALING
+                    : RecoveryPriority.UNASSIGNED_EXPECTED
             )
         );
     }
@@ -552,5 +634,69 @@ public class RoutingTableTests extends ESAllocationTestCase {
             }
         }
         return imdBuilder.build();
+    }
+
+    public void testRemoveStartedReplicasOnLeavingNodesFirst() {
+        // initializing copies go before started ones, even on a leaving node
+        final List<String> rightRemoveOrder = List.of("unassigned", "node2", "node4", "node3");
+        Index index = new Index("index", "uuid");
+        ShardId shardId = new ShardId(index, 0);
+        List<ShardRouting> shards = new ArrayList<>();
+        shards.add(TestShardRouting.newShardRouting(shardId, "node1", true, STARTED));
+        shards.add(TestShardRouting.newShardRouting(shardId, null, false, UNASSIGNED));
+        shards.add(TestShardRouting.newShardRouting(shardId, "node2", false, INITIALIZING));
+        shards.add(TestShardRouting.newShardRouting(shardId, "node3", false, STARTED));
+        shards.add(TestShardRouting.newShardRouting(shardId, "node4", false, STARTED));
+
+        for (int removed = 0; removed <= rightRemoveOrder.size(); removed++) {
+            IndexRoutingTable.Builder builder = new IndexRoutingTable.Builder(ShardRoutingRoleStrategy.NO_SHARD_CREATION, index);
+            Randomness.shuffle(shards);
+            shards.forEach(builder::addShard);
+            for (int round = 0; round < removed; round++) {
+                builder.removeReplica("node4"::equals);
+            }
+            final IndexShardRoutingTable shard = builder.build().shard(0);
+            for (int i = 0; i < rightRemoveOrder.size(); i++) {
+                final String copy = rightRemoveOrder.get(i);
+                final boolean present = shard.replicaShards()
+                    .stream()
+                    .anyMatch(r -> copy.equals("unassigned") ? r.unassigned() : copy.equals(r.currentNodeId()));
+                assertThat(shard.toString(), present, equalTo(i >= removed));
+            }
+        }
+    }
+
+    public void testRemoveReplicasMovingToOrFromALeavingNodeFirst() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shardId = new ShardId(index, 0);
+        for (String leaving : List.of("source", "target")) {
+            final List<ShardRouting> shards = new ArrayList<>();
+            shards.add(TestShardRouting.newShardRouting(shardId, "node1", true, STARTED));
+            shards.add(TestShardRouting.newShardRouting(shardId, "node2", false, STARTED));
+            shards.add(TestShardRouting.newShardRouting(shardId, "node3", false, STARTED));
+            shards.add(TestShardRouting.newShardRouting(shardId, "source", "target", false, RELOCATING));
+            assertThat(leaving, replicaNodesAfterOneRemoval(index, shards, leaving), equalTo(Set.of("node2", "node3")));
+        }
+    }
+
+    public void testRemoveSearchOnlyReplicasOnLeavingNodesFirst() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shardId = new ShardId(index, 0);
+        final List<ShardRouting> shards = new ArrayList<>();
+        shards.add(TestShardRouting.newShardRouting(shardId, "index1", true, STARTED, ShardRouting.Role.INDEX_ONLY));
+        shards.add(TestShardRouting.newShardRouting(shardId, "leaving", false, STARTED, ShardRouting.Role.INDEX_ONLY));
+        shards.add(TestShardRouting.newShardRouting(shardId, "search1", false, STARTED, ShardRouting.Role.SEARCH_ONLY));
+        assertThat(replicaNodesAfterOneRemoval(index, shards, "leaving"), equalTo(Set.of("leaving")));
+
+        shards.remove(1);
+        shards.add(TestShardRouting.newShardRouting(shardId, "leaving", false, STARTED, ShardRouting.Role.SEARCH_ONLY));
+        assertThat(replicaNodesAfterOneRemoval(index, shards, "leaving"), equalTo(Set.of("search1")));
+    }
+
+    private static Set<String> replicaNodesAfterOneRemoval(Index index, List<ShardRouting> shards, String leaving) {
+        final IndexRoutingTable.Builder builder = new IndexRoutingTable.Builder(ShardRoutingRoleStrategy.NO_SHARD_CREATION, index);
+        shards.forEach(builder::addShard);
+        builder.removeReplica(leaving::equals);
+        return builder.build().shard(0).replicaShards().stream().map(ShardRouting::currentNodeId).collect(Collectors.toSet());
     }
 }

@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.expression.function.scalar.UnaryScalarF
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
@@ -133,7 +134,10 @@ public final class ExemplarsRewriter {
     /**
      * Replaces the analyzed metrics query with the most recent exemplars of the metrics it aggregates under its filters, read from all
      * resolved exemplar data streams. The metrics query has been verified with {@link #verifyMetricsQuery} before analysis. Without a
-     * configured {@link ExemplarsSettings#limit() limit}, the analyzer applies the default limit of a regular query.
+     * configured {@link ExemplarsSettings#limit() limit}, the analyzer applies the default limit of a regular query, unless
+     * {@code unlimitedResults} is set ({@code _query/stream} with {@code store} {@code none}). Then no limit applies, so the exemplars
+     * are not sorted: every matching exemplar is returned anyway, so a SORT would only add a full blocking sort that nothing bounds.
+     * This mirrors the implicit {@code @timestamp} sort of the analyzer.
      * <p>
      * Analysis has translated the {@code TS ... | STATS} command to a time series aggregation of per-time-series aggregate functions,
      * which carry the filter of the {@code STATS} aggregate they belong to. A {@code PROMQL} command has been translated to one time
@@ -146,7 +150,8 @@ public final class ExemplarsRewriter {
         LogicalPlan analyzedMetricsQuery,
         Collection<IndexResolution> metricsResolutions,
         @Nullable IndexResolution exemplarsResolution,
-        ExemplarsSettings settings
+        ExemplarsSettings settings,
+        boolean unlimitedResults
     ) {
         Source source = analyzedMetricsQuery.source();
         TimeSeriesMetadataAttribute timeseries = settings.includeTimeseries() ? FieldAttribute.timeSeriesAttribute(source) : null;
@@ -176,6 +181,11 @@ public final class ExemplarsRewriter {
         Expression filter = aggregationFilters.isEmpty() ? Literal.FALSE : Predicates.combineOr(aggregationFilters);
         exemplars = new Filter(source, exemplars, filter);
         exemplars = new Keep(source, exemplars, exemplarProjections(source, timeseries));
+        if (settings.limit() == null && unlimitedResults) {
+            // With no limit every matching exemplar is returned, so there is nothing for the order to decide, and a SORT would only
+            // add a full blocking sort that nothing bounds when results are unlimited.
+            return exemplars;
+        }
         Order mostRecentFirst = new Order(
             source,
             new UnresolvedAttribute(source, MetadataAttribute.TIMESTAMP_FIELD),
@@ -313,6 +323,11 @@ public final class ExemplarsRewriter {
      * for {@code IS NULL} or {@code IS NOT NULL} (looking through conversion functions). Any other reference to a metric would select
      * exemplars by their own value rather than by the series they belong to, and a condition on a value computed by an {@code EVAL}
      * cannot be evaluated on exemplars, so such conjuncts are dropped.
+     * <p>
+     * A field the metrics indices do not map is treated as a dimension: the series do not have it, so a condition on it selects the
+     * series the way a condition on a dimension would. Prometheus behaves the same, matching a label the series do not have against
+     * the empty string. The metrics query runs with {@code unmapped_fields="nullify"} (see {@code EsqlSession}), so such a field reaches
+     * this point as a nullified field rather than failing analysis.
      */
     private static List<Expression> exemplarConjuncts(Expression condition) {
         List<Expression> conjuncts = new ArrayList<>();
@@ -331,7 +346,9 @@ public final class ExemplarsRewriter {
                 return false;
             }
             FieldAttribute field = (FieldAttribute) reference;
-            if (field.isDimension() == false && field.fieldName().string().equals(MetadataAttribute.TIMESTAMP_FIELD) == false) {
+            if (field.isDimension() == false
+                && field.field() instanceof MissingEsField == false
+                && field.fieldName().string().equals(MetadataAttribute.TIMESTAMP_FIELD) == false) {
                 return false;
             }
         }
@@ -477,6 +494,13 @@ public final class ExemplarsRewriter {
         }
         // The original indices stay as they are: they name the patterns to resolve shards from, which the concrete indices then select
         // from, and a cluster left without any index is skipped by the compute service.
-        return new EsIndex(esIndex.name(), esIndex.mapping(), timeSeriesIndices, esIndex.originalIndices(), concreteIndices);
+        return new EsIndex(
+            esIndex.name(),
+            esIndex.mapping(),
+            timeSeriesIndices,
+            esIndex.originalIndices(),
+            concreteIndices,
+            esIndex.fieldSemantics()
+        );
     }
 }

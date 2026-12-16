@@ -38,9 +38,11 @@ import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettingProvider;
 import org.elasticsearch.index.IndexSettingProviders;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperParsingException;
@@ -366,7 +368,7 @@ public class MetadataIndexTemplateService {
         // These two validation checks are only scoped to the component template itself (and don't depend on any other entities in the
         // cluster state) and could thus be done in the transport action. However, since we're parsing mappings here, we shouldn't be doing
         // it directly on the transport thread. Instead, we should fork to a different threadpool (management/generic).
-        validateTemplate(finalComponentTemplate.template().settings(), finalComponentTemplate.template().mappings(), indicesService, name);
+        validateComponentTemplateMappings(finalComponentTemplate.template(), indicesService, name);
         validate(name, finalComponentTemplate.template(), List.of(), null);
 
         ProjectMetadata projectWithComponentTemplateAdded = ProjectMetadata.builder(project).put(name, finalComponentTemplate).build();
@@ -2008,22 +2010,8 @@ public class MetadataIndexTemplateService {
         final String temporaryIndexName = "validate-template-" + UUIDs.randomBase64UUID().toLowerCase(Locale.ROOT) + ":" + templateName;
         Settings resolvedSettings = resolveSettings(template, project.componentTemplates());
 
-        // use the provided values, otherwise just pick valid dummy values
-        int dummyPartitionSize = IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(resolvedSettings);
-        int dummyShards = resolvedSettings.getAsInt(
-            IndexMetadata.SETTING_NUMBER_OF_SHARDS,
-            dummyPartitionSize == 1 ? 1 : dummyPartitionSize + 1
-        );
-        int shardReplicas = resolvedSettings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0);
-
         // Create the final aggregate settings, which will be used to create the temporary index metadata to validate everything
-        Settings finalResolvedSettings = Settings.builder()
-            .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
-            .put(resolvedSettings)
-            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, dummyShards)
-            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, shardReplicas)
-            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
-            .build();
+        Settings finalResolvedSettings = temporaryIndexSettings(resolvedSettings);
 
         // Validate index metadata (settings)
         final IndexMetadata tmpIndexMetadata = IndexMetadata.builder(temporaryIndexName).settings(finalResolvedSettings).build();
@@ -2070,20 +2058,8 @@ public class MetadataIndexTemplateService {
         }
 
         final String temporaryIndexName = "validate-template-" + UUIDs.randomBase64UUID() + ":" + name;
-        int dummyPartitionSize = IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(settings);
-        int dummyShards = settings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_SHARDS, dummyPartitionSize == 1 ? 1 : dummyPartitionSize + 1);
-        int shardReplicas = settings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0);
-
         // create index service for parsing and validating "mappings"
-        Settings dummySettings = Settings.builder()
-            .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
-            .put(settings)
-            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, dummyShards)
-            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, shardReplicas)
-            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
-            .build();
-
-        final IndexMetadata tmpIndexMetadata = IndexMetadata.builder(temporaryIndexName).settings(dummySettings).build();
+        final IndexMetadata tmpIndexMetadata = IndexMetadata.builder(temporaryIndexName).settings(temporaryIndexSettings(settings)).build();
 
         indicesService.withTempIndexService(tmpIndexMetadata, dummyIndexService -> {
             if (mappings != null) {
@@ -2091,6 +2067,54 @@ public class MetadataIndexTemplateService {
             }
             return null;
         });
+    }
+
+    /**
+     * A component template is validated alone, but its index mode may come from another component it is composed with. So when it does
+     * not set {@code index.mode} and fails in the standard mode, it is also tried in the {@link IndexMode#COLUMNAR} mode, which accepts
+     * the strict columnar only mapping parameters (e.g. {@code multi_value}). If both fail, the standard mode error is thrown with the
+     * columnar mode error attached as suppressed, since either may be the one the user needs. The
+     * composed template is still validated with its resolved settings, so a component valid only in a columnar mode cannot reach an
+     * index of another mode.
+     */
+    private static void validateComponentTemplateMappings(Template template, IndicesService indicesService, String name)
+        throws IOException {
+        Settings settings = template.settings() == null ? Settings.EMPTY : template.settings();
+        try {
+            validateTemplate(settings, template.mappings(), indicesService, name);
+        } catch (Exception e) {
+            if (IndexSettings.MODE.exists(settings)) {
+                throw e;
+            }
+            Settings columnarSettings = Settings.builder()
+                .put(settings)
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                .build();
+            try {
+                validateTemplate(columnarSettings, template.mappings(), indicesService, name);
+            } catch (Exception columnarFailure) {
+                e.addSuppressed(columnarFailure);
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * Returns the given settings plus placeholder values for the rest, so a temporary index can be created to validate templates or
+     * mappings. A routing partition size above 1 needs more shards than the partition size, so the default shard count is derived from it.
+     */
+    public static Settings temporaryIndexSettings(Settings settings) {
+        int partitionSize = IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(settings);
+        return Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+            .put(settings)
+            .put(
+                IndexMetadata.SETTING_NUMBER_OF_SHARDS,
+                settings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_SHARDS, partitionSize == 1 ? 1 : partitionSize + 1)
+            )
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, settings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0))
+            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
+            .build();
     }
 
     private void validate(String name, ComposableIndexTemplate template, @Nullable Settings systemProvided) {

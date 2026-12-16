@@ -189,12 +189,70 @@ public class SourceRowToXContentTests extends ESTestCase {
             ], "after": "x"}""");
     }
 
+    /**
+     * A scalar double is written back with the client's spelling when the column kept one, so a reader of the
+     * rebuilt source, a translog replay for instance, sees the same token the batch indexed. Only JSON can carry a raw
+     * token; the binary formats write the number and get the same double back.
+     */
+    public void testDoubleSpellingIsKeptInJsonOnly() throws IOException {
+        BytesReference source = new BytesArray("{\"d\":-1.90,\"c\":3.14,\"e\":1e3}");
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            assertEquals("{\"d\":-1.90,\"c\":3.14,\"e\":1e3}", writeRowToJson(batch, 0).utf8ToString());
+            for (XContentType binary : new XContentType[] { XContentType.CBOR, XContentType.SMILE }) {
+                BytesReference rebuilt;
+                try (XContentBuilder xcb = XContentBuilder.builder(binary.xContent())) {
+                    SourceRowToXContent.writeRow(batch.row(0), batch.schema(), xcb);
+                    rebuilt = BytesReference.bytes(xcb);
+                }
+                Map<String, Object> values = XContentHelper.convertToMap(rebuilt, false, binary).v2();
+                assertEquals(binary.toString(), Map.of("d", -1.9, "c", 3.14, "e", 1000.0), values);
+            }
+        }
+    }
+
     /** Encodes {@code json} with the production encoder, decodes it with {@code writeRow}, and expects the original back. */
     private static void assertRoundTrips(String json) throws IOException {
         BytesReference source = new BytesArray(json);
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
             Map<String, Object> expected = XContentHelper.convertToMap(source, false, XContentType.JSON).v2();
             assertEquals(expected, rowAsMap(batch, 0));
+        }
+    }
+
+    public void testArraySpellingsAreKeptInJsonOnly() throws IOException {
+        // every element spelled, and a value exact as a float next to a spelled double
+        BytesReference source = new BytesArray("{\"a\":[12.40,1e3,-1.90],\"m\":[1.5,12.40]}");
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            assertEquals("{\"a\":[12.40,1e3,-1.90],\"m\":[1.5,12.40]}", writeRowToJson(batch, 0).utf8ToString());
+            for (XContentType binary : new XContentType[] { XContentType.CBOR, XContentType.SMILE }) {
+                BytesReference rebuilt;
+                try (XContentBuilder xcb = XContentBuilder.builder(binary.xContent())) {
+                    SourceRowToXContent.writeRow(batch.row(0), batch.schema(), xcb);
+                    rebuilt = BytesReference.bytes(xcb);
+                }
+                Map<String, Object> values = XContentHelper.convertToMap(rebuilt, false, binary).v2();
+                assertEquals(binary.toString(), Map.of("a", List.of(12.4, 1000.0, -1.9), "m", List.of(1.5, 12.4)), values);
+            }
+        }
+    }
+
+    /**
+     * {@code 1e309} parses to infinity, whose canonical rendering is not a JSON number. Where the batch kept the spelling it is
+     * written raw; where it did not (an inline array element, a row of a promoted column) the generator writes the value.
+     */
+    public void testNonFiniteDoubleWithoutSpellingIsNotWrittenRaw() throws IOException {
+        BytesReference spelled = new BytesArray("{\"a\":[1e309,\"x\"],\"b\":1e309,\"c\":[1e309,2.5],\"d\":1e309}");
+        BytesReference promoting = new BytesArray("{\"d\":\"y\"}");
+        String infinity;
+        try (XContentBuilder xcb = JsonXContent.contentBuilder()) {
+            xcb.value(Double.POSITIVE_INFINITY);
+            infinity = BytesReference.bytes(xcb).utf8ToString();
+        }
+        try (EscfBatch batch = EscfEncoder.encode(List.of(spelled, promoting), XContentType.JSON)) {
+            String expected = "{\"a\":[" + infinity + ",\"x\"],\"b\":1e309,\"c\":[1e309,2.5],\"d\":" + infinity + "}";
+            assertEquals(expected, writeRowToJson(batch, 0).utf8ToString());
+            assertEquals("{\"d\":\"y\"}", writeRowToJson(batch, 1).utf8ToString());
+            assertEquals("the rebuilt source parses", List.of("x"), ((List<?>) rowAsMap(batch, 0).get("a")).subList(1, 2));
         }
     }
 

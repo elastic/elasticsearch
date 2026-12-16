@@ -43,6 +43,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.SlicedBlockRange;
 import org.elasticsearch.index.codec.vectors.diskbbq.VectorPreconditioner;
 import org.elasticsearch.search.vectors.BulkKnnCollector;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
+import org.elasticsearch.search.vectors.QueryTransformCache;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ES940OSQVectorsScorer;
 import org.elasticsearch.simdvec.ESVectorUtil;
@@ -272,7 +273,6 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         } else {
             vectorValues = getFloatVectorValues(fieldInfo.name);
         }
-        int numVectors = vectorValues != null ? vectorValues.size() : 0;
         int[] clusterSizes = new int[numCentroids];
 
         // Byte-backed fields store centroids as 1 byte per dimension;
@@ -284,7 +284,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         IndexInput centroidsSlice = null;
         boolean success = false;
         try (IndexInput centroidSlice = entry.centroidSlice(ivfCentroids); IndexInput postingSlice = entry.postingListSlice(ivfClusters)) {
-            long[] postingOffsets = readPostingListOffsets(centroidSlice, numVectors, numCentroids, dimension, bytesPerComponent);
+            long[] postingOffsets = readPostingListOffsets(entry, vectorValues, centroidSlice, rawCentroidsSize);
 
             // First pass: read cluster sizes only (from the posting slice).
             for (int c = 0; c < numCentroids; c++) {
@@ -311,33 +311,6 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                 centroidsSlice.close();
             }
         }
-    }
-
-    private static long[] readPostingListOffsets(
-        IndexInput centroidSlice,
-        int numVectors,
-        int numCentroids,
-        int dimension,
-        int bytesPerComponent
-    ) throws IOException {
-        long[] offsets = new long[numCentroids];
-        int bitsRequired = DirectWriter.bitsRequired(numCentroids);
-        long sizeLookup = DirectWriter.bytesRequired(numVectors, bitsRequired);
-        centroidSlice.seek(sizeLookup);
-        int numParents = centroidSlice.readVInt();
-        long rawCentroidsSize = (long) numCentroids * dimension * bytesPerComponent;
-        long offsetTableEntrySize = numParents == 0 ? 2L * Long.BYTES : 2L * Long.BYTES + Integer.BYTES;
-        long offsetTableStart = centroidSlice.length() - rawCentroidsSize - offsetTableEntrySize * numCentroids;
-
-        centroidSlice.seek(offsetTableStart);
-        for (int i = 0; i < numCentroids; i++) {
-            offsets[i] = centroidSlice.readLong();
-            centroidSlice.readLong();
-            if (numParents > 0) {
-                centroidSlice.readInt();
-            }
-        }
-        return offsets;
     }
 
     public static class NextFieldEntry extends FieldEntry {
@@ -634,7 +607,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
             fieldInfo,
             values,
             entry.postingListSlice(ivfClusters.clone()),
-            new QueryTarget.FloatQuery(query),
+            new QueryTarget.FloatQuery(query, QueryTransformCache.NONE),
             null,
             entry.centroidSlice(ivfCentroids.clone()),
             acceptDocs

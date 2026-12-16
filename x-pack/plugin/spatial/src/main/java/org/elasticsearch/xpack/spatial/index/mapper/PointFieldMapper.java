@@ -21,20 +21,25 @@ import org.elasticsearch.common.geo.GeometryFormatterFactory;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.mapper.AbstractPointGeometryFieldMapper;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
+import org.elasticsearch.index.mapper.FieldArrayContext;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.SortedNumericDocValuesSyntheticFieldLoaderLayer;
+import org.elasticsearch.index.mapper.SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.blockloader.docvalues.LongToBytesRefBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.LongsBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -64,26 +69,24 @@ import static org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPrefere
 public class PointFieldMapper extends AbstractPointGeometryFieldMapper<CartesianPoint> {
     public static final String CONTENT_TYPE = "point";
 
-    private static Builder builder(FieldMapper in) {
-        return ((PointFieldMapper) in).builder;
-    }
-
     public static class Builder extends FieldMapper.Builder {
 
-        final Parameter<Boolean> indexed = Parameter.indexParam(m -> builder(m).indexed.get(), true);
-        final Parameter<Boolean> hasDocValues = Parameter.docValuesParam(m -> builder(m).hasDocValues.get(), true);
-        final Parameter<Boolean> stored = Parameter.storeParam(m -> builder(m).stored.get(), false);
+        final Parameter<Boolean> indexed = Parameter.indexParam(true);
+        final Parameter<Boolean> hasDocValues = Parameter.docValuesParam(true);
+        final Parameter<Boolean> stored = Parameter.storeParam(false);
 
         final Parameter<Explicit<Boolean>> ignoreMalformed;
-        final Parameter<Explicit<Boolean>> ignoreZValue = ignoreZValueParam(m -> builder(m).ignoreZValue.get());
+        final Parameter<Explicit<Boolean>> ignoreZValue = ignoreZValueParam();
         final Parameter<CartesianPoint> nullValue;
         final Parameter<Map<String, String>> meta = Parameter.metaParam();
 
-        public Builder(String name, boolean ignoreMalformedByDefault) {
+        private final IndexVersion indexCreatedVersion;
+
+        public Builder(String name, boolean ignoreMalformedByDefault, IndexVersion indexCreatedVersion) {
             super(name);
-            this.ignoreMalformed = ignoreMalformedParam(m -> builder(m).ignoreMalformed.get(), ignoreMalformedByDefault);
+            this.indexCreatedVersion = indexCreatedVersion;
+            this.ignoreMalformed = ignoreMalformedParam(ignoreMalformedByDefault);
             this.nullValue = nullValueParam(
-                m -> builder(m).nullValue.get(),
                 (n, c, o) -> o == null ? null : parseNullValue(o, ignoreZValue.get().value(), ignoreMalformed.get().value()),
                 () -> null,
                 XContentBuilder::field
@@ -144,21 +147,34 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
                 context.isStrictColumnar(),
                 meta.get()
             );
-            return new PointFieldMapper(leafName(), ft, builderParams(this, context), parser, this);
+            return new PointFieldMapper(leafName(), ft, builderParams(this, context), parser, this, offsetsFieldName(context));
+        }
+
+        @Nullable
+        private String offsetsFieldName(MapperBuilderContext context) {
+            if (indexCreatedVersion.before(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)) {
+                return null;
+            }
+            // point has no multi_value parameter, so it always accepts arrays.
+            return FieldArrayContext.getOffsetsFieldName(context, context.isStrictColumnar(), hasDocValues.get(), true, this);
         }
 
     }
 
-    public static final TypeParser PARSER = new TypeParser((n, c) -> new Builder(n, IGNORE_MALFORMED_SETTING.get(c.getSettings())));
+    public static final TypeParser PARSER = new TypeParser(
+        (n, c) -> new Builder(n, IGNORE_MALFORMED_SETTING.get(c.getSettings()), c.indexVersionCreated())
+    );
 
-    private final Builder builder;
+    @Nullable
+    private final String offsetsFieldName;
 
     public PointFieldMapper(
         String simpleName,
         MappedFieldType mappedFieldType,
         BuilderParams builderParams,
         CartesianPointParser parser,
-        Builder builder
+        Builder builder,
+        @Nullable String offsetsFieldName
     ) {
         super(
             simpleName,
@@ -169,7 +185,12 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
             builder.nullValue.get(),
             parser
         );
-        this.builder = builder;
+        this.offsetsFieldName = offsetsFieldName;
+    }
+
+    @Override
+    public String getOffsetFieldName() {
+        return offsetsFieldName;
     }
 
     @Override
@@ -187,6 +208,10 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
         if (store) {
             context.doc().add(new StoredField(fieldType().name(), point.toString()));
         }
+        // point parses its own arrays, so each point is recorded here, as the packed long its doc values sort by.
+        if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, true)) {
+            context.getOffSetContext().recordOffset(offsetsFieldName, point.getEncoded());
+        }
     }
 
     @Override
@@ -202,14 +227,14 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
         if (fieldType().isColumnar && fieldType().hasDocValues()) {
             return new SyntheticSourceSupport.Native(() -> {
                 final CartesianPoint point = new CartesianPoint();
-                return new CompositeSyntheticFieldLoader(
-                    leafName(),
-                    fullPath(),
-                    new SortedNumericDocValuesSyntheticFieldLoaderLayer(fullPath(), (b, value) -> {
-                        point.resetFromEncoded(value);
-                        point.toXContent(b, ToXContent.EMPTY_PARAMS);
-                    })
-                );
+                SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer.NumericValueWriter writer = (b, value) -> {
+                    point.resetFromEncoded(value);
+                    point.toXContent(b, ToXContent.EMPTY_PARAMS);
+                };
+                CompositeSyntheticFieldLoader.Layer layer = offsetsFieldName != null
+                    ? new SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer(fullPath(), offsetsFieldName, writer)
+                    : new SortedNumericDocValuesSyntheticFieldLoaderLayer(fullPath(), writer);
+                return new CompositeSyntheticFieldLoader(leafName(), fullPath(), layer);
             });
         }
         return super.syntheticSourceSupport();
@@ -218,11 +243,6 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
     @Override
     public PointFieldType fieldType() {
         return (PointFieldType) mappedFieldType;
-    }
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName(), builder.ignoreMalformed.getDefaultValue().value()).init(this);
     }
 
     public static class PointFieldType extends AbstractPointFieldType<CartesianPoint> implements ShapeQueryable {
@@ -373,7 +393,7 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
             NumericUtils.intToSortableBytes(xEncoded, bytes, 0);
             NumericUtils.intToSortableBytes(yEncoded, bytes, 4);
 
-            docValue = (((long) xEncoded) << 32) | (yEncoded & 0xFFFFFFFFL);
+            docValue = CartesianPoint.encode(xEncoded, yEncoded);
         }
 
         @Override

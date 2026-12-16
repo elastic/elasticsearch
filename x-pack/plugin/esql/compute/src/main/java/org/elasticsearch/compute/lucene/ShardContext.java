@@ -44,6 +44,14 @@ public interface ShardContext extends RefCounted {
     Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) throws IOException;
 
     /**
+     * Like {@link #buildSort(List)}, but when {@code matchesAllDocs} is true the sort may use optimizations that are only
+     * correct for a query that matches every document.
+     */
+    default Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
+        return buildSort(sorts);
+    }
+
+    /**
      * A "name" for the shard that you can look up against other APIs like
      * {@code _cat/shards}.
      */
@@ -74,4 +82,22 @@ public interface ShardContext extends RefCounted {
     MappedFieldType fieldType(String name);
 
     ShardSearchStats stats();
+
+    /**
+     * Adds {@code delta} to the number of slices of this shard that are not read yet.
+     */
+    default void addUnfinishedSlices(int delta) {}
+
+    /**
+     * Counts {@code rows} the sources emitted from this shard, to charge the work shared by several shards in proportion to
+     * their rows. The drivers that read this shard share its context, so this is called from several threads at once.
+     */
+    default void addRowsEmitted(long rows) {}
+
+    /**
+     * Whether this shard has the {@code _tsid} prefix partitions
+     */
+    default boolean canPartitionByTsidPrefix() {
+        return false;
+    }
 }

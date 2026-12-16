@@ -34,6 +34,7 @@ public final class ChunkedBytesWriter {
         int numChunks,
         long uncompressedLength,
         long dataOffset,
+        long dataLength,
         MonotonicWriter.Table starts,
         MonotonicWriter.Table fileOffsets
     ) {}
@@ -55,9 +56,9 @@ public final class ChunkedBytesWriter {
     private int numChunks = 0;
     private boolean finished = false;
 
-    public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, IndexOutput data, IndexOutput navigation) {
+    public ChunkedBytesWriter(ChunkCodec codec, int compressionLevel, ChunkBounds bounds, IndexOutput data, IndexOutput navigation) {
         this.codec = codec;
-        this.compressor = codec.newCompressor();
+        this.compressor = codec.newCompressor(compressionLevel);
         this.bounds = bounds;
         this.data = data;
         this.dataOffset = data.getFilePointer();
@@ -69,6 +70,11 @@ public final class ChunkedBytesWriter {
     /** The number of bytes appended so far; the offset the next appended value will start at. */
     public long uncompressedLength() {
         return uncompressedLength;
+    }
+
+    /** The index of the chunk the next appended byte goes to. */
+    public int chunkBeingFilled() {
+        return numChunks;
     }
 
     /**
@@ -115,11 +121,12 @@ public final class ChunkedBytesWriter {
         }
         if (numChunks == 0) {
             // Nothing was written, so there is no chunk for a table to locate.
-            return new Chunks(codec.id(), 0, 0, dataOffset, MonotonicWriter.Table.NONE, MonotonicWriter.Table.NONE);
+            return new Chunks(codec.id(), 0, 0, dataOffset, 0, MonotonicWriter.Table.NONE, MonotonicWriter.Table.NONE);
         }
         // Past-the-end markers, so a chunk's extent is the gap to the next entry.
-        record(uncompressedLength, data.getFilePointer() - dataOffset);
-        return new Chunks(codec.id(), numChunks, uncompressedLength, dataOffset, starts.finish(), fileOffsets.finish());
+        final long dataLength = data.getFilePointer() - dataOffset;
+        record(uncompressedLength, dataLength);
+        return new Chunks(codec.id(), numChunks, uncompressedLength, dataOffset, dataLength, starts.finish(), fileOffsets.finish());
     }
 
     private void flushChunk() throws IOException {

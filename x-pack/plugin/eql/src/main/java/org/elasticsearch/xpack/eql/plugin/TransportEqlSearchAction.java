@@ -10,26 +10,34 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
-import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
-import org.elasticsearch.common.logging.activity.ActivityLogger;
+import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
+import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -47,8 +55,8 @@ import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
 import org.elasticsearch.xpack.eql.action.EqlSearchTask;
 import org.elasticsearch.xpack.eql.execution.PlanExecutor;
-import org.elasticsearch.xpack.eql.logging.EqlLogContext;
-import org.elasticsearch.xpack.eql.logging.EqlLogContextBuilder;
+import org.elasticsearch.xpack.eql.logging.EqlCaptureContext;
+import org.elasticsearch.xpack.eql.logging.EqlCaptureContextBuilder;
 import org.elasticsearch.xpack.eql.logging.EqlLogProducer;
 import org.elasticsearch.xpack.eql.parser.ParserParams;
 import org.elasticsearch.xpack.eql.session.EqlConfiguration;
@@ -59,10 +67,13 @@ import org.elasticsearch.xpack.ql.expression.Order;
 
 import java.io.IOException;
 import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.TreeSet;
 
 import static org.elasticsearch.action.ActionListener.respondAndRelease;
 import static org.elasticsearch.action.ActionListener.wrap;
@@ -79,7 +90,10 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
     private final PlanExecutor planExecutor;
     private final TransportService transportService;
     private final AsyncTaskManagementService<EqlSearchRequest, EqlSearchResponse, EqlSearchTask> asyncTaskManagementService;
-    private final ActivityLogger<EqlLogContext> activityLogger;
+    private final QueryInterceptor<EqlCaptureContext> queryInterceptor;
+    private final NamedWriteableRegistry registry;
+    private final ProjectResolver projectResolver;
+    private final IndexNameExpressionResolver indexNameExpressionResolver;
 
     @Inject
     public TransportEqlSearchAction(
@@ -92,10 +106,16 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
         NamedWriteableRegistry registry,
         Client client,
         BigArrays bigArrays,
+        QuerySinkRegistry querySinkRegistry,
         ActionLoggingFieldsProvider fieldProvider,
-        ActivityLogWriterProvider logWriterProvider
+        ActivityLogWriterProvider logWriterProvider,
+        ProjectResolver projectResolver,
+        IndexNameExpressionResolver indexNameExpressionResolver
     ) {
         super(EqlSearchAction.NAME, transportService, actionFilters, EqlSearchRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        this.registry = registry;
+        this.projectResolver = projectResolver;
+        this.indexNameExpressionResolver = indexNameExpressionResolver;
 
         this.securityContext = XPackSettings.SECURITY_ENABLED.get(settings)
             ? new SecurityContext(settings, threadPool.getThreadContext())
@@ -117,12 +137,8 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
             threadPool,
             bigArrays
         );
-        this.activityLogger = new QueryLogger<>(
-            clusterService.getClusterSettings(),
-            new EqlLogProducer(),
-            logWriterProvider,
-            fieldProvider
-        );
+        var queryLogger = new QueryLogger<>(clusterService.getClusterSettings(), new EqlLogProducer(), logWriterProvider, fieldProvider);
+        this.queryInterceptor = querySinkRegistry.createInterceptor(queryLogger);
     }
 
     @Override
@@ -152,7 +168,16 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
 
     @Override
     public void execute(EqlSearchRequest request, EqlSearchTask task, ActionListener<EqlSearchResponse> listener) {
-        loggedOperation(planExecutor, task, request, username(securityContext), transportService, clusterService, activityLogger, listener);
+        loggedOperation(
+            planExecutor,
+            task,
+            request,
+            username(securityContext),
+            transportService,
+            clusterService,
+            queryInterceptor,
+            listener
+        );
     }
 
     @Override
@@ -164,7 +189,7 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
             task.getExecutionId().getEncoded(),
             true,
             true,
-            ShardSearchFailure.EMPTY_ARRAY
+            List.of()
         );
     }
 
@@ -175,6 +200,19 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
 
     @Override
     protected void doExecute(Task task, EqlSearchRequest request, ActionListener<EqlSearchResponse> listener) {
+        if (request.externalPointInTime() != null) {
+            try {
+                ProjectMetadata project = projectResolver.getProjectMetadata(clusterService.state());
+                Set<String> indices = Set.of(indexNameExpressionResolver.concreteIndexNames(project, request));
+                SearchContextId pointInTime = SearchContextId.decode(registry, request.externalPointInTime().id());
+                checkSearchRouting(request.indices(), project, indexNameExpressionResolver);
+                checkAliasFilters(pointInTime, indices, request.indices(), project, indexNameExpressionResolver);
+                request.externalPointInTime(request.externalPointInTime().withIndices(indices));
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+        }
         if (requestIsAsync(request)) {
             asyncTaskManagementService.asyncExecute(
                 request,
@@ -191,9 +229,53 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 username(securityContext),
                 transportService,
                 clusterService,
-                activityLogger,
+                queryInterceptor,
                 listener
             );
+        }
+    }
+
+    // a search on a point in time reaches all its shards, while a search through a routing alias reaches only the routed ones
+    static void checkSearchRouting(String[] expressions, ProjectMetadata project, IndexNameExpressionResolver indexNameExpressionResolver) {
+        Map<String, Set<String>> routing = indexNameExpressionResolver.resolveSearchRouting(project, null, expressions);
+        if (routing != null && routing.isEmpty() == false) {
+            throw new IllegalArgumentException(
+                "the pattern routes its search on "
+                    + new TreeSet<>(routing.keySet())
+                    + ", which a search on an external point in time cannot honour"
+            );
+        }
+    }
+
+    // a search on a point in time applies the alias filters it was opened with, and EQL's _index filter ignores alias filters
+    static void checkAliasFilters(
+        SearchContextId pointInTime,
+        Set<String> searchedIndices,
+        String[] expressions,
+        ProjectMetadata project,
+        IndexNameExpressionResolver indexNameExpressionResolver
+    ) {
+        Set<ResolvedExpression> resolved = indexNameExpressionResolver.resolveExpressionsIgnoringRemotes(project, expressions);
+        Set<Index> checked = new HashSet<>();
+        for (ShardId shardId : pointInTime.shards().keySet()) {
+            Index index = shardId.getIndex();
+            if (searchedIndices.contains(index.getName()) == false || checked.add(index) == false) {
+                continue;
+            }
+            String[] filtering = indexNameExpressionResolver.filteringAliases(project, index.getName(), resolved);
+            Set<String> wanted = filtering == null ? Set.of() : Set.copyOf(Arrays.asList(filtering));
+            AliasFilter held = pointInTime.aliasFilter().get(index.getUUID());
+            Set<String> applied = held == null ? Set.of() : Set.copyOf(Arrays.asList(held.getAliases()));
+            if (wanted.equals(applied) == false) {
+                throw new IllegalArgumentException(
+                    "the external point in time filters index ["
+                        + index.getName()
+                        + "] by aliases "
+                        + new TreeSet<>(applied)
+                        + " but the pattern filters it by aliases "
+                        + new TreeSet<>(wanted)
+                );
+            }
         }
     }
 
@@ -204,12 +286,12 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
         String username,
         TransportService transportService,
         ClusterService clusterService,
-        ActivityLogger<EqlLogContext> activityLogger,
+        QueryInterceptor<EqlCaptureContext> activityInterceptor,
         ActionListener<EqlSearchResponse> operationListener
     ) {
-        activityLogger.wrapAndRun(
+        activityInterceptor.wrapAndRun(
             operationListener,
-            new EqlLogContextBuilder(task, request),
+            new EqlCaptureContextBuilder(task, request),
             (l) -> operation(planExecutor, task, request, username, transportService, clusterService, l)
         );
     }
@@ -291,11 +373,18 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 new TaskId(nodeId, task.getId()),
                 task,
                 transportService.getRemoteClusterService().crossProjectEnabled(),
-                request.getResolvedIndexExpressions()
+                request.getResolvedIndexExpressions(),
+                // Reuse the coordinator's already-resolved field-caps if the caller (e.g. the ES|QL EQL source command)
+                // supplied it, so the engine skips its own resolution; null (every other caller) means self-resolve.
+                request.takePreResolvedFieldCaps(),
+                request.ccsMinimizeRoundtrips(),
+                request.fetchSource(),
+                request.externalPointInTime()
             );
             planExecutor.eql(cfg, request.query(), params, wrap(r -> {
                 EqlSearchResponse response = createResponse(r, task.getExecutionId());
                 response.setDirectoryMetrics(r.directoryMetrics());
+                response.setSkippedClusters(r.skippedClusters());
                 // Async: listener is wrapStoringListener → completion uses AsyncTaskManagementService.respondWithRelease (decRef after
                 // onResponse). Sync: release here so the response is not leaked after the REST/transport listener returns.
                 if (requestIsAsync(request)) {
@@ -331,10 +420,17 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 id.getEncoded(),
                 false,
                 false,
-                results.shardFailures()
+                results.shardFailures(),
+                results.clusterShards()
             );
         } else {
-            return new EqlSearchResponse(hits, results.tookTime().getMillis(), results.timedOut(), results.shardFailures());
+            return new EqlSearchResponse(
+                hits,
+                results.tookTime().getMillis(),
+                results.timedOut(),
+                results.shardFailures(),
+                results.clusterShards()
+            );
         }
     }
 
@@ -344,7 +440,7 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
 
     // can the request be proxied to the remote cluster?
     private static boolean canMinimizeRountrips(EqlSearchRequest request, Set<String> clusterAliases, boolean crossProjectEnabled) {
-        if (crossProjectEnabled) {
+        if (crossProjectEnabled || request.externalPointInTime() != null) {
             return false;
         }
         // Has minimizing the round trips been (explicitly) disabled?

@@ -38,6 +38,14 @@ import java.util.Map;
  *                       the default otherwise, so a missing name does not affect equality
  * @param indexLocalAnalyzer {@code true} when a text field's analyzer name was withheld because it is defined under
  *                       {@code index.analysis}. Never set together with {@code indexAnalyzer}.
+ * @param isStaticallySingleValued {@code true} when the mapping guarantees there is at most one value per document for this
+ *                       field ({@code multi_value=false}); see {@code MappedFieldType#isStaticallySingleValued}.
+ *                       {@code false} means "no guarantee", not that the field definitely has multiple values. This is the
+ *                       default value.
+ * @param isRuntimeField {@code true} when the field is defined in the {@code runtime} section of the mapping. A runtime field
+ *                       is defined at the root of the mapping whatever its name, so one named under a {@code nested} object
+ *                       is not a field of that object's child documents. {@code false} also when the node that answered
+ *                       does not report this.
  */
 
 public record IndexFieldCapabilities(
@@ -53,7 +61,9 @@ public record IndexFieldCapabilities(
     Map<String, String> meta,
     @Nullable String indexAnalyzer,
     int indexAnalyzerPositionIncrementGap,
-    boolean indexLocalAnalyzer
+    boolean indexLocalAnalyzer,
+    boolean isStaticallySingleValued,
+    boolean isRuntimeField
 ) implements Writeable {
 
     public IndexFieldCapabilities {
@@ -82,6 +92,9 @@ public record IndexFieldCapabilities(
         Boolean isPassthrough = in.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_PASSTHROUGH)
             ? in.readOptionalBoolean()
             : null;
+        boolean isStaticallySingleValued = in.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_SINGLE_VALUED)
+            && in.readBoolean();
+        boolean isRuntimeField = in.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD) && in.readBoolean();
         return new IndexFieldCapabilities(
             name,
             type,
@@ -95,7 +108,9 @@ public record IndexFieldCapabilities(
             meta,
             indexAnalyzer,
             indexAnalyzerPositionIncrementGap,
-            indexLocalAnalyzer
+            indexLocalAnalyzer,
+            isStaticallySingleValued,
+            isRuntimeField
         );
     }
 
@@ -122,6 +137,12 @@ public record IndexFieldCapabilities(
         }
         if (out.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_PASSTHROUGH)) {
             out.writeOptionalBoolean(isPassthrough);
+        }
+        if (out.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_SINGLE_VALUED)) {
+            out.writeBoolean(isStaticallySingleValued);
+        }
+        if (out.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD)) {
+            out.writeBoolean(isRuntimeField);
         }
     }
 

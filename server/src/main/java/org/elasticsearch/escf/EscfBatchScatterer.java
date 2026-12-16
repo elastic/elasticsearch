@@ -188,16 +188,18 @@ public final class EscfBatchScatterer implements Releasable {
 
     /**
      * Scatters a LONG or DOUBLE column. Both store raw 64-bit LE words, so they share a loop via
-     * {@link EscfColumnBuilder#setRawFixed64} with no decode/re-encode.
+     * {@link EscfColumnBuilder#setRawFixed64} with no decode/re-encode; and a DOUBLE value's stored spelling, if any.
      */
     private void scatterFixed64(EscfColumn col, int[] partitionIds, int docCount, int[] destRow) {
         byte kind = col.kind();
+        EscfDoubleColumn doubles = col instanceof EscfDoubleColumn d ? d : null;
         var cursor = col.longCursor();
         int nextPresentDoc = cursor.nextDoc();
         for (int row = 0; row < docCount; row++) {
             int p = partitionIds[row];
             if (row == nextPresentDoc) {
-                builders[p].setRawFixed64(destRow[p], kind, cursor.longValue());
+                BytesRef lexicalForm = doubles == null ? null : doubles.lexicalForm(row);
+                builders[p].setRawFixed64(destRow[p], kind, cursor.longValue(), lexicalForm);
                 nextPresentDoc = cursor.nextDoc();
             }
             // Absent rows: fillGapTo in finish() will back-fill.
@@ -219,22 +221,45 @@ public final class EscfBatchScatterer implements Releasable {
 
         switch (childKind) {
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> {
-                // Both LONG and DOUBLE: raw 64-bit words via appendFixedBits (no decode/re-encode).
+                // Both LONG and DOUBLE: raw 64-bit words via appendFixedBits (no decode/re-encode). A DOUBLE element's stored
+                // spelling, if any, is looked up by its index in the unsliced child.
                 var childCursor = ((AbstractFixed64Column) child).longValuesCursor();
+                EscfDoubleColumn doubles = child instanceof EscfDoubleColumn d ? d : null;
                 if (docCount > 0 && startElem > 0) {
                     childCursor.skip(startElem);
                 }
+                int elem = startElem;
                 for (int row = 0; row < docCount; row++) {
                     int p = partitionIds[row];
                     int elemCount = offs[base + row + 1] - offs[base + row];
                     if (col.isPresent(row)) {
                         builders[p].beginArray(destRow[p]);
                         for (int e = 0; e < elemCount; e++) {
-                            builders[p].appendFixedBits(childKind, childCursor.nextLong());
+                            BytesRef lexicalForm = doubles == null ? null : doubles.lexicalForm(elem + e);
+                            builders[p].appendFixedBits(childKind, childCursor.nextLong(), lexicalForm);
                         }
                         builders[p].endArray();
                     }
+                    elem += elemCount;
                     // Absent row: child elements take up zero space (zero-width offset range).
+                    destRow[p]++;
+                }
+            }
+            case EscfColumnKind.FLOAT -> {
+                // Raw 32-bit float bits via appendFloatBits, so the partitions keep the 4-byte child.
+                EscfFloatColumn floats = (EscfFloatColumn) child;
+                int elem = startElem;
+                for (int row = 0; row < docCount; row++) {
+                    int p = partitionIds[row];
+                    int elemCount = offs[base + row + 1] - offs[base + row];
+                    if (col.isPresent(row)) {
+                        builders[p].beginArray(destRow[p]);
+                        for (int e = 0; e < elemCount; e++) {
+                            builders[p].appendFloatBits(floats.rawBits(elem + e));
+                        }
+                        builders[p].endArray();
+                    }
+                    elem += elemCount;
                     destRow[p]++;
                 }
             }

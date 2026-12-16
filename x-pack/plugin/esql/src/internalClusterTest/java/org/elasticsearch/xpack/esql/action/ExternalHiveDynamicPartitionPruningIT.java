@@ -7,10 +7,16 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperator;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
@@ -25,13 +31,18 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Hive left + ES-index right: pins that an inlined {@code WHERE year IN (FROM index)} subquery
@@ -91,6 +102,157 @@ public class ExternalHiveDynamicPartitionPruningIT extends AbstractExternalDataS
         assertPrune(dataset, "WHERE year IN (FROM wanted_years | KEEP year)", 4, idsWhere(y -> y == 2025));
     }
 
+    /**
+     * Aliased partition column: {@code EVAL y = year | WHERE y IN (FROM wanted_years)} leaves the substituted
+     * {@code Filter(y IN (...))} above {@code Project(year AS y)} until the coordinator runs
+     * {@code postSubstitutionFilterPushdown()}. Without that pass, coordinator discovery cannot bind {@code y}
+     * by {@code NameId} to the Hive {@code year} partition and opens all 8 files even though the worker returns
+     * only the 4 rows from 2025.
+     */
+    public void testAliasedPartitionColumnSemiPrune() throws Exception {
+        String dataset = registerTree("csv_semi_aliased");
+        createYearIndex("wanted_years", 2025);
+
+        assertPrune(dataset, "EVAL y = year | WHERE y IN (FROM wanted_years | KEEP year)", 4, idsWhere(y -> y == 2025));
+    }
+
+    /**
+     * Stacked aliases across multiple {@code EVAL}s converge in a single {@code postSubstitutionFilterPushdown()}
+     * invocation so the substituted {@code In} filter reaches the Hive scan.
+     */
+    public void testStackedAliasSemiPrune() throws Exception {
+        String dataset = registerTree("csv_semi_stacked_alias");
+        createYearIndex("wanted_years", 2025);
+
+        assertPrune(dataset, "EVAL a = year | EVAL b = a | WHERE b IN (FROM wanted_years | KEEP year)", 4, idsWhere(y -> y == 2025));
+    }
+
+    /**
+     * Two sibling {@code IN} subqueries over aliased partition columns combine and push both predicates down to
+     * Hive discovery in one post-substitution pass.
+     */
+    public void testTwoSubqueriesAliasedSemiPrune() throws Exception {
+        String dataset = registerTree("csv_semi_two_subqueries");
+        createYearIndex("wanted_years", 2025);
+        createIntegerFieldIndex("wanted_months", "month", 6);
+
+        assertPrune(
+            dataset,
+            "EVAL y = year, m = month | WHERE y IN (FROM wanted_years | KEEP year) AND m IN (FROM wanted_months | KEEP month)",
+            2,
+            idsWhere((y, m, d) -> y == 2025 && m == 6)
+        );
+    }
+
+    /**
+     * A nested intermediate subplan whose own {@code IN} subquery already completed runs
+     * {@code postSubstitutionFilterPushdown()} once it becomes runnable, so the intermediate Hive scan prunes too.
+     */
+    public void testNestedIntermediateSubPlanAliasedSemiPrune() throws Exception {
+        String dataset = registerTree("csv_semi_nested_subplan");
+        createYearIndex("wanted_years", 2025);
+        createIntegerFieldIndex("wanted_ids", "id", 20240101, 20250101, 20250615);
+
+        String query = "FROM wanted_ids | WHERE id IN (FROM "
+            + dataset
+            + " | EVAL y = year | WHERE y IN (FROM wanted_years | KEEP year) | KEEP id) | SORT id ASC";
+        var request = syncEsqlQueryRequest(query);
+        request.pragmas(roundRobin());
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        try (var response = run(request, TIMEOUT)) {
+            assertThat(response.getExecutionInfo().queryProfile().filesScanned(), equalTo(4));
+            assertThat(splitsProcessed(response), equalTo(4));
+            List<Long> actualIds = getValuesList(response).stream().map(row -> ((Number) row.get(0)).longValue()).toList();
+            assertThat(actualIds, equalTo(List.of(20250101L, 20250615L)));
+        }
+    }
+
+    /**
+     * Read errors and warnings apply only to files the query actually reads (the same rule literal partition
+     * filters follow). A structurally malformed CSV record well past {@code schema_sample_size} in an excluded
+     * {@code year=2024} file must neither emit a warning under {@code skip_row} nor fail under {@code fail_fast}
+     * when dynamic pruning skips that partition.
+     */
+    public void testExcludedPartitionMalformedCsvPastSchemaInference() throws Exception {
+        Path root = createTempDir().resolve("csv_pruned_malformed");
+        for (int year : YEARS) {
+            for (int month : MONTHS) {
+                for (int day : DAYS) {
+                    Path dir = root.resolve("year=" + year).resolve("month=" + pad2(month)).resolve("day=" + pad2(day));
+                    Files.createDirectories(dir);
+                    StringBuilder csv = new StringBuilder("id,tag\n");
+                    if (year == 2024 && month == 1 && day == 1) {
+                        // Well past schema_sample_size=5, followed by a structurally malformed short record.
+                        for (int i = 0; i < 50; i++) {
+                            csv.append(idFor(year, month, day)).append(",ok\n");
+                        }
+                        csv.append(idFor(year, month, day)).append('\n');
+                    } else {
+                        csv.append(idFor(year, month, day)).append(",ok\n");
+                    }
+                    Files.writeString(dir.resolve("f.csv"), csv.toString(), StandardCharsets.UTF_8);
+                }
+            }
+        }
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.csv";
+        String skipDataset = registerDataset(
+            "csv_pruned_malformed_skip",
+            glob,
+            Map.of("partition_detection", "hive", "schema_sample_size", 5, "error_mode", "skip_row", "max_errors", 10)
+        );
+        String failDataset = registerDataset(
+            "csv_pruned_malformed_fail",
+            glob,
+            Map.of("partition_detection", "hive", "schema_sample_size", 5, "error_mode", "fail_fast")
+        );
+        createYearIndex("wanted_years", 2025);
+
+        // Baseline control: reading the 2024 partition directly hits the malformed row past schema inference.
+        CapturedResult baselineSkip = runAndCapture("FROM " + skipDataset + " | WHERE year == 2024 | STATS c = COUNT(*)", roundRobin());
+        assertThat(baselineSkip.warnings(), hasItem(containsString("missing trailing fields")));
+        Exception baselineFailure = expectThrows(
+            Exception.class,
+            () -> run(syncEsqlQueryRequest("FROM " + failDataset + " | WHERE year == 2024 | STATS c = COUNT(*)"), TIMEOUT).close()
+        );
+        assertThat(ExceptionsHelper.stackTrace(baselineFailure), containsString("missing trailing fields"));
+
+        List<Long> expected2025 = idsWhere(y -> y == 2025);
+        CapturedResult skipResult = runAndCapture(
+            "FROM " + skipDataset + " | EVAL y = year | WHERE y IN (FROM wanted_years | KEEP year) | KEEP id | SORT id ASC | LIMIT 100",
+            roundRobin()
+        );
+        List<Long> skipIds = skipResult.rows().stream().map(row -> ((Number) row.get(0)).longValue()).toList();
+        assertThat(skipIds, equalTo(expected2025));
+        assertThat(
+            "excluded partition file must not emit read warnings",
+            skipResult.warnings(),
+            not(hasItem(containsString("missing trailing fields")))
+        );
+        assertThat(
+            "excluded partition file must not emit skip warnings",
+            skipResult.warnings(),
+            not(hasItem(containsString("cannot be read")))
+        );
+        assertThat("excluded partition file must not be named in warnings", skipResult.warnings(), not(hasItem(containsString("f.csv"))));
+        assertThat(skipResult.filesScanned(), equalTo(4));
+        assertThat(skipResult.splitsProcessed(), equalTo(4));
+
+        var failRequest = syncEsqlQueryRequest(
+            "FROM " + failDataset + " | EVAL y = year | WHERE y IN (FROM wanted_years | KEEP year) | KEEP id | SORT id ASC | LIMIT 100"
+        );
+        failRequest.pragmas(roundRobin());
+        failRequest.acceptedPragmaRisks(true);
+        failRequest.profile(true);
+        try (var response = run(failRequest, TIMEOUT)) {
+            List<Long> actualIds = getValuesList(response).stream().map(row -> ((Number) row.get(0)).longValue()).toList();
+            assertThat(actualIds, equalTo(expected2025));
+            assertThat(response.getExecutionInfo().queryProfile().filesScanned(), equalTo(4));
+            assertThat(splitsProcessed(response), equalTo(4));
+        }
+    }
+
     public void testSemiBothYearsScansAll() throws Exception {
         String dataset = registerTree("csv_semi_both");
         createYearIndex("wanted_years", 2024, 2025);
@@ -118,7 +280,7 @@ public class ExternalHiveDynamicPartitionPruningIT extends AbstractExternalDataS
 
     /**
      * Every right value is NULL. SEMI short-circuits to an empty {@code LocalRelation}
-     * ({@link org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin#buildShortCircuitPlan}),
+     * ({@link org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin#buildShortCircuitPlan}),
      * same observable as empty IN: no Hive scan.
      */
     public void testSemiNullRightIsEmpty() throws Exception {
@@ -229,6 +391,16 @@ public class ExternalHiveDynamicPartitionPruningIT extends AbstractExternalDataS
                     externalScanNodeNames(response).size(),
                     greaterThanOrEqualTo(1)
                 );
+                assertThat(
+                    "[" + tail + "] read-side splitsProcessed must match expected files",
+                    splitsProcessed(response),
+                    equalTo(expectedFilesScanned)
+                );
+                assertThat(
+                    "[" + tail + "] read-side bytesRead must be positive",
+                    externalScanStatuses(response).stream().mapToLong(AsyncExternalSourceOperator.Status::bytesRead).sum(),
+                    greaterThan(0L)
+                );
             } else {
                 // Inverse of ExternalHivePartitionPruningIT.testZeroMatchPruneReadsNothing: L1 exhaustive
                 // prune still starts a scan operator with 0 splits. Empty SEMI and a NULL short-circuit
@@ -249,6 +421,38 @@ public class ExternalHiveDynamicPartitionPruningIT extends AbstractExternalDataS
             );
             return getValuesList(response);
         }
+    }
+
+    private static int splitsProcessed(EsqlQueryResponse response) {
+        int processed = 0;
+        for (var status : externalScanStatuses(response)) {
+            processed += status.splitsProcessed();
+        }
+        return processed;
+    }
+
+    private record CapturedResult(List<List<Object>> rows, List<String> warnings, int filesScanned, int splitsProcessed) {}
+
+    private CapturedResult runAndCapture(String query, QueryPragmas pragmas) throws Exception {
+        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        var request = syncEsqlQueryRequest(query);
+        request.pragmas(pragmas);
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        PlainActionFuture<CapturedResult> future = new PlainActionFuture<>();
+        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, request, future.map(response -> {
+            ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                .getThreadPool()
+                .getThreadContext();
+            List<String> warnings = List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            return new CapturedResult(
+                getValuesList(response),
+                warnings,
+                response.getExecutionInfo().queryProfile().filesScanned(),
+                splitsProcessed(response)
+            );
+        }));
+        return future.actionGet(30, TimeUnit.SECONDS);
     }
 
     private static QueryPragmas roundRobin() {

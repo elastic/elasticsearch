@@ -129,7 +129,7 @@ public class CollectionUtils {
         ensureNoSelfReferences(value, null, messageHint);
     }
 
-    private static void ensureNoSelfReferences(final Object value, Set<Object> ancestors, final String messageHint) {
+    private static void ensureNoSelfReferences(final Object value, IdentityHashMap<Object, Boolean> ancestors, final String messageHint) {
         // these instanceof checks are a bit on the ugly side, but it's important for performance that we have
         // a separate dispatch point for Maps versus for Iterables. a polymorphic version of this code would
         // be prettier, but it would also likely be quite a bit slower. this is a hot path for ingest pipelines,
@@ -137,8 +137,12 @@ public class CollectionUtils {
         if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean) {
             // noop
         } else {
-            // defer allocating an ancestors set until necessary
-            ancestors = ancestors != null ? ancestors : Collections.newSetFromMap(new IdentityHashMap<>());
+            // defer allocating an ancestors set (well, map) until necessary.
+            // note: this is deliberately an IdentityHashMap used directly as a set, rather than the more obvious
+            // Collections.newSetFromMap(new IdentityHashMap<>()). the SetFromMap wrapper means every add/remove goes
+            // through an interface call on Set, which shows up as 'itable stub' frames in CPU profiles on this hot path.
+            // using the concrete IdentityHashMap type (put/remove) avoids that dispatch, so please don't "simplify" it back.
+            ancestors = ancestors != null ? ancestors : new IdentityHashMap<>();
 
             if (value instanceof Map<?, ?> m && m.isEmpty() == false) {
                 ensureNoSelfReferences(m, ancestors, messageHint);
@@ -151,7 +155,11 @@ public class CollectionUtils {
         }
     }
 
-    private static void ensureNoSelfReferences(final Map<?, ?> reference, final Set<Object> ancestors, final String messageHint) {
+    private static void ensureNoSelfReferences(
+        final Map<?, ?> reference,
+        final IdentityHashMap<Object, Boolean> ancestors,
+        final String messageHint
+    ) {
         addToAncestorsOrThrow(reference, ancestors, messageHint);
         for (Map.Entry<?, ?> e : reference.entrySet()) {
             ensureNoSelfReferences(e.getKey(), ancestors, messageHint);
@@ -163,7 +171,7 @@ public class CollectionUtils {
     private static void ensureNoSelfReferences(
         final Iterable<?> iterable,
         final Object reference,
-        final Set<Object> ancestors,
+        final IdentityHashMap<Object, Boolean> ancestors,
         final String messageHint
     ) {
         addToAncestorsOrThrow(reference, ancestors, messageHint);
@@ -173,8 +181,8 @@ public class CollectionUtils {
         ancestors.remove(reference);
     }
 
-    private static void addToAncestorsOrThrow(Object reference, Set<Object> ancestors, String messageHint) {
-        if (ancestors.add(reference) == false) {
+    private static void addToAncestorsOrThrow(Object reference, IdentityHashMap<Object, Boolean> ancestors, String messageHint) {
+        if (ancestors.put(reference, Boolean.TRUE) != null) {
             StringBuilder sb = new StringBuilder("Iterable object is self-referencing itself");
             if (Strings.hasLength(messageHint)) {
                 sb.append(" (").append(messageHint).append(")");
@@ -393,7 +401,7 @@ public class CollectionUtils {
         final int size = collection.size() + 1;
         final E[] array = collection.toArray((E[]) new Object[size]);
         array[size - 1] = element;
-        return Collections.unmodifiableList(Arrays.asList(array));
+        return Collections.unmodifiableList(Arrays.asList(array)); // note: IntelliJ is wrong about List.of(...), this list can have nulls
     }
 
     /**
@@ -442,7 +450,7 @@ public class CollectionUtils {
         if (size <= 0) {
             throw new IllegalArgumentException("size <= 0");
         }
-        List<List<E>> result = new ArrayList<>((int) Math.ceil(list.size() / size));
+        List<List<E>> result = new ArrayList<>(Math.ceilDiv(list.size(), size));
 
         List<E> accumulator = new ArrayList<>(size);
         int count = 0;

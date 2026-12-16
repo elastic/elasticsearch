@@ -35,9 +35,11 @@ public class StringColumnStreamedWriteTests extends ColumnarStringTestCase {
                 options.dictionary(),
                 options.summary(),
                 randomFrom(ChunkCodec.values()),
+                ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                 options.sizes(),
                 options.singleValued(),
-                options.enableSkipIndex()
+                options.enableSkipIndex(),
+                options.enablePlainSkipIndex()
             );
             final int chunk = withCodec.sizes().plainChunks().targetBytes();
             final BytesRef[][] docSlots = randomSlots(between(1, 400), chunk);
@@ -168,7 +170,7 @@ public class StringColumnStreamedWriteTests extends ColumnarStringTestCase {
         }
 
         @Override
-        public int valueCount() {
+        public int valueCount() throws IOException {
             return in.valueCount();
         }
 

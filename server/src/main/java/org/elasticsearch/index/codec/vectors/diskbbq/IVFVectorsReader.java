@@ -30,12 +30,14 @@ import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.packed.DirectWriter;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
+import org.elasticsearch.search.vectors.QueryTransformCache;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -58,15 +60,21 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     public sealed interface QueryTarget {
         int dimension();
 
+        /**
+         * Transformations of the query vector shared with the other leaves of the same query, or
+         * {@link QueryTransformCache#NONE} if there are none to share.
+         */
+        QueryTransformCache transformCache();
+
         /** A byte vector query target. */
-        record ByteQuery(byte[] vector) implements QueryTarget {
+        record ByteQuery(byte[] vector, QueryTransformCache transformCache) implements QueryTarget {
             public int dimension() {
                 return vector.length;
             }
         }
 
         /** A float vector query target. */
-        record FloatQuery(float[] vector) implements QueryTarget {
+        record FloatQuery(float[] vector, QueryTransformCache transformCache) implements QueryTarget {
             public int dimension() {
                 return vector.length;
             }
@@ -200,8 +208,11 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         float visitRatio
     ) throws IOException;
 
-    /** Get the number of vectors to search, which is typically the total number of vectors in the segment or the
-     *  number of vectors in a slice if the segment is sliced.*/
+    /**
+     * Returns the number of vectors in the selected slice, or the segment total if no slice is selected.
+     * Readers of sliced segments must advance {@code centroidSlice} past the per-slice vector counts
+     * even when {@code esAcceptDocs} is {@code null}.
+     */
     protected int getNumberOfVectors(E entry, KnnVectorValues values, IndexInput centroidSlice, ESAcceptDocs esAcceptDocs)
         throws IOException {
         return values.size();
@@ -391,7 +402,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     @Override
     public final void search(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         if (hasIvfStructure(field)) {
-            doSearch(field, new QueryTarget.FloatQuery(target), knnCollector, acceptDocs);
+            doSearch(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
             getReaderForField(field).search(field, target, knnCollector, acceptDocs);
         }
@@ -400,7 +411,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     @Override
     public final void search(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         if (hasIvfStructure(field)) {
-            doSearch(field, new QueryTarget.ByteQuery(target), knnCollector, acceptDocs);
+            doSearch(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
             // No IVF structure — byte fields on legacy codecs (which skip byte IVF indexing) fall
             // through here. Inline brute-force matches main's behavior and is required for CheckIndex
@@ -421,13 +432,13 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * Shared IVF search implementation. Uses the sealed {@link QueryTarget} to dispatch between
      * native byte[] quantization and float[] quantization paths.
      */
-    private void doSearch(String field, QueryTarget queryTarget, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+    private void doSearch(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         final FieldInfo fieldInfo = state.fieldInfos.fieldInfo(field);
         final E entry = fields.get(fieldInfo.number);
         if (hasNoVectors(fieldInfo, entry)) {
             return;
         }
-        final int queryDimension = queryTarget.dimension();
+        final int queryDimension = target.dimension();
         if (fieldInfo.getVectorDimension() != queryDimension) {
             throw new IllegalArgumentException(
                 "vector query dimension: " + queryDimension + " differs from field dimension: " + fieldInfo.getVectorDimension()
@@ -465,12 +476,19 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int k = knnCollector.k();
         int numCands = k;
         float visitRatio = dynamicVisitRatio;
+        QueryTransformCache transformCache = QueryTransformCache.NONE;
         // Search strategy may be null if this is being called from checkIndex (e.g. from a test)
         if (knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfSearchStrategy) {
             visitRatio = ivfSearchStrategy.getVisitRatio();
             numCands = ivfSearchStrategy.getNumCands();
             k = ivfSearchStrategy.getK();
+            transformCache = ivfSearchStrategy.getQueryTransformCache();
         }
+        // the query target, with the transformations of its vector shared across the leaves of the query, if any
+        final QueryTarget queryTarget = switch (target) {
+            case QueryTarget.FloatQuery fq -> new QueryTarget.FloatQuery(fq.vector(), transformCache);
+            case QueryTarget.ByteQuery bq -> new QueryTarget.ByteQuery(bq.vector(), transformCache);
+        };
 
         if (visitRatio == dynamicVisitRatio) {
             visitRatio = Math.min(
@@ -721,6 +739,31 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * @return centroid data, or {@code null} if unavailable
      */
     public abstract CentroidData<?> readCentroidData(String fieldName) throws IOException;
+
+    /**
+     * Reads the posting offsets written by {@link FlatCentroidIndexWriter}. The table immediately precedes
+     * the raw centroids and includes a parent ordinal per entry only when the index has parent centroids.
+     */
+    protected final long[] readPostingListOffsets(E entry, KnnVectorValues values, IndexInput centroidSlice, long rawCentroidsSize)
+        throws IOException {
+        // Skip the per-slice counts and the vector-to-centroid lookup to reach the parent count.
+        int numVectors = values == null ? 0 : getNumberOfVectors(entry, values, centroidSlice, null);
+        int numCentroids = entry.numCentroids();
+        centroidSlice.skipBytes(DirectWriter.bytesRequired(numVectors, DirectWriter.bitsRequired(numCentroids)));
+        boolean hasParents = centroidSlice.readVInt() > 0;
+        long offsetTableEntrySize = 2L * Long.BYTES + (hasParents ? Integer.BYTES : 0);
+        centroidSlice.seek(centroidSlice.length() - rawCentroidsSize - offsetTableEntrySize * numCentroids);
+
+        long[] offsets = new long[numCentroids];
+        for (int i = 0; i < numCentroids; i++) {
+            offsets[i] = centroidSlice.readLong();
+            centroidSlice.readLong(); // length
+            if (hasParents) {
+                centroidSlice.readInt(); // parent ordinal
+            }
+        }
+        return offsets;
+    }
 
     /**
      * Container for centroid data read from an existing segment. The centroid vectors are

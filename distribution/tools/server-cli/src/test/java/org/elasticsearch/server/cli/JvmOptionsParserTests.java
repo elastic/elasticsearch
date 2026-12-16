@@ -392,6 +392,35 @@ public class JvmOptionsParserTests extends ESTestCase {
         }
     }
 
+    public void testJitCompilerOptions() {
+        var expected = List.of(
+            "-XX:CompileCommand=quiet",
+            "-XX:CompileCommand=dontinline,java.nio.*::putArray",
+            "-XX:CompileCommand=dontinline,java.nio.*::putBuffer",
+            "-XX:CompileCommand=dontinline,java.nio.*::getArray"
+        );
+        assertThat(SystemJvmOptions.maybeAddJitCompilerOptions(true).toList(), equalTo(expected));
+        assertThat(SystemJvmOptions.maybeAddJitCompilerOptions(false).toList(), empty());
+    }
+
+    public void testTrimNativeHeap() {
+        Runtime.Version experimental = Runtime.Version.parse(randomFrom("21.0.1", "21.0.2", "22"));
+        assertThat(
+            SystemJvmOptions.maybeTrimNativeHeap(true, true, experimental).toList(),
+            equalTo(List.of("-XX:+UnlockExperimentalVMOptions", "-XX:TrimNativeHeapInterval=3600000"))
+        );
+        Runtime.Version product = Runtime.Version.parse(randomFrom("21.0.3", "21.0.4", "22.0.1", "23", "25.0.1"));
+        assertThat(
+            SystemJvmOptions.maybeTrimNativeHeap(true, true, product).toList(),
+            equalTo(List.of("-XX:TrimNativeHeapInterval=3600000"))
+        );
+
+        Runtime.Version withOption = randomFrom(experimental, product);
+        assertThat(SystemJvmOptions.maybeTrimNativeHeap(false, true, withOption).toList(), empty());
+        assertThat(SystemJvmOptions.maybeTrimNativeHeap(true, false, withOption).toList(), empty());
+        assertThat(SystemJvmOptions.maybeTrimNativeHeap(true, true, Runtime.Version.parse("21")).toList(), empty());
+    }
+
     public void testCommandLineDistributionType() {
         var sysprops = new HashMap<>(testSysprops);
         sysprops.put("es.distribution.type", "testdistro");

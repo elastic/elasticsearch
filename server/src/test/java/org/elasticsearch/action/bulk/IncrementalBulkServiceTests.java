@@ -418,6 +418,11 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                     assertThat(t.getStackTrace().length, equalTo(0));
                 }
                 assertThat(item.getFailure().getId(), equalTo(expected.getFailure().getId()));
+                assertThat(item.getFailure().getIndex(), equalTo(expected.getFailure().getIndex()));
+                assertThat(item.getFailure().getSeqNo(), equalTo(expected.getFailure().getSeqNo()));
+                assertThat(item.getFailure().getTerm(), equalTo(expected.getFailure().getTerm()));
+                assertThat(item.getFailure().isAborted(), equalTo(expected.getFailure().isAborted()));
+                assertThat(item.getFailure().getFailureStoreStatus(), equalTo(expected.getFailure().getFailureStoreStatus()));
             } else {
                 assertThat(item, sameInstance(expected));
             }
@@ -514,7 +519,11 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                                 XContentLocation.UNKNOWN,
                                 "failed to parse [" + id + "]",
                                 new IllegalArgumentException("malformed value")
-                            )
+                            ),
+                        randomNonNegativeLong(),
+                        randomNonNegativeLong(),
+                        randomBoolean(),
+                        randomFrom(IndexDocFailureStoreStatus.values())
                     )
                 );
             } else {

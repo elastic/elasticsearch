@@ -240,6 +240,8 @@ public class IncrementalBulkService {
             final BulkItemResponse[] items = response.getItems();
             // the offsets of each distinct cause in the serialized causes
             final Map<Exception, int[]> offsets = new IdentityHashMap<>();
+            // uses plain heap-based buffers (which don't have to be closed) per request, instead of pooled ones, because the pooled ones
+            // reserve in 16KiB increments which is too much
             final BytesStreamOutput out = new BytesStreamOutput();
             final BytesReference serializedCauses;
             try {
@@ -269,16 +271,18 @@ public class IncrementalBulkService {
                         final int[] causeBounds = offsets.get(cause);
                         return new SerializedException(serializedCauses.slice(causeBounds[0], causeBounds[1]));
                     });
-                    // The status cannot be derived from the stand-in, so it is given explicitly. The constructor that takes it leaves
-                    // the sequence number, primary term and aborted flag unset, which is fine since the REST response renders none of
-                    // them, and nothing else reads this response.
+                    // a copy of the failure with the stand-in as its cause, and the status given explicitly since it cannot be derived
+                    // from the stand-in
                     final BulkItemResponse.Failure compactFailure = new BulkItemResponse.Failure(
                         failure.getIndex(),
                         failure.getId(),
                         standIn,
-                        failure.getStatus()
+                        failure.getStatus(),
+                        failure.getSeqNo(),
+                        failure.getTerm(),
+                        failure.isAborted(),
+                        failure.getFailureStoreStatus()
                     );
-                    compactFailure.setFailureStoreStatus(failure.getFailureStoreStatus());
                     compactFailure.setFailureStoreCause(failure.getFailureStoreCause());
                     compactItems[i] = BulkItemResponse.failure(item.getItemId(), item.getOpType(), compactFailure);
                 } else {
@@ -296,7 +300,9 @@ public class IncrementalBulkService {
          */
         synchronized BulkResponse build() {
             assert hasReferences() : "already released";
-            return new RefCountedBulkResponse(BulkResponse.combine(responses), this::decRef);
+            final BulkResponse response = new RefCountedBulkResponse(BulkResponse.combine(responses), this::decRef);
+            responses.clear();
+            return response;
         }
 
         /**

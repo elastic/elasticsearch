@@ -61,7 +61,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     /**
      * A file of this format: a first line naming the {@link ItemsShape} of {@code items}, then one line per row, its values
      * separated by tabs and {@code \N} for a null. A list {@code items} is {@code []} when empty, else its elements separated
-     * by {@code |}, each {@code \N} or {@code <qty>,<sku>}; a keyword {@code items} is {@code x}; an absent one is not written.
+     * by {@code |}, each {@code \N} or {@code <qty>,<sku>,<tags>} with the tags separated by {@code ;}; a keyword {@code items} is {@code x}; an absent one is not written.
      */
     static final class RowsObject extends AbstractTestStorageObject {
         private final byte[] bytes;
@@ -125,7 +125,15 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             } else {
                 List<String> elements = new ArrayList<>();
                 for (Element element : row.items()) {
-                    elements.add(element == null ? NULL : text(element.qty()) + "," + text(element.sku()));
+                    elements.add(
+                        element == null
+                            ? NULL
+                            : text(element.qty())
+                                + ","
+                                + text(element.sku())
+                                + ","
+                                + (element.tags() == null ? NULL : String.join(";", element.tags()))
+                    );
                 }
                 out.append(String.join("|", elements));
             }
@@ -162,7 +170,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                         items.add(null);
                     } else {
                         String[] children = element.split(",", -1);
-                        items.add(new Element(children[0].equals(NULL) ? null : Long.valueOf(children[0]), nullable(children[1])));
+                        List<String> tags = children[2].equals(NULL) ? null : List.of(children[2].split(";", -1));
+                        items.add(new Element(children[0].equals(NULL) ? null : Long.valueOf(children[0]), nullable(children[1]), tags));
                     }
                 }
             }
@@ -277,6 +286,10 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         if (expansion != null && expansion.children().containsKey(name)) {
             return expansion.children().get(name).dataType();
         }
+        if (expansion != null && name.startsWith(expansion.column() + ".")) {
+            // Below the column but not described: no value is read for it, so it is null on every row.
+            return DataType.NULL;
+        }
         DatasetField column = fileColumn(name);
         if (column == null || column.kind() != DatasetField.Kind.VALUE) {
             throw new IllegalArgumentException("no column [" + name + "]");
@@ -289,6 +302,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         for (String name : projection) {
             if (expansion != null && expansion.children().containsKey(name)) {
                 values.add(childValue(element, name.substring(expansion.column().length() + 1)));
+            } else if (expansion != null && name.startsWith(expansion.column() + ".")) {
+                values.add(null);
             } else {
                 values.add(fileValue(row, name));
             }
@@ -397,6 +412,9 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                     }
                     return builder.build();
                 }
+            }
+            case NULL -> {
+                return blockFactory.newConstantNullBlock(rows.size());
             }
             default -> throw new IllegalArgumentException("cannot read a column of type [" + type + "]");
         }

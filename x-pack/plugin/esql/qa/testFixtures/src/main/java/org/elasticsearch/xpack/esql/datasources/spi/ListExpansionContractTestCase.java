@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * The behaviour every {@link FormatReader} that implements {@link FormatReader#withExpansion} must have, whatever the format.
@@ -39,7 +40,7 @@ import java.util.Map;
  * the contract.
  * <p>
  * Every file has the columns of {@link #FILE_SCHEMA}: {@code id} and {@code name}, and {@code items}, a list of structs whose
- * elements have the children {@code qty} and {@code sku}, unless a test asks for a file where {@code items} has another
+ * elements have the children {@code qty}, {@code sku} and {@code tags}, a list of keywords, unless a test asks for a file where {@code items} has another
  * {@link ItemsShape}.
  */
 public abstract class ListExpansionContractTestCase extends ESTestCase {
@@ -54,7 +55,14 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
             DatasetField.struct(
                 "element",
                 true,
-                Map.of("qty", DatasetField.value("qty", DataType.LONG, true), "sku", DatasetField.value("sku", DataType.KEYWORD, true))
+                Map.of(
+                    "qty",
+                    DatasetField.value("qty", DataType.LONG, true),
+                    "sku",
+                    DatasetField.value("sku", DataType.KEYWORD, true),
+                    "tags",
+                    DatasetField.list("tags", true, DatasetField.value("element", DataType.KEYWORD, true))
+                )
             )
         )
     );
@@ -65,7 +73,12 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
     /**
      * One element of {@code items}; a null child is a missing value.
      */
-    public record Element(@Nullable Long qty, @Nullable String sku) {}
+    public record Element(@Nullable Long qty, @Nullable String sku, @Nullable List<String> tags) {
+        /** An element whose {@code tags} is null. */
+        public Element(@Nullable Long qty, @Nullable String sku) {
+            this(qty, sku, null);
+        }
+    }
 
     /**
      * One row of a file. {@code items} is null for a null list, and holds a null entry for a null element.
@@ -94,18 +107,29 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * The context of a read; a format that needs more than the projection, the row limit and the read schema adds it here.
+     * The context of a read; a format that needs more than the projection, the row limit, the read schema and the warning
+     * sink adds it here.
      *
      * @param readSchema {@code null} unless a test passes one
+     * @param warnings   where the read's warnings go, which some cases assert on
      */
-    protected FormatReadContext readContext(List<String> projection, int rowLimit, @Nullable List<DatasetField> readSchema) {
+    protected FormatReadContext readContext(
+        List<String> projection,
+        int rowLimit,
+        @Nullable List<DatasetField> readSchema,
+        Consumer<String> warnings
+    ) {
         return FormatReadContext.builder()
             .projectedColumns(projection)
             .batchSize(randomIntBetween(1, 3))
             .rowLimit(rowLimit)
             .readSchema(readSchema)
+            .informationalWarningSink(warnings)
             .build();
     }
+
+    /** The warnings of every read of this test, in order. */
+    private final List<String> warnings = new ArrayList<>();
 
     /** A block factory for formats that need one, which charges no breaker. */
     protected static BlockFactory blockFactory() {
@@ -307,6 +331,28 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
         }
     }
 
+    /**
+     * A name below the column that the description does not hold, here {@code tags}, a list inside the element that the
+     * file has, reads null on every element row, without failing or warning, while the described children beside it read
+     * as usual. A read schema that lists it lists it with the unsupported type.
+     */
+    public void testANameBelowTheColumnThatTheDescriptionDoesNotHoldReadsNull() throws IOException {
+        StorageObject file = writeFile(
+            List.of(
+                new Row(1, "a", elements(new Element(10L, "x", List.of("t1", "t2")), new Element(20L, "y", List.of("t3")))),
+                new Row(2, "b", elements(new Element(30L, "z", null)))
+            )
+        );
+        List<String> projection = List.of("id", "items.qty", "items.tags");
+        List<List<Object>> expected = List.of(row(1L, 10L, null), row(1L, 20L, null), row(2L, 30L, null));
+        List<DatasetField> readSchema = List.of(FILE_SCHEMA.get(0), DatasetField.value("items.tags", DataType.UNSUPPORTED, true));
+        try (FormatReader reader = newReader(); FormatReader expanding = reader.withExpansion(List.of(items("qty")))) {
+            assertEquals(expected, read(expanding, file, projection, FormatReader.NO_LIMIT));
+            assertEquals("with a read schema", expected, read(expanding, file, projection, FormatReader.NO_LIMIT, readSchema));
+        }
+        assertEquals(List.of(), warnings);
+    }
+
     public void testNoColumnsReadsTheFileRowsUnchanged() throws IOException {
         StorageObject file = writeFile(
             List.of(new Row(1, "a", elements(element(1L, "p"), element(2L, "q"))), new Row(2, "b", null), new Row(3, "c", elements()))
@@ -344,7 +390,7 @@ public abstract class ListExpansionContractTestCase extends ESTestCase {
         @Nullable List<DatasetField> readSchema
     ) throws IOException {
         List<List<Object>> rows = new ArrayList<>();
-        try (CloseableIterator<Page> pages = reader.read(file, readContext(projection, rowLimit, readSchema))) {
+        try (CloseableIterator<Page> pages = reader.read(file, readContext(projection, rowLimit, readSchema, warnings::add))) {
             while (pages.hasNext()) {
                 Page page = pages.next();
                 try {

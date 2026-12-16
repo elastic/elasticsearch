@@ -503,6 +503,25 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
+    /** A header of packed levels that says more groups than the page can hold, also where the byte count wraps around. */
+    public void testPackedRunLongerThanThePageIsRefused() {
+        byte[] wrapsNegative = { (byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08, 0, 0, 0 };
+        // 0x55555556 groups of 3 bits: the byte count wraps to 2.
+        byte[] wrapsSmall = { (byte) 0xAD, (byte) 0xD5, (byte) 0xAA, (byte) 0xD5, 0x0A, 0, 0, 0 };
+        for (byte[] levels : List.of(wrapsNegative, wrapsSmall)) {
+            DefinitionLevelDecoder flat = new DefinitionLevelDecoder();
+            flat.init(ByteBuffer.wrap(levels), 4, false);
+            DefinitionLevelDecoder strict = new DefinitionLevelDecoder();
+            strict.init(ByteBuffer.wrap(levels), 4, 2, false);
+            for (DefinitionLevelDecoder decoder : List.of(flat, strict)) {
+                WordMask below = new WordMask();
+                below.reset(8);
+                Exception e = expectThrows(IllegalArgumentException.class, () -> decoder.readBatch(8, below, 0));
+                assertEquals("Truncated bit-packed level data", e.getMessage());
+            }
+        }
+    }
+
     // --- helpers ---
 
     /**

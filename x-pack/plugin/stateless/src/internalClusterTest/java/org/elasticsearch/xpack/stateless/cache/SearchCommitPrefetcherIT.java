@@ -70,6 +70,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.blobcache.BlobCacheUtils.toPageAlignedSize;
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING;
@@ -1112,6 +1113,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -1124,6 +1126,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);

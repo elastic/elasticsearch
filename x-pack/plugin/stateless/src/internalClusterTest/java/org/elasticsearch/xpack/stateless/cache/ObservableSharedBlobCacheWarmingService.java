@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -84,6 +85,11 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
     /// Fired synchronously after each warming call returns (i.e. after the store ref is released).
     private volatile Runnable warmCacheReturnedCallback = null;
 
+    /// When set, runs on a generic thread once the recovery's wait on warming has ended and before the recovery resumes, so a test can keep
+    /// the recovery (and with it the shard and its store) alive for as long as it needs. Only honoured while
+    /// [#setAwaitWarmingForSearchRecovery] is on.
+    private volatile Runnable beforeSearchRecoveryResumesCallback = null;
+
     public ObservableSharedBlobCacheWarmingService(
         StatelessSharedBlobCacheService cacheService,
         ThreadPool threadPool,
@@ -102,6 +108,10 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
 
     public void setWarmCacheReturnedCallback(Runnable callback) {
         this.warmCacheReturnedCallback = callback;
+    }
+
+    public void setBeforeSearchRecoveryResumesCallback(Runnable callback) {
+        this.beforeSearchRecoveryResumesCallback = callback;
     }
 
     /// The blobs whose region 0 was prewarmed before reading BCC headers, one entry per prewarm.
@@ -155,6 +165,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
         final var gate = searchWarmingCompletionGate.get();
@@ -177,6 +188,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             warmingRatioProvider,
             endTargetsToWarm,
             onShardOpenReady,
+            recoveryCancelled,
             wrapWarmingListener(Type.SEARCH, commit, effectiveListener)
         );
         var callback = warmCacheReturnedCallback;
@@ -229,6 +241,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             // Deliberately hold shardOpenReadyListener until all warming (and warmingCompletedListeners) finish so tests
             // can install an object-store ban before recovery resumes; with onShardOpenReady disabled, runBefore
             // serializes both listeners on a single generic thread.
+            final var recoveryCancelled = new AtomicBoolean();
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -236,13 +249,21 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
+                recoveryCancelled::get,
                 searchRecoveryWarmingListener(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
                     clusterStateSupplier,
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
-                    ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
+                    recoveryCancelled,
+                    ActionListener.runBefore(fullWarmingListener, () -> {
+                        final var beforeResumes = beforeSearchRecoveryResumesCallback;
+                        if (beforeResumes != null) {
+                            beforeResumes.run();
+                        }
+                        shardOpenReadyListener.onResponse(null);
+                    })
                 )
             );
         } else {

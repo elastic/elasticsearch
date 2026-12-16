@@ -63,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static java.lang.Math.ceilDiv;
 import static org.elasticsearch.blobcache.BlobCacheUtils.toPageAlignedSize;
@@ -492,6 +493,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onShardOpenReady,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> fullWarmingListener
         ) {
             final var currentHold = hold.get();
@@ -507,6 +509,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
                 warmingRatioProvider,
                 endTargetsToWarm,
                 onShardOpenReady,
+                recoveryCancelled,
                 held ? fullWarmingListener.delegateFailure((l, ignored) -> currentHold.addListener(l)) : fullWarmingListener
             );
         }

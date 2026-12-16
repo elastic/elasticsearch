@@ -83,6 +83,6 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         ActionListener<Void> listener
     ) {
-        warmingService.warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, listener);
+        warmingService.warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, () -> false, listener);
     }
 }

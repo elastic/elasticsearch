@@ -69,7 +69,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
 
     private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
 
-    private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
+    static CircuitBreaker segmentBuildBreaker(long limitBytes) {
         Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
         // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
         BreakerSettings breakerSettings = new BreakerSettings(
@@ -284,5 +284,23 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
             assertThat(breaker.getUsed(), equalTo(0L));
             assertThat(breaker.getTrippedCount(), greaterThan(0L));
         }
+    }
+
+    /** Flushes summing their samples hold them on the breaker until a merge learns the shard's W from their sum. */
+    public void testMergeReleasesTheSumItLearnsFrom() throws IOException {
+        CircuitBreaker breaker = roomyBreaker();
+        try (Directory raw = newDirectory()) {
+            Directory dir = keepOpenDirectory(raw);
+            try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
+                // each learns its own W, but from too few vectors to share it, so their sum completes the sample
+                flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+                assertThat("the sum so far", breaker.getUsed(), greaterThan(0L));
+                flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+                assertThat("the pending sum", breaker.getUsed(), greaterThan(0L));
+                w.forceMerge(1);
+                assertThat(breaker.getUsed(), equalTo(0L));
+            }
+        }
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
     }
 }

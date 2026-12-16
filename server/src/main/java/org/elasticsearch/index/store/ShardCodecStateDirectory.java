@@ -55,10 +55,18 @@ public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory 
      * returned unchanged. Idempotent.
      */
     public static Directory wrap(Directory directory) {
-        if (unwrap(directory, ShardCodecStateDirectory.class) != null) {
+        if (isWrapped(directory)) {
             return directory;
         }
         return new ShardCodecStateDirectory(directory);
+    }
+
+    /**
+     * Whether {@code directory} is wrapped, so that {@link #getOrCreate} returns the shard's state rather than one shared with
+     * nobody. A state that only pays off when shared, at a cost to each caller, can skip that work when it isn't.
+     */
+    public static boolean isWrapped(Directory directory) {
+        return unwrap(directory, ShardCodecStateDirectory.class) != null;
     }
 
     /**

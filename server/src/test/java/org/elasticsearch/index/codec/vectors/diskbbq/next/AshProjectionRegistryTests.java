@@ -11,8 +11,13 @@ package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.List;
@@ -40,7 +45,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
 
     /** A registry of its own: the directory is not a shard's, see {@link AshProjectionRegistry#of}. */
     private static AshProjectionRegistry registry() {
-        return AshProjectionRegistry.of(new ByteBuffersDirectory());
+        return AshProjectionRegistry.of(ShardCodecStateDirectory.wrap(new ByteBuffersDirectory()));
     }
 
     private static AshProjectionMatrix learned(int nDims, int trainingSampleSize) {
@@ -131,13 +136,21 @@ public class AshProjectionRegistryTests extends ESTestCase {
             AshProjectionRegistry registry = registry();
             long empty = registry.ramBytesUsed();
             assertThat(registry.startedAccumulator("f"), isEmpty());
-            SecondMomentAccumulator accumulator = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE).orElseThrow();
-            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresentWith(sameInstance(accumulator)));
+            SecondMomentAccumulator accumulator = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE)
+                .orElseThrow();
+            assertThat(
+                registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE),
+                isPresentWith(sameInstance(accumulator))
+            );
             assertThat(registry.startedAccumulator("f"), isPresentWith(sameInstance(accumulator)));
             assertThat(registry.ramBytesUsed() - empty, greaterThanOrEqualTo(accumulator.ramBytesUsed()));
 
             registry.offer("f", learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
-            assertThat("not shared", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresentWith(sameInstance(accumulator)));
+            assertThat(
+                "not shared",
+                registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE),
+                isPresentWith(sameInstance(accumulator))
+            );
 
             AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
             if (replace) {
@@ -145,18 +158,58 @@ public class AshProjectionRegistryTests extends ESTestCase {
             } else {
                 registry.offer("f", full, FULL_SAMPLE);
             }
-            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE), isEmpty());
             assertThat(registry.startedAccumulator("f"), isEmpty());
             assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
         }
     }
 
     private static AshProjectionRegistry.PendingSum pendingSum() {
+        return pendingSum(NoopCircuitBreaker.INSTANCE);
+    }
+
+    /** A pending sum whose matrix is reserved on {@code breaker}, as an accumulator hands it off. */
+    private static AshProjectionRegistry.PendingSum pendingSum(CircuitBreaker breaker) {
+        float[] secondMoment = new float[DIMS * DIMS];
+        long bytes = RamUsageEstimator.sizeOf(secondMoment);
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "test");
+        Releasable reservation = Releasables.assertOnce(() -> breaker.addWithoutBreaking(-bytes));
         return new AshProjectionRegistry.PendingSum(
-            new SecondMomentAccumulator.Completed(new float[DIMS * DIMS], FULL_SAMPLE),
+            new SecondMomentAccumulator.Completed(secondMoment, FULL_SAMPLE, reservation),
             DIMS,
             N_DIMS
         );
+    }
+
+    /**
+     * A pending sum keeps its reservation until a merge that took it closes it, or sharing a W drops it, whether it was
+     * pending first or completed after.
+     */
+    public void testPendingSumIsReleasedOnceDropped() {
+        CircuitBreaker breaker = ESNextDiskASHSegmentBuildBreakerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        AshProjectionRegistry registry = registry();
+        AshProjectionRegistry.PendingSum pending = pendingSum(breaker);
+        long bytes = breaker.getUsed();
+        registry.completed("f", pending);
+        assertThat(breaker.getUsed(), equalTo(bytes));
+        if (randomBoolean()) {
+            AshProjectionRegistry.PendingSum taken = registry.takePendingSum("f", DIMS, N_DIMS).orElseThrow();
+            assertThat("held by the merge learning from it", breaker.getUsed(), equalTo(bytes));
+            taken.sum().close();
+            registry.abandonPendingSum("f");
+        } else {
+            registry.offer("f", learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+        registry.offer("f", learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
+        registry.completed("f", pendingSum(breaker));
+        assertThat("completed after a W is shared", breaker.getUsed(), equalTo(0L));
+    }
+
+    /** A registry that isn't a shard's, its directory unwrapped, starts no accumulator. */
+    public void testUnsharedRegistryStartsNoAccumulator() {
+        AshProjectionRegistry registry = AshProjectionRegistry.of(new ByteBuffersDirectory());
+        assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE), isEmpty());
     }
 
     /**
@@ -166,34 +219,38 @@ public class AshProjectionRegistryTests extends ESTestCase {
     public void testPendingSumIsTakenOnce() {
         AshProjectionRegistry registry = registry();
         long empty = registry.ramBytesUsed();
-        registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE).orElseThrow();
+        registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE).orElseThrow();
         AshProjectionRegistry.PendingSum pending = pendingSum();
         registry.completed("f", pending);
         assertThat(
             registry.ramBytesUsed(),
             equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + RamUsageEstimator.sizeOf(pending.sum().secondMoment()))
         );
-        assertThat("none while a sum is pending", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+        assertThat(
+            "none while a sum is pending",
+            registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE),
+            isEmpty()
+        );
         assertThat("of another shape", registry.takePendingSum("f", DIMS, N_DIMS + 1), isEmpty());
 
         List<AshProjectionRegistry.PendingSum> taken = new CopyOnWriteArrayList<>();
         startInParallel(randomIntBetween(2, 4), i -> registry.takePendingSum("f", DIMS, N_DIMS).ifPresent(taken::add));
         assertThat(taken, contains(sameInstance(pending)));
         assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
-        assertThat("while W is learned", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+        assertThat("while W is learned", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE), isEmpty());
         assertThat("the marker's entry", registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY));
 
         if (randomBoolean()) {
             AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
             registry.offer("f", full, FULL_SAMPLE);
             assertThat(shared(registry), isPresentWith(sameInstance(full)));
-            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE), isEmpty());
             assertThat(registry.startedAccumulator("f"), isEmpty());
             assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
         } else {
             registry.abandonPendingSum("f");
             assertThat(registry.ramBytesUsed(), equalTo(empty));
-            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresent());
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE), isPresent());
         }
         assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
     }

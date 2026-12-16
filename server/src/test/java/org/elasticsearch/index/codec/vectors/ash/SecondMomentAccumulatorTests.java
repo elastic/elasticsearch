@@ -11,6 +11,9 @@ package org.elasticsearch.index.codec.vectors.ash;
 
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.CheckedIntFunction;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator.Batch;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator.Completed;
@@ -50,7 +53,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     private static final long BUFFER_BYTES = RamUsageEstimator.sizeOf(new float[BUFFER_ROWS * DIM]);
 
     private static SecondMomentAccumulator accumulator(int required, List<Completed> completed) {
-        return new SecondMomentAccumulator(DIM, required, completed::add);
+        return new SecondMomentAccumulator(DIM, required, completed::add, NoopCircuitBreaker.INSTANCE);
     }
 
     /** Projects to half the dimensions, without Procrustes iterations; flushes of up to {@code 10 x dims} deposit all vectors. */
@@ -186,7 +189,12 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     public void testDiscardsASumWithoutVariance() {
         AsymmetricHashingQuantizer quantizer = quantizer();
         int required = randomIntBetween(2 * quantizer.nDims(DIM), 2 * MAX_FLUSH_ROWS);
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(DIM, required, sum -> fail("handed off"));
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            DIM,
+            required,
+            sum -> fail("handed off"),
+            NoopCircuitBreaker.INSTANCE
+        );
         for (int deposited = 0; deposited < required;) {
             Flush flush = Flush.ofCentroid(randomIntBetween(1, Math.min(required - 1, MAX_FLUSH_ROWS)));
             flush.addTo(accumulator, quantizer);
@@ -201,7 +209,12 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     public void testIgnoresFlushesWithAFullSample() {
         AsymmetricHashingQuantizer quantizer = quantizer();
         int required = randomIntBetween(2 * quantizer.nDims(DIM), MAX_FLUSH_ROWS);
-        SecondMomentAccumulator untouched = new SecondMomentAccumulator(DIM, required, sum -> fail("handed off"));
+        SecondMomentAccumulator untouched = new SecondMomentAccumulator(
+            DIM,
+            required,
+            sum -> fail("handed off"),
+            NoopCircuitBreaker.INSTANCE
+        );
         Flush.ofRandom(randomIntBetween(required, 2 * required)).addTo(untouched, quantizer);
         assertThat(untouched.ramBytesUsed(), equalTo(SHALLOW_BYTES));
     }
@@ -474,5 +487,79 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             assertSecondMomentOf(flushes, quantizer, completed.getFirst());
         }
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+    }
+
+    /** The breaker holds what the accumulator counts as used, and {@code completedBytes} of sums handed off and not closed. */
+    private static void assertReserved(CircuitBreaker breaker, SecondMomentAccumulator accumulator, long completedBytes) {
+        assertThat(breaker.getUsed(), equalTo(accumulator.ramBytesUsed() - SHALLOW_BYTES + completedBytes));
+    }
+
+    /**
+     * At each step the breaker holds what the accumulator counts as used; a handed-off sum keeps its reservation until
+     * closed, and a discarded accumulator releases all of it, a batch building once its build ends.
+     */
+    public void testReservesWhatItHolds() {
+        AsymmetricHashingQuantizer quantizer = quantizer();
+        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(1024L * 1024 * 1024);
+        List<Completed> completed = new ArrayList<>();
+        int required = randomIntBetween(BATCH_ROWS, 4 * BUFFER_ROWS);
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(DIM, required, completed::add, breaker);
+        boolean discard = randomBoolean();
+        int steps = randomIntBetween(1, 20);
+        while (completed.isEmpty() && (discard == false || steps-- > 0)) {
+            Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
+            if (randomBoolean()) {
+                Optional<Batch> batch = flush.depositIn(accumulator, quantizer);
+                assertReserved(breaker, accumulator, 0);
+                if (batch.isPresent() && discard && randomBoolean()) {
+                    accumulator.discard();
+                    assertThat("the batch building", breaker.getUsed(), equalTo(buildingBytes(batch.get())));
+                    accumulator.sum(quantizer, batch.get());
+                    break;
+                }
+                batch.ifPresent(b -> accumulator.sum(quantizer, b));
+            } else {
+                accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
+            }
+            assertReserved(breaker, accumulator, completed.isEmpty() ? 0 : SUM_BYTES);
+        }
+        if (completed.isEmpty()) {
+            accumulator.discard();
+        } else {
+            assertThat("the completed sum keeps its reservation", breaker.getUsed(), equalTo(SUM_BYTES));
+            completed.getFirst().close();
+        }
+        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** A refused reservation discards the accumulator, releasing all it reserved, and rethrows; later flushes add nothing. */
+    public void testRefusedReservationReleasesEverything() {
+        AsymmetricHashingQuantizer quantizer = quantizer();
+        // less than a first batch building needs, so a reservation is refused before the sample completes
+        CircuitBreaker breaker = AsymmetricHashingQuantizerTests.segmentBuildBreaker(
+            randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS))
+        );
+        List<Completed> completed = new ArrayList<>();
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(DIM, 4 * BUFFER_ROWS, completed::add, breaker);
+        boolean refused = false;
+        while (refused == false) {
+            Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
+            try {
+                if (randomBoolean()) {
+                    flush.addTo(accumulator, quantizer);
+                } else {
+                    accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
+                }
+                assertReserved(breaker, accumulator, 0);
+            } catch (CircuitBreakingException e) {
+                refused = true;
+            }
+        }
+        assertThat(completed, empty());
+        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+        assertThat(breaker.getUsed(), equalTo(0L));
+        Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).addTo(accumulator, quantizer);
+        assertThat("discarded", breaker.getUsed(), equalTo(0L));
     }
 }

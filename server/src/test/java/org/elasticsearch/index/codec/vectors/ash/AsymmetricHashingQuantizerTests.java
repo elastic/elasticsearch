@@ -1745,7 +1745,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     /** A segment build breaker that refuses reservations over {@code limitBytes}. */
     private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
 
-    private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
+    static CircuitBreaker segmentBuildBreaker(long limitBytes) {
         Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
         // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
         BreakerSettings breakerSettings = new BreakerSettings(

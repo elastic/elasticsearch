@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.diskbbq.next;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
@@ -46,11 +47,17 @@ final class AshProjectionRegistry implements Accountable {
         INSTANCE
     }
 
-    private AshProjectionRegistry() {}
+    // whether this is the shard's registry, rather than one of a writer whose directory isn't wrapped
+    private final boolean shardState;
+
+    private AshProjectionRegistry(boolean shardState) {
+        this.shardState = shardState;
+    }
 
     /** Returns the registry of the shard that {@code directory}, a segment's {@code SegmentInfo.dir}, belongs to. */
     static AshProjectionRegistry of(Directory directory) {
-        return ShardCodecStateDirectory.getOrCreate(directory, AshProjectionRegistry.class, AshProjectionRegistry::new);
+        boolean shardState = ShardCodecStateDirectory.isWrapped(directory);
+        return ShardCodecStateDirectory.getOrCreate(directory, AshProjectionRegistry.class, () -> new AshProjectionRegistry(shardState));
     }
 
     /** Returns the field's shared W, if it has one that projects {@code originalDim} to {@code nDims}. */
@@ -78,9 +85,20 @@ final class AshProjectionRegistry implements Accountable {
      * projects {@code originalDim} to {@code nDims} nor a pending sum; or empty. Its completed sum becomes the field's
      * pending sum, see {@link #takePendingSum}, and once any W is shared, the accumulator is discarded. An accumulator that
      * discards its sum, which has no variance, stays registered, so the field's flushes train as before, until a W is
-     * shared by a merge or a large flush, which removes it, or the shard restarts.
+     * shared by a merge or a large flush, which removes it, or the shard restarts. A new accumulator reserves its memory on
+     * {@code breaker}. A registry that isn't the shard's, whose directory isn't wrapped, starts none: no other flush would add
+     * to it, and no merge would learn from its sum.
      */
-    Optional<SecondMomentAccumulator> accumulator(String field, int originalDim, int nDims, int requiredSampleSize) {
+    Optional<SecondMomentAccumulator> accumulator(
+        String field,
+        int originalDim,
+        int nDims,
+        int requiredSampleSize,
+        CircuitBreaker breaker
+    ) {
+        if (shardState == false) {
+            return Optional.empty();
+        }
         // a W is shared, or a sum pending, before its field's accumulator is removed, so none is created after that
         return Optional.ofNullable(
             accumulators.computeIfAbsent(
@@ -90,7 +108,8 @@ final class AshProjectionRegistry implements Accountable {
                     : new SecondMomentAccumulator(
                         originalDim,
                         requiredSampleSize,
-                        sum -> completed(f, new PendingSum(sum, originalDim, nDims))
+                        sum -> completed(f, new PendingSum(sum, originalDim, nDims)),
+                        breaker
                     )
             )
         );
@@ -103,11 +122,12 @@ final class AshProjectionRegistry implements Accountable {
 
     /** Makes a completed sum the field's pending sum, and removes its accumulator, unless a W was shared meanwhile. */
     void completed(String field, PendingSum pending) {
-        pendingSums.put(field, pending);
+        Pending previous = pendingSums.put(field, pending);
+        assert previous == null : "a field's accumulator starts only without a pending sum";
         accumulators.remove(field);
         // a W shared meanwhile dropped the pending sums before this one was put
-        if (shared(field, pending.originalDim(), pending.nDims()).isPresent()) {
-            pendingSums.remove(field, pending);
+        if (shared(field, pending.originalDim(), pending.nDims()).isPresent() && pendingSums.remove(field, pending)) {
+            pending.sum().close();
         }
     }
 
@@ -115,6 +135,7 @@ final class AshProjectionRegistry implements Accountable {
      * Takes the field's pending sum, if it has one of a field that projects {@code originalDim} to {@code nDims}, for a merge
      * to learn W from; only one merge gets it. A marker takes the sum's place while the merge learns W, so the field's
      * flushes start no new accumulator, until the merge shares a W ({@link #offer}) or calls {@link #abandonPendingSum}.
+     * The merge closes the sum once it has learned from it, or failed to.
      */
     Optional<PendingSum> takePendingSum(String field, int originalDim, int nDims) {
         if (pendingSums.get(field) instanceof PendingSum pending
@@ -136,7 +157,9 @@ final class AshProjectionRegistry implements Accountable {
         if (accumulator != null) {
             accumulator.discard();
         }
-        pendingSums.remove(field);
+        if (pendingSums.remove(field) instanceof PendingSum pending) {
+            pending.sum().close();
+        }
     }
 
     /**

@@ -322,6 +322,16 @@ public final class AsymmetricHashingQuantizer {
         return (floats + ints) * Float.BYTES;
     }
 
+    /**
+     * An upper bound of the bytes that {@link #learnedFromSecondMoment} holds at once, beyond the second-moment matrix it is
+     * given: the subspace iteration and its orthonormalization, and the rotation, as counted in {@link #trainingBytes}.
+     */
+    static long secondMomentLearningBytes(int originalDim, int nDims) {
+        long d = originalDim;
+        long k = nDims;
+        return (4 * d * k + k * k + d * k) * Float.BYTES;
+    }
+
     /** An upper bound of the bytes that {@link #sampledRetainedEnergy} holds at once. */
     static long sampledEnergyBytes(int count, int originalDim, int nDims) {
         long sample = Math.min(count, FIT_CHECK_SAMPLE_SIZE);
@@ -535,15 +545,18 @@ public final class AsymmetricHashingQuantizer {
      * and some variance.
      *
      * @throws IllegalStateException if Procrustes iterations, which need the sample's vectors, are configured
+     * @throws org.elasticsearch.common.breaker.CircuitBreakingException if the breaker refuses the memory to learn it
      */
     public AshProjectionMatrix learnedFromSecondMoment(float[] secondMoment, int sampleSize, int originalDim) {
         if (nTrainingIterations != 0) {
             throw new IllegalStateException("Procrustes iterations need the training sample's vectors");
         }
         int nDims = nDims(originalDim);
-        LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
-        float[] wT = randomlyRotated(subspace.basisT(), originalDim, nDims);
-        return newProjection(wT, originalDim, nDims, sampleSize, subspace.retainedEnergy()).matrix();
+        try (Releasable ignored = reserve(secondMomentLearningBytes(originalDim, nDims), "ash_learn_shared")) {
+            LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
+            float[] wT = randomlyRotated(subspace.basisT(), originalDim, nDims);
+            return newProjection(wT, originalDim, nDims, sampleSize, subspace.retainedEnergy()).matrix();
+        }
     }
 
     /**

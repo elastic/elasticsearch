@@ -236,7 +236,13 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         Optional<AshProjectionMatrix> shared = sharedProjection(fieldInfo);
         if (shared.isEmpty() && config.sumsFlushSamples(originalDim)) {
             Optional<SecondMomentAccumulator> accumulator = AsymmetricHashingQuantizer.learns(config, count, originalDim)
-                ? projectionRegistry.accumulator(fieldInfo.name, originalDim, nDims, sharedSampleSize(config, originalDim))
+                ? projectionRegistry.accumulator(
+                    fieldInfo.name,
+                    originalDim,
+                    nDims,
+                    sharedSampleSize(config, originalDim),
+                    segmentBuildBreaker
+                )
                 : projectionRegistry.startedAccumulator(fieldInfo.name);
             if (accumulator.isPresent()) {
                 return new AshPostingsListWriter.ProjectionSource.Accumulate(accumulator.get());
@@ -341,6 +347,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             logger.warn(() -> Strings.format("failed to learn a shared W from [%d] summed vectors of [%s]", sum.sampleSize(), field), e);
             return Optional.empty();
         } finally {
+            sum.close();
             // a no-op once a W is shared
             projectionRegistry.abandonPendingSum(field);
         }

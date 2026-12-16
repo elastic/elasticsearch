@@ -4,11 +4,22 @@ Read `README.md` first. Scripts, hooks and pipelines here run on every CI job, o
 
 Directory-specific rules live next to the code: `hooks/AGENTS.md`, `pipelines/AGENTS.md`, `scripts/AGENTS.md`.
 
+## Shell
+
+- Start new or modified bash scripts with `set -euo pipefail`; a lone `|| exit 1` still lets an unguarded `git clone`, `source` or empty `jq` result exit 0. Existing hooks that tolerate failures on purpose (e.g. `hooks/post-command` OOM detection) are exempt. `.bat` and `.ps1` files need the equivalent (`$ErrorActionPreference = 'Stop'` and explicit exit-code checks).
+- Capture a failing command's status with `rc=0; cmd || rc=$?`, or in the `else` branch of `if cmd`. Inside `if ! cmd; then` and after `fi`, `$?` is 0.
+- Treat empty and literal `null` from `jq` as errors before passing IDs on.
+
+## Network
+
+- Give every `curl` `-fsS --max-time <n>`, on every call in the script.
+- Retry with bounds and backoff via `vault_with_retry` / `docker_login_with_retry` in `hooks/pre-command`. `--connect-timeout` covers only the handshake; add `--speed-limit/--speed-time` for stalls and fit retries inside `--retry-max-time`.
+- Pass secrets on stdin (`--password-stdin`).
+
 ## Conventions
 
 - Never use Python in CI/Buildkite logic (scripts, hooks, pipeline steps, inline `python -c`). Agents don't reliably have it installed, so a step that works on one image fails on another. Write build/CI logic in bash + `jq`, or TypeScript when complex.
 - Take defaults from the Gradle plugin, not from `sed` over build files.
-- Reuse `vault_with_retry` / `docker_login_with_retry` from `hooks/pre-command` for retries.
 - Scope credentials (signing keys, S3 write keys) to the commands that need them.
 
 ## Pipeline upload

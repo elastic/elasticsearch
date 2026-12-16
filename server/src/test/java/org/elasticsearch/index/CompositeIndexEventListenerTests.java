@@ -24,6 +24,8 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.equalTo;
+
 public class CompositeIndexEventListenerTests extends IndexShardTestCase {
 
     private Exception getRootCause(Exception e) {
@@ -162,6 +164,69 @@ public class CompositeIndexEventListenerTests extends IndexShardTestCase {
                 mockLog.assertAllExpectationsMatched();
             }
 
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testOnRecoveryCancellationRequestedNotifiesAllListenersInOrder() throws Exception {
+        final var shard = newShard(randomBoolean());
+        try {
+            final var notifiedListenerCount = new AtomicInteger();
+            final var listenerCount = between(0, 20);
+            final var indexEventListener = new CompositeIndexEventListener(
+                shard.indexSettings(),
+                IntStream.range(0, listenerCount).<IndexEventListener>mapToObj(index -> new IndexEventListener() {
+                    @Override
+                    public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                        assertThat(indexShard, Matchers.sameInstance(shard));
+                        // each listener must be notified exactly once, after all the listeners before it
+                        assertTrue(notifiedListenerCount.compareAndSet(index, index + 1));
+                    }
+                }).toList()
+            );
+
+            indexEventListener.onRecoveryCancellationRequested(shard);
+
+            assertThat(notifiedListenerCount.get(), equalTo(listenerCount));
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    /// This callback is only a hint, so a failing listener is logged and the remaining listeners are still notified.
+    public void testOnRecoveryCancellationRequestedFailureIsLoggedAndOtherListenersAreStillNotified() throws Exception {
+        final var shard = newShard(randomBoolean());
+        try (var mockLog = MockLog.capture(CompositeIndexEventListener.class)) {
+            final var listenerCount = between(1, 20);
+            final var failAtIndex = between(0, listenerCount - 1);
+            final var notifiedListenerCount = new AtomicInteger();
+            final var indexEventListener = new CompositeIndexEventListener(
+                shard.indexSettings(),
+                IntStream.range(0, listenerCount).<IndexEventListener>mapToObj(index -> new IndexEventListener() {
+                    @Override
+                    public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                        // each listener must be notified exactly once, after all the listeners before it
+                        assertTrue(notifiedListenerCount.compareAndSet(index, index + 1));
+                        if (index == failAtIndex) {
+                            throw new ElasticsearchException("simulated failure at listener " + index);
+                        }
+                    }
+                }).toList()
+            );
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "warning",
+                    CompositeIndexEventListener.class.getCanonicalName(),
+                    Level.WARN,
+                    "*on recovery cancellation requested listener*failed"
+                )
+            );
+
+            indexEventListener.onRecoveryCancellationRequested(shard);
+
+            assertThat(notifiedListenerCount.get(), equalTo(listenerCount));
+            mockLog.assertAllExpectationsMatched();
         } finally {
             closeShards(shard);
         }

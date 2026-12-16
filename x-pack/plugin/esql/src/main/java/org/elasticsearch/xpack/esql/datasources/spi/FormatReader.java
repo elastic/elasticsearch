@@ -12,6 +12,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 
 import java.io.Closeable;
@@ -257,6 +258,15 @@ public interface FormatReader extends Closeable {
      *         is not applicable (unrecognized type, or already clear when {@code null})
      */
     default FormatReader withPushedFilter(Object pushedFilter) {
+        return this;
+    }
+
+    /**
+     * Returns a format reader configured with optional metadata-only pruning conditions.
+     * Conditions are opportunistic and safely ignorable; readers that do not implement metadata
+     * pruning return {@code this}.
+     */
+    default FormatReader withPruningConditions(List<Expression> pruningConditions) {
         return this;
     }
 

@@ -35,12 +35,18 @@ public final class DatasetFieldAttribute extends ReferenceAttribute {
         boolean synthetic
     ) {
         super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
+        assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
         this.field = field;
     }
 
     /** The field keeps its own name when the attribute is renamed. */
     public DatasetField field() {
         return field;
+    }
+
+    @Override
+    public Attribute withDataType(DataType type) {
+        throw new UnsupportedOperationException("DatasetFieldAttribute obtains its type from the contained DatasetField.");
     }
 
     @Override
@@ -53,7 +59,6 @@ public final class DatasetFieldAttribute extends ReferenceAttribute {
         NameId id,
         boolean synthetic
     ) {
-        // The type is the field's.
         return new DatasetFieldAttribute(source, qualifier, name, field, nullability, id, synthetic);
     }
 

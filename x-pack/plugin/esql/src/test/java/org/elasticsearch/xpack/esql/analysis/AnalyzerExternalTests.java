@@ -1418,7 +1418,8 @@ public class AnalyzerExternalTests extends ESTestCase {
      * A list column and a map column carry their fields, and are otherwise the column a value of their type is.
      */
     public void testDatasetListAndMapColumnsCarryTheirFields() {
-        for (DatasetField field : List.of(ANSWERS, TAGS)) {
+        DatasetField required = DatasetField.list("required", false, DatasetField.value("e", LONG, true));
+        for (DatasetField field : List.of(ANSWERS, TAGS, required)) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(Source.EMPTY, field);
             assertThat(attribute, instanceOf(DatasetFieldAttribute.class));
             assertSame(field, ((DatasetFieldAttribute) attribute).field());
@@ -1468,6 +1469,42 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat(analyzed.output().get(1).dataType(), equalTo(UNSUPPORTED));
         assertSame(ANSWERS, fieldOf(analyzed, "a"));
         assertSame(ANSWERS, fieldOf(new LogicalPlanOptimizer(unboundLogicalOptimizerContext()).optimize(analyzed), "a"));
+    }
+
+    /**
+     * {@code EVAL} does not copy a column of type {@code unsupported}, so {@code RENAME} is the only way to name a list anew.
+     */
+    public void testListColumnIsNotCopiedByEval() {
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> analyzeOverDataset(List.of(ANSWERS), "FROM sales | EVAL a = answers")
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("EVAL does not support type [unsupported] as the return data type of expression [answers]")
+        );
+    }
+
+    /**
+     * What {@code MV_EXPAND} outputs is a single element, which is not the list the field describes.
+     */
+    public void testMvExpandedListColumnDoesNotCarryAField() {
+        LogicalPlan plan = analyzeOverDataset(List.of(ANSWERS), "FROM sales | MV_EXPAND answers");
+        assertThat(Expressions.names(plan.output()), equalTo(List.of("answers")));
+        assertThat(plan.output().get(0).getClass(), equalTo(ReferenceAttribute.class));
+    }
+
+    /**
+     * A merge does not compare its branches' fields, so its column carries none even when they all read one dataset.
+     */
+    public void testForkOverOneDatasetDoesNotCarryAField() {
+        LogicalPlan plan = analyzeOverDataset(
+            List.of(DatasetField.value("id", LONG, false), ANSWERS),
+            "FROM sales | FORK (WHERE id > 1) (WHERE id < 1) | KEEP answers"
+        );
+        assertThat(Expressions.names(plan.output()), equalTo(List.of("answers")));
+        assertThat(plan.output().get(0).dataType(), equalTo(UNSUPPORTED));
+        assertThat(plan.output().get(0).getClass(), equalTo(ReferenceAttribute.class));
     }
 
     /**

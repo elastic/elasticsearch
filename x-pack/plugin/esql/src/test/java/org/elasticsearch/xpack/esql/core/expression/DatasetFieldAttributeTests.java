@@ -11,6 +11,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.Map;
+
 import static org.hamcrest.Matchers.equalTo;
 
 public class DatasetFieldAttributeTests extends ESTestCase {
@@ -70,6 +72,20 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withNullability(Nullability.FALSE)).field());
         assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withLocation(new Source(1, 1, "answers"))).field());
         assertSame(ANSWERS, ((DatasetFieldAttribute) attr.canonical()).field());
+    }
+
+    public void testWithDataTypeIsRefused() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        Exception e = expectThrows(UnsupportedOperationException.class, () -> attr.withDataType(DataType.KEYWORD));
+        assertThat(e.getMessage(), equalTo("DatasetFieldAttribute obtains its type from the contained DatasetField."));
+    }
+
+    public void testFieldIsAListOrAMap() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
+        DatasetField value = DatasetField.value("v", DataType.LONG, true);
+        assertThat(attribute(DatasetField.map("tags", true, key, value)).name(), equalTo("tags"));
+        expectThrows(AssertionError.class, () -> attribute(value));
+        expectThrows(AssertionError.class, () -> attribute(DatasetField.struct("s", true, Map.of("v", value))));
     }
 
     public void testAliasKeepsField() {

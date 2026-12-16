@@ -20,5 +20,14 @@ public class ReservedFieldNamesTests extends ESTestCase {
         assertFalse(ReservedFieldNames.isValidFieldName(AnomalyRecord.BUCKET_SPAN.getPreferredName()));
         assertFalse(ReservedFieldNames.isValidFieldName(GetResult._INDEX));
         assertFalse(ReservedFieldNames.isValidFieldName(GetResult._ID));
+
+        // ECS "event" is shared with user data; only the ML-owned event.ingested subtree is reserved
+        assertTrue(ReservedFieldNames.isValidFieldName("event.dataset"));
+        assertTrue(ReservedFieldNames.isValidFieldName("event.module"));
+        assertFalse(ReservedFieldNames.isValidFieldName("event"));
+        assertFalse(ReservedFieldNames.isValidFieldName("event.ingested"));
+        assertFalse(ReservedFieldNames.isValidFieldName("event.ingested.foo"));
+        // only the event.ingested path is ML-owned; a top-level "ingested" field does not clash with it
+        assertTrue(ReservedFieldNames.isValidFieldName("ingested"));
     }
 }

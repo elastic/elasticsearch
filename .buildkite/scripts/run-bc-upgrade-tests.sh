@@ -59,6 +59,9 @@ fi
 
 echo "Running BC upgrade tests on $BUILDKITE_BRANCH [$BC_VERSION] using BC (or snapshot) build of commit [$BC_COMMIT_HASH] with build id [$BC_BUILD_ID]."
 
+# One job per bc-upgrade part; the count is `parts` in .ci/test-parts/bc-upgrade.json.
+BC_UPGRADE_PARTS=$(jq -c 'if (.parts | type) == "number" and .parts >= 1 then [range(1; .parts + 1) | tostring] else error("no parts") end' .ci/test-parts/bc-upgrade.json)
+
 cat <<EOF | buildkite-agent pipeline upload
 steps:
   - group: "bc-upgrade $BC_BUILD_ID -> $BUILDKITE_BRANCH"
@@ -86,5 +89,5 @@ steps:
           spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
         matrix:
           setup:
-            PART: ["1", "2", "3", "4", "5", "6"]
+            PART: ${BC_UPGRADE_PARTS}
 EOF

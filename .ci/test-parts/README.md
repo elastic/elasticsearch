@@ -4,9 +4,9 @@ Three suites run in parts, one whole project at a time:
 
 | Suite | Part tasks | Assignment | Jobs |
 |---|---|---|---|
-| `check` | `checkPart1..8` | `check.json` | pull request `part-N` jobs, release tests, intake, periodic |
-| `bwc` | `v<version>#bwcTestPart1..6` | `bwc.json` | pull request `bwc-snapshots` and `later-branch-bwc` |
-| `bc-upgrade` | `bcUpgradeTestPart1..6` | `bc-upgrade.json` | `pr-upgrade` and `bc-upgrade` |
+| `check` | `checkPart1..N` | `check.json` | pull request `part-N` jobs, release tests, intake, periodic |
+| `bwc` | `v<version>#bwcTestPart1..N` | `bwc.json` | pull request `bwc-snapshots` and `later-branch-bwc` |
+| `bc-upgrade` | `bcUpgradeTestPart1..N` | `bc-upgrade.json` | `pr-upgrade` and `bc-upgrade` |
 
 In each project, `build.gradle` (next to `splitForCI`) registers each suite's part task only in the part that the
 suite's assignment gives the project; that task depends on the project's `check`, `v<version>#bwcTest` or
@@ -25,8 +25,20 @@ file is that model's estimate for each part.
 - `bwc` and `bc-upgrade` count only test tasks: their jobs also build the distributions they upgrade from, in every
   part. `bwc` folds the `v<version>#` task names to one task, at its slowest version.
 
-When a part count changes, every pipeline that runs the suite's part tasks must list all parts;
-`.buildkite/scripts/ci-parts.test.ts` checks that against `parts` in the assignments.
+`N` is `parts` in the suite's file, and it is the only place a part count is set:
+
+- The pull request pipeline generator (`.buildkite/scripts/pull-request/pipeline.ts`) reads it when it uploads the
+  pipelines: `part-N<variant>.yml` templates expand into one pipeline per part, and `$CHECK_PARTS`, `$BWC_PARTS` and
+  `- $CHECK_PART_TASKS` into the part lists.
+- `run-pr-upgrade-tests.sh` and `run-bc-upgrade-tests.sh` read it with `jq` when they run.
+- The other pipeline files, and the templates Gradle's `updateCIBwcVersions` generates some of them from, list their
+  parts. After changing `parts`, rewrite those lists with:
+
+  ```bash
+  node .buildkite/scripts/ci-parts/sync-pipelines.ts
+  ```
+
+`.buildkite/scripts/ci-parts.test.ts` checks that every pipeline runs every part of every suite.
 
 ## Refreshing
 

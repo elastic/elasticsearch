@@ -183,6 +183,39 @@ public class OrcFormatReaderTests extends ESTestCase {
         assertEquals(0L, nodeBreaker.getUsed());
     }
 
+    /** Files that disagree on what {@code x} is have it read as unsupported, whole or by range, though this one holds numbers. */
+    public void testColumnPinnedAsUnsupportedReadsNull() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("x", TypeDescription.createLong());
+        byte[] orcData = createSingleStripeOrcFile(schema, 3, (batch, row, slot) -> {
+            ((LongColumnVector) batch.cols[0]).vector[slot] = row;
+            ((LongColumnVector) batch.cols[1]).vector[slot] = 100 + row;
+        });
+        List<DatasetField> pinned = List.of(
+            DatasetField.value("id", DataType.LONG, true),
+            DatasetField.value("x", DataType.UNSUPPORTED, true)
+        );
+        List<String> projection = List.of("id", "x");
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        FormatReadContext whole = FormatReadContext.builder().projectedColumns(projection).batchSize(8).readSchema(pinned).build();
+        RangeReadContext range = new RangeReadContext(projection, 8, 0, orcData.length, pinned, ErrorPolicy.STRICT);
+        for (boolean byRange : new boolean[] { false, true }) {
+            StorageObject object = createStorageObject(orcData);
+            try (CloseableIterator<Page> pages = byRange ? reader.readRange(object, range) : reader.read(object, whole)) {
+                Page page = pages.next();
+                try {
+                    assertEquals(3, page.getPositionCount());
+                    assertEquals(2L, ((LongBlock) page.getBlock(0)).getLong(2));
+                    assertTrue(page.getBlock(1).areAllValuesNull());
+                } finally {
+                    page.releaseBlocks();
+                }
+                assertFalse(pages.hasNext());
+            }
+        }
+    }
+
     private static BlockFactory trackingBlockFactory(CircuitBreaker[] outBreaker) {
         BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(64)).withCircuitBreaking();
         CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);

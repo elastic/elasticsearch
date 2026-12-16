@@ -183,6 +183,9 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 ),
                 this::inboundMessage
             ) {
+                // only accessed on the channel's event loop
+                private boolean awaitingOversizedHeaderAuthorization;
+
                 @Override
                 protected void headerReceived(Header header) {
                     if (header.isHandshake() == false) {
@@ -208,7 +211,12 @@ public class SecurityNetty4Transport extends Netty4Transport {
                                     );
                                     channel.eventLoop()
                                         .submit(() -> channel.pipeline().fireExceptionCaught(new HeaderValidationException(header, e)));
-                                }), () -> channel.config().setAutoRead(true))
+                                }), () -> channel.eventLoop().execute(() -> {
+                                    // a later oversized header may have paused reads too, and only its own authentication resumes them
+                                    if (awaitingOversizedHeaderAuthorization == false) {
+                                        channel.config().setAutoRead(true);
+                                    }
+                                }))
                             );
                         }
                     }
@@ -219,12 +227,14 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 @Override
                 protected void oversizedHeaderAuthorizationRequired(String credentials) {
                     // only the credentials have been buffered beyond the fixed header; read nothing more until they authenticate
+                    awaitingOversizedHeaderAuthorization = true;
                     channel.config().setAutoRead(false);
                     try (ThreadContext.StoredContext ignore = threadPool.getThreadContext().newStoredContext()) {
                         remoteClusterAuthenticationService.authenticateHeaders(
                             Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials),
                             ActionListener.wrap(aVoid -> channel.eventLoop().execute(() -> {
                                 logger.debug("Transport CCS credentials authenticated for oversized header on channel [{}]", channel);
+                                awaitingOversizedHeaderAuthorization = false;
                                 channel.config().setAutoRead(true);
                                 try {
                                     oversizedHeaderAuthorized();

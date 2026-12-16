@@ -31,7 +31,7 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
     private final ShardId shardId;
     private final ThreadPool threadPool;
     private volatile long replicationGroupVersion = -1;
-    private volatile boolean closed;
+    private volatile boolean primaryClosed;
 
     public PendingReplicationActions(ShardId shardId, ThreadPool threadPool) {
         this.shardId = shardId;
@@ -51,17 +51,13 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
     }
 
     private Exception untrackedReplicaFailure() {
-        if (closed) {
-            return primaryClosed();
+        if (primaryClosed) {
+            return new PrimaryClosedException(shardId);
         }
         return new IndexShardClosedException(
             shardId,
             "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
         );
-    }
-
-    private Exception primaryClosed() {
-        return new PrimaryClosedException(shardId);
     }
 
     public void removeReplicationAction(String allocationId, RetryableAction<?> action) {
@@ -106,11 +102,11 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
     @Override
     public synchronized void close() {
         // Set before the map is cleared, so an addPendingAction that finds its entry gone also sees the close.
-        closed = true;
+        primaryClosed = true;
         final List<RetryableAction<?>> toCancel = onGoingReplicationActions.values().stream().flatMap(Collection::stream).toList();
         onGoingReplicationActions.clear();
 
-        cancelActions(toCancel, this::primaryClosed);
+        cancelActions(toCancel, () -> new PrimaryClosedException(shardId));
     }
 
     private void cancelActions(List<RetryableAction<?>> toCancel, Supplier<Exception> cancellation) {

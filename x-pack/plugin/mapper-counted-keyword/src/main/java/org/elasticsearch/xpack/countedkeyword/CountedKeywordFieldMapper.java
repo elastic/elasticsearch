@@ -139,20 +139,18 @@ public class CountedKeywordFieldMapper extends FieldMapper {
 
                 @Override
                 public LeafOrdinalsFieldData load(LeafReaderContext context) {
-                    final SortedSetDocValues dvValues;
-                    final BinaryDocValues dvCounts;
-                    try {
-                        dvValues = DocValues.getSortedSet(context.reader(), getFieldName());
-                        dvCounts = DocValues.getBinary(context.reader(), countFieldType.name());
-                    } catch (IOException e) {
-                        throw new UncheckedIOException("Unable to load " + CONTENT_TYPE + " doc values", e);
-                    }
-
                     return new AbstractLeafOrdinalsFieldData(toScriptFieldFactory) {
 
                         @Override
                         public SortedSetDocValues getOrdinalsValues() {
-                            return new CountedKeywordSortedBinaryDocValues(dvValues, dvCounts);
+                            try {
+                                return new CountedKeywordSortedBinaryDocValues(
+                                    DocValues.getSortedSet(context.reader(), getFieldName()),
+                                    DocValues.getBinary(context.reader(), countFieldType.name())
+                                );
+                            } catch (IOException e) {
+                                throw new UncheckedIOException("Unable to load " + CONTENT_TYPE + " doc values", e);
+                            }
                         }
 
                         @Override

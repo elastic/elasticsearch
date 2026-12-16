@@ -208,9 +208,10 @@ instead of using the index.
 
 {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
 Because such a search does not use the index, the restriction above does not apply to it: it can
-appear anywhere in the query, including after `STATS`, `LIMIT` and `FORK`. (In earlier versions it
+appear anywhere in the query except after [`FUSE`](/reference/query-languages/esql/commands/fuse.md),
+including after `STATS`, `LIMIT` and `FORK`. (In earlier versions it
 was restricted to the same positions as a search on an indexed field. Searching a mapped `text` field
-that `FORK` merged is the one exception, described below.) For example, this query is accepted:
+that `FORK` merged is another exception, described below.) For example, this query is accepted:
 
 ```esql
 FROM books
@@ -222,6 +223,10 @@ FROM books
 
 The restriction is lifted per search function, not per `WHERE` command, so a search on an indexed
 field sharing the command still fails. (e.g. if `content` was an indexed field instead, the query would be rejected.)
+
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
+A search on an expression isn't supported after `FUSE`, because it can't add to the fused `_score`. Search before
+`FUSE` instead, for example in the `FORK` branches.
 
 {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
 [`MATCH_PHRASE`](/reference/query-languages/esql/functions-operators/search-functions/match_phrase.md)

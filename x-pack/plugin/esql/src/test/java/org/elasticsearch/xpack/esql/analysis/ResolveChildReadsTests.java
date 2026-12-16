@@ -233,6 +233,41 @@ public class ResolveChildReadsTests extends ESTestCase {
         assertThat(reads(plan).stream().map(ChildRead::path).toList(), containsInAnyOrder("host.name", "host", "zone"));
     }
 
+    /**
+     * With the map hidden by a grouping the name is under no map, so {@code unmapped_fields} decides, as for any other name.
+     */
+    public void testANameUnderAMapThatAGroupingHidesIsUnmapped() {
+        String query = "FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id";
+        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; " + query);
+        assertThat(reads(plan), empty());
+        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.NULL));
+
+        plan = flat().statement("SET unmapped_fields=\"load\"; " + query);
+        assertThat(reads(plan), empty());
+        assertThat(relationFields(plan, "flat"), hasItem("a.host"));
+    }
+
+    /**
+     * An {@code INLINE STATS} has a grouping with a name of its own a second time, in its aggregates. Both read the child from the
+     * input, also when the grouping has the name of the map.
+     */
+    public void testInlineStatsGroupingWithTheNameOfTheMap() {
+        for (String groupings : List.of("a = a.host", "a = id, h = a.host", "h = TO_UPPER(a.host), a = id")) {
+            LogicalPlan plan = flat().query("FROM flat | RENAME attrs AS a | INLINE STATS c = COUNT(*) BY " + groupings);
+            List<ChildRead> reads = reads(plan);
+            assertThat(groupings, reads, hasSize(2));
+            for (ChildRead read : reads) {
+                assertThat(groupings, mapOf(read).dataType(), equalTo(DataType.FLATTENED));
+                assertThat(groupings, read.path(), equalTo("host"));
+            }
+        }
+        // A name in an aggregate function still has no map to be read from
+        flat().error(
+            "FROM flat | RENAME attrs AS a | INLINE STATS v = VALUES(a.host) BY a = id",
+            containsString("Unknown column [a.host]")
+        );
+    }
+
     public void testTheMostSpecificMapAnswers() {
         LogicalPlan plan = flat().query("FROM maps | EVAL h = a.b.c");
         ChildRead read = singleRead(plan);

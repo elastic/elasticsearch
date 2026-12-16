@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -89,6 +90,9 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
      * unmapped either, also when the other side has a column of that name, as in {@code LOOKUP JOIN lk ON attrs.host} where
      * {@code lk} has the field and the left side has the map. A join does not take a child, so the name stays an unknown
      * column there, in every mode of {@code unmapped_fields}, instead of being nullified or loaded from {@code _source}.
+     * <p>
+     * In a {@code STATS} the scope is the one that this rule reads in, see {@link #inAggregate}: in
+     * {@code STATS v = VALUES(a.host) BY a = id} the grouping hides the map {@code a}, so the name is under no map and is unmapped.
      */
     public static boolean isChildOfMapInScope(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
         if (mapChildren(context) == false) {
@@ -110,6 +114,10 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
                 }
             }
             return false;
+        }
+        if (plan instanceof Aggregate aggregate) {
+            List<Attribute> input = aggregate.child().output();
+            return mapColumn(name, isInGrouping(aggregate, name) ? input : withoutGroupings(input, groupingNames(aggregate))) != null;
         }
         for (LogicalPlan child : plan.children()) {
             if (mapColumn(name, child.output()) != null) {
@@ -188,11 +196,16 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
      * {@code STATS m = MAX(a.env) BY a.env = a.host} the {@code a.env} of the {@code MAX} is the grouping and no child of
      * {@code a}. And a grouping hides a column of its name: in {@code STATS v = VALUES(a.host) BY a = id} there is no map
      * {@code a} for the {@code VALUES} to read from.
+     * <p>
+     * An {@code INLINE STATS} has each grouping with a name of its own in its aggregates a second time, as in
+     * {@code INLINE STATS c = COUNT(*) BY a = a.host}. That copy is the grouping, so the names in it are read like the names in
+     * the grouping: from the input, where the map {@code a} is not hidden yet.
      */
     private static LogicalPlan inAggregate(Aggregate aggregate) {
         List<Attribute> scope = aggregate.child().output();
         Map<String, Alias> childGroupings = new HashMap<>();
-        Set<String> groupingNames = new HashSet<>();
+        Set<String> groupingNames = groupingNames(aggregate);
+        Set<NameId> groupingIds = groupingIds(aggregate);
         List<Expression> groupings = new ArrayList<>(aggregate.groupings().size());
         boolean changed = false;
         for (Expression grouping : aggregate.groupings()) {
@@ -203,23 +216,74 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
             } else {
                 withReads = grouping.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
             }
-            if (withReads instanceof Alias alias) {
-                groupingNames.add(alias.name());
-            }
             changed |= withReads != grouping;
             groupings.add(withReads);
         }
-        List<Attribute> scopeOfAggregates = scope.stream().filter(a -> groupingNames.contains(a.name()) == false).toList();
+        List<Attribute> scopeOfAggregates = withoutGroupings(scope, groupingNames);
         List<NamedExpression> aggregates = new ArrayList<>(aggregate.aggregates().size());
         for (NamedExpression agg : aggregate.aggregates()) {
-            NamedExpression withReads = (NamedExpression) agg.transformDown(
-                UnresolvedAttribute.class,
-                name -> groupingNames.contains(name.name()) ? name : read(name, scopeOfAggregates)
-            );
+            NamedExpression withReads = (NamedExpression) (isGrouping(agg, groupingIds)
+                ? agg.transformDown(UnresolvedAttribute.class, name -> read(name, scope))
+                : agg.transformDown(
+                    UnresolvedAttribute.class,
+                    name -> groupingNames.contains(name.name()) ? name : read(name, scopeOfAggregates)
+                ));
             changed |= withReads != agg;
             aggregates.add(withReads);
         }
         return changed ? aggregate.with(groupings, aggregates) : aggregate;
+    }
+
+    /**
+     * The names of the groupings that have a name of their own, and of those that are the name of a child, which this rule gives
+     * that name. A grouping by a column has the name of that column and hides nothing.
+     */
+    private static Set<String> groupingNames(Aggregate aggregate) {
+        List<Attribute> scope = aggregate.child().output();
+        Set<String> names = new HashSet<>();
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof Alias alias) {
+                names.add(alias.name());
+            } else if (grouping instanceof UnresolvedAttribute name && mapColumn(name, scope) != null) {
+                names.add(name.name());
+            }
+        }
+        return names;
+    }
+
+    private static Set<NameId> groupingIds(Aggregate aggregate) {
+        Set<NameId> ids = new HashSet<>();
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof Alias alias) {
+                ids.add(alias.id());
+            }
+        }
+        return ids;
+    }
+
+    /** Whether {@code aggregate} is a grouping that the aggregates have a second time, which they do under the id of the grouping. */
+    private static boolean isGrouping(NamedExpression aggregate, Set<NameId> groupingIds) {
+        return aggregate instanceof Alias alias && groupingIds.contains(alias.id());
+    }
+
+    /** Whether {@code name} is written in a grouping of {@code aggregate}, or in the copy of one in its aggregates. */
+    private static boolean isInGrouping(Aggregate aggregate, UnresolvedAttribute name) {
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping.anyMatch(e -> e == name)) {
+                return true;
+            }
+        }
+        Set<NameId> groupingIds = groupingIds(aggregate);
+        for (NamedExpression agg : aggregate.aggregates()) {
+            if (isGrouping(agg, groupingIds) && agg.anyMatch(e -> e == name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<Attribute> withoutGroupings(List<Attribute> scope, Set<String> groupingNames) {
+        return scope.stream().filter(a -> groupingNames.contains(a.name()) == false).toList();
     }
 
     private static void define(List<Attribute> scope, Alias field) {

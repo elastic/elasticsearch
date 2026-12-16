@@ -197,11 +197,9 @@ public class SharedBlobCacheWarmingService {
             return this == TIMEOUT || this == TIMEOUT_NOT_EXTENDED;
         }
 
-        /**
-         * The outcome that the shard's state dictates for the wait of its search recovery on warming: {@link #SHARD_CLOSED} if it is
-         * closed, else {@link #RECOVERY_CANCELLED} if cancelling its recovery was requested, else {@code null}. Checked when the wait is
-         * registered and by its timeout task, because the hooks run only after the shard changed and can miss a wait.
-         */
+        /// The outcome that the shard's state dictates for the wait of its search recovery on warming: [#SHARD_CLOSED] if it is
+        /// closed, else [#RECOVERY_CANCELLED] if cancelling its recovery was requested, else `null`. Checked when the wait is
+        /// registered and by its timeout task, because the hooks run only after the shard changed and can miss a wait.
         @Nullable
         private static SearchRecoveryWaitOutcome forShardLifecycle(IndexShard indexShard) {
             if (indexShard.state() == IndexShardState.CLOSED) {

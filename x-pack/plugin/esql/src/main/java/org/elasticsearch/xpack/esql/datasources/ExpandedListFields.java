@@ -1,0 +1,77 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasources;
+
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * What a scan that expands a list keeps in step: the list it has, with the element fields to read, and its columns. Each of
+ * those fields is a column named {@code <list>.<path>} by its name in the file. The names are made from the list, never the
+ * list from the names: a column of the file can have such a name without being a field of the list.
+ */
+public final class ExpandedListFields {
+
+    private ExpandedListFields() {}
+
+    /**
+     * Whether a column is below {@code expandedList} by its name in the file, which {@code renames} gives. This is wide on
+     * purpose: it also covers a top-level column of the file that has such a name.
+     *
+     * @param expandedList {@code null} when the scan expands nothing
+     */
+    public static boolean isBelow(@Nullable DatasetField expandedList, String columnName, Map<String, String> renames) {
+        return expandedList != null && PhysicalNames.translate(columnName, renames).startsWith(expandedList.name() + ".");
+    }
+
+    /** {@code expandedList} with only the element fields that are among {@code columns}. */
+    @Nullable
+    public static DatasetField narrowTo(@Nullable DatasetField expandedList, List<Attribute> columns, Map<String, String> renames) {
+        if (expandedList == null) {
+            return null;
+        }
+        String prefix = expandedList.name() + ".";
+        List<String> paths = new ArrayList<>();
+        for (Attribute column : columns) {
+            String nameInFile = PhysicalNames.translate(column.name(), renames);
+            if (nameInFile.startsWith(prefix)) {
+                paths.add(DatasetField.ELEMENT_NAME + "." + nameInFile.substring(prefix.length()));
+            }
+        }
+        return expandedList.pruneToExisting(paths);
+    }
+
+    /**
+     * Fails for a scan that would read an element field it has no column for, which no query can cause.
+     *
+     * @throws IllegalStateException when {@code expandedList} is not a list, or has such a field
+     */
+    public static void check(@Nullable DatasetField expandedList, List<Attribute> columns, Map<String, String> renames) {
+        if (expandedList == null) {
+            return;
+        }
+        if (expandedList.kind() != DatasetField.Kind.LIST) {
+            throw new IllegalStateException("a scan cannot expand [" + expandedList.name() + "], which is not a list");
+        }
+        if (expandedList.equals(narrowTo(expandedList, columns, renames)) == false) {
+            throw new IllegalStateException(
+                "a scan that expands ["
+                    + expandedList.name()
+                    + "] needs a column for each field it reads there, but reads "
+                    + expandedList
+                    + " with the columns "
+                    + columns.stream().map(Attribute::name).toList()
+            );
+        }
+    }
+}

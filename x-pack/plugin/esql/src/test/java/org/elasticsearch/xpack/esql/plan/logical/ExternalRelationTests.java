@@ -13,6 +13,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -34,6 +35,7 @@ import org.elasticsearch.xpack.esql.session.Versioned;
 
 import java.lang.reflect.Method;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -187,7 +189,7 @@ public class ExternalRelationTests extends ESTestCase {
 
     /** A copy that lost the list would be read as one row per file row. */
     public void testEveryCopyKeepsTheExpandedList() {
-        ExternalRelation relation = createRelation(createFileList()).withExpandedList(ITEMS);
+        ExternalRelation relation = relationWithItems().withExpandedList(ITEMS);
         Map<String, UnaryOperator<ExternalRelation>> copies = Map.of(
             "withPruningConditions",
             r -> r.withPruningConditions(List.of(Literal.TRUE)),
@@ -204,7 +206,15 @@ public class ExternalRelationTests extends ESTestCase {
             "withExpandedList",
             r -> r.withExpandedList(r.expandedList())
         );
-        copies.forEach((name, copy) -> assertEquals(name, ITEMS, copy.apply(relation).expandedList()));
+        copies.forEach((name, copy) -> {
+            DatasetField copied = copy.apply(relation).expandedList();
+            if (name.equals("withAttributes")) {
+                // Its field has no column any more
+                assertEquals(name, ITEMS.pruneToExisting(List.of()), copied);
+            } else {
+                assertEquals(name, ITEMS, copied);
+            }
+        });
         // A new copy method fails here until it is in the map.
         Set<String> declared = new HashSet<>();
         for (Method method : ExternalRelation.class.getMethods()) {
@@ -221,7 +231,7 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     public void testExpandedListInEqualityAndNodeString() {
-        ExternalRelation plain = createRelation(createFileList());
+        ExternalRelation plain = relationWithItems();
         ExternalRelation expanding = plain.withExpandedList(ITEMS);
         assertNotEquals(plain, expanding);
         assertEquals(expanding, plain.withExpandedList(ITEMS));
@@ -231,9 +241,22 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     public void testRelationWithExpandedListIsNotSerialized() {
-        ExternalRelation expanding = createRelation(createFileList()).withExpandedList(ITEMS);
+        ExternalRelation expanding = relationWithItems().withExpandedList(ITEMS);
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
         assertEquals("a relation that expands [items] cannot be sent to another node", e.getMessage());
+    }
+
+    /** The list and the columns are kept in step: a field of the list without a column cannot be read. */
+    public void testExpandedListNeedsAColumnForEachField() {
+        ExternalRelation plain = createRelation(createFileList());
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> plain.withExpandedList(ITEMS));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] needs a column for each field it reads there"));
+    }
+
+    private static ExternalRelation relationWithItems() {
+        List<Attribute> columns = new ArrayList<>(createAttributes());
+        columns.add(new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG));
+        return createRelation(createFileList()).withAttributes(columns);
     }
 
     private static final DatasetField ITEMS = DatasetField.list(

@@ -178,7 +178,15 @@ public class ExternalSourceExecTests extends ESTestCase {
     /** A copy that lost the list would return one row per file row. */
     public void testEveryCopyKeepsTheExpandedList() {
         ExternalSourceExec scan = plainScan().withExpandedList(ITEMS);
-        copies().forEach((name, copy) -> assertEquals(name, ITEMS, copy.apply(scan).expandedList()));
+        copies().forEach((name, copy) -> {
+            DatasetField copied = copy.apply(scan).expandedList();
+            if (name.equals("withAttributes")) {
+                // Its field has no column any more
+                assertEquals(name, ITEMS.pruneToExisting(List.of()), copied);
+            } else {
+                assertEquals(name, ITEMS, copied);
+            }
+        });
 
         PhysicalPlan rebuilt = scan.transformPropertiesOnly(Integer.class, size -> size == null ? null : size + 1);
         assertNotSame(scan, rebuilt);
@@ -196,6 +204,25 @@ public class ExternalSourceExecTests extends ESTestCase {
             }
         }
         assertEquals(declared, new TreeSet<>(copies().keySet()));
+    }
+
+    /** The list and the columns are kept in step: a field of the list without a column cannot be read. */
+    public void testExpandedListNeedsAColumnForEachField() {
+        ExternalSourceExec idOnly = plainScan().withAttributes(List.of(field("id", DataType.LONG)));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> idOnly.withExpandedList(ITEMS));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] needs a column for each field it reads there"));
+        e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(ITEMS.element()));
+        assertEquals("a scan cannot expand [_element], which is not a list", e.getMessage());
+
+        // A column of that name is no field of the list
+        ExternalSourceExec other = plainScan().withAttributes(
+            List.of(field("items.qty", DataType.LONG), field("items.sku", DataType.LONG))
+        );
+        assertEquals(ITEMS, other.withExpandedList(ITEMS).expandedList());
+        // A declared rename gives the column its name in the file
+        ExternalSourceExec renamed = plainScan().withAttributes(List.of(field("amount", DataType.LONG)))
+            .withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
+        assertEquals(ITEMS, renamed.withExpandedList(ITEMS).expandedList());
     }
 
     public void testExpandedListInEqualityAndNodeString() {
@@ -224,7 +251,8 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertTrue(expanding.isBelowExpandedList("items.size.width"));
         assertFalse(plainScan().isBelowExpandedList("items.qty"));
 
-        ExternalSourceExec insideStruct = plainScan().withExpandedList(ITEMS.withName("order.items"));
+        ExternalSourceExec insideStruct = plainScan().withAttributes(List.of(field("order.items.qty", DataType.LONG)))
+            .withExpandedList(ITEMS.withName("order.items"));
         assertTrue(insideStruct.isBelowExpandedList("order.items.qty"));
         assertFalse(insideStruct.isBelowExpandedList("order.id"));
         assertFalse(insideStruct.isBelowExpandedList("items.qty"));

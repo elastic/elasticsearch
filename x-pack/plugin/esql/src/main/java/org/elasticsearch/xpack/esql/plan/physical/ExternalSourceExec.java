@@ -23,11 +23,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
-import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -522,6 +522,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.pagedListing = pagedListing || listingContinuation != null;
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
         this.expandedList = expandedList;
+        ExpandedListFields.check(expandedList, attributes, this.declaredReadSpec.renames());
     }
 
     /**
@@ -1186,7 +1187,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            ExpandedListFields.narrowTo(expandedList, newAttributes, declaredReadSpec.renames())
         );
     }
 
@@ -1434,12 +1435,10 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     /**
      * Whether the column's name in the file is below the {@link #expandedList()}, so that it must not be used as a column of
-     * the file. This is wide on purpose: it also covers fields that were not requested, and a top-level column of the file
-     * that has such a name. For those it only costs speed.
+     * the file. See {@link ExpandedListFields#isBelow}.
      */
     public boolean isBelowExpandedList(String columnName) {
-        return expandedList != null
-            && PhysicalNames.translate(columnName, declaredReadSpec.renames()).startsWith(expandedList.name() + ".");
+        return ExpandedListFields.isBelow(expandedList, columnName, declaredReadSpec.renames());
     }
 
     public ExternalSourceExec withExpandedList(@Nullable DatasetField newExpandedList) {

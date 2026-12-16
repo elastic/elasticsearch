@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
@@ -245,6 +246,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         this.pagedListing = pagedListing || listingContinuation != null;
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
         this.expandedList = expandedList;
+        ExpandedListFields.check(expandedList, output, this.declaredReadSpec.renames());
     }
 
     private static ExternalRelation readFrom(StreamInput in) throws IOException {
@@ -704,7 +706,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            ExpandedListFields.narrowTo(expandedList, newAttributes, declaredReadSpec.renames())
         );
     }
 

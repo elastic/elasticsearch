@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
@@ -238,5 +239,114 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(DatasetField.list("l", false, LONG_VALUE), list.withNullability(false));
         DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), LONG_VALUE);
         assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
+    }
+
+    public void testPruneKeepsOnlyTheNamedChildren() {
+        DatasetField meta = DatasetField.struct(
+            "meta",
+            true,
+            Map.of("code", DatasetField.value("code", DataType.KEYWORD, true), "note", DatasetField.value("note", DataType.KEYWORD, true))
+        );
+        DatasetField element = DatasetField.struct(
+            "e",
+            true,
+            Map.of(
+                "sku",
+                DatasetField.value("sku", DataType.KEYWORD, true),
+                "qty",
+                DatasetField.value("qty", DataType.INTEGER, true),
+                "meta",
+                meta
+            )
+        );
+        DatasetField items = DatasetField.list("items", true, element);
+
+        DatasetField pruned = items.prune(List.of("_element.sku", "_element.meta.code"));
+
+        DatasetField code = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
+        assertThat(
+            pruned,
+            equalTo(
+                DatasetField.list(
+                    "items",
+                    true,
+                    DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "meta", code))
+                )
+            )
+        );
+    }
+
+    public void testPruneKeepsEverythingBelowANamedChild() {
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("meta", meta)));
+        assertThat(items.prune(List.of("_element.meta")), equalTo(items));
+        assertThat(items.prune(List.of("_element")), equalTo(items));
+    }
+
+    public void testPruneToNothingKeepsAListsElement() {
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
+        );
+        DatasetField pruned = items.prune(List.of());
+        assertThat(pruned.element().kind(), equalTo(DatasetField.Kind.STRUCT));
+        assertTrue(pruned.element().children().isEmpty());
+    }
+
+    public void testPruneAMap() {
+        DatasetField attrs = DatasetField.map(
+            "attrs",
+            true,
+            DatasetField.value("k", DataType.KEYWORD, false),
+            DatasetField.struct("v", true, Map.of("code", DatasetField.value("code", DataType.LONG, true)))
+        );
+        DatasetField keys = attrs.prune(List.of("_key"));
+        assertThat(keys.children().keySet(), contains("_key"));
+        assertNull(keys.value());
+    }
+
+    public void testPruneMatchesAChildNameThatHoldsADot() {
+        DatasetField element = DatasetField.struct(
+            "e",
+            true,
+            Map.of("a.b", DatasetField.value("a.b", DataType.LONG, true), "c", DatasetField.value("c", DataType.LONG, true))
+        );
+        DatasetField items = DatasetField.list("items", true, element);
+        assertThat(items.prune(List.of("_element.a.b")).element().children().keySet(), contains("a.b"));
+    }
+
+    public void testPruneAListOfValues() {
+        DatasetField tags = DatasetField.list("tags", true, DatasetField.value("e", DataType.KEYWORD, true));
+        assertThat(tags.prune(List.of("_element")), equalTo(tags));
+        assertThat(tags.prune(List.of()), equalTo(tags));
+    }
+
+    public void testPruneRefusesAnUnknownPath() {
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("meta", meta)));
+        for (String unknown : List.of("_element.sku", "_element.meta.sku", "_element.meta.code.x", "meta", "_element.met")) {
+            Exception e = expectThrows(IllegalArgumentException.class, () -> items.prune(List.of("_element.meta.code", unknown)));
+            assertThat(e.getMessage(), equalTo("field [items] has nothing at [" + unknown + "]"));
+        }
+    }
+
+    /** {@code a.b} names the child with the dot in its name, and {@code a.c} the one inside {@code a}. */
+    public void testPruneWhenADottedNameStartsLikeAStruct() {
+        DatasetField a = DatasetField.struct("a", true, Map.of("c", DatasetField.value("c", DataType.LONG, true)));
+        DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
+        assertThat(element.prune(List.of("a.b")).children().keySet(), contains("a.b"));
+        assertThat(element.prune(List.of("a.c")).children(), equalTo(Map.of("a", a)));
+        assertThat(element.prune(List.of("a.b", "a.c")), equalTo(element));
+    }
+
+    public void testPruneToExistingLeavesOutWhatIsNotThere() {
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", LONG_VALUE.withName("sku"), "qty", LONG_VALUE.withName("qty")))
+        );
+        assertThat(items.pruneToExisting(List.of("_element.sku", "_element.other")).element().children().keySet(), contains("sku"));
+        expectThrows(IllegalArgumentException.class, () -> items.prune(List.of("_element.other")));
     }
 }

@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
+import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -1949,7 +1950,8 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
             true,
             DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
         );
-        AggregateExec expanded = aggregate.apply(scan.withExpandedList(items));
+        // Only the fields the scan has a column for
+        AggregateExec expanded = aggregate.apply(scan.withExpandedList(ExpandedListFields.narrowTo(items, scan.output(), Map.of())));
         assertSame(expanded, applyRule(expanded));
     }
 

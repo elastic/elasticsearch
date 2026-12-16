@@ -11,8 +11,12 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.BiPredicate;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -114,6 +118,65 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     @Nullable
     public DatasetField value() {
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
+    }
+
+    /**
+     * This field with only the children on the given paths, such as {@code _element.sku} for a child of a list's element. The
+     * last child a path names is kept whole. A list always keeps its element.
+     *
+     * @throws IllegalArgumentException when a path names nothing
+     */
+    public DatasetField prune(Collection<String> paths) {
+        for (String path : paths) {
+            if (has(path) == false) {
+                throw new IllegalArgumentException("field [" + name + "] has nothing at [" + path + "]");
+            }
+        }
+        return keep(paths);
+    }
+
+    /** As {@link #prune}, but a path that names nothing is left out. */
+    public DatasetField pruneToExisting(Collection<String> paths) {
+        return keep(paths);
+    }
+
+    private DatasetField keep(Collection<String> paths) {
+        Map<String, List<String>> below = new HashMap<>();
+        if (kind == Kind.LIST) {
+            below.put(ELEMENT_NAME, new ArrayList<>());
+        }
+        Map<String, DatasetField> kept = new HashMap<>();
+        for (String path : paths) {
+            if (children.containsKey(path)) {
+                kept.put(path, children.get(path));
+            }
+            forEachSplit(path, (child, rest) -> {
+                if (child.has(rest)) {
+                    below.computeIfAbsent(child.name(), n -> new ArrayList<>()).add(rest);
+                }
+                return false;
+            });
+        }
+        below.forEach((child, rest) -> kept.computeIfAbsent(child, n -> children.get(n).keep(rest)));
+        return new DatasetField(name, kind, dataType, nullable, kept);
+    }
+
+    private boolean has(String path) {
+        return children.containsKey(path) || forEachSplit(path, DatasetField::has);
+    }
+
+    /**
+     * Calls {@code use} with each child that {@code path} can go through and the rest of the path, until it returns true. A
+     * name can have dots, so there can be more than one.
+     */
+    private boolean forEachSplit(String path, BiPredicate<DatasetField, String> use) {
+        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1)) {
+            DatasetField child = children.get(path.substring(0, dot));
+            if (child != null && use.test(child, path.substring(dot + 1))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** This field under another name, with the same type, nullability and children. */

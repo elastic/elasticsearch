@@ -189,7 +189,6 @@ import org.elasticsearch.xpack.esql.evaluator.command.CompoundOutputEvaluator;
 import org.elasticsearch.xpack.esql.evaluator.command.GrokEvaluatorExtracter;
 import org.elasticsearch.xpack.esql.evaluator.command.IpLocationFunctionBridge;
 import org.elasticsearch.xpack.esql.evaluator.command.UserAgentFunctionBridge;
-import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -2957,40 +2956,25 @@ public class LocalExecutionPlanner {
         return source.with(new ProjectOperatorFactory(projectionList), layout.build());
     }
 
-    /**
-     * The full-text functions of a filter that read the expansion search the child documents of its rows, which the expansion
-     * gives in {@code channel}, rather than the values in the rows.
-     */
-    private record ChildSearch(Set<NameId> columns, int channel, String path) {}
-
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
         NestedChildSearch.Search search = NestedChildSearch.of(filter);
-        if (search != null) {
-            ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
-            PhysicalOperation source = planWithChildDocs(filter.child(), search.expand(), childDocs, context);
-            ChildSearch childSearch = new ChildSearch(
-                search.columns(),
-                source.layout.get(childDocs.id()).channel(),
-                search.expand().path()
-            );
-            PhysicalOperation filtered = planFilter(filter, source, childSearch, context);
-            List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
-            return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
+        if (search == null) {
+            return planFilter(filter, plan(filter.child(), context), context);
         }
-        return planFilter(filter, plan(filter.child(), context), null, context);
+        ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
+        PhysicalOperation source = planWithChildDocs(filter.child(), search.expand(), childDocs, context);
+        FilterExec childSearch = new FilterExec(filter.source(), filter.child(), search.wrap(filter.condition(), childDocs));
+        PhysicalOperation filtered = planFilter(childSearch, source, context);
+        List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
+        return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
     }
 
-    private PhysicalOperation planFilter(
-        FilterExec filter,
-        PhysicalOperation source,
-        @Nullable ChildSearch childSearch,
-        LocalExecutionPlannerContext context
-    ) {
+    private PhysicalOperation planFilter(FilterExec filter, PhysicalOperation source, LocalExecutionPlannerContext context) {
         // Scoring normally needs a data node, which can run the query against the resulting docs. A runtime search is the
         // exception: it scores per row from the values in the page, so it also contributes on the coordinator.
         if (PlannerUtils.usesScoring(filter) == false
             || (context.shardContexts.isEmpty() && scoresWithoutShards(filter.condition()) == false)) {
-            return planFilterCondition(source, filter.condition(), childSearch, context);
+            return planFilterCondition(source, filter.condition(), context);
         }
         Attribute scoreAttribute = null;
 
@@ -3018,26 +3002,25 @@ public class LocalExecutionPlanner {
             }
         }
         if (searchConditionsReadingScore.isEmpty() && scorePredicates.isEmpty()) {
-            return planScoredFilter(source, filter.condition(), scoreAttribute, childSearch, context);
+            return planScoredFilter(source, filter.condition(), scoreAttribute, context);
         }
         PhysicalOperation filterOperation = source;
         if (searchConditions.isEmpty() == false) {
             Expression condition = Predicates.combineAnd(searchConditions);
             filterOperation = FullTextFunction.containsScoringSearch(condition)
-                ? planScoredFilter(filterOperation, condition, scoreAttribute, childSearch, context)
-                : planFilterCondition(filterOperation, condition, childSearch, context);
+                ? planScoredFilter(filterOperation, condition, scoreAttribute, context)
+                : planFilterCondition(filterOperation, condition, context);
         }
         if (searchConditionsReadingScore.isEmpty() == false) {
             filterOperation = planScoredFilter(
                 filterOperation,
                 Predicates.combineAnd(searchConditionsReadingScore),
                 scoreAttribute,
-                childSearch,
                 context
             );
         }
         if (scorePredicates.isEmpty() == false) {
-            filterOperation = planFilterCondition(filterOperation, Predicates.combineAnd(scorePredicates), childSearch, context);
+            filterOperation = planFilterCondition(filterOperation, Predicates.combineAnd(scorePredicates), context);
         }
         return filterOperation;
     }
@@ -3049,28 +3032,26 @@ public class LocalExecutionPlanner {
         PhysicalOperation source,
         Expression condition,
         Attribute scoreAttribute,
-        @Nullable ChildSearch childSearch,
         LocalExecutionPlannerContext context
     ) {
-        PhysicalOperation filterOperation = planFilterCondition(source, condition, childSearch, context);
+        PhysicalOperation filterOperation = planFilterCondition(source, condition, context);
         int scoreBlock = filterOperation.layout.get(scoreAttribute.id()).channel();
-        EvaluatorMapper.ToEvaluator toEvaluator = EvalMapper.toEvaluatorContext(
-            context.foldCtx(),
-            filterOperation.layout,
-            context.shardContexts,
-            context.analysisRegistry()
+        return filterOperation.with(
+            new ScoreOperator.ScoreOperatorFactory(
+                ScoreMapper.toScorer(
+                    condition,
+                    context.shardContexts,
+                    EvalMapper.toEvaluatorContext(
+                        context.foldCtx(),
+                        filterOperation.layout,
+                        context.shardContexts,
+                        context.analysisRegistry()
+                    )
+                ),
+                scoreBlock
+            ),
+            filterOperation.layout
         );
-        ExpressionEvaluator.Factory scorer = childSearch == null
-            ? ScoreMapper.toScorer(condition, context.shardContexts, toEvaluator)
-            : NestedChildSearch.scorerFactory(
-                condition,
-                childSearch.columns(),
-                childSearch.channel(),
-                childSearch.path(),
-                filterOperation.layout,
-                toEvaluator
-            );
-        return filterOperation.with(new ScoreOperator.ScoreOperatorFactory(scorer, scoreBlock), filterOperation.layout);
     }
 
     private PhysicalOperation planWithChildDocs(
@@ -3098,31 +3079,8 @@ public class LocalExecutionPlanner {
     private static PhysicalOperation planFilterCondition(
         PhysicalOperation source,
         Expression condition,
-        @Nullable ChildSearch childSearch,
         LocalExecutionPlannerContext context
     ) {
-        if (childSearch != null) {
-            EvaluatorMapper.ToEvaluator parents = EvalMapper.toEvaluatorContext(
-                context.foldCtx(),
-                source.layout,
-                context.shardContexts,
-                context.analysisRegistry(),
-                context.plannerSettings
-            );
-            return source.with(
-                new FilterOperatorFactory(
-                    NestedChildSearch.evaluatorFactory(
-                        condition,
-                        childSearch.columns(),
-                        childSearch.channel(),
-                        childSearch.path(),
-                        source.layout,
-                        parents
-                    )
-                ),
-                source.layout
-            );
-        }
         // TODO: should this be extracted into a separate eval block?
         return source.with(
             new FilterOperatorFactory(

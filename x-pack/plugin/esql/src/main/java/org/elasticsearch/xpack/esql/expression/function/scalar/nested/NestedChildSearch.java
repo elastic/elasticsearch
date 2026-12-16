@@ -7,8 +7,8 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
-import org.apache.lucene.analysis.Analyzer;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -20,11 +20,13 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.function.Function;
+import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
-import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
@@ -34,12 +36,10 @@ import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
-import org.elasticsearch.xpack.esql.planner.Layout;
-import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.score.ExpressionScoreMapper;
-import org.elasticsearch.xpack.esql.score.ScoreMapper;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -81,7 +81,20 @@ public final class NestedChildSearch {
     }
 
     /** The expansion a filter's searches of child columns read, and the columns of it that the child documents hold. */
-    public record Search(NestedExpandExec expand, Set<NameId> columns) {}
+    public record Search(NestedExpandExec expand, Set<NameId> columns) {
+        /**
+         * {@code condition} with each search of a child column replaced by one over the child document that {@code childDocs} holds
+         * for each row, so the rest of the filter plans as it does for any other condition.
+         */
+        public Expression wrap(Expression condition, Attribute childDocs) {
+            return condition.transformUp(
+                SingleFieldFullTextFunction.class,
+                function -> isSearchOfChildColumn(function, columns)
+                    ? new ChildDocSearch(function.source(), function, childDocs, expand.path())
+                    : function
+            );
+        }
+    }
 
     /**
      * The expansion that {@code filter} searches the child documents of, or {@code null} when it searches none. A search of an
@@ -139,63 +152,71 @@ public final class NestedChildSearch {
     }
 
     /**
-     * An evaluator of {@code condition} over {@code layout}, in which a full-text function over a column named by {@code columns}
-     * searches the child document each row holds in {@code childDocChannel}, and the rest of the condition reads the page as usual.
+     * A full-text function that searches the child document each row holds in {@code childDocs}, with the mapping of the field,
+     * rather than the document the row was read from. It exists only while a filter is planned.
      */
-    public static ExpressionEvaluator.Factory evaluatorFactory(
-        Expression condition,
-        Set<NameId> columns,
-        int childDocChannel,
-        String path,
-        Layout layout,
-        EvaluatorMapper.ToEvaluator parents
-    ) {
-        checkSearchesIndexedChildren(condition, columns, parents);
-        return childDocAwareToEvaluator(columns, childDocChannel, path, layout, parents).apply(condition);
-    }
+    private static final class ChildDocSearch extends Function implements EvaluatorMapper, ExpressionScoreMapper {
+        private final String path;
 
-    /**
-     * The scorer of {@code condition} over {@code layout}, in which a full-text function over a column named by {@code columns}
-     * scores the child document each row holds in {@code childDocChannel}, and the rest of the condition scores as usual.
-     */
-    public static ExpressionEvaluator.Factory scorerFactory(
-        Expression condition,
-        Set<NameId> columns,
-        int childDocChannel,
-        String path,
-        Layout layout,
-        EvaluatorMapper.ToEvaluator parents
-    ) {
-        checkSearchesIndexedChildren(condition, columns, parents);
-        return scorerFactory(
-            condition,
-            columns,
-            childDocChannel,
-            path,
-            childDocAwareToEvaluator(columns, childDocChannel, path, layout, parents),
-            parents
-        );
-    }
+        ChildDocSearch(Source source, Expression search, Attribute childDocs, String path) {
+            super(source, List.of(search, childDocs));
+            this.path = path;
+        }
 
-    private static ExpressionEvaluator.Factory scorerFactory(
-        Expression expression,
-        Set<NameId> columns,
-        int childDocChannel,
-        String path,
-        EvaluatorMapper.ToEvaluator childDocAware,
-        EvaluatorMapper.ToEvaluator parents
-    ) {
-        if (isSearchOfChildColumn(expression, columns)) {
-            ExpressionScoreMapper function = (ExpressionScoreMapper) expression;
-            EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents, path);
-            return onChildDocs(function.toScorer(new ExpressionScoreMapper.ToScorer() {
+        private SingleFieldFullTextFunction search() {
+            return (SingleFieldFullTextFunction) children().get(0);
+        }
+
+        private Attribute childDocs() {
+            return (Attribute) children().get(1);
+        }
+
+        @Override
+        public DataType dataType() {
+            return DataType.BOOLEAN;
+        }
+
+        @Override
+        public Nullability nullable() {
+            return search().nullable();
+        }
+
+        @Override
+        protected NodeInfo<ChildDocSearch> info() {
+            return NodeInfo.create(this, ChildDocSearch::new, search(), childDocs(), path);
+        }
+
+        @Override
+        public ChildDocSearch replaceChildren(List<Expression> newChildren) {
+            return new ChildDocSearch(source(), newChildren.get(0), (Attribute) newChildren.get(1), path);
+        }
+
+        @Override
+        public String getWriteableName() {
+            throw new UnsupportedOperationException("a search of child documents is not sent between nodes");
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) {
+            throw new UnsupportedOperationException("a search of child documents is not sent between nodes");
+        }
+
+        @Override
+        public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
+            return onChildDocs(search().toEvaluator(onChildDocuments(toEvaluator)), toEvaluator.apply(childDocs()));
+        }
+
+        @Override
+        public ExpressionEvaluator.Factory toScorer(ToScorer toScorer) {
+            ToEvaluator onChildren = onChildDocuments(toScorer.toEvaluator());
+            ExpressionEvaluator.Factory scorer = search().toScorer(new ToScorer() {
                 @Override
                 public ExpressionEvaluator.Factory toScorer(Expression expression) {
                     throw new UnsupportedOperationException("a full-text function over a child scores no other expression");
                 }
 
                 @Override
-                public EvaluatorMapper.ToEvaluator toEvaluator() {
+                public ToEvaluator toEvaluator() {
                     return onChildren;
                 }
 
@@ -203,109 +224,51 @@ public final class NestedChildSearch {
                 public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
                     return onChildren.shardContexts();
                 }
-            }), childDocChannel);
-        }
-        if (expression instanceof ExpressionScoreMapper mapper && mapper.contributesToScore()) {
-            return mapper.toScorer(new ExpressionScoreMapper.ToScorer() {
-                @Override
-                public ExpressionEvaluator.Factory toScorer(Expression nested) {
-                    return scorerFactory(nested, columns, childDocChannel, path, childDocAware, parents);
-                }
-
-                @Override
-                public EvaluatorMapper.ToEvaluator toEvaluator() {
-                    return childDocAware;
-                }
-
-                @Override
-                public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
-                    return parents.shardContexts();
-                }
             });
+            return onChildDocs(scorer, toScorer.toEvaluator().apply(childDocs()));
         }
-        return new ScoreMapper.DefaultScoreMapper();
-    }
 
-    private static void checkSearchesIndexedChildren(Expression condition, Set<NameId> columns, EvaluatorMapper.ToEvaluator parents) {
-        condition.forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (isSearchOfChildColumn(function, columns)) {
-                NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", function, parents.shardContexts());
-                String name = ((FieldAttribute) function.field()).fieldName().string();
-                for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
-                    if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
-                        throw NestedPredicate.cannotSearch(
-                            "NESTED_EXPAND",
-                            function,
-                            name,
-                            Strings.format(
-                                "it is a key of a flattened field in [%s], which the expansion reads as a converted value",
-                                shard.shardIdentifier()
-                            )
-                        );
-                    }
+        @Override
+        public boolean contributesToScore() {
+            return search().contributesToScore();
+        }
+
+        private ToEvaluator onChildDocuments(ToEvaluator parents) {
+            SingleFieldFullTextFunction search = search();
+            String name = ((FieldAttribute) search.field()).fieldName().string();
+            NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", search, parents.shardContexts());
+            for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
+                if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
+                    throw NestedPredicate.cannotSearch(
+                        "NESTED_EXPAND",
+                        search,
+                        name,
+                        Strings.format(
+                            "it is a key of a flattened field in [%s], which the expansion reads as a converted value",
+                            shard.shardIdentifier()
+                        )
+                    );
                 }
             }
-        });
-    }
-
-    private static EvaluatorMapper.ToEvaluator childDocAwareToEvaluator(
-        Set<NameId> columns,
-        int childDocChannel,
-        String path,
-        Layout layout,
-        EvaluatorMapper.ToEvaluator parents
-    ) {
-        EvaluatorMapper.ToEvaluator onPage = EvalMapper.toEvaluatorContext(layout, parents);
-        EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents, path);
-        return new EvaluatorMapper.ToEvaluator() {
-            @Override
-            public ExpressionEvaluator.Factory apply(Expression expression) {
-                if (isSearchOfChildColumn(expression, columns)) {
-                    return onChildDocs(((EvaluatorMapper) expression).toEvaluator(onChildren), childDocChannel);
-                }
-                if (expression instanceof EvaluatorMapper mapper) {
-                    return mapper.toEvaluator(this);
-                }
-                return onPage.apply(expression);
-            }
-
-            @Override
-            public FoldContext foldCtx() {
-                return onPage.foldCtx();
-            }
-
-            @Override
-            public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
-                return onPage.shardContexts();
-            }
-
-            @Override
-            public PlannerSettings plannerSettings() {
-                return onPage.plannerSettings();
-            }
-
-            @Override
-            public Analyzer getAnalyzer(String name) {
-                return onPage.getAnalyzer(name);
-            }
-        };
+            return NestedPredicate.onChildDocuments(parents, path);
+        }
     }
 
     /**
-     * Runs {@code search} over a page that holds only the child documents of the rows of the page it is given: a Lucene query
-     * evaluator reads the first document block of its page, which in the page of an expansion holds the parents.
+     * Runs {@code search} over a page that holds only the child documents that {@code childDocs} gives for the rows of the page it
+     * is given: a Lucene query evaluator reads the first document block of its page, which in the page of an expansion holds the
+     * parents.
      */
-    private static ExpressionEvaluator.Factory onChildDocs(ExpressionEvaluator.Factory search, int childDocChannel) {
+    private static ExpressionEvaluator.Factory onChildDocs(ExpressionEvaluator.Factory search, ExpressionEvaluator.Factory childDocs) {
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {
                 ExpressionEvaluator inner = search.get(context);
+                ExpressionEvaluator docs = childDocs.get(context);
                 return new ExpressionEvaluator() {
                     @Override
                     public Block eval(Page page) {
-                        Block docs = page.getBlock(childDocChannel);
-                        docs.incRef();
-                        Page children = new Page(docs);
+                        Page children = new Page(docs.eval(page));
                         try {
                             return inner.eval(children);
                         } finally {
@@ -315,12 +278,12 @@ public final class NestedChildSearch {
 
                     @Override
                     public long baseRamBytesUsed() {
-                        return inner.baseRamBytesUsed();
+                        return inner.baseRamBytesUsed() + docs.baseRamBytesUsed();
                     }
 
                     @Override
                     public void close() {
-                        Releasables.closeExpectNoException(inner);
+                        Releasables.closeExpectNoException(inner, docs);
                     }
                 };
             }

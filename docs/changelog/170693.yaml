@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167719
+pr: 170693
+summary: "Fix: MATCH on `semantic_text` after inline stats adds prefilters"
+type: bug

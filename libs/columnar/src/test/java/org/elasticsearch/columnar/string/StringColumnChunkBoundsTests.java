@@ -12,9 +12,12 @@ package org.elasticsearch.columnar.string;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
+import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Arrays;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.hamcrest.Matchers.greaterThan;
@@ -177,6 +180,168 @@ public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
         }
     }
 
+    public void testAChunkTargetCutsBothCompressedStreamsAndKeepsTheCapOnValues() throws IOException {
+        final BytesRef[][] withEscapes = mostlyRepeatedDocSlots(4000, 600);
+        final StringColumnOptions dictionary = StringColumnOptions.DEFAULT;
+        assertThat(
+            "escape chunks at a small target",
+            escapeChunkCount(withEscapes, withTarget(dictionary, 256)),
+            greaterThan(escapeChunkCount(withEscapes, withTarget(dictionary, 16 * LARGE_CHUNK)))
+        );
+
+        final BytesRef[][] plain = mixedDocSlots(4000);
+        final StringColumnOptions plainOptions = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE);
+        assertThat(
+            "plain chunks at a small target",
+            plainChunkCount(plain, withTarget(plainOptions, 256)),
+            greaterThan(plainChunkCount(plain, withTarget(plainOptions, 16 * LARGE_CHUNK)))
+        );
+
+        final int values = StringColumnOptions.DEFAULT_MAX_VALUES_PER_CHUNK * 2 + 1000;
+        final BytesRef[][] manySmallValues = new BytesRef[values][];
+        for (int doc = 0; doc < values; doc++) {
+            manySmallValues[doc] = new BytesRef[] { new BytesRef("v" + doc) };
+        }
+        final int[] observed = new int[2];
+        withColumn(manySmallValues, withTarget(plainOptions, 16 * LARGE_CHUNK), (metadata, reader) -> {
+            observed[0] = plainOf(metadata).values().chunks().numChunks();
+            observed[1] = Math.toIntExact(plainOf(metadata).values().numValues());
+        });
+        assertEquals(
+            "the cap on values cuts a column the byte target would leave whole",
+            expectedChunks(observed[1], StringColumnOptions.DEFAULT_VALUES_PER_BLOCK, StringColumnOptions.DEFAULT_MAX_VALUES_PER_CHUNK),
+            observed[0]
+        );
+        assertThat("the column is not one chunk, so only the cap can have cut it", observed[0], greaterThan(1));
+    }
+
+    // NOTE: this asserts that the level is used, not that a higher level is smaller
+    public void testTheLevelReachesTheCompressedStreamsAndNotTheOrdinals() throws IOException {
+        final StringColumnOptions zstd = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE);
+        final BytesRef[][] prose = proseDocSlots(1500, 0);
+        final long[] plain = new long[3];
+        for (int i = 0; i < plain.length; i++) {
+            plain[i] = columnBytes(prose, zstd.withCompressionLevel(new int[] { 1, 3, 9 }[i]));
+        }
+        assertPairwiseDifferent("plain column bytes at levels 1, 3 and 9", plain);
+
+        final BytesRef[][] withEscapes = proseDocSlots(3000, 10);
+        final StringColumnOptions dictionary = StringColumnOptions.DEFAULT.withPolicies(
+            StringColumnOptions.DEFAULT_DICTIONARY,
+            SummaryPolicy.NONE
+        );
+        withColumn(withEscapes, dictionary, (metadata, reader) -> assertTrue("shape escapes", dictionaryOf(metadata).hasEscapes()));
+        assertNotEquals(
+            "escape column bytes at levels 1 and 9",
+            columnBytes(withEscapes, dictionary.withCompressionLevel(1)),
+            columnBytes(withEscapes, dictionary.withCompressionLevel(9))
+        );
+
+        final BytesRef[][] noEscapes = proseDocSlots(3000, 0);
+        withColumn(noEscapes, dictionary, (metadata, reader) -> {
+            assertFalse("shape has no escapes", dictionaryOf(metadata).hasEscapes());
+            assertEquals("shape is a dictionary", StringColumnLayout.DICTIONARY, metadata.layout());
+        });
+        assertEquals(
+            "a dictionary column without escapes does not depend on the level",
+            columnBytes(noEscapes, dictionary.withCompressionLevel(1)),
+            columnBytes(noEscapes, dictionary.withCompressionLevel(9))
+        );
+    }
+
+    public void testEveryLayoutReadsBackAtEveryLevelAndTarget() throws IOException {
+        final BytesRef[][] plain = proseDocSlots(1200, 0);
+        final BytesRef[][] dictionary = proseDocSlots(1200, 0);
+        final BytesRef[][] escapes = proseDocSlots(1200, 10);
+        for (int round = 0; round < 6; round++) {
+            final int level = between(ChunkCodec.MIN_COMPRESSION_LEVEL, ChunkCodec.MAX_COMPRESSION_LEVEL);
+            final int target = randomTargetChunkBytes();
+            final StringColumnOptions base = withTarget(StringColumnOptions.DEFAULT, target).withCompressionLevel(level);
+            final String config = "level=" + level + " target=" + target;
+
+            withColumn(plain, base.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE), (metadata, reader) -> {
+                plainOf(metadata);
+                assertValuesReadBack(plain, reader);
+            });
+            withColumn(dictionary, base, (metadata, reader) -> {
+                assertFalse(config, dictionaryOf(metadata).hasEscapes());
+                assertValuesReadBack(dictionary, reader);
+            });
+            withColumn(escapes, base, (metadata, reader) -> {
+                assertTrue(config, dictionaryOf(metadata).hasEscapes());
+                assertValuesReadBack(escapes, reader);
+            });
+        }
+    }
+
+    private static StringColumnOptions withTarget(StringColumnOptions options, int targetBytes) {
+        return options.withSizes(options.sizes().withChunkTargetBytes(targetBytes));
+    }
+
+    private int plainChunkCount(BytesRef[][] docSlots, StringColumnOptions options) throws IOException {
+        final int[] chunks = new int[1];
+        withColumn(docSlots, options, (metadata, reader) -> chunks[0] = plainOf(metadata).values().chunks().numChunks());
+        return chunks[0];
+    }
+
+    private int escapeChunkCount(BytesRef[][] docSlots, StringColumnOptions options) throws IOException {
+        final int[] chunks = new int[1];
+        withColumn(docSlots, options, (metadata, reader) -> {
+            assertTrue("the shape has to escape something", dictionaryOf(metadata).hasEscapes());
+            chunks[0] = dictionaryOf(metadata).escapes().chunks().numChunks();
+        });
+        return chunks[0];
+    }
+
+    private long columnBytes(BytesRef[][] docSlots, StringColumnOptions options) throws IOException {
+        final long[] bytes = new long[1];
+        withColumnAndSkipIndex(docSlots, options, dir -> {
+            try {
+                for (String file : dir.listAll()) {
+                    bytes[0] += dir.fileLength(file);
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return dir;
+        }, (metadata, reader, skipIndex) -> {});
+        assertThat("the column wrote nothing", bytes[0], greaterThan(0L));
+        return bytes[0];
+    }
+
+    private static void assertPairwiseDifferent(String what, long[] values) {
+        for (int i = 0; i < values.length; i++) {
+            for (int j = i + 1; j < values.length; j++) {
+                assertNotEquals(what + ": " + Arrays.toString(values), values[i], values[j]);
+            }
+        }
+    }
+
+    private BytesRef[][] proseDocSlots(int numDocs, int escapeEvery) {
+        final String[] vocabulary = new String[300];
+        for (int i = 0; i < vocabulary.length; i++) {
+            vocabulary[i] = randomAlphaOfLengthBetween(3, 9);
+        }
+        final BytesRef[][] docSlots = new BytesRef[numDocs][];
+        for (int doc = 0; doc < numDocs; doc++) {
+            final BytesRef repeated = new BytesRef("term-" + (doc % 40));
+            if (escapeEvery != 0 && doc % escapeEvery == 0) {
+                final StringBuilder prose = new StringBuilder();
+                for (int word = 0; word < 12; word++) {
+                    prose.append(vocabulary[between(0, vocabulary.length - 1)]).append(' ');
+                }
+                docSlots[doc] = new BytesRef[] { repeated, new BytesRef(prose) };
+            } else if (doc % 17 == 5) {
+                docSlots[doc] = new BytesRef[] { new BytesRef(""), null, repeated };
+            } else if (doc % 29 == 3) {
+                docSlots[doc] = new BytesRef[] { null };
+            } else {
+                docSlots[doc] = new BytesRef[] { repeated };
+            }
+        }
+        return docSlots;
+    }
+
     /** Every slot of every document, read forwards and then at random so no read leans on the one before it. */
     private static void assertValuesReadBack(BytesRef[][] docSlots, StringColumnReader reader) throws IOException {
         final long[] addresses = new long[(int) numValues(docSlots)];
@@ -255,6 +420,7 @@ public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
             StringColumnOptions.DEFAULT_SUMMARY,
             // What cuts a chunk is the same whatever compresses it, so the codec is free to vary.
             randomChunkCodec(),
+            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             new StringColumnOptions.Sizes(
                 valuesPerBlock,
                 plain,

@@ -150,4 +150,14 @@ public interface StorageProvider extends Closeable {
     default boolean listsInKeyOrder() {
         return false;
     }
+
+    /**
+     * Whether continuation tokens returned by {@link #listObjectsPage} remain valid across separate
+     * provider leases up to the listing cache TTL so a cached prefix can resume live in a later
+     * query. Returns {@code false} by default; providers whose opaque tokens can be reused across
+     * requests and leases override this to {@code true}.
+     */
+    default boolean supportsDurableContinuation() {
+        return false;
+    }
 }

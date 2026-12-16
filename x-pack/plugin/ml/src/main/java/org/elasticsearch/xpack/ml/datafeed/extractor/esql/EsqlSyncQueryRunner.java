@@ -17,5 +17,5 @@ import java.util.List;
 @FunctionalInterface
 interface EsqlSyncQueryRunner {
 
-    EsqlQueryResponse run(String query, QueryBuilder timeFilter, List<EsqlQueryParam> params);
+    EsqlQueryResponse run(String query, QueryBuilder requestFilter, List<EsqlQueryParam> params);
 }

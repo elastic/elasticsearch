@@ -100,6 +100,7 @@ import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.engine.EngineException;
 import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.index.engine.MergeMetrics;
 import org.elasticsearch.index.engine.ReadOnlyEngine;
@@ -200,6 +201,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -313,8 +315,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     private final MeanMetric flushMetric = new MeanMetric();
     private final CounterMetric periodicFlushMetric = new CounterMetric();
     private final MergeMetrics mergeMetrics;
+    private final FlushMetrics flushMetrics;
 
-    private final ShardEventListener shardEventListener = new ShardEventListener();
+    private final EngineEventListener engineEventListener = new EngineEventListener();
 
     private final ShardPath path;
 
@@ -394,7 +397,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         final MapperMetrics mapperMetrics,
         final IndexingStatsSettings indexingStatsSettings,
         final SearchStatsSettings searchStatsSettings,
-        final MergeMetrics mergeMetrics
+        final MergeMetrics mergeMetrics,
+        final FlushMetrics flushMetrics
     ) throws IOException {
         super(shardRouting.shardId(), indexSettings);
         assert shardRouting.initializing();
@@ -430,9 +434,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             indexingStatsSettings,
             threadPool.info(WRITE).getMax()
         );
-        var indexingFailuresDebugListener = new IndexingFailuresDebugListener(this);
+        var indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(this);
         this.indexingOperationListeners = new IndexingOperationListener.CompositeListener(
-            CollectionUtils.appendToCopyNoNullElements(listeners, internalIndexingStats, indexingFailuresDebugListener),
+            CollectionUtils.appendToCopyNoNullElements(listeners, internalIndexingStats, indexingFailuresDiagnosticListener),
             logger
         );
         this.bulkOperationListener = new ShardBulkStats();
@@ -503,6 +507,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         this.relativeTimeInNanosSupplier = relativeTimeInNanosSupplier;
         this.indexCommitListener = indexCommitListener;
         this.mergeMetrics = mergeMetrics;
+        this.flushMetrics = flushMetrics;
     }
 
     public ThreadPool getThreadPool() {
@@ -2137,6 +2142,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     ///
     /// Note that `RESHARD_SPLIT` recoveries are currently not supported (support will be added via elasticsearch-team#2801).
     ///
+    /// Every accepted request also notifies [IndexEventListener#onRecoveryCancellationRequested].
+    ///
     /// @throws IndexShardNotRecoveringException if the shard is not in `CREATED` or `RECOVERING` state
     /// @throws IllegalStateException if the ongoing recovery is not of a supported type
     public void requestRecoveryCancellation() {
@@ -2152,6 +2159,14 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 );
             }
         }
+        indexEventListener.onRecoveryCancellationRequested(this);
+    }
+
+    /// Returns whether a cancellation has been requested via [#requestRecoveryCancellation].
+    ///
+    /// See also [#ensureRecoveryNotCancelled] for a variant that throws.
+    public boolean isRecoveryCancellationRequested() {
+        return recoveryCancellationRequested;
     }
 
     /// Throws [RecoveryCancelledException] if a cancellation has been requested via [#requestRecoveryCancellation].
@@ -2159,6 +2174,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     /// Must only be called from within the active recovery sequence, at natural checkpoint boundaries.
     /// Callers should let the exception propagate up the call stack, or catch it to forward it unchanged or wrapped
     /// (preserving it as the cause), e.g. via `onFailure`.
+    ///
+    /// See also [#isRecoveryCancellationRequested()] for a non-throwing variant.
     public void ensureRecoveryNotCancelled() throws RecoveryCancelledException {
         if (recoveryCancellationRequested) {
             final RecoveryState currentRecoveryState = recoveryState;
@@ -2174,18 +2191,22 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         final ActionListener<Void> finalListener = ActionListener.runBefore(listener, () -> subscribableListener.onResponse(null));
 
         try {
-            // Some engine implementations try to acquire the engine reset write lock during refresh: in case something else is holding the
-            // engine read lock at the same time then the refresh is a no-op for those engines. Here we acquire the engine reset write lock
-            // upfront to guarantee that the next refresh will be executed because some logic (like ShardFieldStats and
-            // RefreshShardFieldStatsListener) depend on the success of this "post_recovery" refresh.
-            engineResetLock.writeLock().lock();
+            // Some engine implementations require holding a lock upfront (e.g., the engine reset write lock) to guarantee that the
+            // "post_recovery" refresh executes its refresh listeners. We need this because downstream logic (like ShardFieldStats and
+            // RefreshShardFieldStatsListener) depends on the success of this "post_recovery" refresh.
+            final Lock postRecoveryRefreshLock = withEngine(Engine::postRecoveryRefreshLock);
+            if (postRecoveryRefreshLock != null) {
+                postRecoveryRefreshLock.lock();
+            }
             try {
-                // we need to refresh again to expose all operations that were index until now. Otherwise
+                // we need to refresh again to expose all operations that were indexed until now. Otherwise,
                 // we may not expose operations that were indexed with a refresh listener that was immediately
                 // responded to in addRefreshListener.
                 withEngine(engine -> engine.refresh("post_recovery"));
             } finally {
-                engineResetLock.writeLock().unlock();
+                if (postRecoveryRefreshLock != null) {
+                    postRecoveryRefreshLock.unlock();
+                }
             }
             checkAndCallWaitForEngineOrClosedShardListeners();
 
@@ -2907,7 +2928,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     }
 
     public void addShardFailureCallback(Consumer<ShardFailure> onShardFailure) {
-        this.shardEventListener.delegates.add(onShardFailure);
+        this.engineEventListener.delegates.add(onShardFailure);
     }
 
     /**
@@ -3976,11 +3997,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     recoveryTargetService.startRecovery(this, currentRecoveryState.getSourceNode(), clusterStateVersion, recoveryListener);
                 } catch (Exception e) {
                     failShard("corrupted preexisting index", e);
-                    recoveryListener.onRecoveryFailure(
-                        currentRecoveryState,
-                        new RecoveryFailedException(currentRecoveryState, null, e),
-                        FAIL_SEND
-                    );
+                    recoveryListener.onRecoveryFailure(new RecoveryFailedException(currentRecoveryState, null, e), FAIL_SEND);
                 }
             }
             case SNAPSHOT -> {
@@ -4076,7 +4093,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     // Note! Doesn't guarantee local retry, see IndicesClusterStateService#handleRecoveryFailure
                     failureStrategy = RETRY;
                 }
-                recoveryListener.onRecoveryFailure(recoveryState, new RecoveryFailedException(recoveryState, null, e), failureStrategy);
+                recoveryListener.onRecoveryFailure(new RecoveryFailedException(recoveryState, null, e), failureStrategy);
             }
         );
         ActionListener.run(actionListener, action);
@@ -4175,7 +4192,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
 
     }
 
-    class ShardEventListener implements Engine.EventListener {
+    class EngineEventListener implements Engine.EventListener {
         private final CopyOnWriteArrayList<Consumer<ShardFailure>> delegates = new CopyOnWriteArrayList<>();
 
         // called by the current engine
@@ -4264,7 +4281,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             .analyzer(buildIndexAnalyzer(mapperService))
             .similarity(similarityService.similarity(mapperService == null ? null : mapperService::fieldType))
             .codecProvider(codecService)
-            .eventListener(shardEventListener)
+            .eventListener(engineEventListener)
             .queryCache(indexCache != null ? indexCache.query() : null)
             .queryCachingPolicy(cachingPolicy)
             .translogConfig(translogConfig)
@@ -4284,6 +4301,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             .mapperService(mapperService())
             .engineResetLock(engineResetLock)
             .mergeMetrics(mergeMetrics)
+            .flushMetrics(flushMetrics)
             .indexDeletionPolicyWrapper(Function.identity())
             .build();
     }

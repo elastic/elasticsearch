@@ -11,12 +11,14 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.core.Nullable;
 
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -39,9 +41,11 @@ public final class ExchangeSinkHandler {
     private final SubscribableListener<Void> completionFuture;
     private final LongSupplier nowInMillis;
     private final AtomicLong lastUpdatedInMillis;
+    private volatile Consumer<Page> onPageDiscarded = page -> {};
+    private volatile @Nullable Exception failure;
 
     public ExchangeSinkHandler(int maxBufferSize, LongSupplier nowInMillis) {
-        this.buffer = new ExchangeBuffer(maxBufferSize);
+        this.buffer = new ExchangeBuffer(maxBufferSize, page -> onPageDiscarded.accept(page));
         this.completionFuture = SubscribableListener.newForked(buffer::addCompletionListener);
         this.nowInMillis = nowInMillis;
         this.lastUpdatedInMillis = new AtomicLong(nowInMillis.getAsLong());
@@ -128,9 +132,25 @@ public final class ExchangeSinkHandler {
     }
 
     /**
+     * Returns true if an exchange finished gracefully without failure.
+     */
+    public boolean isFinishedGracefully() {
+        return completionFuture.isSuccess();
+    }
+
+    /**
+     * Returns the failure recorded for this exchange sink handler, if any.
+     */
+    @Nullable
+    public Exception failure() {
+        return failure;
+    }
+
+    /**
      * Fails this sink exchange handler
      */
     void onFailure(Exception failure) {
+        this.failure = failure;
         completionFuture.onFailure(failure);
         buffer.finish(true);
         notifyListeners();
@@ -156,6 +176,15 @@ public final class ExchangeSinkHandler {
             onChanged();
             ActionListener.respondAndRelease(listener, response);
         }
+    }
+
+    /**
+     * Calls {@code onPageDiscarded} with each page that this handler drops instead of sending it: the pages it still buffers
+     * when its sources finish early or it fails, and the pages its sinks add after that. A data node learns from it which of
+     * its rows never left. Set it before a sink adds a page. It must not throw, and must not keep the page.
+     */
+    public void setOnPageDiscarded(Consumer<Page> onPageDiscarded) {
+        this.onPageDiscarded = onPageDiscarded;
     }
 
     /**

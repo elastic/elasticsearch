@@ -14,6 +14,7 @@ import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.index.mapper.vectors.DecodedVector;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
@@ -146,16 +147,23 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
 
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        VectorFormat vectorFormat = VectorFormat.fromParams(params);
         if (floatVector != null) {
-            builder.startArray();
-            for (float v : floatVector) {
-                builder.value(v);
+            switch (vectorFormat) {
+                case BASE64 -> builder.value(DecodedVector.floatsToBase64(floatVector));
+                case ELIDED -> builder.startArray().endArray();
+                case RAW -> {
+                    builder.startArray();
+                    for (float v : floatVector) {
+                        builder.value(v);
+                    }
+                    builder.endArray();
+                }
             }
-            builder.endArray();
         } else if (stringVector != null) {
-            builder.value(stringVector);
+            builder.value(vectorFormat == VectorFormat.ELIDED ? "" : stringVector);
         } else {
-            builder.value(HexFormat.of().formatHex(byteVector));
+            builder.value(vectorFormat == VectorFormat.ELIDED ? "" : HexFormat.of().formatHex(byteVector));
         }
         return builder;
     }

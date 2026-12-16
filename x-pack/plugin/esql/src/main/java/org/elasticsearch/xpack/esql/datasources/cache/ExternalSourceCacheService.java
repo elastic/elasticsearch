@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.cache.CacheLoader;
@@ -20,11 +19,11 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -46,6 +45,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
 
@@ -98,8 +98,7 @@ public class ExternalSourceCacheService implements Closeable {
     private final WeightedStore<DatasetAggregateKey, DatasetAggregate> datasetAggregateStore;
     private final Cache<FileMetadataCacheKey, FileMetadata> fileMetadataCache;
     private final WeightedStore<ListingCacheKey, FileList> listingStore;
-    /** In-flight async listings: concurrent cold misses for the same key share one compute. */
-    private final ConcurrentHashMap<ListingCacheKey, SubscribableListener<FileList>> inFlightListings = new ConcurrentHashMap<>();
+    private final InFlightCache<ListingCacheKey, FileList> listingInFlightCache;
     private final long maxTotalBytes;
 
     /**
@@ -252,6 +251,13 @@ public class ExternalSourceCacheService implements Closeable {
             .build();
 
         this.listingStore = WeightedStore.of("listing_cache", listingBudget, FileList::estimatedBytes, listingTtl);
+        this.listingInFlightCache = new InFlightCache<>(
+            listingStore,
+            k -> listingPartitionOf(datasetId(k)),
+            PlanningCpuTracker::inheritMeteredCpu,
+            key -> {},
+            () -> enabled
+        );
 
         logger.info(
             "External source cache initialized: total=[{}], schema=[{}], schemaMaxEntry=[{}], statistics=[{}], "
@@ -553,23 +559,29 @@ public class ExternalSourceCacheService implements Closeable {
         datasetAggregateMisses.increment();
     }
 
+    static int listingPartitionOf(List<String> datasetId) {
+        return datasetId.hashCode() & (InFlightCache.NUM_PARTITIONS - 1);
+    }
+
     /**
      * Returns a cached file listing or stores the provided one. The loader is only invoked
      * on a cache miss. When the cache is disabled, the loader is called directly (bypassing the cache).
      */
     public FileList getOrComputeListing(ListingCacheKey key, CacheLoader<ListingCacheKey, FileList> loader) throws Exception {
+        return getOrComputeListing(key, loader, () -> false);
+    }
+
+    public FileList getOrComputeListing(ListingCacheKey key, CacheLoader<ListingCacheKey, FileList> loader, BooleanSupplier cancelled)
+        throws Exception {
         if (enabled == false) {
             return loader.load(key);
         }
-        return listingStore.cache().computeIfAbsent(key, loader);
+        return listingInFlightCache.getOrLoadSync(key, loader, cancelled);
     }
 
     /**
      * Async variant of {@link #getOrComputeListing} with in-flight coalescing: concurrent cold misses for
      * the same key share one {@code compute} invocation rather than each spawning a separate fan-out.
-     * Failures are never cached. When the leader's compute fails with a
-     * {@link TaskCancelledException} — because the leader query was cancelled — followers retry via a
-     * recursive call rather than inheriting the cancellation, so an unrelated query is not failed.
      */
     public void getOrComputeListingAsync(
         ListingCacheKey key,
@@ -580,73 +592,21 @@ public class ExternalSourceCacheService implements Closeable {
             compute.accept(listener);
             return;
         }
-        FileList cached = listingStore.get(key);
-        if (cached != null) {
-            listener.onResponse(cached);
-            return;
-        }
-        SubscribableListener<FileList> newFuture = new SubscribableListener<>();
-        SubscribableListener<FileList> existing = inFlightListings.putIfAbsent(key, newFuture);
-        if (existing != null) {
-            // Follower: if the leader was cancelled, retry rather than inheriting its TaskCancelledException.
-            // The leader's thread completes this listener, so it is metered for the follower's own query: both the
-            // follower's continuation and the listing its retry computes are planning CPU of the follower.
-            existing.addListener(PlanningCpuTracker.inheritMeteredCpu(listener.delegateResponse((l, e) -> {
-                if (e instanceof TaskCancelledException) {
-                    getOrComputeListingAsync(key, compute, l);
-                } else {
-                    l.onFailure(e);
-                }
-            })));
-            return;
-        }
-        // Re-check the cache after acquiring leadership: a concurrent leader may have completed and removed
-        // itself from inFlightListings between our initial cache-miss check and the putIfAbsent above.
-        FileList racedResult = listingStore.get(key);
-        if (racedResult != null) {
-            inFlightListings.remove(key, newFuture);
-            // Followers may have subscribed to newFuture since the putIfAbsent above; leaving it incomplete would strand them.
-            newFuture.onResponse(racedResult);
-            listener.onResponse(racedResult);
-            return;
-        }
-        newFuture.addListener(listener);
-        // Catch a synchronous throw from compute so neither the in-flight entry nor the listener is orphaned.
-        try {
-            compute.accept(ActionListener.wrap(result -> {
-                listingStore.put(key, result);
-                inFlightListings.remove(key, newFuture);
-                newFuture.onResponse(result);
-            }, e -> {
-                inFlightListings.remove(key, newFuture);
-                newFuture.onFailure(e);
-            }));
-        } catch (Exception e) {
-            inFlightListings.remove(key, newFuture);
-            newFuture.onFailure(e);
-        }
+        listingInFlightCache.getOrLoad(key, compute, listener);
+    }
+
+    public long captureListingGeneration(ListingCacheKey key) {
+        return listingInFlightCache.captureGeneration(key);
     }
 
     /**
-     * Stores {@code listing} at {@code key} only when that address is empty. A bounded listing that drained
-     * untruncated is the whole glob, and {@link org.elasticsearch.xpack.esql.datasources.DatasetListingService}
-     * offers it here so a later query that asked for the whole glob does not list again.
-     * <p>
-     * Does not start a compute and does not complete async in-flight waiters: those belong to a leader
-     * already listing this key. Uses {@link Cache#computeIfAbsent} so a concurrent unbounded listing that
-     * already occupies this key, or is mid-{@link #getOrComputeListing}, is not replaced with an older
-     * snapshot. A failed in-flight compute is treated as absent; that wait must not fail the listing being
-     * aliased, which is why this method swallows {@link ExecutionException} and {@link RuntimeException}.
-     * No-op when the cache is disabled.
+     * Stores {@code listing} at {@code key} only when that address is idle and empty (no active sync or async
+     * flight and no completed resident entry) at {@code expectedGeneration}. A later arrival while a leader is in
+     * flight joins that leader rather than reading the alias. No-op when the cache is disabled.
      */
-    public void publishListingIfAbsent(ListingCacheKey key, FileList listing) {
-        if (enabled == false) {
-            return;
-        }
-        try {
-            listingStore.cache().computeIfAbsent(key, ignored -> listing);
-        } catch (ExecutionException | RuntimeException e) {
-            logger.debug("skipping listing-cache alias for [{}]", key, e);
+    public void publishListingIfAbsent(ListingCacheKey key, FileList listing, long expectedGeneration) {
+        if (enabled) {
+            listingInFlightCache.offerIfIdle(key, listing, expectedGeneration);
         }
     }
 
@@ -883,7 +843,7 @@ public class ExternalSourceCacheService implements Closeable {
             // fold branch. Losing it would leave a chunked FAIL_FAST read unable to license the crossing an
             // unchunked one can — a safe-miss, but one with no reason behind it.
             if (rowCountReadConfigIndependent) {
-                whole.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+                whole.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
             }
         }
         return whole;
@@ -921,7 +881,7 @@ public class ExternalSourceCacheService implements Closeable {
             String expectedReadConfig = pending.pathToReadConfig().get(expected.getKey());
             if (expectedReadConfig != null) {
                 Object contributionReadConfig = stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
-                boolean licensed = Boolean.TRUE.equals(stats.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+                boolean licensed = ExternalStats.rowCountCrossesReadConfigs(stats);
                 if (Objects.equals(contributionReadConfig, expectedReadConfig) == false && licensed == false) {
                     return null;
                 }
@@ -1056,6 +1016,8 @@ public class ExternalSourceCacheService implements Closeable {
      * {@link ExternalStats#ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY}) because a committed count there is the same number for
      * every way of reading the file. That licence is what keeps the strict warm {@code COUNT(*)} rail alive across
      * differently-declared datasets, and for a file every declaration can read to completion it is exactly right.
+     * It is honoured only where the licence was granted under the decode semantics this node reads by, since what a
+     * reader makes of the same bytes is code rather than configuration.
      * <p>
      * It carries one known exception, pre-existing and deliberately preserved: "the same number for every way of
      * reading the file" assumes every way of reading it SUCCEEDS. Both bindings carry a row-width tripwire, but they
@@ -1082,7 +1044,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (Objects.equals(entryReadConfig, contributionReadConfig)) {
             return contribution;
         }
-        if (Boolean.TRUE.equals(contribution.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY))
+        if (ExternalStats.rowCountCrossesReadConfigs(contribution)
             && contribution.get(SourceStatisticsSerializer.STATS_ROW_COUNT) instanceof Number rowCount) {
             return Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, rowCount);
         }
@@ -1143,7 +1105,7 @@ public class ExternalSourceCacheService implements Closeable {
             base.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
         }
         if (rowCountReadConfigIndependent) {
-            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
         }
         return stats == null ? base : SourceStatisticsSerializer.embedStatistics(base, stats);
     }
@@ -1434,12 +1396,7 @@ public class ExternalSourceCacheService implements Closeable {
                 // precisely because the gate above established that this delta's read IS that record's read.
                 // dropUnrepresentable=false: an unrepresentable value is left for that fold's POISON to
                 // safe-miss the whole column (a per-stripe drop would fold a subset).
-                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(
-                    stripe.getValue(),
-                    schemaRecord.columnNames(),
-                    schemaRecord.columnTypes(),
-                    false
-                );
+                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(stripe.getValue(), schemaRecord.schema(), false);
                 enriched.put(ExternalStats.STRIPE_ENTRY_PREFIX + stripe.getKey(), stripeStats);
             }
             if (delta.lastStripeOrdinal() >= 0) {
@@ -1461,7 +1418,7 @@ public class ExternalSourceCacheService implements Closeable {
     /**
      * Normalizes a contribution's per-column {@code min}/{@code max} to the cache entry's RESOLVED column
      * type before it is merged in. This pushes the aggregate's type down to the stats layer: a column's
-     * resolved {@link DataType} (the entry's {@code columnTypes}) is exactly the type the query's MIN/MAX
+     * resolved {@link DataType} (each field's type in the entry's {@code schema}) is exactly the type the query's MIN/MAX
      * aggregate reads the column as ({@code af.dataType()}), so once every contribution's min/max is in that
      * type, the merge only ever folds same-typed values and the served value is bit-identical to a full scan.
      *
@@ -1485,27 +1442,25 @@ public class ExternalSourceCacheService implements Closeable {
      */
     static Map<String, Object> coerceColumnStatsToResolvedTypes(
         Map<String, Object> statsMap,
-        String[] columnNames,
-        DataType[] columnTypes,
+        List<DatasetField> columns,
         boolean dropUnrepresentable
     ) {
-        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnTypes == null) {
+        if (statsMap == null || statsMap.isEmpty() || columns == null) {
             return statsMap;
         }
         Map<String, Object> out = null; // copied lazily, only if some column actually needs a change
-        int n = Math.min(columnNames.length, columnTypes.length);
-        for (int i = 0; i < n; i++) {
-            DataType type = columnTypes[i];
+        for (DatasetField column : columns) {
+            DataType type = column.dataType();
             if (isNumericStatType(type) == false) {
                 continue; // BYTESREF / BOOLEAN min/max carry no Long-vs-Double ambiguity
             }
             for (String[] pair : List.of(
                 new String[] {
-                    SourceStatisticsSerializer.columnMinKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMinUnservableKey(columnNames[i]) },
+                    SourceStatisticsSerializer.columnMinKey(column.name()),
+                    SourceStatisticsSerializer.columnMinUnservableKey(column.name()) },
                 new String[] {
-                    SourceStatisticsSerializer.columnMaxKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMaxUnservableKey(columnNames[i]) }
+                    SourceStatisticsSerializer.columnMaxKey(column.name()),
+                    SourceStatisticsSerializer.columnMaxUnservableKey(column.name()) }
             )) {
                 String key = pair[0];
                 Object value = statsMap.get(key);
@@ -1838,12 +1793,7 @@ public class ExternalSourceCacheService implements Closeable {
                     // types precisely because this address IS this record's read. A strict licence admits the
                     // physical row count alone, so that is all this address takes.
                     if (applicable != null) {
-                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(
-                            applicable,
-                            existing.columnNames(),
-                            existing.columnTypes(),
-                            true
-                        );
+                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(applicable, existing.schema(), true);
                         pending.put(StatisticsKey.of(key, ownRead), new PendingStatistics(statisticsIdentity(existing), coerced));
                     }
 
@@ -1954,18 +1904,28 @@ public class ExternalSourceCacheService implements Closeable {
      */
     public void invalidateListings(Collection<ListingCacheKey> used) {
         Set<List<String>> datasets = new HashSet<>();
+        long mask = 0L;
         for (ListingCacheKey key : used) {
-            datasets.add(List.of(key.scheme(), key.bucketOrContainer(), key.prefixAndGlob(), key.storageIdentity()));
+            List<String> id = datasetId(key);
+            datasets.add(id);
+            mask |= 1L << listingPartitionOf(id);
         }
-        List<ListingCacheKey> matches = new ArrayList<>();
-        for (ListingCacheKey key : listingStore.cache().keys()) {
-            if (datasets.contains(List.of(key.scheme(), key.bucketOrContainer(), key.prefixAndGlob(), key.storageIdentity()))) {
-                matches.add(key);
-            }
+        for (; mask != 0L; mask &= mask - 1) {
+            listingInFlightCache.invalidatePartitionIf(Long.numberOfTrailingZeros(mask), k -> datasets.contains(datasetId(k)));
         }
-        for (ListingCacheKey key : matches) {
-            listingStore.cache().invalidate(key);
-        }
+    }
+
+    private static List<String> datasetId(ListingCacheKey key) {
+        return datasetId(key.scheme(), key.bucketOrContainer(), key.prefixAndGlob(), key.storageIdentity());
+    }
+
+    private static List<String> datasetId(String scheme, String bucket, String prefix, String identity) {
+        return List.of(
+            Objects.toString(scheme, ""),
+            Objects.toString(bucket, ""),
+            Objects.toString(prefix, ""),
+            Objects.toString(identity, "")
+        );
     }
 
     /**
@@ -1978,22 +1938,8 @@ public class ExternalSourceCacheService implements Closeable {
         if (location == null) {
             return;
         }
-        String scheme = Objects.toString(location.scheme(), "");
-        String bucket = Objects.toString(location.host(), "");
-        String prefix = Objects.toString(location.path(), "");
-        String identity = Objects.toString(storageIdentity, "");
-        List<ListingCacheKey> matches = new ArrayList<>();
-        for (ListingCacheKey key : listingStore.cache().keys()) {
-            if (scheme.equals(key.scheme())
-                && bucket.equals(key.bucketOrContainer())
-                && prefix.equals(key.prefixAndGlob())
-                && identity.equals(key.storageIdentity())) {
-                matches.add(key);
-            }
-        }
-        for (ListingCacheKey key : matches) {
-            listingStore.cache().invalidate(key);
-        }
+        List<String> target = datasetId(location.scheme(), location.host(), location.path(), storageIdentity);
+        listingInFlightCache.invalidatePartitionIf(listingPartitionOf(target), key -> target.equals(datasetId(key)));
     }
 
     /** Drops the given file-metadata entries; see {@link #invalidateListings}. */
@@ -2008,8 +1954,7 @@ public class ExternalSourceCacheService implements Closeable {
         statisticsStore.invalidateAll();
         datasetAggregateStore.invalidateAll();
         fileMetadataCache.invalidateAll();
-        listingStore.invalidateAll();
-        inFlightListings.clear();
+        listingInFlightCache.clear();
         synchronized (pendingDatasetAggregates) {
             pendingDatasetAggregates.clear();
         }

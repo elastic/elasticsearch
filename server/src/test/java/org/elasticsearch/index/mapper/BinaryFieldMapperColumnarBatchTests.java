@@ -33,6 +33,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Raw binary columns are mapped in batch to the same fields as the row path, which reads the bytes from base64 in JSON.
@@ -61,9 +62,9 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
 
     public void testOnlySingleValuedIsSupported() throws IOException {
         MapperService singleValued = mapperService(SourceFieldMapper.Mode.SYNTHETIC, false);
-        assertTrue(fieldMapper(singleValued).supportsColumnarParse(singleValued.getIndexSettings()));
+        assertTrue(fieldMapper(singleValued).supportsColumnarParse(singleValued.getIndexSettings(), Set.of()));
         MapperService multiValued = mapperService(SourceFieldMapper.Mode.SYNTHETIC, true);
-        assertFalse(fieldMapper(multiValued).supportsColumnarParse(multiValued.getIndexSettings()));
+        assertFalse(fieldMapper(multiValued).supportsColumnarParse(multiValued.getIndexSettings(), Set.of()));
     }
 
     /** Values set aside under {@code on_failure: ignore} are written by the row path. */
@@ -72,7 +73,7 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
             columnar(SourceFieldMapper.Mode.SYNTHETIC),
             mapping(b -> b.startObject(FIELD).field("type", "binary").field("multi_value", false).field("on_failure", "ignore").endObject())
         );
-        assertFalse(fieldMapper(mapperService).supportsColumnarParse(mapperService.getIndexSettings()));
+        assertFalse(fieldMapper(mapperService).supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
     }
 
     public void testRawBinaryMatchesRowPath() throws IOException {
@@ -99,9 +100,44 @@ public class BinaryFieldMapperColumnarBatchTests extends MapperServiceTestCase {
         }
     }
 
+    public void testFieldOnlyInDocsOfOtherShardStaysOnBatchPath() throws IOException {
+        MapperService mapperService = mapperService(SourceFieldMapper.Mode.SYNTHETIC, false);
+        int docCount = between(1, 5);
+        IndexRequest[] requests = new IndexRequest[docCount];
+        BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+        try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+            // the base64 string makes a STRING column for the other shard, which a binary field does not take
+            encoder.addDocument(new BytesArray("{\"f\":\"AQID\"}"), XContentType.JSON, 1);
+            for (int i = 0; i < docCount; i++) {
+                requests[i] = new IndexRequest("test-index").id("d" + i).source("{}", XContentType.JSON);
+                encoder.addDocument(new BytesArray("{}"), XContentType.JSON, 0);
+            }
+            try (
+                EscfBatch batch = encoder.buildPartition(0);
+                BatchMappingContext ctx = new BatchMappingContext(
+                    EngineTestCase.initFromRequests(requests),
+                    mapperService.mappingLookup(),
+                    mapperService.getIndexSettings(),
+                    recycler
+                )
+            ) {
+                assertEquals(FIELD, batch.schema().getLeafName(0));
+                assertFalse(batch.column(0).hasPresentDoc());
+                assertNotNull(ShardBatchMapper.resolveMappers(batch, mapperService.mappingLookup(), mapperService.getIndexSettings()));
+                fieldMapper(mapperService).mapColumnBatch(ctx, batch.column(0));
+
+                MappedColumns.RowCursor cursor = ctx.rowCursor(c -> true);
+                for (int i = 0; i < docCount; i++) {
+                    cursor.advance();
+                    assertTrue(cursor.fields().stream().noneMatch(f -> f.name().equals(FIELD)));
+                }
+            }
+        }
+    }
+
     private void assertRawBinaryMatchesRowPath(SourceFieldMapper.Mode sourceMode) throws IOException {
         MapperService mapperService = mapperService(sourceMode, false);
-        assertTrue(fieldMapper(mapperService).supportsColumnarParse(mapperService.getIndexSettings()));
+        assertTrue(fieldMapper(mapperService).supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
         int docCount = between(1, 20);
         List<BytesRef> values = new ArrayList<>(docCount);
         IndexRequest[] requests = new IndexRequest[docCount];

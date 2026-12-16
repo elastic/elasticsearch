@@ -17,14 +17,17 @@ import org.antlr.v4.runtime.TokenSource;
 import org.antlr.v4.runtime.VocabularyImpl;
 import org.antlr.v4.runtime.atn.PredictionMode;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
+import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
@@ -59,27 +62,6 @@ public class EsqlParser {
      * that the world just isn't that big.
      */
     public static final int MAX_LENGTH = 1_000_000;
-
-    /**
-     * Maximum number of binary operators between two consecutive separators of an ESQL query. A comma separates at any nesting
-     * level, a pipe or the semicolon that ends a {@code SET} or {@code LET} statement only outside parentheses, so a nested pipe,
-     * e.g. in a subquery, cannot be used to reset the count of the enclosing expression. A flat chain such as {@code 0+0+0+...} or
-     * a balanced tree such as {@code ((a+a)+(a+a))+...} stays under the parenthesis depth limit but makes ANTLR allocate a very
-     * large parse tree, so such queries are rejected from the token stream before parsing starts. The check is syntax-blind: unary
-     * {@code +}/{@code -} are conservatively counted too, and so is the {@code *} in {@code COUNT(*)}. Commas separate independent
-     * expressions (fields of an {@code EVAL}, arguments of a function), so wide but shallow queries such as an {@code EVAL} with
-     * thousands of fields are not affected.
-     */
-    public static final int MAX_BINARY_OPERATORS = 1000;
-
-    /**
-     * Maximum number of left parentheses, which are the function calls, subqueries and parenthesized expressions, of one top level item
-     * of an ESQL query. Unlike the binary operators, they are not reset inside parentheses, only by a comma, a pipe or a statement
-     * semicolon outside of any parentheses, e.g. between the fields of an {@code EVAL}. A balanced tree of nested function calls such as
-     * {@code max(max(0,0),max(0,0))} contains no binary operators, so the {@link #MAX_BINARY_OPERATORS} limit does not see it, but its
-     * prediction cost in ANTLR grows with the number of the nested calls, and a few thousand characters can take gigabytes of heap.
-     */
-    public static final int MAX_LEFT_PARENTHESES = 500;
 
     private static void replaceSymbolWithLiteral(Map<String, String> symbolReplacements, String[] literalNames, String[] symbolicNames) {
         for (int i = 0, replacements = symbolReplacements.size(); i < symbolicNames.length && replacements > 0; i++) {
@@ -131,6 +113,35 @@ public class EsqlParser {
         return parseQuery(query, new QueryParams());
     }
 
+    /**
+     * Like {@link #parseQuery(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set. Meant for tests that parse a query just to rewrite it: the warnings are recorded in the
+     * thread contexts of the running nodes, which outlive the test, so they would show up in the responses of later queries.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, boolean warnReservedColumnNames) {
+        return parseQuery(query, new QueryParams(), warnReservedColumnNames);
+    }
+
+    /**
+     * Like {@link #parseQuery(String, boolean)}, with the parameters of the query.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, QueryParams params, boolean warnReservedColumnNames) {
+        return invokeParser(
+            query,
+            params,
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            anyParamValue(Map.of()),
+            warnReservedColumnNames,
+            EsqlBaseParser::singleStatement,
+            AstBuilder::plan
+        );
+    }
+
     // testing utility
     public LogicalPlan parseQuery(String query, QueryParams params) {
         return parseQuery(query, params, new InferenceSettings(Settings.EMPTY));
@@ -148,6 +159,8 @@ public class EsqlParser {
             null,
             QueryPragmas.EMPTY,
             EsqlFlags.DEFAULTS,
+            anyParamValue(Map.of()),
+            true,
             EsqlBaseParser::singleStatement,
             AstBuilder::plan
         );
@@ -158,9 +171,38 @@ public class EsqlParser {
         return createStatement(query, new QueryParams());
     }
 
+    /**
+     * Like {@link #createStatement(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set, for tests that use such names without being about them.
+     */
+    // testing utility
+    public EsqlStatement createStatement(String query, boolean warnReservedColumnNames) {
+        var parsed = createStatement(
+            query,
+            new QueryParams(),
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            anyParamValue(Map.of()),
+            warnReservedColumnNames
+        );
+        QuerySettings.validate(parsed, new SettingsValidationContext(false, config.isDevVersion())); // TODO: wire CPS in
+        return parsed;
+    }
+
     // testing utility
     public EsqlStatement unvalidatedStatement(String query, QueryParams params) {
-        return createStatement(query, params, new InferenceSettings(Settings.EMPTY), null, QueryPragmas.EMPTY, EsqlFlags.DEFAULTS);
+        return createStatement(
+            query,
+            params,
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            anyParamValue(Map.of()),
+            true
+        );
     }
 
     // testing utility
@@ -191,7 +233,22 @@ public class EsqlParser {
         QueryPragmas pragmas,
         EsqlFlags flags
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags);
+        return parse(query, params, inferenceSettings, pragmas, flags, Map.of());
+    }
+
+    /**
+     * Like {@link #parse(String, QueryParams, InferenceSettings, QueryPragmas, EsqlFlags)}, with the settings of the request, which
+     * the parser needs for the settings that change how it reads the query, as {@link QuerySettings#PARAM_ANY_VALUE} does.
+     */
+    public EsqlStatement parse(
+        String query,
+        QueryParams params,
+        InferenceSettings inferenceSettings,
+        QueryPragmas pragmas,
+        EsqlFlags flags,
+        Map<QuerySettingDef<?>, Object> requestSettings
+    ) {
+        var parsed = createStatement(query, params, inferenceSettings, null, pragmas, flags, anyParamValue(requestSettings), true);
         if (log.isDebugEnabled()) {
             log.debug("Parsed logical plan:\n{}", parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
@@ -208,6 +265,9 @@ public class EsqlParser {
      * setting is rejected with a {@link ParsingException} — see {@link ViewQuerySettings#validate}. A setting the
      * definition does not {@code SET} takes its cluster default, such as {@code esql.query.settings.unmapped_fields}, as it
      * would in a query run on its own; see {@link ViewQuerySettings}.
+     * <p>
+     * A view has no reserved value for {@link QuerySettings#PARAM_ANY_VALUE}: it can't take parameters, as they are not part of its
+     * definition, so there is nothing to recognize, and the value of the caller doesn't apply inside it.
      */
     public EsqlStatement parseView(
         String query,
@@ -217,14 +277,31 @@ public class EsqlParser {
         QueryPragmas pragmas,
         EsqlFlags flags
     ) {
-        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags);
+        return parseView(query, params, inferenceSettings, viewName, pragmas, flags, false);
+    }
+
+    /**
+     * Like {@link #parseView(String, QueryParams, InferenceSettings, String, QueryPragmas, EsqlFlags)}, but also warns about
+     * column names in the definition that start with {@code _} if {@code warnReservedColumnNames} is set. That is meant for when
+     * a view is created or updated, so its author learns about such names once. When a query reads from a view, the definition
+     * is parsed again; warning then would repeat on every query, pointing into a definition the user may not be able to change.
+     */
+    public EsqlStatement parseView(
+        String query,
+        QueryParams params,
+        InferenceSettings inferenceSettings,
+        String viewName,
+        QueryPragmas pragmas,
+        EsqlFlags flags,
+        boolean warnReservedColumnNames
+    ) {
+        var parsed = createStatement(query, params, inferenceSettings, viewName, pragmas, flags, null, warnReservedColumnNames);
         if (log.isDebugEnabled()) {
             log.debug("Parsed view '{}' logical plan:\n{}", viewName, parsed.plan());
             log.debug("Parsed settings:\n[{}]", parsed.settings().stream().map(QuerySetting::toString).collect(joining("; ")));
         }
-        if (parsed.plan() instanceof Into into) {
-            throw new ParsingException(into.source(), "INTO is not allowed in a view definition");
-        }
+        parsed.plan()
+            .forEachDown(Into.class, into -> { throw new ParsingException(into.source(), "INTO is not allowed in a view definition"); });
         PlanJsonLog.debug(PlanJsonLog.Stage.PARSED, viewName, parsed.plan());
         ViewQuerySettings.validate(parsed.settings(), parsed);
         return parsed;
@@ -236,12 +313,43 @@ public class EsqlParser {
         InferenceSettings inferenceSettings,
         String viewName,
         QueryPragmas pragmas,
-        EsqlFlags flags
+        EsqlFlags flags,
+        @Nullable String anyParamValue,
+        boolean warnReservedColumnNames
     ) {
         if (log.isDebugEnabled()) {
             log.debug("Parsing as statement: {}", query);
         }
-        return invokeParser(query, params, inferenceSettings, viewName, pragmas, flags, EsqlBaseParser::statements, AstBuilder::statement);
+        return invokeParser(
+            query,
+            params,
+            inferenceSettings,
+            viewName,
+            pragmas,
+            flags,
+            anyParamValue,
+            warnReservedColumnNames,
+            EsqlBaseParser::statements,
+            AstBuilder::statement
+        );
+    }
+
+    /**
+     * The value of {@link QuerySettings#PARAM_ANY_VALUE} the parser starts with: the request's or the default, or {@code null}
+     * on release builds, where the setting is snapshot-only and the default must not be live. The rest of the settings are
+     * resolved after parsing, with the {@code SET}s of the statement, which the parser applies to this value as they come.
+     */
+    @Nullable
+    String anyParamValue(Map<QuerySettingDef<?>, Object> requestSettings) {
+        if (EsqlCapabilities.Cap.PARAM_ANY_VALUE.isEnabled() == false) {
+            return null;
+        }
+        // The request value is not validated here: a SET of the statement may override it, so it is validated with the rest of the
+        // settings once the final value is known. An invalid one only has to not be used meanwhile.
+        if (requestSettings.get(QuerySettings.PARAM_ANY_VALUE) instanceof String value && value.isEmpty() == false) {
+            return value;
+        }
+        return QuerySettings.PARAM_ANY_VALUE_DEFAULT;
     }
 
     private record ParserPipeline(CommonTokenStream tokenStream, EsqlBaseParser parser) {}
@@ -270,6 +378,8 @@ public class EsqlParser {
         String viewName,
         QueryPragmas pragmas,
         EsqlFlags flags,
+        @Nullable String anyParamValue,
+        boolean warnReservedColumnNames,
         Function<EsqlBaseParser, ParserRuleContext> parseFunction,
         BiFunction<AstBuilder, ParserRuleContext, T> result
     ) {
@@ -290,7 +400,7 @@ public class EsqlParser {
             }
             // If the lexer failed, the buffer still holds the tokens before the invalid character. Those are the only tokens the
             // parser can work on before reporting the error, so they must respect the limits too.
-            checkTokenLimits(pipeline.tokenStream().getTokens());
+            checkTokenLimits(pipeline.tokenStream().getTokens(), flags.maxBinaryOperatorsPerExpression(), flags.maxParenthesesCount());
             if (lexed == false) {
                 // Lexer error during fill() — rebuild the entire pipeline from scratch so the
                 // parser runs lazily and reports the same error as without this pre-scan.
@@ -303,10 +413,14 @@ public class EsqlParser {
                 log.trace("Parse tree: {}", tree.toStringTree());
             }
 
-            return result.apply(
-                new AstBuilder(new ExpressionBuilder.ParsingContext(params, inferenceSettings, viewName, pragmas, flags)),
-                tree
+            AstBuilder builder = new AstBuilder(
+                new ExpressionBuilder.ParsingContext(params, inferenceSettings, viewName, pragmas, flags, anyParamValue)
             );
+            T parsed = result.apply(builder, tree);
+            if (warnReservedColumnNames) {
+                builder.addReservedColumnNameWarning();
+            }
+            return parsed;
         } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
             throw new ParsingException("ESQL statement is too large, causing stack overflow when generating the parsing tree: [{}]", query);
             // likely thrown by an invalid popMode (such as extra closing parenthesis)
@@ -315,7 +429,9 @@ public class EsqlParser {
         }
     }
 
-    private static void checkTokenLimits(List<Token> tokens) {
+    private static void checkTokenLimits(List<Token> tokens, int maxBinaryOperators, int maxParenthesesCount) {
+        // the setting counts the opening and the closing parentheses, a valid query has as many of each
+        int maxLeftParentheses = maxParenthesesCount / 2;
         int depth = 0;
         int prefixChain = 0;
         int binaryOperators = 0;
@@ -346,16 +462,20 @@ public class EsqlParser {
             if (topLevelSeparator) {
                 leftParentheses = 0;
             }
-            if (isBinaryOperator(type) && ++binaryOperators > MAX_BINARY_OPERATORS) {
+            if (isBinaryOperator(type) && ++binaryOperators > maxBinaryOperators) {
                 throw new ParsingException(
-                    "ES|QL statement exceeded the maximum number of binary operators allowed between commas or pipes ({})",
-                    MAX_BINARY_OPERATORS
+                    "ES|QL statement exceeded the maximum number of binary operators allowed between commas or pipes ({}), "
+                        + "set by the [{}] cluster setting",
+                    maxBinaryOperators,
+                    EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getKey()
                 );
             }
-            if (leftParentheses > MAX_LEFT_PARENTHESES) {
+            if (leftParentheses > maxLeftParentheses) {
                 throw new ParsingException(
-                    "ES|QL statement exceeded the maximum number of left parentheses allowed in an expression ({})",
-                    MAX_LEFT_PARENTHESES
+                    "ES|QL statement exceeded the maximum number of left parentheses allowed in an expression ({}), "
+                        + "which is half of the [{}] cluster setting",
+                    maxLeftParentheses,
+                    EsqlFlags.ESQL_MAX_PARENTHESES_COUNT.getKey()
                 );
             }
         }

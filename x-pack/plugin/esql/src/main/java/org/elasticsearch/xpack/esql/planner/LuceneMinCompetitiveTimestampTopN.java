@@ -19,10 +19,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  * <p>{@code globalTopK} is non-null when the global-merge optimization is wired: a {@link SharedGlobalTopK}
  * that aggregates local heaps across all drivers and publishes tighter competitive bounds than per-driver
  * publishing alone.
+ *
+ * <p>{@code includeBound} whether to keep the rows that equal the bound
  */
 public record LuceneMinCompetitiveTimestampTopN(
     SharedMinCompetitive.Supplier supplier,
     String sortFieldName,
     DataType sortFieldType,
-    @Nullable SharedGlobalTopK.Supplier globalTopK
+    @Nullable SharedGlobalTopK.Supplier globalTopK,
+    boolean includeBound
 ) {}

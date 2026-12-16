@@ -38,6 +38,7 @@ import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Collections.emptyMap;
@@ -124,6 +125,31 @@ public class StatelessElectionStrategyTests extends ESTestCase {
                     safeAwaitFailure(StartJoinRequest.class, l -> electionStrategy.onNewElection(localNode, 2, l))
                 ).getMessage()
             );
+        }
+    }
+
+    public void testFailsToGetBlobContainerBeforeCAS() throws Exception {
+        try (var fakeStatelessNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry())) {
+            var blobContainer = fakeStatelessNode.objectStoreService.getClusterStateBlobContainer();
+            var supplierCalls = new AtomicInteger();
+            var electionStrategy = new StatelessElectionStrategy(() -> {
+                // the first call reads the lease, the second one is right before the CAS
+                if (supplierCalls.incrementAndGet() == 1) {
+                    return blobContainer;
+                }
+                throw new IllegalStateException("Blob store is not started");
+            }, fakeStatelessNode.threadPool);
+
+            var localNode = newDiscoveryNode("local-node");
+
+            assertEquals(
+                "Blob store is not started",
+                asInstanceOf(
+                    IllegalStateException.class,
+                    safeAwaitFailure(StartJoinRequest.class, l -> electionStrategy.onNewElection(localNode, 2, l))
+                ).getMessage()
+            );
+            assertEquals(2, supplierCalls.get());
         }
     }
 

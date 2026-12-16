@@ -25,6 +25,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.geo.GeoJson;
 import org.elasticsearch.common.geo.GeoPoint;
+import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
@@ -36,9 +37,13 @@ import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.EngineTestCase;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.script.GeoPointFieldScript;
 import org.elasticsearch.script.ScriptFactory;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -52,6 +57,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -60,6 +66,7 @@ import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.hasToString;
@@ -728,6 +735,27 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         };
     }
 
+    public void testLegacyIndexRespectsDocValuesFalse() throws IOException {
+        MapperService service = createMapperService(IndexVersion.fromId(5000099), fieldMapping(b -> {
+            b.field("type", "geo_point");
+            b.field("doc_values", false);
+        }));
+        MappedFieldType ft = service.fieldType("field");
+        assertFalse(ft.hasDocValues());
+        assertEquals(IndexType.NONE, ft.indexType());
+        SearchExecutionContext context = createSearchExecutionContext(service);
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ((GeoPointFieldMapper.GeoPointFieldType) ft).geoShapeQuery(
+                context,
+                "field",
+                ShapeRelation.INTERSECTS,
+                new org.apache.lucene.geo.Point(0, 0)
+            )
+        );
+        assertThat(e.getMessage(), containsString("of legacy index since it does not have doc values"));
+    }
+
     @Override
     public void testSyntheticSourceKeepArrays() {
         // The mapper expects to parse an array of values by default, it's not compatible with array of arrays.
@@ -774,6 +802,38 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         return false;
     }
 
+    // The points below, as doc values quantize them.
+    private static final String QUANTIZED_A = "{\"lat\":9.999999990686774,\"lon\":19.99999998137355}";
+    private static final String QUANTIZED_B = "{\"lat\":-40.00000000465661,\"lon\":-60.00000002793968}";
+
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
+        assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")),
+            equalTo("{\"field\":[" + QUANTIZED_A + "," + QUANTIZED_B + "," + QUANTIZED_A + "]}")
+        );
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the points sorted. */
+    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
+        );
+        assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")));
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")),
+            equalTo("{\"field\":[" + QUANTIZED_B + "," + QUANTIZED_A + "," + QUANTIZED_A + "]}")
+        );
+    }
+
+    private DocumentMapper columnarDocumentMapper(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, fieldMapping(b -> b.field("type", "geo_point"))).documentMapper();
+    }
+
     public void testDoSupportsColumnarParseReturnsFalseWhenMultiFieldsPresent() throws IOException {
         final Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
 
@@ -784,14 +844,14 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         final GeoPointFieldMapper mapperWithField = (GeoPointFieldMapper) withMultiField.mappingLookup().getMapper("field");
         assertFalse(
             "doSupportsColumnarParse must be false when [fields] is present",
-            mapperWithField.doSupportsColumnarParse(withMultiField.getIndexSettings())
+            mapperWithField.doSupportsColumnarParse(withMultiField.getIndexSettings(), Set.of())
         );
 
         final MapperService withoutMultiField = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "geo_point")));
         final GeoPointFieldMapper mapperWithoutField = (GeoPointFieldMapper) withoutMultiField.mappingLookup().getMapper("field");
         assertTrue(
             "doSupportsColumnarParse must be true when no [fields] are present",
-            mapperWithoutField.doSupportsColumnarParse(withoutMultiField.getIndexSettings())
+            mapperWithoutField.doSupportsColumnarParse(withoutMultiField.getIndexSettings(), Set.of())
         );
     }
 
@@ -907,15 +967,15 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
             var mapper = (GeoPointFieldMapper) mapperService.mappingLookup().getMapper(field);
             String prefix = field + ".";
             List<EscfColumn> cols = new ArrayList<>();
-            List<String> keys = new ArrayList<>();
+            List<SubFieldPath> paths = new ArrayList<>();
             for (int i = 0; i < escfBatch.columnCount(); i++) {
                 String path = escfBatch.schema().getFullPath(i);
                 if (path.startsWith(prefix)) {
                     cols.add(escfBatch.column(i));
-                    keys.add(path.substring(prefix.length()));
+                    paths.add(SubFieldPath.of(path.substring(prefix.length())));
                 }
             }
-            mapper.mapColumnGroupBatch(ctx, cols.toArray(EscfColumn[]::new), keys.toArray(String[]::new));
+            mapper.mapColumnGroupBatch(ctx, cols.toArray(EscfColumn[]::new), paths.toArray(SubFieldPath[]::new));
             assertions.accept(ctx.columns().toColumnBatch());
         }
     }

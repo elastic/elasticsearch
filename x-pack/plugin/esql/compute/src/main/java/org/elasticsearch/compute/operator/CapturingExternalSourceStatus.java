@@ -25,7 +25,7 @@ public interface CapturingExternalSourceStatus {
 
     /**
      * Per-file capture surface. Keyed by file path; the value is the list of flat
-     * {@code _stats.*} contributions from each iterator that touched the file — one per chunk for
+     * {@code _stats.*} contributions from each iterator that touched the file — one per stripe for
      * parallel parsing, one per split for macro-splits, one for whole-file reads.
      * <p>
      * {@link DriverCompletionInfo}'s factories collect these from every completed operator and
@@ -37,10 +37,10 @@ public interface CapturingExternalSourceStatus {
 
     /**
      * Whether this operator returned partial results because a lenient policy dropped data during the
-     * read (e.g. a {@code external_max_record_size} truncation under a non-strict {@code error_mode}).
-     * {@link DriverCompletionInfo}'s factories OR this across all completed operators so the coordinator
-     * can flip the response's {@code is_partial} flag. Defaults to {@code false}; only operators that can
-     * lose data under a lenient policy override it.
+     * read (e.g. a {@code external_max_record_size} truncation under a non-strict {@code error_mode}), or
+     * because async STOP cut the read. {@link DriverCompletionInfo}'s factories OR this across all completed
+     * operators so the coordinator can flip the response's {@code is_partial} flag. Defaults to {@code false};
+     * only operators that can lose data this way override it.
      */
     default boolean partial() {
         return false;

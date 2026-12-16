@@ -379,7 +379,7 @@ public final class SecondMomentAccumulator implements Accountable {
             }
             breaker.addEstimateBytesAndMaybeBreak(bytes, "ash_accumulator");
         } catch (CircuitBreakingException e) {
-            logger.warn("ASH flush sample sum for field [{}] refused by circuit breaker [{}], discarding it", field, breaker.getName());
+            logger.info("ASH flush sample sum for field [{}] refused by circuit breaker [{}], discarding it", field, breaker.getName());
             refused = true;
             discardHoldingLock();
             throw e;

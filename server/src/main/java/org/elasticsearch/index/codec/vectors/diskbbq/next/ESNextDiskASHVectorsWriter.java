@@ -344,7 +344,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             // another flush or merge may have shared a W while this one learned
             return Optional.of(projectionRegistry.offer(field, learned, sharedSampleSize(config, originalDim)));
         } catch (CircuitBreakingException e) {
-            logger.warn(
+            logger.info(
                 "ASH shared W learning from [{}] summed vectors of field [{}] refused by circuit breaker [{}], falling back",
                 sum.sampleSize(),
                 field,

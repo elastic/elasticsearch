@@ -101,6 +101,7 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
                 directory -> new SeekCountingDirectory(directory, counted),
                 (metadata, reader, skip) -> {
                     final long before = counted.get();
+                    int rejected = 0;
                     for (int q = 0; q < 10; q++) {
                         final NavigableSet<BytesRef> terms = new TreeSet<>();
                         for (int t = 0; t < 4; t++) {
@@ -108,9 +109,13 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
                         }
                         final DocIdSetIterator matches = reader.matchAnyOf(terms, new HashSet<>(terms));
                         assertEquals(DocIdSetIterator.NO_MORE_DOCS, matches.nextDoc());
-                        if (index == 0) {
-                            assertEquals(0L, matches.cost());
+                        // A filter may pass an absent term, so most queries, not all, are rejected.
+                        if (matches.cost() == 0L) {
+                            rejected++;
                         }
+                    }
+                    if (index == 0) {
+                        assertThat(rejected, greaterThan(5));
                     }
                     seeks[index] = counted.get() - before;
                 }
@@ -199,12 +204,17 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
                 (metadata, reader, skip) -> {
                     assertEquals(index == 0, ((StringColumnMetadata.Plain) metadata).skipper() != null);
                     final long before = counted.get();
+                    int rejected = 0;
                     for (int q = 0; q < 20; q++) {
                         final DocIdSetIterator matches = reader.matchTerm(new BytesRef(randomAlphaOfLength(12) + q));
                         assertEquals(DocIdSetIterator.NO_MORE_DOCS, matches.nextDoc());
-                        if (index == 0) {
-                            assertEquals(0L, matches.cost());
+                        // A filter may pass an absent term, so most queries, not all, are rejected.
+                        if (matches.cost() == 0L) {
+                            rejected++;
                         }
+                    }
+                    if (index == 0) {
+                        assertThat(rejected, greaterThan(10));
                     }
                     seeks[index] = counted.get() - before;
                 }

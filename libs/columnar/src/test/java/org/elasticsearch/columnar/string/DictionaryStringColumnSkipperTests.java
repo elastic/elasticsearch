@@ -21,9 +21,11 @@ import org.elasticsearch.core.CheckedFunction;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.TreeSet;
 import java.util.function.Predicate;
 
@@ -83,9 +85,10 @@ public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
         for (int round = 0; round < 5; round++) {
             final int count = between(INTERVAL, INTERVAL * 8);
             // The filters are written in a format that has no null slots.
-            final BytesRef[][] docSlots = randomDocSlots(count, between(2, 64), between(1, 4), false);
+            final BytesRef[][] docSlots = withoutNullSlots(randomDocSlots(count, between(2, 64), between(1, 4), true));
             final List<BytesRef> pool = values(docSlots);
             withColumn(docSlots, filtering(between(4, 32)), (metadata, reader) -> {
+                assertNotNull(((StringColumnMetadata.Dictionary) metadata).escapeFilters());
                 for (int query = 0; query < 25; query++) {
                     final BytesRef term = randomFrom(
                         pool.get(between(0, pool.size() - 1)),
@@ -380,6 +383,15 @@ public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
         final BytesRef[][] docSlots = new BytesRef[count][];
         for (int doc = 0; doc < count; doc++) {
             docSlots[doc] = new BytesRef[] { term(between(0, terms - 1)) };
+        }
+        return docSlots;
+    }
+
+    private static BytesRef[][] withoutNullSlots(BytesRef[][] docSlots) {
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            if (docSlots[doc] != null) {
+                docSlots[doc] = Arrays.stream(docSlots[doc]).filter(Objects::nonNull).toArray(BytesRef[]::new);
+            }
         }
         return docSlots;
     }

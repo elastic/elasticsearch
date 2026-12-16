@@ -41,6 +41,8 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private int hashCount;
     private IndexOutput directoryOutput;
     private IndexOutput filtersOutput;
+    private String directoryName;
+    private String filtersName;
     private long filtersLength;
     private long nextAddress;
     private int ownerChunk = -1;
@@ -116,11 +118,11 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
                 return null;
             }
             flush();
-            final String directoryName = directoryOutput.getName();
-            final String filtersName = filtersOutput.getName();
-            IOUtils.close(directoryOutput, filtersOutput);
+            final IndexOutput directoryStaged = directoryOutput;
+            final IndexOutput filtersStaged = filtersOutput;
             directoryOutput = null;
             filtersOutput = null;
+            IOUtils.close(directoryStaged, filtersStaged);
             final long offset = skipIndex.getFilePointer();
             append(directoryName, skipIndex);
             append(filtersName, skipIndex);
@@ -136,17 +138,18 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         final IndexOutput filtersStaged = filtersOutput;
         directoryOutput = null;
         filtersOutput = null;
-        final String directoryName = directoryStaged == null ? null : directoryStaged.getName();
-        final String filtersName = filtersStaged == null ? null : filtersStaged.getName();
         try {
             IOUtils.close(directoryStaged, filtersStaged);
         } finally {
+            // Both names outlive the outputs, so a failed copy still removes both files.
             if (directoryName != null) {
                 IOUtils.deleteFilesIgnoringExceptions(directory, directoryName);
             }
             if (filtersName != null) {
                 IOUtils.deleteFilesIgnoringExceptions(directory, filtersName);
             }
+            directoryName = null;
+            filtersName = null;
         }
     }
 
@@ -197,11 +200,16 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         hashes[hashCount++] = hash;
     }
 
-    /** Writes the entry that ends, with a filter for its distinct values. */
+    /**
+     * Writes the entry that ends, with a filter for its distinct values. The filter size is known only now, so the directory
+     * cannot go first in the skip index without staging both.
+     */
     private void flush() throws IOException {
         if (directoryOutput == null) {
             directoryOutput = directory.createTempOutput(dataName, "columnar-plain-membership-directory", context);
+            directoryName = directoryOutput.getName();
             filtersOutput = directory.createTempOutput(dataName, "columnar-plain-membership-filters", context);
+            filtersName = filtersOutput.getName();
         }
         Arrays.sort(hashes, 0, hashCount);
         int distinct = 0;

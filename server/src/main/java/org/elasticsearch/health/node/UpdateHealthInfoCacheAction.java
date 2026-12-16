@@ -37,7 +37,7 @@ import static org.elasticsearch.health.node.HealthInfo.DATA_RECOVERY_HEALTH_INFO
 import static org.elasticsearch.health.node.HealthInfo.DLM_FROZEN_TRANSITIONS_HEALTH_INFO;
 import static org.elasticsearch.health.node.HealthInfo.FILE_SETTINGS_HEALTH_INFO;
 import static org.elasticsearch.health.node.HealthInfo.LOCAL_RECOVERY_RETRIES_HEALTH_INFO;
-import static org.elasticsearch.health.node.HealthInfo.LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 
 /**
  * This action allows a node to send their health info to the selected health node.
@@ -109,7 +109,7 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
         }
 
         private static void discardLegacyLocalRecoveryRetriesHealthInfo(StreamInput in) throws IOException {
-            if (in.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED)) {
+            if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
                 // do nothing; the peer no longer sends this field
             } else if (in.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
                 in.readOptionalWriteable(LocalRecoveryRetriesHealthInfo::new); // local recovery retries are no longer tracked; discard
@@ -168,7 +168,7 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             if (out.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
                 out.writeOptionalWriteable(dataRecoveryHealthInfo);
             }
-            if (out.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED)) {
+            if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
                 // do nothing; the peer no longer expects this field
             } else if (out.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
                 out.writeOptionalWriteable(null);

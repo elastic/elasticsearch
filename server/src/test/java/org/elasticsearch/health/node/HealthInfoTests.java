@@ -31,7 +31,7 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.core.Tuple.tuple;
-import static org.elasticsearch.health.node.HealthInfo.LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -127,7 +127,9 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
      */
     public void testDiscardsLegacyLocalRecoveryRetriesHealthInfoFromOlderNode() throws IOException {
         HealthInfo original = createTestInstance();
-        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED);
+        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(
+            RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION
+        );
 
         BytesStreamOutput out = new BytesStreamOutput();
         out.setTransportVersion(versionBeforeRemoval);
@@ -148,12 +150,12 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
     }
 
     /**
-     * Once both ends are new enough to no longer send this field at all ({@code local_recovery_retries_health_info_removed}),
+     * Once both ends are new enough to no longer send this field at all ({@code recovery_local_retry_count_removed}),
      * confirm nothing extra is written on the wire for it.
      */
     public void testWritesNothingForLocalRecoveryRetriesHealthInfoOnceRemoved() throws IOException {
         HealthInfo original = createTestInstance();
-        TransportVersion versionAfterRemoval = LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED;
+        TransportVersion versionAfterRemoval = RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 
         BytesStreamOutput out = new BytesStreamOutput();
         out.setTransportVersion(versionAfterRemoval);

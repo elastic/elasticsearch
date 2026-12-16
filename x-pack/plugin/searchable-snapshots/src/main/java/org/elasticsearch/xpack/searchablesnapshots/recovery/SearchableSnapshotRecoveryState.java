@@ -20,7 +20,7 @@ public final class SearchableSnapshotRecoveryState extends RecoveryState {
     private boolean remoteTranslogSet;
 
     public SearchableSnapshotRecoveryState(ShardRouting shardRouting, DiscoveryNode targetNode, @Nullable DiscoveryNode sourceNode) {
-        super(shardRouting, targetNode, sourceNode, new Index(), 0);
+        super(shardRouting, targetNode, sourceNode, new Index());
     }
 
     @Override

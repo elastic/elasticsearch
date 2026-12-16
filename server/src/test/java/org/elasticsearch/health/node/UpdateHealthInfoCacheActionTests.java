@@ -40,8 +40,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
-import static org.elasticsearch.health.node.HealthInfo.LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED;
 import static org.elasticsearch.health.node.HealthInfoTests.randomDataRecoveryHealthInfo;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 import static org.elasticsearch.test.ClusterServiceUtils.createClusterService;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
 import static org.hamcrest.Matchers.equalTo;
@@ -118,7 +118,7 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
 
     /**
      * Local recovery retries are no longer tracked, so {@code Request} no longer carries that field at all. The read/write
-     * is still gated behind {@code local_recovery_retries_health_info} / {@code local_recovery_retries_health_info_removed}
+     * is still gated behind {@code local_recovery_retries_health_info} / {@code recovery_local_retry_count_removed}
      * so that a peer whose negotiated transport version predates the removal is sent (and can send) a wire-compatible
      * absent value instead of desyncing the stream. Verify this round-trips cleanly and leaves nothing unread.
      */
@@ -127,7 +127,9 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
             .dlmFrozenTransitionsHealthInfo(HealthInfoTests.randomDlmFrozenTransitionsHealthInfo())
             .dataRecoveryHealthInfo(randomDataRecoveryHealthInfo())
             .build();
-        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED);
+        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(
+            RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION
+        );
 
         BytesStreamOutput out = new BytesStreamOutput();
         out.setTransportVersion(versionBeforeRemoval);

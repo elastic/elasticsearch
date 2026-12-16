@@ -22,6 +22,7 @@ import java.util.Map;
 import static java.util.Objects.requireNonNull;
 import static org.elasticsearch.health.node.DataStreamLifecycleHealthInfo.NO_DSL_ERRORS;
 import static org.elasticsearch.health.node.FileSettingsHealthInfo.INDETERMINATE;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 
 /**
  * This class wraps all the data returned by the health node.
@@ -48,11 +49,8 @@ public record HealthInfo(
     static final TransportVersion DLM_FROZEN_TRANSITIONS_HEALTH_INFO = TransportVersion.fromName("dlm_frozen_transitions_health_info");
     static final TransportVersion DATA_RECOVERY_HEALTH_INFO = TransportVersion.fromName("data_recovery_health_info");
     // Local recovery retries are no longer tracked (the feature was removed). Safe to remove once no supported upgrade
-    // path still goes through a node older than LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED.
+    // path still goes through a node older than RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION.
     static final TransportVersion LOCAL_RECOVERY_RETRIES_HEALTH_INFO = TransportVersion.fromName("local_recovery_retries_health_info");
-    static final TransportVersion LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED = TransportVersion.fromName(
-        "local_recovery_retries_health_info_removed"
-    );
 
     public HealthInfo {
         requireNonNull(fileSettingsHealthInfo);
@@ -96,7 +94,7 @@ public record HealthInfo(
     }
 
     private static void discardLegacyLocalRecoveryRetriesHealthInfo(StreamInput input) throws IOException {
-        if (input.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED)) {
+        if (input.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
             // do nothing; the peer no longer sends this field
         } else if (input.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
             input.readMap(LocalRecoveryRetriesHealthInfo::new); // local recovery retries are no longer tracked; discard
@@ -117,7 +115,7 @@ public record HealthInfo(
         if (output.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
             output.writeOptionalWriteable(dataRecoveryHealthInfo);
         }
-        if (output.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO_REMOVED)) {
+        if (output.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
             // do nothing; the peer no longer expects this field
         } else if (output.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
             output.writeMap(Map.of(), StreamOutput::writeWriteable);

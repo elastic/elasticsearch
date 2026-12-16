@@ -757,10 +757,6 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
 
     /**
      * Waits for the split of {@code indexName} to be recorded in the cluster state.
-     *
-     * <p>On timeout {@link #awaitClusterState} reports only that its predicate stayed false, which cannot tell a split
-     * progressing slowly under this test's concurrent load from one that is wedged. The resharding metadata carries the
-     * shard counts and the per-shard source and target states, which tells the two apart. See #157847.
      */
     private void awaitSplitStarted(String masterNode, String indexName, Index index) {
         try {
@@ -772,7 +768,6 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
 
     /**
      * Waits for the split of {@code indexName} to finish and its resharding metadata to be cleared.
-     * See {@link #awaitSplitStarted} for why a timeout reports that metadata.
      */
     private void awaitSplitCompleted(String masterNode, String indexName, Index index) {
         try {
@@ -782,6 +777,9 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
         }
     }
 
+    /**
+     * Allows us to emit some diagnostics when awaitClusterState times out.
+     */
     private AssertionError splitTimedOut(String masterNode, String indexName, Index index, String goal, AssertionError cause) {
         return new AssertionError(
             Strings.format(

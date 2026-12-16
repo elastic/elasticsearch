@@ -1,0 +1,405 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.ml.autoscaling;
+
+import org.apache.logging.log4j.Level;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
+import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xpack.core.ml.MlConfigVersion;
+import org.elasticsearch.xpack.core.ml.MlTasks;
+import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
+import org.elasticsearch.xpack.core.ml.action.StartDataFrameAnalyticsAction;
+import org.elasticsearch.xpack.core.ml.action.StartTrainedModelDeploymentAction;
+import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats;
+import org.elasticsearch.xpack.core.ml.inference.assignment.Priority;
+import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingInfo;
+import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingState;
+import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
+import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignmentMetadata;
+import org.elasticsearch.xpack.core.ml.job.config.JobState;
+import org.elasticsearch.xpack.core.ml.job.config.JobTaskState;
+import org.elasticsearch.xpack.core.ml.job.config.JobTests;
+import org.elasticsearch.xpack.core.ml.job.snapshot.upgrade.SnapshotUpgradeState;
+import org.elasticsearch.xpack.core.ml.job.snapshot.upgrade.SnapshotUpgradeTaskParams;
+import org.elasticsearch.xpack.core.ml.job.snapshot.upgrade.SnapshotUpgradeTaskState;
+import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.job.NodeLoad;
+import org.elasticsearch.xpack.ml.job.NodeLoadDetector;
+import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+import static org.elasticsearch.xpack.core.ml.MachineLearningField.USE_AUTO_MACHINE_MEMORY_PERCENT;
+import static org.elasticsearch.xpack.ml.MachineLearning.MAX_MACHINE_MEMORY_PERCENT;
+import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * The removal guard through the production entry, with real tasks and node attributes.
+ * Job sizes are fractions of the memory a node offers to jobs after the native code overhead, which is how the allocator sees a node.
+ * The legacy check ignores that overhead and the live job limit, and it places the jobs of the least loaded node one by one,
+ * so the layouts below are ones that it accepts and the guard does not.
+ */
+public class MlAutoscalingRemovalGuardTests extends ESTestCase {
+
+    private static final String LOGGER = RemovalGuardGate.class.getCanonicalName();
+    private static final String MARKER = RemovalGuardGate.LOG_MARKER;
+
+    private final Map<String, Long> jobMemory = new HashMap<>();
+    private final PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+    private final TrainedModelAssignmentMetadata.Builder inference = TrainedModelAssignmentMetadata.Builder.empty();
+    private final Set<String> nodesWithOldConfigVersion = new HashSet<>();
+    private NodesShutdownMetadata shutdowns = NodesShutdownMetadata.EMPTY;
+    private Settings clusterSettingValues = Settings.EMPTY;
+    private int nodeCount = 3;
+
+    private DiscoveryNodes nodes() {
+        DiscoveryNodes.Builder builder = DiscoveryNodes.builder();
+        for (int i = 0; i < nodeCount; i++) {
+            String id = "node-" + i;
+            MlConfigVersion configVersion = nodesWithOldConfigVersion.contains(id) ? MlConfigVersion.V_10 : MlConfigVersion.CURRENT;
+            builder.add(
+                DiscoveryNodeUtils.builder(id)
+                    .name(id)
+                    .attributes(
+                        Map.of(
+                            MachineLearning.MACHINE_MEMORY_NODE_ATTR,
+                            String.valueOf(ByteSizeValue.ofGb(8).getBytes()),
+                            MachineLearning.MAX_JVM_SIZE_NODE_ATTR,
+                            "100000000",
+                            MachineLearning.ALLOCATED_PROCESSORS_NODE_ATTR,
+                            "4",
+                            MachineLearning.ML_CONFIG_VERSION_NODE_ATTR,
+                            configVersion.toString()
+                        )
+                    )
+                    .roles(Set.of(DiscoveryNodeRole.ML_ROLE))
+                    .build()
+            );
+        }
+        return builder.build();
+    }
+
+    private ClusterSettings clusterSettings() {
+        return new ClusterSettings(
+            clusterSettingValues,
+            Set.of(
+                MachineLearning.ALLOCATED_PROCESSORS_SCALE,
+                MAX_OPEN_JOBS_PER_NODE,
+                MAX_MACHINE_MEMORY_PERCENT,
+                USE_AUTO_MACHINE_MEMORY_PERCENT
+            )
+        );
+    }
+
+    private MlMemoryTracker memoryTracker() {
+        MlMemoryTracker tracker = mock(MlMemoryTracker.class);
+        when(tracker.isRecentlyRefreshed()).thenReturn(true);
+        when(tracker.getAnomalyDetectorJobMemoryRequirement(anyString())).thenAnswer(i -> jobMemory.get(i.<String>getArgument(0)));
+        when(tracker.getDataFrameAnalyticsJobMemoryRequirement(anyString())).thenAnswer(i -> jobMemory.get(i.<String>getArgument(0)));
+        when(tracker.getJobMemoryRequirement(anyString(), anyString())).thenAnswer(i -> jobMemory.get(i.<String>getArgument(1)));
+        return tracker;
+    }
+
+    /** What a node offers to jobs when the native code overhead is taken off: the allocator's capacity. */
+    private long capacity() {
+        DiscoveryNodes nodes = nodes();
+        ClusterState state = ClusterState.builder(new ClusterName("test")).nodes(nodes).build();
+        NodeLoad load = new NodeLoadDetector(memoryTracker()).detectNodeLoad(state, nodes.get("node-0"), 512, 30, false);
+        assertThat("the node must have usable ML memory", load.getMaxMlMemory() > 0, equalTo(true));
+        return load.getMaxMlMemory() - MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes();
+    }
+
+    /** A job memory requirement of the given fraction of {@link #capacity()}. */
+    private long fraction(double share) {
+        return Math.round(share * capacity());
+    }
+
+    private static OpenJobAction.JobParams jobParams(String id) {
+        OpenJobAction.JobParams params = new OpenJobAction.JobParams(id);
+        params.setJob(JobTests.buildJobBuilder(id).build());
+        return params;
+    }
+
+    private static PersistentTasksCustomMetadata.Assignment assignment(String nodeId) {
+        return new PersistentTasksCustomMetadata.Assignment(nodeId, "test");
+    }
+
+    private void anomalyDetectionJob(String id, String nodeId, long memory, OpenJobAction.JobParams params) {
+        jobMemory.put(id, memory);
+        tasks.addTask(MlTasks.jobTaskId(id), MlTasks.JOB_TASK_NAME, params, assignment(nodeId));
+        tasks.updateTaskState(MlTasks.jobTaskId(id), new JobTaskState(JobState.OPENED, 1, null, null));
+    }
+
+    private void anomalyDetectionJob(String id, String nodeId, long memory) {
+        anomalyDetectionJob(id, nodeId, memory, jobParams(id));
+    }
+
+    private void dataFrameAnalyticsJob(String id, String nodeId, long memory) {
+        jobMemory.put(id, memory);
+        tasks.addTask(
+            MlTasks.dataFrameAnalyticsTaskId(id),
+            MlTasks.DATA_FRAME_ANALYTICS_TASK_NAME,
+            new StartDataFrameAnalyticsAction.TaskParams(id, MlConfigVersion.CURRENT, true),
+            assignment(nodeId)
+        );
+    }
+
+    private void snapshotUpgrade(String jobId, String nodeId, long memory, SnapshotUpgradeState state) {
+        jobMemory.put(jobId, memory);
+        String taskId = MlTasks.snapshotUpgradeTaskId(jobId, "snapshot");
+        tasks.addTask(taskId, MlTasks.JOB_SNAPSHOT_UPGRADE_TASK_NAME, new SnapshotUpgradeTaskParams(jobId, "snapshot"), assignment(nodeId));
+        tasks.updateTaskState(taskId, new SnapshotUpgradeTaskState(state, 1, null));
+    }
+
+    /** Fills a node with the given fraction of its capacity in anomaly detection or data frame analytics jobs of random kind. */
+    private void jobs(String nodeId, int count, double shareEach) {
+        for (int i = 0; i < count; i++) {
+            String id = nodeId + "-job-" + i;
+            if (randomBoolean()) {
+                anomalyDetectionJob(id, nodeId, fraction(shareEach));
+            } else {
+                dataFrameAnalyticsJob(id, nodeId, fraction(shareEach));
+            }
+        }
+    }
+
+    private void deployModel(String nodeId, long estimatedMemory) {
+        String id = "model-" + nodeId;
+        long memoryWithoutModelBytes = StartTrainedModelDeploymentAction.estimateMemoryUsageBytes(id, 0L, 0L, 0L, 1);
+        long modelBytes = (estimatedMemory - memoryWithoutModelBytes) / 2;
+        var params = new StartTrainedModelDeploymentAction.TaskParams(
+            id,
+            id,
+            modelBytes,
+            1,
+            1,
+            1024,
+            ByteSizeValue.ofBytes(modelBytes),
+            Priority.NORMAL,
+            0L,
+            0L
+        );
+        inference.addNewAssignment(
+            id,
+            TrainedModelAssignment.Builder.empty(params, null).addRoutingEntry(nodeId, new RoutingInfo(1, 1, RoutingState.STARTED, ""))
+        );
+    }
+
+    private void shutDown(String nodeId) {
+        SingleNodeShutdownMetadata shutdown = SingleNodeShutdownMetadata.builder()
+            .setNodeId(nodeId)
+            .setNodeEphemeralId(nodeId)
+            .setType(SingleNodeShutdownMetadata.Type.REMOVE)
+            .setReason("test")
+            .setStartedAtMillis(0L)
+            .build();
+        shutdowns = new NodesShutdownMetadata(Map.of(nodeId, shutdown));
+    }
+
+    private MlAutoscalingStats stats(RemovalGuardGate gate) {
+        ClusterState state = ClusterState.builder(new ClusterName("test"))
+            .nodes(nodes())
+            .metadata(
+                Metadata.builder()
+                    .putCustom(PersistentTasksCustomMetadata.TYPE, tasks.build())
+                    .putCustom(NodesShutdownMetadata.TYPE, shutdowns)
+                    .putCustom(TrainedModelAssignmentMetadata.NAME, inference.build())
+            )
+            .build();
+        PlainActionFuture<MlAutoscalingStats> future = new PlainActionFuture<>();
+        MlAutoscalingResourceTracker.getMlAutoscalingStats(state, clusterSettings(), memoryTracker(), Settings.EMPTY, gate, future);
+        return future.actionGet();
+    }
+
+    private static MlAutoscalingStats withoutRemoval(MlAutoscalingStats base) {
+        return new MlAutoscalingStats(
+            base.currentTotalNodes(),
+            base.currentPerNodeMemoryBytes(),
+            base.currentTotalModelMemoryBytes(),
+            base.currentTotalProcessorsInUse(),
+            base.wantedMinNodes(),
+            base.wantedExtraPerNodeMemoryBytes(),
+            base.wantedExtraPerNodeNodeProcessors(),
+            base.wantedExtraModelMemoryBytes(),
+            base.wantedExtraProcessors(),
+            0L,
+            base.currentPerNodeMemoryOverheadBytes()
+        );
+    }
+
+    /**
+     * The legacy stats ask for a removal. With the flag off the stats are the legacy ones and the denial is only logged.
+     * With the flag on the removal is gone and nothing else changed.
+     */
+    private void assertDenied(String expectedLogFragment) {
+        MlAutoscalingStats legacy = stats(RemovalGuardGate.NOOP);
+        assertThat("legacy autoscaling must ask for a removal", legacy.unwantedNodeMemoryBytesToRemove(), greaterThan(0L));
+
+        try (MockLog mockLog = MockLog.capture(RemovalGuardGate.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "denial logged but not applied",
+                    LOGGER,
+                    Level.INFO,
+                    MARKER + " *" + expectedLogFragment + "*not denied because the guard is not enabled*"
+                )
+            );
+            assertThat(stats(new RemovalGuardGate(false, () -> 0L)), equalTo(legacy));
+            mockLog.assertAllExpectationsMatched();
+        }
+        try (MockLog mockLog = MockLog.capture(RemovalGuardGate.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "denial logged and applied",
+                    LOGGER,
+                    Level.INFO,
+                    MARKER + " *" + expectedLogFragment + "*The removal is denied."
+                )
+            );
+            assertThat(stats(new RemovalGuardGate(true, () -> 0L)), equalTo(withoutRemoval(legacy)));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    private void assertRemovalAllowed() {
+        MlAutoscalingStats legacy = stats(RemovalGuardGate.NOOP);
+        assertThat("legacy autoscaling must ask for a removal", legacy.unwantedNodeMemoryBytesToRemove(), greaterThan(0L));
+        try (MockLog mockLog = MockLog.capture(RemovalGuardGate.class)) {
+            mockLog.addExpectation(new MockLog.UnseenEventExpectation("no denial", LOGGER, Level.INFO, MARKER + "*"));
+            assertThat(stats(new RemovalGuardGate(true, () -> 0L)), equalTo(legacy));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /**
+     * Three small jobs on node-0, one big job on each other node. The batch of node-0 needs 0.54 and each other node has 0.45 free.
+     * Node-0 is the least loaded node, so legacy models its removal and spreads the three jobs.
+     */
+    private void reviewScenario() {
+        jobs("node-0", 3, 0.18);
+        jobs("node-1", 1, 0.55);
+        jobs("node-2", 1, 0.55);
+    }
+
+    /** The newest node can be removed: its job needs 0.1 and every other node has more free. */
+    private void removableScenario() {
+        jobs("node-0", 1, 0.1);
+        jobs("node-1", 1, 0.3);
+        jobs("node-2", 1, 0.3);
+    }
+
+    public void testJobsOfLeastLoadedNodeFitSeveralNodesButNoSingleNode() {
+        reviewScenario();
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testSnapshotUpgradeCountsInTheBatchOfAJobs() {
+        // Legacy autoscaling does not see snapshot upgrades: it moves two jobs of 0.18 and finds room.
+        jobs("node-0", 2, 0.18);
+        snapshotUpgrade("node-0-upgrade", "node-0", fraction(0.18), SnapshotUpgradeState.LOADING_OLD_STATE);
+        jobs("node-1", 1, 0.55);
+        jobs("node-2", 1, 0.55);
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testRemovalOfAnyNodeIsChecked() {
+        // node-1 holds four jobs, which is all the live limit allows. Neither of the other nodes has four free slots.
+        // The legacy check reads the limit from the node settings and models the removal of node-0 only.
+        clusterSettingValues = Settings.builder().put(MAX_OPEN_JOBS_PER_NODE.getKey(), 4).build();
+        jobs("node-0", 1, 0.1);
+        jobs("node-1", 4, 0.1);
+        jobs("node-2", 2, 0.1);
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testSurvivorMustAcceptTheJobsAccordingToTheAllocator() {
+        // The job on node-0 needs a node that supports its model snapshot. The other nodes are older, so it fits nowhere else.
+        nodesWithOldConfigVersion.addAll(Set.of("node-1", "node-2"));
+        var job = JobTests.buildJobBuilder("node-0-job")
+            .setModelSnapshotId("snapshot")
+            .setModelSnapshotMinVersion(MlConfigVersion.V_11)
+            .build();
+        var params = new OpenJobAction.JobParams("node-0-job");
+        params.setJob(job);
+        anomalyDetectionJob("node-0-job", "node-0", fraction(0.1), params);
+        jobs("node-1", 1, 0.3);
+        jobs("node-2", 1, 0.3);
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testInferenceMemoryOnSurvivorsIsCounted() {
+        // The model on node-1 takes the same memory as a job would, so the batch of node-0 does not fit there.
+        jobs("node-0", 3, 0.18);
+        deployModel("node-1", fraction(0.55));
+        jobs("node-2", 1, 0.55);
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testJobsNextToInferenceAreChecked() {
+        // node-0 has a job and a model. The model is left to the legacy check, the job fits on both other nodes.
+        jobs("node-0", 1, 0.1);
+        deployModel("node-0", fraction(0.1));
+        jobs("node-1", 1, 0.3);
+        jobs("node-2", 1, 0.3);
+        assertRemovalAllowed();
+    }
+
+    public void testShutdownDeniesRemoval() {
+        removableScenario();
+        shutDown("node-" + randomIntBetween(0, 2));
+        assertDenied("an ML node is shutting down");
+    }
+
+    public void testSnapshotUpgradeSavingNewStateDeniesRemoval() {
+        removableScenario();
+        snapshotUpgrade("node-2-upgrade", "node-" + randomIntBetween(0, 2), fraction(0.05), SnapshotUpgradeState.SAVING_NEW_STATE);
+        assertDenied("a snapshot upgrade is saving new state");
+    }
+
+    public void testUnresolvedJobDeniesRemoval() {
+        removableScenario();
+        // A task without a job config cannot be checked for compatibility.
+        anomalyDetectionJob("node-1-no-config", "node-1", fraction(0.05), new OpenJobAction.JobParams("node-1-no-config"));
+        assertDenied("a job or a node load could not be resolved");
+    }
+
+    public void testRemovalIsAllowedWhenEveryNodeHasACommonSurvivor() {
+        removableScenario();
+        assertRemovalAllowed();
+    }
+
+    public void testInferenceOnlyTierKeepsLegacyDecision() {
+        deployModel("node-0", fraction(0.1));
+        assertRemovalAllowed();
+    }
+
+    public void testIdleTierKeepsLegacyDecision() {
+        assertRemovalAllowed();
+    }
+}

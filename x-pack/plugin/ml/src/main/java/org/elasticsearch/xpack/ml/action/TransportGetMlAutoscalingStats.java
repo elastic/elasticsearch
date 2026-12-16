@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.core.ml.action.GetMlAutoscalingStats;
 import org.elasticsearch.xpack.core.ml.action.GetMlAutoscalingStats.Request;
 import org.elasticsearch.xpack.core.ml.action.GetMlAutoscalingStats.Response;
 import org.elasticsearch.xpack.ml.autoscaling.MlAutoscalingResourceTracker;
+import org.elasticsearch.xpack.ml.autoscaling.RemovalGuardGate;
 import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 
 /**
@@ -33,6 +34,7 @@ public class TransportGetMlAutoscalingStats extends TransportMasterNodeAction<Re
 
     private final MlMemoryTracker mlMemoryTracker;
     private final Settings settings;
+    private final RemovalGuardGate removalGuardGate;
 
     @Inject
     public TransportGetMlAutoscalingStats(
@@ -55,6 +57,7 @@ public class TransportGetMlAutoscalingStats extends TransportMasterNodeAction<Re
         );
         this.mlMemoryTracker = mlMemoryTracker;
         this.settings = settings;
+        this.removalGuardGate = RemovalGuardGate.fromFeatureFlag(threadPool::relativeTimeInMillis);
     }
 
     @Override
@@ -75,6 +78,7 @@ public class TransportGetMlAutoscalingStats extends TransportMasterNodeAction<Re
             clusterService.getClusterSettings(),
             mlMemoryTracker,
             settings,
+            removalGuardGate,
             listener.delegateFailureAndWrap((l, autoscalingResources) -> l.onResponse(new Response(autoscalingResources)))
         );
     }

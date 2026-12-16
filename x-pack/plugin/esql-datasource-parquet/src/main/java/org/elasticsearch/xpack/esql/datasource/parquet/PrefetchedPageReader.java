@@ -18,6 +18,7 @@ import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.ParquetDecodingException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.UninitializedArrays;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
@@ -79,6 +80,15 @@ final class PrefetchedPageReader implements PageReader, Releasable {
      * an empty {@code getFirstRowIndex()} as "page starts at the current cursor".
      */
     record CompressedPage(DataPage page, long firstRowIndex) {}
+
+    /**
+     * Header metadata for the next queued compressed page. {@code rowCount <= 0} or
+     * {@code firstRowIndex == -1} means the count is unknown and the reader falls back to
+     * {@link #readPage()}.
+     */
+    record PageHeaderMeta(int rowCount, long firstRowIndex) {}
+
+    private static final PageHeaderMeta UNKNOWN_PAGE_INTERVAL = new PageHeaderMeta(-1, -1L);
 
     private final BytesInputDecompressor decompressor;
     private final PlainCompressionCodecFactory.HeapDestDecompressor heapDest;
@@ -207,6 +217,53 @@ final class PrefetchedPageReader implements PageReader, Releasable {
     @Override
     public long getTotalValueCount() {
         return valueCount;
+    }
+
+    @Nullable
+    /**
+     * Peeks at the next queued page's header metadata without decompressing or consuming it, or
+     * returns {@code null} when the queue is drained. Returns {@code rowCount <= 0} or
+     * {@code firstRowIndex == -1} when the count is unknown so callers fall back to
+     * {@link #readPage()}.
+     */
+    PageHeaderMeta peekNextPageMeta() {
+        if (closed.get()) {
+            throw new ParquetDecodingException("PrefetchedPageReader closed");
+        }
+        CompressedPage entry = compressedPages.peek();
+        if (entry == null) {
+            return null;
+        }
+        DataPage page = entry.page();
+        int rowCount;
+        if (page instanceof DataPageV1 v1) {
+            rowCount = v1.getValueCount();
+        } else if (page instanceof DataPageV2 v2) {
+            rowCount = v2.getRowCount();
+            if (rowCount != v2.getValueCount()) {
+                return UNKNOWN_PAGE_INTERVAL;
+            }
+        } else {
+            return UNKNOWN_PAGE_INTERVAL;
+        }
+        if (rowCount <= 0) {
+            return UNKNOWN_PAGE_INTERVAL;
+        }
+        long firstRowIndex = entry.firstRowIndex() >= 0 ? entry.firstRowIndex() : page.getFirstRowIndex().orElse(-1L);
+        return new PageHeaderMeta(rowCount, firstRowIndex);
+    }
+
+    /**
+     * Drops the next queued compressed page without decompressing it. The previous page's
+     * circuit-breaker charge stays live until the next {@link #readPage()} or {@link #close()}.
+     */
+    void discardNextPage() {
+        if (closed.get()) {
+            throw new ParquetDecodingException("PrefetchedPageReader closed");
+        }
+        // Keep dataPageCharge live until the next readPage() or close(): an allocating
+        // decompressor's preceding buffer may still back decoder views across a discard.
+        compressedPages.poll();
     }
 
     @Override

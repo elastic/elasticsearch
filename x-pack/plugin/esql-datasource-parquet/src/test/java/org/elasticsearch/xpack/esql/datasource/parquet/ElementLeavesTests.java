@@ -253,6 +253,10 @@ public class ElementLeavesTests extends ESTestCase {
     public void testMissingColumnResolvesToNull() {
         assertNull(resolve(collection("standard", "optional int64 x;", false), "other", value("x", DataType.LONG)));
         assertNull(resolve(collection("standard", "optional int64 x;", true), "s.other", value("x", DataType.LONG)));
+        // No reason: that is how the caller tells it from a column of another shape.
+        List<String> nullReasons = new ArrayList<>();
+        assertNull(resolve("message m { optional int64 id; }", nullReasons, value("x", DataType.LONG)));
+        assertNullReasons(nullReasons);
     }
 
     public void testListOfScalarsHasNoElements() {

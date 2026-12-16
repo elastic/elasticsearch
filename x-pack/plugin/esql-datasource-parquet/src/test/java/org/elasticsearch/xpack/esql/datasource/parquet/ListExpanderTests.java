@@ -331,7 +331,7 @@ public class ListExpanderTests extends ListReadTestCase {
     }
 
     /** Counts the entries of dropped rows: whole rows, a row that goes on, and none for a row that only now turns out empty. */
-    public void testRemovedRows() {
+    public void testRemovedEntries() {
         int[] reps = reps(0, 1, 1, 0, 0);
         int[] defs = defs(VALUE, NULL_ELEMENT, VALUE, VALUE, NULL_ELEMENT);
         Map<String, PageReader> pages = Map.of(
@@ -507,6 +507,11 @@ public class ListExpanderTests extends ListReadTestCase {
             Exception e = expectThrows(Exception.class, () -> expandFake(pages, 1, 64));
             assertThat(e.getMessage(), containsString("Failed to read Parquet column [items." + bad + "] in file [" + FILE + "]"));
         }
+        // A count reads no child, so the failure names the list.
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x;"));
+        Plan count = ElementLeaves.resolve(schema, request(), FILE, new ArrayList<>());
+        Exception e = expectThrows(Exception.class, () -> expand(count, x -> pages(unreadable), 1, 0, 64, row -> true, blockFactory));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items] in file [" + FILE + "]"));
     }
 
     // ---- Reading, as the iterator does ----

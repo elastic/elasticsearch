@@ -251,12 +251,16 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            unresolved.add(uas.getFirst());
-            allUnresolved.addAll(uas);
+            // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
+            // neither loaded nor nullified. ResolveMapValueReads reads it where the command takes an expression.
+            List<UnresolvedAttribute> unmapped = uas.stream()
+                .filter(ua -> ResolveMapValueReads.isChildOfMapInScope(plan, ua, context) == false)
+                .toList();
+            if (unmapped.isEmpty() == false) {
+                unresolved.add(unmapped.getFirst());
+                allUnresolved.addAll(unmapped);
+            }
         }
-        // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
-        // neither loaded nor nullified, and ResolveMapValueReads resolves it.
-        unresolved.removeIf(ua -> ResolveMapValueReads.isChildOfMapInScope(plan, ua, context));
         if (unresolved.isEmpty()) {
             return plan;
         }

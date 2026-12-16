@@ -4,14 +4,12 @@ Read `README.md` first. Scripts, hooks and pipelines here run on every CI job, o
 
 ## Shell
 
-- Start every script with `set -euo pipefail`. A lone `|| exit 1` still lets an unguarded `git clone`, `source` or empty `jq` result exit 0 when the last command (often `rm -rf`) succeeds.
+- Start new or modified bash scripts with `set -euo pipefail`; a lone `|| exit 1` still lets an unguarded `git clone`, `source` or empty `jq` result exit 0. Existing hooks that tolerate failures on purpose (e.g. `hooks/post-command` OOM detection) are exempt. `.bat` and `.ps1` files need the equivalent (`$ErrorActionPreference = 'Stop'` and explicit exit-code checks).
 - Keep the real status through filters: `cmd | { grep -v SKIPPED || true; }`.
-- Capture `$?` inside the `if` branch; after an `if` without `else` it is always 0.
+- Capture a failing command's status with `rc=0; cmd || rc=$?`, or in the `else` branch of `if cmd`. Inside `if ! cmd; then` and after `fi`, `$?` is 0.
 - Loops over branches or platforms: fail fast and name the item (`echo "Failed resolving deps for ${branch}" >&2`), or run every item, collect failures, and exit non-zero after the loop.
 - Change `PATH`, `JAVA_HOME` and other globals inside a per-iteration subshell.
-- Build URLs and commands as data; `eval` never sees variables.
 - Treat empty and literal `null` from `jq` as errors before passing IDs on.
-- Check inputs against what the mode promises (e.g. a mode that verifies `head` must be given a chain that ends in `head`).
 - Take defaults from the Gradle plugin, not from `sed` over build files.
 - Never use Python in CI/Buildkite logic (scripts, hooks, pipeline steps, inline `python -c`). Agents don't reliably have it installed, so a step that works on one image fails on another. Write build/CI logic in bash + `jq`, or TypeScript when complex.
 - Keep header docs (purpose, trigger comment, args/env) current in comment-triggered scripts.

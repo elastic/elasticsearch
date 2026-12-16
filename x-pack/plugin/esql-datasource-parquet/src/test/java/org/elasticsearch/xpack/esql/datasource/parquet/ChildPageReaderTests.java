@@ -24,6 +24,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasource.parquet.ChildPageReader.DefinitionLevels;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
@@ -154,7 +155,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
             assertTrue(page.getFirstRowIndex().isPresent());
             try (
-                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", null);
+                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", DefinitionLevels.IGNORED);
                 PageColumnReader values = new PageColumnReader(pages, info.descriptor(), info, "items.x", null, null, warnings::add)
             ) {
                 values.skipRows(3);
@@ -276,7 +277,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         DataPageV1 page = v1(reps(0), defs(4), 1);
         int size = page.getUncompressedSize();
         DataPage bitPacked = new DataPageV1(page.getBytes(), 1, size, statistics(), repetition, definition, Encoding.PLAIN);
-        try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", null)) {
+        try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
             assertEquals(
                 "Cannot read [items.x] in file [" + FILE + "]: its " + levels + " levels use the unsupported encoding [BIT_PACKED]",
                 expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
@@ -291,7 +292,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         int[] defs = new int[16];
         Arrays.fill(defs, VALUE);
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
-            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", null)) {
+            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
                 assertEquals("level [2] is outside [0, 1]", expectThrows(IllegalArgumentException.class, x::readPage).getMessage());
             }
         }
@@ -305,7 +306,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             }
         };
         DataPage page = new DataPageV1(BytesInput.from(broken, 8), 1, 8, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
-        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", null)) {
+        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
             Exception e = expectThrows(Exception.class, x::readPage);
             assertThat(e.getMessage(), containsString("Failed to read the levels of [items.x] in [" + FILE + "]"));
         }
@@ -315,8 +316,8 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return ExpansionPlan.resolve(file.schema(), request(read), FILE).plan();
     }
 
-    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, MissingElements missing) {
-        return new ChildPageReader(pages, leaf, name, FILE, breaker, missing);
+    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, DefinitionLevels levels) {
+        return new ChildPageReader(pages, leaf, name, FILE, breaker, levels);
     }
 
     /** Every value of one child, decoded by the reader of flat columns. */
@@ -326,7 +327,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         String name = "items." + child.name();
         return onRowGroup(file.data(), rowGroup -> {
             List<Object> out = new ArrayList<>();
-            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, null);
+            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, DefinitionLevels.IGNORED);
             try (pages; PageColumnReader values = new PageColumnReader(pages, leaf, info, name, null, null, warnings::add)) {
                 for (int count = values.positionsLeftInPage(); count > 0; count = values.positionsLeftInPage()) {
                     try (Block block = values.readBatch(count, blockFactory)) {

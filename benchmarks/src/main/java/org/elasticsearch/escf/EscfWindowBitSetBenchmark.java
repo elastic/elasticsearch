@@ -28,11 +28,13 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Measures {@link EscfColumn#windowBitSet}, which re-windows a BOOL column's value bitset (bit set = {@code true}) on every
- * {@link EscfColumn#from} and slice.
+ * {@link EscfColumn#from} and slice, and {@link EscfColumn#windowValidity}, which does the same for every column's validity
+ * bitset (bit set = present).
  *
  * <p>This lives in {@code org.elasticsearch.escf} to reach the package-private method: benchmarks run from the classpath,
  * not as modules, so the split package resolves. {@code from} selects a window start that is word aligned ({@code 0},
- * {@code 64}) or not ({@code 13}), and {@code trueRatio} the share of set bits, placed at random. The source extends 64
+ * {@code 64}) or not ({@code 13}), and {@code trueRatio} the share of set bits, placed at random; {@code 1.0} is the
+ * all-present validity that {@code windowValidity} reports as {@code null}. The source extends 64
  * bits past the window so that the window does not end where the source does.
  *
  * <h2>Ready to run</h2>
@@ -59,7 +61,7 @@ public class EscfWindowBitSetBenchmark {
     @Param({ "0", "64", "13" })
     public int from;
 
-    @Param({ "0.001", "0.1", "0.5" })
+    @Param({ "0.001", "0.1", "0.5", "1.0" })
     public double trueRatio;
 
     private FixedBitSet src;
@@ -79,5 +81,10 @@ public class EscfWindowBitSetBenchmark {
     @Benchmark
     public FixedBitSet windowBitSet() {
         return EscfColumn.windowBitSet(src, from, count);
+    }
+
+    @Benchmark
+    public FixedBitSet windowValidity() {
+        return EscfColumn.windowValidity(src, from, count);
     }
 }

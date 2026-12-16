@@ -17,6 +17,7 @@ import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -45,7 +46,7 @@ final class ChildPageReader implements PageReader, Releasable {
     private final EntryBits rowStarts;
     private final DefinitionLevels definitionLevels;
 
-    private final Levels rows = new Levels("repetition");
+    private final Levels rows;
     private final Entries entries;
 
     /** @param definitionLevels gets the definition levels of each page that is read */
@@ -64,7 +65,8 @@ final class ChildPageReader implements PageReader, Releasable {
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.definitionLevels = definitionLevels;
-        this.entries = descriptor.getMaxRepetitionLevel() > 1 ? new EntriesAroundAnInnerList() : new Entries();
+        this.rows = new Levels("repetition", breaker);
+        this.entries = descriptor.getMaxRepetitionLevel() > 1 ? new EntriesAroundAnInnerList(breaker) : new Entries();
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -177,7 +179,7 @@ final class ChildPageReader implements PageReader, Releasable {
 
     @Override
     public void close() {
-        rowStarts.close();
+        Releasables.close(rowStarts, rows, entries);
     }
 
     /** What is made of the definition levels, which are read in step with the repetition levels. */
@@ -204,7 +206,7 @@ final class ChildPageReader implements PageReader, Releasable {
     }
 
     /** Which levels are entries of the list: all of them. */
-    private static class Entries {
+    private static class Entries implements Releasable {
 
         void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {}
 
@@ -214,11 +216,18 @@ final class ChildPageReader implements PageReader, Releasable {
         long word(int index, int count) {
             return -1L >>> -count;
         }
+
+        @Override
+        public void close() {}
     }
 
     /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
     private static final class EntriesAroundAnInnerList extends Entries {
-        private final Levels levels = new Levels("repetition");
+        private final Levels levels;
+
+        EntriesAroundAnInnerList(CircuitBreaker breaker) {
+            this.levels = new Levels("repetition", breaker);
+        }
 
         @Override
         void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {
@@ -234,17 +243,30 @@ final class ChildPageReader implements PageReader, Releasable {
         long word(int index, int count) {
             return levels.word(index);
         }
+
+        @Override
+        public void close() {
+            levels.close();
+        }
     }
 
-    /** A run over one page's levels that marks the ones below a threshold. */
-    static final class Levels {
+    /**
+     * A run over one page's levels that marks the ones below a threshold. The decoder copies a run of packed levels before
+     * unpacking it and keeps the copy for the next page, so the levels of the largest page so far are charged until this closes.
+     */
+    static final class Levels implements Releasable {
+        private static final String LABEL = "parquet list levels";
+
         private final DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
         private final WordMask mask = new WordMask();
         private final String kind;
+        private final CircuitBreaker breaker;
+        private long charged;
 
         /** @param kind {@code repetition} or {@code definition}, to say which levels a page has wrong */
-        Levels(String kind) {
+        Levels(String kind, CircuitBreaker breaker) {
             this.kind = kind;
+            this.breaker = breaker;
         }
 
         void init(ByteBuffer levels, int maxLevel, int threshold, boolean lengthPrefixed) {
@@ -253,6 +275,17 @@ final class ChildPageReader implements PageReader, Releasable {
             } catch (IllegalArgumentException e) {
                 throw wrongLevels(e);
             }
+            long more = decoder.bytesLeft() - charged;
+            if (more > 0) {
+                breaker.addEstimateBytesAndMaybeBreak(more, LABEL);
+                charged += more;
+            }
+        }
+
+        @Override
+        public void close() {
+            breaker.addWithoutBreaking(-charged);
+            charged = 0;
         }
 
         void read(int count) {

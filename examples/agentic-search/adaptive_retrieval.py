@@ -29,8 +29,8 @@ def _timeout_failure(exc):
         # Distinguish a search timeout from an unrelated HTTP 429.
         if exc.code != 429 or exc.fp is None:
             return False
-        payload = exc.read()
-        exc.close()
+        payload = exc.fp.read()
+        exc.fp.close()
         exc.fp = exc.file = io.BytesIO(payload)
         try:
             error = json.loads(payload).get("error", {})

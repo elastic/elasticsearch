@@ -16,6 +16,8 @@ import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -23,6 +25,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.view.DeleteViewAction;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -34,6 +38,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
@@ -129,11 +134,50 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
                 "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]"
             );
         }
+        // Nothing is read for these, so they have an answer
+        for (String tail : List.of(" | LIMIT 0", " | WHERE false")) {
+            assertColumnsAndRows(
+                "FROM lists | NESTED_EXPAND answers | KEEP id, answers.type, answers.ttl" + tail,
+                List.of("id:LONG", "answers.type:KEYWORD", "answers.ttl:INTEGER"),
+                List.of()
+            );
+        }
         assertRefused("FROM lists | NESTED_EXPAND m", "NESTED_EXPAND cannot read [m]: it is not a list of structs");
     }
 
+    /** A request filter keeps the view as a merge of one branch, and the list is found through it. */
+    public void testNestedExpandOfAFilteredViewIsRefused() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View("lists_view", "FROM lists | WHERE id >= 0"))
+            )
+        );
+        try {
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM lists_view | NESTED_EXPAND answers");
+            assertRefused(request, "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]");
+            assertRefused(
+                request.filter(QueryBuilders.rangeQuery("id").gte(0)),
+                "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]"
+            );
+        } finally {
+            assertAcked(
+                client().execute(
+                    DeleteViewAction.INSTANCE,
+                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "lists_view" })
+                )
+            );
+        }
+    }
+
     private void assertRefused(String query, String message) {
-        VerificationException e = expectThrows(VerificationException.class, () -> run(syncEsqlQueryRequest(query)).close());
+        assertRefused(syncEsqlQueryRequest(query), message);
+    }
+
+    private void assertRefused(EsqlQueryRequest request, String message) {
+        VerificationException e = expectThrows(VerificationException.class, () -> run(request).close());
         assertThat(e.getMessage(), containsString(message));
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
     }

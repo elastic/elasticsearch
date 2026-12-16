@@ -37,7 +37,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Source source = randomSource();
         LogicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size), null);
+        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
     }
 
     @Override
@@ -58,7 +58,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpand(instance.source(), child, null, path, expanded, paths, null);
+        return new NestedExpand(instance.source(), child, null, path, expanded, paths);
     }
 
     @Override
@@ -75,11 +75,31 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
     }
 
     public void testWriteToRefusesADatasetColumn() throws IOException {
-        DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
-        DatasetFieldAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, null, false);
-        NestedExpand expand = new NestedExpand(Source.EMPTY, randomChild(0), null, "answers", List.of(), List.of(), column);
+        NestedExpand expand = datasetExpand(randomChild(0));
         Exception e = expectThrows(IllegalStateException.class, () -> copyInstance(expand));
         assertThat(e.getMessage(), equalTo("NESTED_EXPAND of the dataset column [answers] cannot be serialized"));
+    }
+
+    public void testColumnIsPartOfEquality() {
+        LogicalPlan child = randomChild(0);
+        NestedExpand expand = datasetExpand(child);
+        assertEquals(expand, expand.replaceChild(child));
+        assertEquals(expand.hashCode(), expand.replaceChild(child).hashCode());
+        // Another attribute of the same name
+        assertNotEquals(expand, datasetExpand(child));
+        assertNotEquals(expand.hashCode(), datasetExpand(child).hashCode());
+    }
+
+    /** EXPLAIN prints the properties, and an index's expansion has no column. */
+    public void testIndexExpansionHasNoColumnProperty() {
+        NestedExpand expand = analyzedExpand("FROM ne | NESTED_EXPAND items | LIMIT 10");
+        assertThat(expand.nodeProperties().getLast(), equalTo(expand.paths()));
+    }
+
+    private static NestedExpand datasetExpand(LogicalPlan child) {
+        DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
+        DatasetFieldAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, null, false);
+        return new NestedExpand(Source.EMPTY, child, null, "answers", List.of(), List.of(), column);
     }
 
     public void testRoundTripsChildrenTheTypesOfTwoIndicesMerged() throws IOException {

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -275,6 +277,27 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(names(as(local.child(), ExternalRelation.class).output()), contains("items"));
     }
 
+    /** Refused before a subquery of the query runs. */
+    public void testDatasetIsRefused() {
+        for (String tail : List.of(
+            "",
+            " | KEEP id",
+            " | STATS c = COUNT(*) BY items.sku",
+            " | WHERE id IN (FROM ne_orders | KEEP id)",
+            " | LEFT OUTER JOIN (FROM ne_orders) ON id",
+            " | LOOKUP JOIN ne_lookup_note ON id"
+        )) {
+            LogicalPlan plan = analyzeDataset("FROM ds | NESTED_EXPAND items" + tail);
+            VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
+            assertThat(
+                tail,
+                e.getMessage(),
+                containsString("line 1:11: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]")
+            );
+            assertThat(tail, e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));
@@ -315,10 +338,20 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         return optimize(analyze(query));
     }
 
-    private LogicalPlan datasetPlan(String query) {
+    private LogicalPlan analyzeDataset(String query) {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
-        return optimize(AnalyzerNestedExpandDatasetTests.analyze(query, version));
+        return AnalyzerNestedExpandDatasetTests.analyze(query, version);
+    }
+
+    /** Verification refuses the plan, so this leaves it out. */
+    private LogicalPlan datasetPlan(String query) {
+        LogicalPlan analyzed = analyzeDataset(query);
+        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
+            LogicalPlan withoutVerification() {
+                return execute(analyzed);
+            }
+        }.withoutVerification();
     }
 
     private static NestedExpand expand(LogicalPlan plan) {

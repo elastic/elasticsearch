@@ -49,7 +49,7 @@ public final class Expressions {
      *   clear user-facing error. Exception: a two-legged PUNK ({@link TypeConflictedField#isSingleTypePotentiallyUnmapped()})
      *   keeps its single mapped type on the {@link ReferenceAttribute} so it surfaces through a
      *   {@link org.elasticsearch.xpack.esql.plan.logical.MergePlan} output.</li>
-     *   <li>A {@link DatasetFieldAttribute} becomes a plain {@link ReferenceAttribute}, without its field.</li>
+     *   <li>A {@link DatasetFieldAttribute} becomes a plain {@link ReferenceAttribute}, unless {@code keepDatasetFields}.</li>
      *   <li>An {@link ExternalMetadataAttribute} is rebuilt as the same subtype with the preserved id. The
      *   "virtual column" identity must survive operators that re-class their output (e.g. {@code MergePlan.refreshOutput()})
      *   because downstream rules such as {@code Analyzer.planWithoutSyntheticAttributes} (which strips
@@ -61,7 +61,8 @@ public final class Expressions {
      */
     public static List<Attribute> toReferenceAttributesPreservingIds(
         List<? extends NamedExpression> named,
-        List<Attribute> existingOutput
+        List<Attribute> existingOutput,
+        boolean keepDatasetFields
     ) {
         if (named.isEmpty()) {
             return emptyList();
@@ -97,8 +98,7 @@ public final class Expressions {
                     id,
                     ua.isAlwaysNull()
                 );
-                // The branches may hold different fields under this name, so the merged column carries none.
-                case DatasetFieldAttribute da -> new ReferenceAttribute(
+                case DatasetFieldAttribute da when keepDatasetFields == false -> new ReferenceAttribute(
                     da.source(),
                     da.qualifier(),
                     da.name(),

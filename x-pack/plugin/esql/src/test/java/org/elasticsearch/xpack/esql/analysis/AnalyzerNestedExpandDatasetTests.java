@@ -25,6 +25,8 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -34,6 +36,7 @@ import org.hamcrest.Matcher;
 import org.junit.Before;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -56,6 +59,7 @@ import static org.hamcrest.Matchers.sameInstance;
  * Binding and rejection of {@code NESTED_EXPAND} on a dataset's columns. The indices are those of
  * {@link AnalyzerNestedExpandTests}, and the datasets are:
  * <ul>
+ *     <li>{@code v}: a view that is {@code FROM ds}.</li>
  *     <li>{@code ds}: {@code id}; {@code items}, a list of structs with {@code sku}, {@code qty}, a struct {@code dims} with
  *     {@code w}, a list of structs {@code parts} and a map {@code tags}; {@code events}, a list of structs with {@code start};
  *     {@code codes}, a list of values; {@code grid}, a list of lists; {@code attrs}, a map; and {@code odd}, a value of type
@@ -65,6 +69,8 @@ import static org.hamcrest.Matchers.sameInstance;
  * </ul>
  */
 public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
+    private static final String LOST = "it is not a list of structs, or it comes from a FORK, a JOIN subquery or several sources; "
+        + "use NESTED_EXPAND there instead";
     private static final String PATH = "s3://bucket/ds.parquet";
     private static final DatasetField PARTS = DatasetField.list("parts", true, struct(DatasetField.value("pn", KEYWORD, true)));
     private static final DatasetField ITEMS = DatasetField.list(
@@ -158,9 +164,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "NESTED_EXPAND items | DROP items",
             "KEEP id | NESTED_EXPAND items",
             "STATS c = COUNT(*) BY id | NESTED_EXPAND items",
-            "INLINE STATS c = COUNT(*) BY id | NESTED_EXPAND items",
-            "NESTED_EXPAND missing",
-            "NESTED_EXPAND id"
+            "NESTED_EXPAND missing"
         )) {
             String index = withoutSuggestions(
                 expectThrows(VerificationException.class, () -> nestedAnalyzer().query("FROM ne | " + tail)).getMessage()
@@ -179,7 +183,8 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError("FROM ds | NESTED_EXPAND codes", equalTo("1:25: NESTED_EXPAND cannot read [codes]: it is not a list of structs"));
         assertError("FROM ds | NESTED_EXPAND grid", equalTo("1:25: NESTED_EXPAND cannot read [grid]: it is not a list of structs"));
         assertError("FROM ds | NESTED_EXPAND attrs", equalTo("1:25: NESTED_EXPAND cannot read [attrs]: it is not a list of structs"));
-        assertError("FROM ds | NESTED_EXPAND odd", equalTo("1:25: NESTED_EXPAND requires a mapped nested field, not [odd]"));
+        assertError("FROM ds | NESTED_EXPAND odd", equalTo("1:25: NESTED_EXPAND cannot read [odd]: " + LOST));
+        assertError("FROM ds | NESTED_EXPAND id", equalTo("1:25: NESTED_EXPAND cannot read [id]: it is not a list of structs"));
     }
 
     /** The list is a column, so unlike an index's nested field it can be renamed, and its elements go by the new name. */
@@ -215,11 +220,11 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     public void testColumnNamedLikeTheList() {
         assertError(
             "FROM ds | EVAL items = 1 | NESTED_EXPAND items",
-            equalTo("1:42: NESTED_EXPAND requires a mapped nested field, not [items]")
+            equalTo("1:42: NESTED_EXPAND cannot read [items]: it is not a list of structs")
         );
         assertError(
             "FROM ds | RENAME id AS items | NESTED_EXPAND items",
-            equalTo("1:46: NESTED_EXPAND requires a mapped nested field, not [items]")
+            equalTo("1:46: NESTED_EXPAND cannot read [items]: it is not a list of structs")
         );
     }
 
@@ -259,23 +264,57 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         AnalyzerNestedExpandTests.assertConsistent(plan);
     }
 
-    /** A list of structs inside the element is a column that carries its field, so it binds like one of the relation's. */
+    /** The list keeps the name it has in the element, whatever the column is called, and as for an index it is not expanded. */
     public void testListInsideTheElement() {
-        LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.parts");
-        NestedExpand parts = expand(plan);
-        assertThat(parts.path(), equalTo("items.parts"));
-        assertThat(names(parts.expanded()), contains("items.parts.pn"));
-        assertThat(parts.paths(), contains("pn"));
-        assertThat(parts.column().field().element(), equalTo(PARTS.element()));
+        Attribute parts = expand(analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i")).expanded().get(1);
+        assertThat(parts.name(), equalTo("i.parts"));
+        assertThat(((DatasetFieldAttribute) parts).field(), sameInstance(ITEMS.element().children().get("parts")));
+
+        assertError("FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.parts", equalTo("1:47: NESTED_EXPAND supports one nesting level"));
+        assertError(
+            "FROM ds | NESTED_EXPAND items | RENAME items.parts AS p | NESTED_EXPAND p",
+            equalTo("1:73: NESTED_EXPAND supports one nesting level")
+        );
+    }
+
+    public void testAfterInlineStats() {
+        assertError(
+            "FROM ds | INLINE STATS c = COUNT(*) BY id | NESTED_EXPAND items",
+            equalTo("1:59: NESTED_EXPAND reads each row's list, so it cannot follow [INLINE STATS c = COUNT(*) BY id]")
+        );
+    }
+
+    /** Unlike an index's, a dataset's element is a value of the row, so a full-text function can search it. */
+    public void testFullTextFunctionOnAnElementColumn() {
+        LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id");
         AnalyzerNestedExpandTests.assertConsistent(plan);
     }
 
-    /** A merged column has no field, so the command has to come before the merge. */
-    public void testAfterAMerge() {
-        String message = "NESTED_EXPAND cannot read [items] after a FORK or a union of sources; use it in each branch instead";
-        assertError("FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items", equalTo("1:68: " + message));
-        assertError("FROM ds, (FROM ds | WHERE id == \"1\") | NESTED_EXPAND items", equalTo("1:54: " + message));
-        assertError("FROM ds, (FROM ds_dots) | NESTED_EXPAND items", containsString(message));
+    /** A column that several sources or a subquery's result supply has no field, under any name. */
+    public void testListThatLostItsField() {
+        for (String query : List.of(
+            "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items",
+            "FROM ds, (FROM ds | WHERE id == \"1\") | NESTED_EXPAND items",
+            "FROM ds, (FROM ds_dots) | NESTED_EXPAND items",
+            "FROM ne_orders | LEFT OUTER JOIN (FROM ds | KEEP id, items) ON id | NESTED_EXPAND items"
+        )) {
+            assertError(query, equalTo("1:" + (query.lastIndexOf("items") + 1) + ": NESTED_EXPAND cannot read [items]: " + LOST));
+        }
+        assertError(
+            "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i",
+            equalTo("1:88: NESTED_EXPAND cannot read [i]: " + LOST)
+        );
+    }
+
+    /** A view stays a merge of one branch under {@code unmapped_fields} or a request filter, and that merges nothing. */
+    public void testViewOverOneDataset() {
+        LogicalPlan plan = analyze(
+            nestedAnalyzer().unmappedResolution(UnmappedResolution.NULLIFY),
+            "FROM v | NESTED_EXPAND items | KEEP id, items.sku"
+        );
+        assertThat(plan.collect(BranchPlan.class).getFirst().children().size(), equalTo(1));
+        assertThat(expand(plan).column().field(), sameInstance(ITEMS));
+        AnalyzerNestedExpandTests.assertConsistentOnceAligned(plan);
     }
 
     public void testInABranch() {
@@ -305,11 +344,15 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     }
 
     private static LogicalPlan analyze(TestAnalyzer analyzer, String query) {
-        LogicalPlan plan = TEST_PARSER.parseQuery(query).transformUp(UnresolvedRelation.class, r -> {
+        LogicalPlan parsed = analyzer.resolveViewsAndInSubqueries(TEST_PARSER.parseQuery(query));
+        LogicalPlan plan = parsed.transformUp(UnresolvedRelation.class, r -> {
             String name = r.indexPattern().indexPattern();
-            return name.startsWith("ds")
-                ? new UnresolvedExternalRelation(r.source(), Literal.keyword(r.source(), PATH), config(name), r.metadataFields(), name)
-                : r;
+            if (name.equals("v")) {
+                // What view resolution leaves of a view over ds that has to keep its boundary
+                LinkedHashMap<String, LogicalPlan> branches = new LinkedHashMap<>(Map.of("v", datasetRead(r, "ds")));
+                return new BranchPlan(r.source(), branches, Map.of("v", BranchIdentity.view("v")), List.of());
+            }
+            return name.startsWith("ds") ? datasetRead(r, name) : r;
         });
         return analyzer.externalSourceResolution(
             new ExternalSourceResolution(
@@ -321,6 +364,10 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
                 )
             )
         ).buildAnalyzer().analyze(plan);
+    }
+
+    private static LogicalPlan datasetRead(UnresolvedRelation r, String dataset) {
+        return new UnresolvedExternalRelation(r.source(), Literal.keyword(r.source(), PATH), config(dataset), r.metadataFields(), dataset);
     }
 
     private TestAnalyzer nestedAnalyzer() {

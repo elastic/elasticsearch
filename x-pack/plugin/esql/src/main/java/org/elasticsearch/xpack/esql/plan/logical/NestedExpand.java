@@ -12,6 +12,8 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
@@ -28,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
@@ -38,7 +41,7 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  * The objects of an index are child documents, found through the parent's {@code _doc}. Those of a dataset are the elements of a
  * list, so the command reads that list's {@link #column()}.
  */
-public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
+public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving, PostOptimizationVerificationAware {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -59,7 +62,19 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
-        this(source, child, target, null, List.of(), List.of(), null);
+        this(source, child, target, null, List.of(), List.of());
+    }
+
+    /** The command bound to an index's nested field. */
+    public NestedExpand(
+        Source source,
+        LogicalPlan child,
+        @Nullable NamedExpression target,
+        @Nullable String path,
+        List<Attribute> expanded,
+        List<String> paths
+    ) {
+        this(source, child, target, path, expanded, paths, null);
     }
 
     public NestedExpand(
@@ -86,8 +101,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             null,
             in.readString(),
             in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readStringCollectionAsList(),
-            null
+            in.readStringCollectionAsList()
         );
     }
 
@@ -199,7 +213,17 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths, column);
+        return column == null
+            ? NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths)
+            : NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths, column);
+    }
+
+    /** No operator reads the elements of a dataset's list yet. */
+    @Override
+    public void postOptimizationVerification(Failures failures) {
+        if (column != null) {
+            failures.add(fail(this, "NESTED_EXPAND is not supported on a dataset yet: [{}]", sourceText()));
+        }
     }
 
     @Override

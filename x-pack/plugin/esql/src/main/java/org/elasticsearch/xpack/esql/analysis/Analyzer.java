@@ -2064,17 +2064,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             String name = target.name();
             for (Attribute attribute : childrenOutput) {
-                if (attribute.name().equals(name) == false) {
-                    continue;
-                }
-                if (attribute instanceof DatasetFieldAttribute column) {
+                if (attribute instanceof DatasetFieldAttribute column && column.name().equals(name)) {
                     return expandDatasetColumn(expand, column);
-                }
-                if (attribute.dataType() == UNSUPPORTED && mergesDatasetColumn(expand.child(), name)) {
-                    throw nestedExpandError(
-                        target,
-                        "NESTED_EXPAND cannot read [" + name + "] after a FORK or a union of sources; use it in each branch instead"
-                    );
                 }
             }
             String rootName = NestedScopeField.PREFIX + name;
@@ -2091,6 +2082,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
             }
             if (root == null) {
+                if (expand.child().anyMatch(ExternalRelation.class::isInstance)) {
+                    return resolveNotAListOfStructs(expand, childrenOutput);
+                }
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
                     throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
                 }
@@ -2113,7 +2107,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
             }
-            checkNestedExpandReadsIndexRows(expand.child(), target);
+            checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<FieldAttribute> children = new ArrayList<>();
             for (Attribute attribute : childrenOutput) {
                 if (attribute instanceof FieldAttribute field
@@ -2161,7 +2155,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, null);
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /** A dataset's column that is not a list, or has lost its field, fails here. A name that is no column stays unresolved. */
+        private LogicalPlan resolveNotAListOfStructs(NestedExpand expand, List<Attribute> childrenOutput) {
+            String name = expand.target().name();
+            for (Attribute attribute : childrenOutput) {
+                if (attribute.name().equals(name)) {
+                    String message = "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs";
+                    throw nestedExpandError(
+                        expand.target(),
+                        attribute.dataType() == UNSUPPORTED
+                            ? message + ", or it comes from a FORK, a JOIN subquery or several sources; use NESTED_EXPAND there instead"
+                            : message
+                    );
+                }
+            }
+            return resolveExpressions(expand, childrenOutput);
         }
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
@@ -2171,7 +2182,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs");
             }
-            checkNestedExpandReadsIndexRows(expand.child(), expand.target());
+            // The same instance, as a rename leaves the field alone and two lists can have equal fields
+            if (expand.child()
+                .anyMatch(
+                    p -> p instanceof NestedExpand outer
+                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetFieldAttribute d && d.field() == column.field())
+                )) {
+                throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
+            }
+            checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
             SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
             collectElementFields(element, "", leaves);
             List<Attribute> expanded = new ArrayList<>();
@@ -2180,7 +2199,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<DatasetField> fields = leaf.getValue();
                 if (fields.size() == 1) {
                     // Nullable whatever the field says: a row whose list has no elements is kept with nulls
-                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withName(childName).withNullability(true)));
+                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withNullability(true)).withName(childName));
                     continue;
                 }
                 // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
@@ -2202,17 +2221,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(field);
                 }
             }
-        }
-
-        /** Whether {@code name} is a dataset's list or map column in a branch that a merge in {@code plan} reads. */
-        private static boolean mergesDatasetColumn(LogicalPlan plan, String name) {
-            return plan.anyMatch(
-                p -> p instanceof MergePlan
-                    && p.children()
-                        .stream()
-                        .flatMap(branch -> branch.output().stream())
-                        .anyMatch(a -> a instanceof DatasetFieldAttribute && a.name().equals(name))
-            );
         }
 
         /**
@@ -2241,13 +2249,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return attributeName.equals(path) || attributeName.startsWith(path + ".");
         }
 
-        /** Child documents belong to a parent row. A STATS replaces those rows with groups, which have none. */
-        private static void checkNestedExpandReadsIndexRows(LogicalPlan input, Expression at) {
+        /** What is expanded belongs to a parent row. A STATS replaces those rows with groups, which have none. */
+        private static void checkNestedExpandReadsInputRows(LogicalPlan input, Expression at, String what) {
             LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
             if (aggregate != null) {
                 throw nestedExpandError(
                     at,
-                    "NESTED_EXPAND reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]"
+                    "NESTED_EXPAND reads each row's " + what + ", so it cannot follow [" + aggregate.sourceText() + "]"
                 );
             }
         }

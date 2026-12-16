@@ -6829,7 +6829,7 @@ public class FileSplitProvider implements SplitProvider {
         Set<String> renamedCols
     ) {
         final String fieldName;
-        if (ref instanceof ReferenceAttribute) {
+        if (ref.getClass() == ReferenceAttribute.class) {
             fieldName = ref.name();
         } else if (ref.getClass() == FieldAttribute.class) {
             FieldAttribute fa = (FieldAttribute) ref;

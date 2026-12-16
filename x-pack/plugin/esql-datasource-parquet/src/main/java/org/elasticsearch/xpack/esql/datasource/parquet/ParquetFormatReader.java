@@ -3690,6 +3690,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             adapter.installPreWarmedChunks(preloadedMetadata.preWarmedChunks());
 
             boolean[] survivingRowGroups;
+            // Dictionary all-match proofs only feed the trivially-passes path, which needs the exact predicate.
+            DictionaryPruning.DictionaryAllMatch dictionaryAllMatch = filterPredicate != null
+                && allConjunctsExact
+                && pushedExpressions != null
+                    ? new DictionaryPruning.DictionaryAllMatch(new boolean[blocks.size()], temporalBoundsColumns, nonNegativeLongColumns)
+                    : null;
             try {
                 survivingRowGroups = computeSurvivingRowGroups(
                     reader,
@@ -3703,7 +3709,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     preloadedMetadata.preWarmedChunks(),
                     fileLocation,
                     counters,
-                    false
+                    false,
+                    dictionaryAllMatch
                 );
                 if (counters != null && survivingRowGroups != null) {
                     for (boolean kept : survivingRowGroups) {
@@ -3808,6 +3815,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 triviallyPassesPredicate,
                 triviallyPassesTemporalBounds,
                 triviallyPassesNonNegativeLongs,
+                dictionaryAllMatch != null ? dictionaryAllMatch.groups() : null,
                 this,
                 fullFooter,
                 dynamicThreshold,
@@ -4009,7 +4017,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             preWarmedChunks,
             fileLocation,
             counters,
-            true
+            true,
+            null
         );
     }
 
@@ -4056,7 +4065,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         String fileLocation,
         @Nullable ParquetReaderCounters counters,
-        boolean recordRowGroupFiltered
+        boolean recordRowGroupFiltered,
+        @Nullable DictionaryPruning.DictionaryAllMatch dictionaryAllMatch
     ) {
         if (FilterCompat.isFilteringRequired(recordFilter) == false) {
             return pruningSurvivors;
@@ -4138,6 +4148,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(i))) {
                 if (DictionaryPruning.canDrop(filterPredicate, blocks.get(i), dictionaries)) {
                     flags[i] = false;
+                } else if (dictionaryAllMatch != null) {
+                    // Same pages, already read: proving every row matches costs no further GET.
+                    dictionaryAllMatch.groups()[i] = DictionaryPruning.allMatch(
+                        filterPredicate,
+                        blocks.get(i),
+                        probeColumns,
+                        dictionaryAllMatch,
+                        dictionaries
+                    );
                 }
             }
         }

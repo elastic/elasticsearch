@@ -127,7 +127,8 @@ import java.util.function.IntConsumer;
  * the current one.
  *
  * <p><b>Trivially-passes guard:</b> when late materialization is enabled and row-group
- * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}),
+ * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}), or the
+ * dictionaries read for pruning do ({@link DictionaryPruning#allMatch}),
  * the iterator routes that row group through {@code nextStandard} for the remainder of the
  * row group, skipping per-row filter evaluation and survivor compaction. This benefits queries
  * that mix selective and non-selective row groups (e.g., time-bucketed data with skewed
@@ -400,6 +401,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final FilterPredicate triviallyPassesPredicate;
     private final Set<ColumnPath> triviallyPassesTemporalBoundsColumns;
     private final Set<ColumnPath> triviallyPassesNonNegativeLongColumns;
+    /** Row groups whose dictionaries prove every row matches; {@code null} when none was probed for that. */
+    @Nullable
+    private final boolean[] dictionaryAllMatch;
     private final WordMask survivorMask;
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
@@ -539,6 +543,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         FilterPredicate triviallyPassesPredicate,
         Set<ColumnPath> triviallyPassesTemporalBoundsColumns,
         Set<ColumnPath> triviallyPassesNonNegativeLongColumns,
+        @Nullable boolean[] dictionaryAllMatch,
         ParquetFormatReader formatReader,
         ParquetMetadata fullFooter,
         DynamicThreshold dynamicThreshold,
@@ -639,6 +644,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.triviallyPassesNonNegativeLongColumns = this.triviallyPassesPredicate != null && triviallyPassesNonNegativeLongColumns != null
             ? triviallyPassesNonNegativeLongColumns
             : Set.of();
+        this.dictionaryAllMatch = dictionaryAllMatch;
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
         this.listColumnPaths = buildListColumnPaths(columnInfos);
@@ -731,13 +737,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             // Trivially-passes groups fetch every projected column on one ticket so peak is
             // P1+P2 until rollover. The filter path keeps predicate-only Phase 1.
-            boolean trivialFull = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(
-                    triviallyPassesPredicate,
-                    nextBlock,
-                    triviallyPassesTemporalBoundsColumns,
-                    triviallyPassesNonNegativeLongColumns
-                );
+            boolean trivialFull = triviallyPasses(nextOrdinal, nextBlock);
             Set<String> phaseColumns = useTwoPhase && trivialFull == false ? predicateColumnPaths : projectedColumnPaths;
             boolean fullProjection = phaseColumns == projectedColumnPaths;
             try {
@@ -1353,6 +1353,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     public boolean isExhausted() {
         throwIfFailed();
         return closed.get() || exhausted || budgetExhausted();
+    }
+
+    /**
+     * True when every row of the group matches the pushed filter, by footer statistics or by the dictionaries read
+     * for pruning. Look-ahead and the open group must agree, so both ask here.
+     */
+    private boolean triviallyPasses(int ordinal, BlockMetaData block) {
+        return triviallyPassesPredicate != null
+            && ((dictionaryAllMatch != null && dictionaryAllMatch[ordinal])
+                || TriviallyPassesChecker.check(
+                    triviallyPassesPredicate,
+                    block,
+                    triviallyPassesTemporalBoundsColumns,
+                    triviallyPassesNonNegativeLongColumns
+                ));
     }
 
     private boolean budgetExhausted() {
@@ -2336,13 +2351,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // eliminates filter evaluation. Note: when the trivially-passes case applies we
             // also force the single-phase code path even if useTwoPhase is enabled, since
             // there are no survivors-only pages to skip in Phase 2.
-            currentRowGroupTriviallyPasses = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(
-                    triviallyPassesPredicate,
-                    block,
-                    triviallyPassesTemporalBoundsColumns,
-                    triviallyPassesNonNegativeLongColumns
-                );
+            currentRowGroupTriviallyPasses = triviallyPasses(rowGroupOrdinal, block);
             if (currentRowGroupTriviallyPasses) {
                 rowGroupsWithTrivialFilter++;
             }
@@ -2397,7 +2406,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 if (useTwoPhase) {
                     if (currentRowGroupTriviallyPasses && prefetch.fullProjection() == false && syncFallback == false) {
-                        // Queue-time and consume-time use the same checker on the same stats, so
+                        // Queue-time and consume-time ask the same triviallyPasses helper, so
                         // this path should be unreachable. Keep P1+P2 forced growth if the assert
                         // is wrong so the scan does not hang.
                         trivialFallbackForced++;

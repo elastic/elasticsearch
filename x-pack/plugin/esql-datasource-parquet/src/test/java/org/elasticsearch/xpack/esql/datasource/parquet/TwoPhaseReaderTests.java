@@ -4922,6 +4922,95 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * {@code code IN (10, 20, 30, 99)} over row groups whose dictionaries hold only 10, 20 and 30: statistics cannot
+     * prove a multi-value {@code IN}, the dictionaries read for pruning do, so those groups skip phase 1. The last
+     * group also holds 40 and is filtered as before. A nullable copy proves nothing. Rows match with the proof off.
+     */
+    public void testNonContiguousInCoveringTheDictionaryTriviallyPasses() throws Exception {
+        for (boolean nullable : List.of(false, true)) {
+            Types.MessageTypeBuilder builder = Types.buildMessage();
+            MessageType schema = (nullable
+                ? builder.optional(PrimitiveType.PrimitiveTypeName.INT32)
+                : builder.required(PrimitiveType.PrimitiveTypeName.INT32)).named("code")
+                .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("payload")
+                .named("dictionary_all_match");
+            int rowsPerGroup = 256;
+            List<Integer> expectedCodes = new ArrayList<>();
+            List<String> expectedPayloads = new ArrayList<>();
+            byte[] data = buildDictionaryParquet(schema, 3 * rowsPerGroup, rowsPerGroup, i -> {
+                Group g = new SimpleGroupFactory(schema).newGroup();
+                String payload = "p".repeat(64) + "_" + i;
+                if (nullable && i % 50 == 0) {
+                    return g.append("payload", payload);
+                }
+                int code = i < 2 * rowsPerGroup ? 10 * (1 + i % 3) : 10 * (1 + i % 4);
+                if (code != 40) {
+                    expectedCodes.add(code);
+                    expectedPayloads.add(payload);
+                }
+                return g.append("code", code).append("payload", payload);
+            });
+            assertEquals(List.of(256L, 256L, 256L), readRowGroupCounts(data));
+            ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+            Expression filter = new In(
+                Source.EMPTY,
+                codeAttr,
+                List.of(
+                    new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 20, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 30, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 99, DataType.INTEGER)
+                )
+            );
+            FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+            for (boolean proofOff : List.of(false, true)) {
+                DictionaryPruning.allMatchDisabledForTests.set(proofOff);
+                AtomicReference<OptimizedParquetColumnIterator> iter = new AtomicReference<>();
+                List<Page> pages;
+                try {
+                    pages = readAllPagesWithContext(
+                        new ParquetFormatReader(blockFactory, true).withPushedFilter(new ParquetPushedExpressions(List.of(filter))),
+                        new CountingStorageObject(data, true),
+                        ctx,
+                        it -> iter.set((OptimizedParquetColumnIterator) it)
+                    );
+                } finally {
+                    DictionaryPruning.allMatchDisabledForTests.remove();
+                }
+                try {
+                    String mode = "nullable=" + nullable + ", proofOff=" + proofOff;
+                    assertEquals(mode, nullable || proofOff ? 0L : 2L, iter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(mode, expectedCodes, intCodesInOrder(pages));
+                    assertEquals(mode, expectedPayloads, labelsInOrder(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+    }
+
+    /** Dictionary-encoded, {@code rowsPerGroup} rows per row group. */
+    private byte[] buildDictionaryParquet(MessageType schema, int rowCount, int rowsPerGroup, IntFunction<Group> rowFactory)
+        throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(buildOutputFile(baos))
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withRowGroupRowCountLimit(rowsPerGroup)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(rowFactory.apply(i));
+            }
+        }
+        return baos.toByteArray();
+    }
+
     public void testContiguousSignedIntInDoesNotTriviallyPassWhenNullsPresent() throws Exception {
         MessageType schema = Types.buildMessage()
             .optional(PrimitiveType.PrimitiveTypeName.INT32)

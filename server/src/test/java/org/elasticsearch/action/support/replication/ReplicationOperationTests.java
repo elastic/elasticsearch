@@ -683,8 +683,6 @@ public class ReplicationOperationTests extends ESTestCase {
         final boolean closedBeforeExecute = randomBoolean();
 
         if (closedBeforeExecute) {
-            // Registers the replication group so the close sticks instead of the group being tracked afresh on execute.
-            scenario.primary.getPendingReplicationActions();
             scenario.primary.pendingReplicationActions.close();
             scenario.op.execute();
         } else {

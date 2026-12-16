@@ -24,6 +24,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.Collections;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -94,6 +95,19 @@ public class PendingReplicationActionsTests extends ESTestCase {
         pendingReplication.close();
         final SubscribableListener<Void> future = new SubscribableListener<>();
         pendingReplication.addPendingAction(allocationId, new TestAction(future));
+        assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
+    }
+
+    /**
+     * Assert an action added for an allocation id of a replication group accepted after the close is cancelled with a primary closed
+     * exception.
+     */
+    public void testActionAddedForGroupAcceptedAfterCloseWillBeCancelledWithPrimaryClosed() {
+        final Set<String> allocationIds = Set.copyOf(randomList(1, 5, UUIDs::randomBase64UUID));
+        pendingReplication.close();
+        pendingReplication.acceptNewTrackedAllocationIds(allocationIds);
+        final SubscribableListener<Void> future = new SubscribableListener<>();
+        pendingReplication.addPendingAction(randomFrom(allocationIds), new TestAction(future));
         assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
     }
 

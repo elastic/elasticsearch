@@ -1223,7 +1223,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
     /**
      * Same zero-split arm, where the files disagree about {@code x} and the query has it as unsupported. This file has it as
-     * a number: the reader is not asked for it, the rows read null, and nothing says the file lacks the column.
+     * a number: the reader is asked for an unsupported column, the rows read null, and nothing says the file lacks it.
      */
     public void testZeroSplitTypedColumnTheQueryHasAsUnsupportedReadsNull() throws Exception {
         StoragePath filePath = StoragePath.of("s3://bucket/data/f1.parquet");
@@ -1235,7 +1235,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
         AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
             new StubMultiFileStorageProvider(),
-            new SinglePageReader(() -> new Page(2)),
+            new SinglePageReader(() -> new Page(TEST_BLOCK_FACTORY.newConstantNullBlock(2))),
             filePath,
             List.of(ref("x", DataType.UNSUPPORTED)),
             100,
@@ -5844,7 +5844,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("age", DataType.INTEGER, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, Set.of());
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5860,27 +5860,8 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, Set.of());
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "city"), result);
-    }
-
-    /**
-     * UBN: the files disagree about {@code x}, so the query has it as unsupported. A file that has it as a typed value is not
-     * asked for it, even when that leaves no column to read; a file that has it as unsupported too still is.
-     */
-    public void testPerFileQueryProjectionDropsTypedColumnTheQueryHasAsUnsupported() {
-        ExternalSchema query = new ExternalSchema(
-            List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("x", DataType.UNSUPPORTED, true))
-        );
-        Set<String> unsupported = AsyncExternalSourceOperatorFactory.unsupportedColumns(query);
-        assertEquals(Set.of("x"), unsupported);
-        List<DatasetField> typed = List.of(datasetColumn("x", DataType.LONG, true), datasetColumn("id", DataType.LONG, true));
-        assertEquals(List.of("id"), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), typed, unsupported));
-        assertEquals(List.of(), AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("x"), typed, unsupported));
-        assertEquals(
-            List.of("id", "x"),
-            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("id", "x"), query.attributes(), unsupported)
-        );
     }
 
     /**
@@ -5889,7 +5870,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, Set.of()));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null));
     }
 
     /**
@@ -5903,7 +5884,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, Set.of());
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "age", "city"), result);
     }
 

@@ -40,6 +40,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -52,7 +53,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 
 /**
- * A column that is a number in some files and a map in others, read through a current coordinator with older nodes scanning
+ * A column that is a number in some files, a map in others and BSON in the rest, read through a current coordinator with older nodes scanning
  * some of the files. The current version makes the column unsupported, and an older node must read it as null too, rather
  * than cast the numbers or count them from a file's statistics. Through an older coordinator the column is a keyword the
  * map files cannot be read as, so only a current one is tested.
@@ -63,14 +64,20 @@ public class ParquetColumnKindConflictBwcIT extends ESRestTestCase {
     private static final String DATA_SOURCE = "kind_conflict_s3";
     private static final String DATASET = "kind_conflict";
     private static final String PREFIX = WAREHOUSE + "/kind_conflict";
+    /** The same column with no other beside it. */
+    private static final String ALONE = "kind_conflict_alone";
+    private static final String ALONE_PREFIX = WAREHOUSE + "/kind_conflict_alone";
 
     /** Enough files of each shape for round-robin to give every node one of each. */
     private static final int FILES_PER_SHAPE = 8;
     private static final int ROWS_PER_FILE = 3;
-    private static final int ROWS = 2 * FILES_PER_SHAPE * ROWS_PER_FILE;
+    private static final int ROWS = 3 * FILES_PER_SHAPE * ROWS_PER_FILE;
 
     private static final MessageType NUMBER = MessageTypeParser.parseMessageType("""
         message number { required int64 id; optional int64 x; }""");
+    /** Unsupported like a map, but a file has counts of its values. */
+    private static final MessageType BSON = MessageTypeParser.parseMessageType("""
+        message bson { required int64 id; optional binary x (BSON); }""");
     private static final MessageType MAP = MessageTypeParser.parseMessageType("""
         message map {
           required int64 id;
@@ -102,13 +109,11 @@ public class ParquetColumnKindConflictBwcIT extends ESRestTestCase {
 
     @Before
     public void registerConflictingFiles() throws IOException {
-        for (int file = 0; file < 2 * FILES_PER_SHAPE; file++) {
-            byte[] contents = parquet(file % 2 == 0 ? NUMBER : MAP, (long) file * ROWS_PER_FILE);
-            addBlobToFixture(
-                AbstractParquetExternalSpecTestCase.s3Fixture.getHandler(),
-                PREFIX + "/part-" + (char) ('a' + file) + ".parquet",
-                contents
-            );
+        for (int file = 0; file < 3 * FILES_PER_SHAPE; file++) {
+            MessageType schema = List.of(NUMBER, MAP, BSON).get(file % 3);
+            String name = "/part-" + (char) ('a' + file) + ".parquet";
+            upload(PREFIX + name, parquet(schema, (long) file * ROWS_PER_FILE));
+            upload(ALONE_PREFIX + name, parquet(new MessageType(schema.getName(), schema.getType("x")), 0));
         }
         DatasetRegistry.ensureDataSource(
             client(),
@@ -116,9 +121,16 @@ public class ParquetColumnKindConflictBwcIT extends ESRestTestCase {
             "s3",
             Map.of("endpoint", AbstractParquetExternalSpecTestCase.s3Fixture.getAddress(), "auth", "anonymous")
         );
-        DatasetRegistry.ensureDataset(client(), DATASET, DATA_SOURCE, "s3://" + BUCKET + "/" + PREFIX + "/*.parquet", """
-            {"schema_resolution": "union_by_name"}""");
+        for (Map.Entry<String, String> dataset : Map.of(DATASET, PREFIX, ALONE, ALONE_PREFIX).entrySet()) {
+            String resource = "s3://" + BUCKET + "/" + dataset.getValue() + "/*.parquet";
+            DatasetRegistry.ensureDataset(client(), dataset.getKey(), DATA_SOURCE, resource, """
+                {"schema_resolution": "union_by_name"}""");
+        }
         nodes = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
+    }
+
+    private static void upload(String key, byte[] contents) {
+        addBlobToFixture(AbstractParquetExternalSpecTestCase.s3Fixture.getHandler(), key, contents);
     }
 
     public void testColumnReadsAsNullOnEveryNode() throws IOException {
@@ -132,13 +144,13 @@ public class ParquetColumnKindConflictBwcIT extends ESRestTestCase {
     }
 
     public void testColumnAloneKeepsEveryRow() throws IOException {
-        Map<String, Object> response = query("FROM " + DATASET + " | KEEP x | LIMIT 1000");
-        List<List<Object>> expected = new ArrayList<>();
-        for (int row = 0; row < ROWS; row++) {
-            expected.add(Arrays.asList((Object) null));
+        List<List<Object>> expected = Collections.nCopies(ROWS, Arrays.asList((Object) null));
+        for (String dataset : List.of(DATASET, ALONE)) {
+            Map<String, Object> response = query("FROM " + dataset + " | KEEP x | LIMIT 1000");
+            assertThat(dataset, response.get("values"), equalTo(expected));
+            assertOldNodesScanned(response);
         }
-        assertThat(response.get("values"), equalTo(expected));
-        assertOldNodesScanned(response);
+        assertThat(query("FROM " + ALONE + " | STATS c = COUNT(x), n = COUNT(*)").get("values"), equalTo(List.of(List.of(0, ROWS))));
     }
 
     public void testCountsTreatTheColumnAsNull() throws IOException {
@@ -205,11 +217,15 @@ public class ParquetColumnKindConflictBwcIT extends ESRestTestCase {
                 .build()
         ) {
             for (int i = 0; i < ROWS_PER_FILE; i++) {
-                Group row = rows.newGroup().append("id", firstId + i);
-                if (schema == NUMBER) {
-                    row.append("x", 100L + i);
-                } else {
-                    row.addGroup("x").addGroup("key_value").append("key", "k").append("value", (long) i);
+                Group row = rows.newGroup();
+                if (schema.containsField("id")) {
+                    row.append("id", firstId + i);
+                }
+                switch (schema.getName()) {
+                    case "number" -> row.append("x", 100L + i);
+                    case "bson" -> row.append("x", "b" + i);
+                    case "map" -> row.addGroup("x").addGroup("key_value").append("key", "k").append("value", (long) i);
+                    default -> throw new AssertionError(schema);
                 }
                 writer.write(row);
             }

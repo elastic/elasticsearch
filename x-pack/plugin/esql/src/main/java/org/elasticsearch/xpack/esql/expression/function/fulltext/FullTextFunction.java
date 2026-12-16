@@ -81,7 +81,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
-import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
@@ -708,7 +707,7 @@ public abstract class FullTextFunction extends Function
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
             if (NestedExpand.expands(plan, fieldAttribute)) {
-                Failure failure = expandedChildFailure(plan, function, fieldAttribute, field);
+                Failure failure = expandedChildFailure(plan, function, field);
                 if (failure != null) {
                     failures.add(failure);
                     return;
@@ -795,11 +794,12 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * The failure for a search of the child {@code child} of an expanded nested field, or {@code null} when it can search the
-     * child documents the expansion read: a {@code MATCH} or {@code MATCH_PHRASE} in the {@code WHERE} that follows the expansion.
+     * The failure for a search of a child of an expanded nested field, or {@code null} when it can search the
+     * child documents the expansion read: a {@code MATCH} or {@code MATCH_PHRASE} in a {@code WHERE}. Whether that {@code WHERE} sits
+     * over the expansion is checked after optimization, by {@link #verifyExpandedChildReachable}.
      */
     @Nullable
-    private static Failure expandedChildFailure(LogicalPlan plan, FullTextFunction function, FieldAttribute child, Expression field) {
+    private static Failure expandedChildFailure(LogicalPlan plan, FullTextFunction function, Expression field) {
         if (function instanceof Match == false && function instanceof MatchPhrase == false) {
             return fail(
                 field,
@@ -827,20 +827,7 @@ public abstract class FullTextFunction extends Function
                 field.sourceText()
             );
         }
-        LogicalPlan below = plan.children().get(0);
-        while (below instanceof NestedExpand == false && (below instanceof UnaryPlan || below instanceof Join)) {
-            below = below.children().get(0);
-        }
-        if (below instanceof NestedExpand expand && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))) {
-            return null;
-        }
-        return fail(
-            field,
-            "[{}] {} cannot search [{}]: only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched",
-            function.functionName(),
-            function.functionType(),
-            field.sourceText()
-        );
+        return null;
     }
 
     /**

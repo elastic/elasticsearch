@@ -61,7 +61,7 @@ public final class NestedChildSearch {
     }
 
     /** Whether {@code expression} is a full-text function that searches one of {@code columns}. */
-    public static boolean searchesChild(Expression expression, Set<NameId> columns) {
+    public static boolean isSearchOfChildColumn(Expression expression, Set<NameId> columns) {
         return expression instanceof SingleFieldFullTextFunction function
             && function instanceof Knn == false
             && function.field() instanceof Attribute field
@@ -69,8 +69,8 @@ public final class NestedChildSearch {
     }
 
     /** Whether {@code condition} holds a full-text function that searches one of {@code columns}. */
-    public static boolean searchesChildren(Expression condition, Set<NameId> columns) {
-        return condition.anyMatch(expression -> searchesChild(expression, columns));
+    public static boolean hasSearchOfChildColumn(Expression condition, Set<NameId> columns) {
+        return condition.anyMatch(expression -> isSearchOfChildColumn(expression, columns));
     }
 
     /**
@@ -113,7 +113,7 @@ public final class NestedChildSearch {
         EvaluatorMapper.ToEvaluator childAware,
         EvaluatorMapper.ToEvaluator parents
     ) {
-        if (searchesChild(expression, columns)) {
+        if (isSearchOfChildColumn(expression, columns)) {
             ExpressionScoreMapper function = (ExpressionScoreMapper) expression;
             EvaluatorMapper.ToEvaluator onChildren = NestedPredicate.onChildDocuments(parents, path);
             return searchingChildDocs(function.toScorer(new ExpressionScoreMapper.ToScorer() {
@@ -156,7 +156,7 @@ public final class NestedChildSearch {
 
     private static void checkSearchesIndexedChildren(Expression condition, Set<NameId> columns, EvaluatorMapper.ToEvaluator parents) {
         condition.forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (searchesChild(function, columns)) {
+            if (isSearchOfChildColumn(function, columns)) {
                 NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", function, parents.shardContexts());
                 String name = ((FieldAttribute) function.field()).fieldName().string();
                 for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
@@ -188,7 +188,7 @@ public final class NestedChildSearch {
         return new EvaluatorMapper.ToEvaluator() {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {
-                if (searchesChild(expression, columns)) {
+                if (isSearchOfChildColumn(expression, columns)) {
                     return searchingChildDocs(((EvaluatorMapper) expression).toEvaluator(onChildren), childDocChannel);
                 }
                 if (expression instanceof EvaluatorMapper mapper) {

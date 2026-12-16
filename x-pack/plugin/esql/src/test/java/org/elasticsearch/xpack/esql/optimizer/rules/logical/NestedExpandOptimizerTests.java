@@ -261,6 +261,15 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         );
     }
 
+    public void testSearchOfAColumnOfAnEarlierExpansionMovesBelowTheLaterExpansion() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(items.sku, \"a\")" + KEEP);
+        List<Filter> filters = new ArrayList<>();
+        plan.forEachDown(Filter.class, filters::add);
+        assertThat(filters, hasSize(1));
+        NestedExpand expand = as(filters.get(0).child(), NestedExpand.class);
+        assertThat(expand.expanded().stream().anyMatch(column -> column.name().equals("items.sku")), is(true));
+    }
+
     public void testSearchOfAChildInAFilterAboveAnEvalItReadsIsAccepted() {
         nestedPlan("FROM ne | NESTED_EXPAND items | EVAL n = items.qty + 1 | WHERE MATCH(items.sku, \"a\") OR n == 1" + KEEP);
     }

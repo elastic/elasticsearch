@@ -2966,13 +2966,13 @@ public class LocalExecutionPlanner {
     private record ChildSearch(Set<NameId> columns, int channel, String path) {}
 
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
-        if (filter.condition().anyMatch(LocalExecutionPlanner::searchesIndex) == false) {
+        if (filter.condition().anyMatch(LocalExecutionPlanner::isIndexSearch) == false) {
             return planFilter(filter, plan(filter.child(), context), null, context);
         }
         NestedExpandExec expand = expansionUnder(filter.child());
         Set<NameId> columns = expand == null ? Set.of() : NestedChildSearch.searchable(expand);
         rejectSearchOfUnreadableColumns(filter, columns);
-        if (NestedChildSearch.searchesChildren(filter.condition(), columns)) {
+        if (NestedChildSearch.hasSearchOfChildColumn(filter.condition(), columns)) {
             ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
             PhysicalOperation source = planWithChildDocs(filter.child(), expand, childDocs, context);
             ChildSearch childSearch = new ChildSearch(columns, source.layout.get(childDocs.id()).channel(), expand.path());
@@ -2983,7 +2983,7 @@ public class LocalExecutionPlanner {
         return planFilter(filter, plan(filter.child(), context), null, context);
     }
 
-    private static boolean searchesIndex(Expression expression) {
+    private static boolean isIndexSearch(Expression expression) {
         return expression instanceof SingleFieldFullTextFunction function && function.isRuntimeSearch() == false;
     }
 
@@ -3089,7 +3089,7 @@ public class LocalExecutionPlanner {
         filter.forEachDown(NestedExpandExec.class, other -> other.expanded().forEach(column -> unreadable.add(column.id())));
         unreadable.removeAll(searchable);
         filter.condition().forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (searchesIndex(function)
+            if (isIndexSearch(function)
                 && function instanceof Knn == false
                 && function.field().anyMatch(e -> e instanceof Attribute column && unreadable.contains(column.id()))) {
                 throw new IllegalArgumentException(

@@ -327,13 +327,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup ON id | WHERE MATCH(items.sku, \"a\") | KEEP id");
     }
 
-    public void testMatchOnAColumnOfAnEarlierExpansionIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(items.sku, \"a\") | KEEP id",
-            containsString("only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched")
-        );
-    }
-
     public void testMatchOnExpandedChildInAStatsFilterIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.sku, \"a\")",

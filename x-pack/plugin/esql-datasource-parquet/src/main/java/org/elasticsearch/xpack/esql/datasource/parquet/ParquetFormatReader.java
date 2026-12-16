@@ -1084,8 +1084,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** The list to expand and its children, by the names a projection uses. */
     private record Expansion(DatasetField list, Map<String, DatasetField> children) {
         static Expansion of(DatasetField list) {
+            DatasetField element = list.element();
+            if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+                throw new UnsupportedOperationException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
+            }
             Map<String, DatasetField> children = new HashMap<>();
-            list.element().leaves().forEach((path, child) -> {
+            element.leaves().forEach((path, child) -> {
                 String name = list.name() + "." + path;
                 children.put(name, child.withName(name));
             });
@@ -4462,7 +4466,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return encodings.isEmpty();
     }
 
-    /** Refuses what an expanding read would answer wrongly; the planner asks for none of it. */
+    /** Refuses what an expanding read would answer wrongly. */
     private void checkExpansion(boolean useOptimized, MessageType fileSchema, @Nullable List<String> projectedColumns) {
         String list = expansion.list().name();
         if (useOptimized == false) {

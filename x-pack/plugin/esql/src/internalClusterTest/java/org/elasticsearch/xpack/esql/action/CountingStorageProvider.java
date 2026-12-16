@@ -467,6 +467,11 @@ public final class CountingStorageProvider implements StorageProvider {
     }
 
     @Override
+    public boolean supportsDurableContinuation() {
+        return true;
+    }
+
+    @Override
     public void close() throws IOException {
         delegate.close();
     }

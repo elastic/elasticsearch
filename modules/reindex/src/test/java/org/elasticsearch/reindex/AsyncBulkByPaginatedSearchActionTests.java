@@ -46,11 +46,8 @@ import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
-import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
-import org.elasticsearch.cluster.project.TestProjectResolvers;
-import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -199,7 +196,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         reindexSettings = new ReindexSettings(
             new ClusterSettings(
                 Settings.builder().put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), threshold).build(),
-                Set.of(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING, ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING)
+                Set.of(
+                    ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING,
+                    ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING,
+                    ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING
+                )
             )
         );
     }
@@ -3374,10 +3375,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING
             )
         );
-        final ClusterService clusterService = mock(ClusterService.class);
-        when(clusterService.getClusterSettings()).thenReturn(bulkClusterSettings);
-        when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
-        reindexSettings = new ReindexSettings(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        reindexSettings = new ReindexSettings(bulkClusterSettings);
     }
 
     private static Settings bulkSizeSettings(long budgetInBytes) {

@@ -9,28 +9,14 @@
 
 package org.elasticsearch.reindex;
 
-import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.project.ProjectStateRegistry;
-import org.elasticsearch.cluster.project.TestProjectResolvers;
-import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.threadpool.TestThreadPool;
-import org.elasticsearch.threadpool.ThreadPool;
-import org.junit.After;
-import org.junit.Before;
 
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -213,175 +199,38 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert zero is rejected with a message that says to use -1 to turn splitting off, and so is anything below -1.
+     * The default means pages are never split, a dynamic update takes effect, and removing the update restores the default.
      */
-    public void testBulkMaxSizeSettingRejectsZeroAndBelowMinusOne() {
+    public void testBulkMaxSizeFollowsClusterSetting() {
+        ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
+        ReindexSettings reindexSettings = new ReindexSettings(clusterSettings);
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(Long.MAX_VALUE));
+
+        long updated = randomLongBetween(1, 1L << 30);
+        clusterSettings.applySettings(bulkMaxSize(ByteSizeValue.ofBytes(updated)));
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(updated));
+
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(Long.MAX_VALUE));
+    }
+
+    /**
+     * Values strictly below the one byte minimum are rejected, so a bulk always has room for a document.
+     */
+    public void testBulkMaxSizeRejectsBelowMinimum() {
         String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "0").build())
         );
-        assertThat(e.getMessage(), equalTo("[" + key + "] must be -1 to turn off splitting, or at least 1b, but was [0]"));
-        expectThrows(
-            IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "-" + between(2, 1000)).build())
-        );
-    }
-
-    /**
-     * Assert a project's own value is used instead of the cluster value, and that -1 turns splitting off for that project.
-     */
-    public void testProjectValueWinsOverClusterValue() {
-        ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = randomLongBetween(1, 1L << 30);
-        long projectValue = clusterValue + randomLongBetween(1, 1L << 30);
-        boolean projectTurnsSplittingOff = randomBoolean();
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            TestProjectResolvers.singleProject(projectId)
-        );
-        setProjectSettings(
-            projectId,
-            bulkMaxSize(projectTurnsSplittingOff ? ByteSizeValue.MINUS_ONE : ByteSizeValue.ofBytes(projectValue))
-        );
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(projectTurnsSplittingOff ? Long.MAX_VALUE : projectValue));
-    }
-
-    /**
-     * Assert the cluster value is used whenever the project has no usable value of its own.
-     */
-    public void testProjectWithoutUsableValueUsesClusterValue() {
-        ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = randomLongBetween(1, 1L << 30);
-        Settings cluster = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue));
-        ReindexSettings reindexSettings;
-        switch (between(0, 3)) {
-            case 0 -> {
-                // The project's settings don't mention the bulk size
-                reindexSettings = reindexSettings(cluster, TestProjectResolvers.singleProject(projectId));
-                setProjectSettings(
-                    projectId,
-                    Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build()
-                );
-            }
-            case 1 -> {
-                // A single-project cluster resolves to the default project, which has no value of its own
-                reindexSettings = reindexSettings(cluster, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-            }
-            case 2 -> {
-                // The calling thread's project can't be resolved
-                reindexSettings = reindexSettings(cluster, TestProjectResolvers.mustExecuteFirst());
-            }
-            case 3 -> {
-                // The project's value can't be read
-                reindexSettings = reindexSettings(cluster, TestProjectResolvers.singleProject(projectId));
-                setProjectSettings(
-                    projectId,
-                    Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2")).build()
-                );
-            }
-            default -> throw new AssertionError("unexpected case");
-        }
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
-    }
-
-    /**
-     * Assert a change to a project's value, and removing it, reaches a budget that was bound before the change.
-     */
-    public void testProjectValueChangeAppliesToNextBulk() {
-        ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = randomLongBetween(1, 1L << 30);
-        long projectValue = clusterValue + randomLongBetween(1, 1L << 30);
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            TestProjectResolvers.singleProject(projectId)
-        );
-        LongSupplier bulkMaxSize = reindexSettings.bulkMaxSizeForCurrentProject();
-        assertThat(bulkMaxSize.getAsLong(), equalTo(clusterValue));
-
-        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(projectValue)));
-        assertThat(bulkMaxSize.getAsLong(), equalTo(projectValue));
-
-        setProjectSettings(projectId, Settings.EMPTY);
-        assertThat(bulkMaxSize.getAsLong(), equalTo(clusterValue));
-    }
-
-    /**
-     * Assert the supplier keeps the project it was created for, because the thread that later reads it may carry a different project.
-     */
-    public void testBulkMaxSizeStaysBoundToTheProjectItWasCreatedFor() {
-        ProjectId bound = randomUniqueProjectId();
-        ProjectId other = randomUniqueProjectId();
-        long boundValue = randomLongBetween(1, 1L << 30);
-        long otherValue = boundValue + randomLongBetween(1, 1L << 30);
-        AtomicReference<ProjectId> current = new AtomicReference<>(bound);
-        ReindexSettings reindexSettings = reindexSettings(Settings.EMPTY, TestProjectResolvers.singleProject(current::get));
-        setProjectSettings(bound, bulkMaxSize(ByteSizeValue.ofBytes(boundValue)));
-        setProjectSettings(other, bulkMaxSize(ByteSizeValue.ofBytes(otherValue)));
-
-        LongSupplier bulkMaxSize = reindexSettings.bulkMaxSizeForCurrentProject();
-        current.set(other);
-
-        assertThat(bulkMaxSize.getAsLong(), equalTo(boundValue));
-        assertThat(reindexSettings.bulkMaxSizeForCurrentProject().getAsLong(), equalTo(otherValue));
+        assertThat(e.getMessage(), containsString(key));
     }
 
     /**
      * Assert the no-arg constructor, which enrich reindex uses, never splits.
      */
     public void testNoArgSettingsNeverSplit() {
-        assertThat(budgetInBytes(new ReindexSettings()), equalTo(Long.MAX_VALUE));
-    }
-
-    private static long budgetInBytes(ReindexSettings reindexSettings) {
-        return reindexSettings.bulkMaxSizeForCurrentProject().getAsLong();
-    }
-
-    private ThreadPool threadPool;
-    private ClusterService clusterService;
-
-    @Before
-    public void startThreadPool() {
-        threadPool = new TestThreadPool(getTestName());
-    }
-
-    @After
-    public void stopClusterServiceAndThreadPool() {
-        if (clusterService != null) {
-            clusterService.close();
-        }
-        terminate(threadPool);
-    }
-
-    /**
-     * Creates the settings over a real cluster service, whose state can be changed with {@link #setProjectSettings}.
-     */
-    private ReindexSettings reindexSettings(Settings nodeSettings, ProjectResolver projectResolver) {
-        ClusterSettings clusterSettings = new ClusterSettings(
-            nodeSettings,
-            Sets.union(
-                ClusterSettings.BUILT_IN_CLUSTER_SETTINGS,
-                Set.of(
-                    ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING,
-                    ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING,
-                    ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING
-                )
-            )
-        );
-        clusterService = ClusterServiceUtils.createClusterService(threadPool, clusterSettings);
-        return new ReindexSettings(clusterService, projectResolver);
-    }
-
-    private void setProjectSettings(ProjectId projectId, Settings settings) {
-        ProjectStateRegistry registry = ProjectStateRegistry.builder(clusterService.state())
-            .putProjectSettings(projectId, settings)
-            .build();
-        ClusterServiceUtils.setState(
-            clusterService,
-            ClusterState.builder(clusterService.state()).putCustom(ProjectStateRegistry.TYPE, registry).build()
-        );
+        assertThat(new ReindexSettings().bulkMaxSizeInBytes(), equalTo(Long.MAX_VALUE));
     }
 
     private static Settings bulkMaxSize(ByteSizeValue size) {

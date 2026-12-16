@@ -174,7 +174,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     private static final Version REMOTE_SHARD_DOC_SUPPORTED = Version.V_7_12_0;
 
     protected final ReindexSettings reindexSettings;
-    private final LongSupplier bulkMaxSizeInBytes;
     private final CircuitBreaker circuitBreaker;
     private final String bulkBreakerLabel;
     private final String searchHitsBreakerLabel;
@@ -278,7 +277,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         this.bulkBreakerLabel = Objects.requireNonNull(bulkBreakerLabel);
         this.searchHitsBreakerLabel = Objects.requireNonNull(searchHitsBreakerLabel);
         this.reindexSettings = Objects.requireNonNull(reindexSettings);
-        this.bulkMaxSizeInBytes = reindexSettings.bulkMaxSizeForCurrentProject();
         paginatedHitSource = buildPaginatedSearchResultSource(
             backoffPolicy,
             prepareSearchRequest(
@@ -687,7 +685,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         try {
             built = buildBulk(
                 asyncResponse.peekHits(hitsAvailable),
-                bulkMaxSizeInBytes.getAsLong(),
+                reindexSettings.bulkMaxSizeInBytes(),
                 bulkReservedBytes,
                 asyncResponse.response().hasReservation()
             );

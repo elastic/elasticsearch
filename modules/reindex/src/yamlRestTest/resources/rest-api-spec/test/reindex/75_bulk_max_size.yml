@@ -68,19 +68,11 @@ teardown:
   - match: {count: 10}
 
 ---
-"A bulk max size of zero or below -1 is rejected":
-  - do:
-      catch: bad_request
-      cluster.put_settings:
-        body:
-          persistent:
-            cluster.reindex.bulk_max_size: "-2"
-  - match: {error.reason: "/.*cluster\\.reindex\\.bulk_max_size.*/"}
-
+"A bulk max size below one byte is rejected":
   - do:
       catch: bad_request
       cluster.put_settings:
         body:
           persistent:
             cluster.reindex.bulk_max_size: "0"
-  - match: {error.reason: "[cluster.reindex.bulk_max_size] must be -1 to turn off splitting, or at least 1b, but was [0]"}
+  - match: {error.reason: "failed to parse value [0] for setting [cluster.reindex.bulk_max_size], must be >= [1b]"}

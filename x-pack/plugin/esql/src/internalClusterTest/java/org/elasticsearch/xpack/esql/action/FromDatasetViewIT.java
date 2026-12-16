@@ -284,6 +284,45 @@ public class FromDatasetViewIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    public void testRepeatedDatasetViewSubqueryRunsInOnePhase() {
+        registerEmployees();
+        createRealEmployees();
+        createView("staff", "FROM employees | KEEP emp_no");
+        var request = syncEsqlQueryRequest("""
+            FROM real_employees
+            | EVAL next_emp_no = emp_no + 1
+            | WHERE emp_no IN (FROM staff)
+            | WHERE next_emp_no NOT IN (FROM staff)
+            | KEEP emp_no
+            """);
+        request.profile(true);
+        try (var response = run(request)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+            List<String> phases = response.profile().drivers().stream().map(d -> d.phase()).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "main")));
+        }
+    }
+
+    public void testWildcardAndSingleDatasetViewRunInSeparatePhases() {
+        registerEmployees();
+        registerEmployeesAlt();
+        createView("staff", "FROM employees | KEEP emp_no");
+        var request = syncEsqlQueryRequest("""
+            SET wildcards_match_datasets = true;
+            FROM employees*
+            | EVAL next_emp_no = emp_no + 1
+            | WHERE next_emp_no IN (FROM employees* | KEEP emp_no)
+            | WHERE emp_no NOT IN (FROM staff)
+            | KEEP emp_no
+            """);
+        request.profile(true);
+        try (var response = run(request)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(10))));
+            List<String> phases = response.profile().drivers().stream().map(d -> d.phase()).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "subplan-1", "main")));
+        }
+    }
+
     // dataset with processing commands inside view
 
     public void testWhereInsideDatasetView() {

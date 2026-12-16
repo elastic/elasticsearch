@@ -14,10 +14,14 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Random;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -27,6 +31,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.hamcrest.Matchers.equalTo;
@@ -162,6 +167,15 @@ public class SameQueryTests extends ESTestCase {
         LogicalPlan two = relation(getFieldAttribute("a", DataType.INTEGER), getFieldAttribute("b", DataType.INTEGER));
         assertThat(SameQuery.exceptIds(one, two), is(false));
         assertThat(SameQuery.exceptIds(two, one), is(false));
+    }
+
+    public void testAnotherDatasetNameOnTheSameFileIsRejected() {
+        String path = "file:///employees.csv";
+        List<Attribute> output = List.of(getFieldAttribute("emp_no", DataType.INTEGER));
+        var metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "csv", path);
+        var first = new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), "employees");
+        var second = new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), "staff");
+        assertThat(SameQuery.exceptIds(first, second), is(false));
     }
 
     /**

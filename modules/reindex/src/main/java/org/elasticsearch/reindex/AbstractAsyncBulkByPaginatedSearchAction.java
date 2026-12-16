@@ -670,7 +670,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             long reserved = bulkReservedBytes.getAndSet(0);
             if (reserved > 0) circuitBreaker.addWithoutBreaking(-reserved);
         };
-        final BulkChunk built;
+        BulkChunk built = null;
+        CircuitBreakingException breakerTripped = null;
         try {
             built = buildBulk(
                 asyncResponse.peekHits(hitsAvailable),
@@ -679,14 +680,18 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 reindexSettings.bulkMaxSizeInBytes()
             );
         } catch (CircuitBreakingException e) {
-            releaseBulkBytes.close();
-            asyncResponse.releaseRemainingHits();
-            finishHim(e);
+            breakerTripped = e;
+        } finally {
+            // No cleanup exists yet and the hits aren't consumed, so whatever way buildBulk failed we release them here
+            if (built == null) {
+                releaseBulkBytes.close();
+                asyncResponse.releaseRemainingHits();
+            }
+        }
+        if (breakerTripped != null) {
+            // Only after the release, so the job can't finish while this slice still holds the hits
+            finishHim(breakerTripped);
             return;
-        } catch (RuntimeException | Error e) {
-            releaseBulkBytes.close();
-            asyncResponse.releaseRemainingHits();
-            throw e;
         }
         final BulkRequest request = built.request();
         final List<? extends PaginatedHitSource.Hit> hits = asyncResponse.consumeHits(built.hitsTaken());

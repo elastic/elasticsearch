@@ -18,7 +18,8 @@ interface BlobSliceReader {
     /// Get the [InputStream] for reading the slice.
     ///
     /// @param offset the number of bytes to skip in the slice before starting to read it.
-    /// @param length the max number of bytes to read. ineffective if larger than the remaining available size of the slice.
+    /// @param length the max number of bytes to read. Passing in a value larger than the remaining size of the slice is the same as
+    ///               passing in the remaining size.
     InputStream getInputStream(long offset, long length) throws IOException;
 
     /// Get the [InputStream] for reading the entire slice. If the slice is a whole Lucene file, the stream verifies the checksum of

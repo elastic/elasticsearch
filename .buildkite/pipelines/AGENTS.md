@@ -1,7 +1,5 @@
 # Buildkite pipelines
 
-See `../AGENTS.md` for shell, security and network rules.
-
 ## Pipeline YAML
 
 - Edit `*.template.yml` and regenerate with `./gradlew updateCIBwcVersions`; commit template and generated file together (`periodic.template.yml` → `periodic.yml`). Release automation runs this task, so it works with the configuration cache and every template `build.gradle` expands is committed.

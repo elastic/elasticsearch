@@ -99,6 +99,22 @@ $$$esql-external-admission-rescue-enabled$$$
     - **Default:** `true`
     - **Valid values:** `true`, `false`
 
+$$$esql-external-admission-data-node-enabled$$$
+
+`esql.external.admission.data_node.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Enables memory admission on data nodes for distributed external scans when `search.max_in_flight_query_memory` is configured. Before opening readers, the data node estimates reader memory and waits in FIFO order if node query memory would exceed the limit. Has no effect when `search.max_in_flight_query_memory` is unset (`-1`).
+
+    - **Default:** `false`
+    - **Valid values:** `true`, `false`
+
+$$$esql-external-admission-data-node-timeout$$$
+
+`esql.external.admission.data_node.timeout` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum time a distributed external scan waits on a data node for memory admission before failing with an HTTP 429 error. Applies only when `esql.external.admission.data_node.enabled` is `true` and `search.max_in_flight_query_memory` is configured.
+
+    - **Default:** `60s`
+    - **Valid values:** A time value greater than or equal to `0` (`0s` fails immediately if admission cannot be granted right away)
+
 ## Glob and file-discovery limits
 
 These settings limit how many files and objects glob patterns can discover. Not all caps behave the same way when exceeded. Some abort the query, while others fall back to a slower discovery path.
@@ -319,8 +335,4 @@ These settings supply the default for an {{esql}} query setting when a query doe
 
 $$$esql-query-settings-wildcards-match-datasets$$$
 
-`esql.query.settings.wildcards_match_datasets` {applies_to}`stack: preview 9.6+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether a wildcard in `FROM` also matches registered datasets. When `false`, a wildcard resolves to indices, data streams, aliases, and views, and a dataset is reached by its exact name. A query overrides this in the `_query` request body or with `SET wildcards_match_datasets`. Refer to [query across datasets and indices](esql-data-federation-querying.md#query-across-datasets-and-indices).
-
-    - **Default:** `false`
-    - **Valid values:** `true`, `false`
+- [`esql.query.settings.wildcards_match_datasets`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-datasets) {applies_to}`stack: preview 9.6+`

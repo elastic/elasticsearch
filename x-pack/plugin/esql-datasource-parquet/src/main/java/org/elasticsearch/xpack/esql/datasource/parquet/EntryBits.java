@@ -92,6 +92,7 @@ final class EntryBits implements Releasable {
     }
 
     boolean get(int index) {
+        assert index >= 0 && index < size : index + " of " + size;
         int at = head + index;
         return (words[at >>> 6] & (1L << at)) != 0;
     }
@@ -162,6 +163,7 @@ final class EntryBits implements Releasable {
 
     /** Removes the first {@code count} entries. */
     void drop(int count) {
+        assert count >= 0 && count <= size : count + " of " + size;
         head += count;
         size -= count;
     }

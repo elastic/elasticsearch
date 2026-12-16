@@ -47,6 +47,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -3254,7 +3255,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         flatIndexThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
-                        IvfMergeConfigResolver.useCodecDefault()
+                        IvfMergeConfigResolver.useCodecDefault(),
+                        NoopCircuitBreaker.INSTANCE
                     );
                 }
                 IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
@@ -3287,7 +3289,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         flatIndexThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
-                        IvfMergeConfigResolver.useCodecDefault()
+                        IvfMergeConfigResolver.useCodecDefault(),
+                        NoopCircuitBreaker.INSTANCE
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()
@@ -4860,7 +4863,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 case BYTE, FLOAT -> defaultFormat;
                 case BIT, BFLOAT16 -> new ES93HnswVectorsFormat(
                     DEFAULT_MAX_CONN,
-                    DEFAULT_MAX_CONN,
+                    Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
                     elementType,
                     maxMergingWorkers,
                     mergingExecutorService,

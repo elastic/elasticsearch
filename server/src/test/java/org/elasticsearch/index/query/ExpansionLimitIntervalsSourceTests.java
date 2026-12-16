@@ -119,7 +119,7 @@ public class ExpansionLimitIntervalsSourceTests extends ESTestCase {
 
         assertThat(source.toString(), equalTo(inner.toString()));
         assertThat(source.minExtent(), equalTo(inner.minExtent()));
-        assertThat(source.pullUpDisjunctions(), equalTo(List.of(source)));
+        assertThat(source.pullUpDisjunctions(Integer.MAX_VALUE), equalTo(List.of(source)));
 
         Set<String> visitedTerms = new HashSet<>();
         source.visit(FIELD, new QueryVisitor() {
@@ -177,7 +177,7 @@ public class ExpansionLimitIntervalsSourceTests extends ESTestCase {
         }
 
         @Override
-        public Collection<IntervalsSource> pullUpDisjunctions() {
+        public Collection<IntervalsSource> pullUpDisjunctions(int maxGaps) {
             return List.of(this);
         }
 

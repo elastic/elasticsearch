@@ -18,6 +18,8 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
@@ -119,12 +121,24 @@ public final class StreamQueryTestUtils {
             new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener().delegateFailure((delegate, resultStream) -> {
                 onStreamStarted.accept(resultStream);
                 delegate.onResponse(resultStream);
-            }), false, listener::setPreHeaderFailureFooter),
+            }), false, options.store() == StreamOptions.Store.NONE, listener::setPreHeaderFailureFooter),
             listener
         );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             return drain(response);
         }
+    }
+
+    /**
+     * Runs a stream query that is expected to fail, and returns the failure the action ends with. Nobody reads the stream.
+     * Public so that tests of other packages can run a stream query, whose request is not.
+     */
+    public static Exception executeStreamExpectingFailure(Client client, EsqlQueryRequest queryRequest) {
+        ActionFuture<ActionResponse.Empty> future = client.execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(queryRequest, ActionListener.noop(), false)
+        );
+        return ESTestCase.expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
     }
 
     /**
@@ -273,6 +287,7 @@ public final class StreamQueryTestUtils {
         long offset,
         long maxRows,
         long maxBytes,
+        @Nullable TimeValue waitTimeout,
         boolean cancelBefore
     ) throws IOException {
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
@@ -292,9 +307,8 @@ public final class StreamQueryTestUtils {
             new StreamOptions(StreamOptions.Store.NONE, maxRows, maxBytes),
             offset
         );
-        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, null).withResultStreamListener(
-            listener.resultStreamListener()
-        );
+        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout)
+            .withResultStreamListener(listener.resultStreamListener());
         CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         if (cancelBefore) {
             TaskCancelHelper.cancel(task, "test");
@@ -307,7 +321,8 @@ public final class StreamQueryTestUtils {
             blockFactory,
             listener,
             DEFAULT_MAX_BATCH_ROWS,
-            DEFAULT_MAX_BATCH_BYTES
+            DEFAULT_MAX_BATCH_BYTES,
+            client.threadPool()::relativeTimeInMillis
         ).start();
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             List<String> lines = response.isChunked() ? drain(response) : response.content().utf8ToString().lines().toList();

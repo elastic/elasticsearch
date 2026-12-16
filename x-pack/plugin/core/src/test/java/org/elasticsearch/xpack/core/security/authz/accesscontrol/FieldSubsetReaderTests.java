@@ -75,6 +75,7 @@ import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.IndexMode;
@@ -99,6 +100,7 @@ import org.elasticsearch.index.mapper.SourceFieldMetrics;
 import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.mapper.flattened.KeyFilteredSlots;
 import org.elasticsearch.index.mapper.flattened.UnmappedSinkFieldMapper;
@@ -1692,15 +1694,16 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
                 var leaf = filtered.leaves().get(0).reader();
                 assertEquals(
                     estimate,
-                    MultiValuedSortableBinaryDocValues.fromMultiValued(leaf, IgnoredSourceFieldMapper.NAME).maxDecodeBytes()
+                    MultiValuedSortableBinaryDocValues.fromMultiValued(leaf, IgnoredSourceFieldMapper.NAME).bytesToCharge()
                 );
             }
-            // Doc values that report nothing give -1, "no estimate", which callers must not mistake for 0, "no buffer".
+            // Doc values that report nothing get the default estimate, so callers always have a
+            // value.
             try (DirectoryReader plain = DirectoryReader.open(directory)) {
                 assertEquals(
-                    -1L,
+                    TrackingBinaryDocValues.ESTIMATED_SIZE,
                     MultiValuedSortableBinaryDocValues.fromMultiValued(plain.leaves().get(0).reader(), IgnoredSourceFieldMapper.NAME)
-                        .maxDecodeBytes()
+                        .bytesToCharge()
                 );
             }
         }
@@ -1745,9 +1748,7 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
         };
     }
 
-    private static final class DecodeEstimateBinaryDocValues extends BinaryDocValues
-        implements
-            BlockLoader.OptionalDecodeMemoryUsageEstimator {
+    private static final class DecodeEstimateBinaryDocValues extends BinaryDocValues implements BytesChargeable {
         private final BinaryDocValues delegate;
         private final long estimate;
 
@@ -1757,7 +1758,7 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
         }
 
         @Override
-        public long maxDecodeBytes() {
+        public long bytesToCharge() {
             return estimate;
         }
 

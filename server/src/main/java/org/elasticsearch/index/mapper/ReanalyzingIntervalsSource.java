@@ -179,7 +179,7 @@ public final class ReanalyzingIntervalsSource extends IntervalsSource {
     }
 
     @Override
-    public Collection<IntervalsSource> pullUpDisjunctions() {
+    public Collection<IntervalsSource> pullUpDisjunctions(int maxGaps) {
         return Collections.singleton(this);
     }
 

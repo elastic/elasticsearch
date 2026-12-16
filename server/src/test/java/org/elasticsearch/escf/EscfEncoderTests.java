@@ -90,6 +90,26 @@ public class EscfEncoderTests extends ESTestCase {
             {"items":[{"x":1},{"y":"two"}]}""");
     }
 
+    /** An array mixing values exact as a float with other doubles is an array of doubles on both walks, also when nested. */
+    public void testMixedWidthFloatingPointArrayIsAnArrayOfDoubles() throws IOException {
+        for (boolean allowSimd : simdModes()) {
+            try (EscfBatch batch = encode(List.of(new BytesArray("{\"a\":[1.5,0.1],\"n\":[[1.5,0.1]]}")), allowSimd)) {
+                assertEquals(EscfColumnKind.ARRAY, columnKind(batch, "a"));
+                assertEquals(EscfColumnKind.DOUBLE, column(batch, "a").leafValueKind());
+                ArrayReader outer = column(batch, "n").getArrayValue(0);
+                assertTrue(outer.next());
+                assertEquals(SourceValueType.FIXED_ARRAY, outer.type());
+                ArrayReader inner = outer.nestedArray();
+                assertTrue(inner.next());
+                assertEquals(SourceValueType.DOUBLE, inner.type());
+                assertEquals(1.5, inner.doubleValue(), 0.0);
+                assertTrue(inner.next());
+                assertEquals(0.1, inner.doubleValue(), 0.0);
+                assertFalse(inner.next());
+            }
+        }
+    }
+
     public void testHeterogeneousArrayGoesToUnion() throws IOException {
         assertRoundTrip("""
             {"mixed":[1,"two",3.5,true]}""");
@@ -240,8 +260,8 @@ public class EscfEncoderTests extends ESTestCase {
      * reconstructed map carries the double.
      */
     public void testFloatingPointSpellingsRideAlongWithTheDouble() throws IOException {
-        String doc0 = "{\"d\":-1.90}";
-        String doc1 = "{\"d\":3.14}";
+        String doc0 = "{\"d\":-1.90,\"arr\":[12.40,1.90]}";
+        String doc1 = "{\"d\":3.14,\"arr\":[2.5]}";
         try (EscfBatch batch = encode(List.of(new BytesArray(doc0), new BytesArray(doc1)))) {
             assertRoundTripBatch(batch, doc0, doc1);
 
@@ -253,6 +273,22 @@ public class EscfEncoderTests extends ESTestCase {
             assertEquals(SourceValueType.DOUBLE, d.getTypeByte(1));
             assertEquals(3.14, d.getDoubleValue(1), 0.0);
             assertEquals("3.14", d.getStringValue(1).string());
+
+            EscfColumn arr = column(batch, "arr");
+            assertEquals(EscfColumnKind.ARRAY, arr.kind());
+            ArrayReader row0 = arr.getArrayValue(0);
+            assertTrue(row0.next());
+            assertEquals(SourceValueType.DOUBLE, row0.type());
+            assertEquals(12.4, row0.doubleValue(), 0.0);
+            assertEquals("12.40", row0.textValue().string());
+            assertTrue(row0.next());
+            assertEquals("1.90", row0.textValue().string());
+            assertFalse(row0.next());
+            ArrayReader row1 = arr.getArrayValue(1);
+            assertTrue(row1.next());
+            assertEquals(SourceValueType.DOUBLE, row1.type());
+            assertEquals(2.5, row1.doubleValue(), 0.0);
+            assertFalse(row1.next());
         }
     }
 
@@ -269,16 +305,18 @@ public class EscfEncoderTests extends ESTestCase {
     static final String LONGEST_RENDERING_PLUS_1 = "-2.22507385850720141E-308";
 
     /**
-     * Whether a spelling is stored is decided against a buffer that the encoder reuses from one value to the next.
-     * A run of values whose renderings have every length, spelled canonically or not, must store exactly the
-     * spellings that are not canonical, on both walks. Closing the encoder checks that the buffer never grew.
+     * Whether a spelling is stored is decided against a buffer that the encoder reuses from one value to the next, for
+     * scalars and array elements alike. A run of values whose renderings have every length, spelled canonically or
+     * not, must store exactly the spellings that are not canonical and rebuild every document as it was written, on
+     * both walks. Closing the encoder checks that the buffer never grew.
      */
     public void testSpellingIsStoredOnlyWhenNotCanonical() throws IOException {
         int docs = between(50, 200);
         String[] tokens = floatingPointTokens(docs);
         List<BytesReference> sources = new ArrayList<>(docs);
         for (String token : tokens) {
-            sources.add(new BytesArray("{\"d\":" + token + "}"));
+            String array = "[" + randomFloatingPointToken() + "," + randomFloatingPointToken() + "]";
+            sources.add(new BytesArray("{\"d\":" + token + ",\"a\":" + array + "}"));
         }
         for (boolean allowSimd : new boolean[] { true, false }) {
             try (EscfBatch batch = encode(sources, allowSimd)) {
@@ -287,6 +325,7 @@ public class EscfEncoderTests extends ESTestCase {
                     boolean canonical = tokens[i].equals(Double.toString(Double.parseDouble(tokens[i])));
                     assertEquals(tokens[i], canonical ? null : new BytesRef(tokens[i]), d.lexicalForm(i));
                     assertEquals(tokens[i], d.getStringValue(i).string());
+                    assertEquals(sources.get(i).utf8ToString(), rebuildJson(batch, i));
                 }
             }
         }
@@ -516,9 +555,14 @@ public class EscfEncoderTests extends ESTestCase {
     }
 
     private static Map<String, Object> reconstruct(EscfBatch batch, int row) throws IOException {
+        return XContentHelper.convertToMap(new BytesArray(rebuildJson(batch, row)), false, XContentType.JSON).v2();
+    }
+
+    /** The JSON source that {@code row} is rebuilt as, which keeps the spellings the batch stored. */
+    private static String rebuildJson(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
             SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
-            return XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            return BytesReference.bytes(builder).utf8ToString();
         }
     }
 

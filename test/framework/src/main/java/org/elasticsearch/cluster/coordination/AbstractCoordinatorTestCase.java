@@ -2281,6 +2281,8 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
         @Nullable // if using real disk persistence, in which case nodeEnvironment != null
         private final InMemoryPersistedState inMemoryPersistedState;
 
+        private boolean markedStateAsCommitted;
+
         MockPersistedState(DiscoveryNode localNode, BooleanSupplier disruptStorage, ThreadPool threadPool) {
             this.localNode = localNode;
             this.disruptStorage = disruptStorage;
@@ -2553,11 +2555,15 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
 
         @Override
         public void markLastAcceptedStateAsCommitted() {
+            if (localNode.isMasterNode() || (localNode.canContainData() && markedStateAsCommitted == false)) {
+                possiblyFail("before marking as committed last-accepted state");
+            }
             if (localNode.isMasterNode()) {
                 CoordinationState.PersistedState.super.markLastAcceptedStateAsCommitted();
             } else {
                 delegate.markLastAcceptedStateAsCommitted();
             }
+            markedStateAsCommitted = true;
         }
 
         @Override

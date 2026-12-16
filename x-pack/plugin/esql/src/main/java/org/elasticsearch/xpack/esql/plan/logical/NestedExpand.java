@@ -27,14 +27,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
-
 /**
- * Turns each parent row into one row per object of a mapped nested field, repeating the parent columns. A parent
- * without objects keeps one row with null child columns, as {@code MV_EXPAND} does. The parser only knows the field
- * name; analysis binds the nested path and one column per child field.
+ * {@code NESTED_EXPAND} of a mapped nested field, whose objects are child documents. The parser only knows the field
+ * name; analysis binds the nested path and one column per child field, or makes it a {@link DatasetNestedExpand}.
  */
-public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
+public final class NestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -46,10 +43,6 @@ public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreservi
     private final NamedExpression target;
     @Nullable
     private final String path;
-    private final List<Attribute> expanded;
-    private final List<String> paths;
-
-    private volatile List<Attribute> output;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
@@ -64,11 +57,9 @@ public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreservi
         List<Attribute> expanded,
         List<String> paths
     ) {
-        super(source, child);
+        super(source, child, expanded, paths);
         this.target = target;
         this.path = path;
-        this.expanded = List.copyOf(expanded);
-        this.paths = List.copyOf(paths);
     }
 
     private NestedExpand(StreamInput in) throws IOException {
@@ -121,17 +112,7 @@ public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreservi
         return path;
     }
 
-    /** One column per child field, named by its full path. */
-    public List<Attribute> expanded() {
-        return expanded;
-    }
-
-    /** Each child field's path relative to the nested object. */
-    public List<String> paths() {
-        return paths;
-    }
-
-    /** This expansion with other child columns. */
+    @Override
     public NestedExpand with(List<Attribute> newExpanded, List<String> newPaths) {
         return new NestedExpand(source(), child(), target, path, newExpanded, newPaths);
     }
@@ -156,23 +137,11 @@ public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreservi
         return AttributeSet.of(docs);
     }
 
+    /**
+     * The expanded collection's child fields leave the private nested schema as ordinary columns. Other collections keep
+     * theirs, so a later NESTED_EXPAND can expand them.
+     */
     @Override
-    public List<Attribute> output() {
-        if (output == null) {
-            List<Attribute> result = new ArrayList<>();
-            for (Attribute attribute : child().output()) {
-                // The expanded collection's child fields leave the private nested schema as ordinary columns. Other
-                // collections keep theirs, so a later NESTED_EXPAND can expand them.
-                if (replaces(attribute) == false) {
-                    result.add(attribute);
-                }
-            }
-            output = mergeOutputAttributes(expanded, result);
-        }
-        return output;
-    }
-
-    /** Whether the expansion puts its child columns in the place of {@code attribute}. */
     protected boolean replaces(Attribute attribute) {
         return attribute instanceof FieldAttribute field
             && field.field() instanceof NestedScopeField scope
@@ -190,14 +159,8 @@ public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreservi
     }
 
     @Override
-    public boolean skipTelemetry() {
-        // Unadvertised. A FeatureMetric would change the _xpack/usage shape; add one before advertising the command.
-        return true;
-    }
-
-    @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path, expanded, paths);
+        return Objects.hash(super.hashCode(), target, path);
     }
 
     @Override
@@ -206,9 +169,6 @@ public class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreservi
             return false;
         }
         NestedExpand other = (NestedExpand) obj;
-        return Objects.equals(target, other.target)
-            && Objects.equals(path, other.path)
-            && expanded.equals(other.expanded)
-            && paths.equals(other.paths);
+        return Objects.equals(target, other.target) && Objects.equals(path, other.path);
     }
 }

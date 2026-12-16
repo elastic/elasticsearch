@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -52,9 +54,13 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Binding and rejection of {@code NESTED_EXPAND} on a dataset's columns. The indices are those of
@@ -126,7 +132,6 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     public void testBindsElementColumns() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
         DatasetNestedExpand expand = expand(plan);
-        assertThat(expand.path(), equalTo("items"));
         assertThat(names(expand.expanded()), contains("items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags"));
         assertThat(expand.paths(), contains("dims.w", "parts", "qty", "sku", "tags"));
         assertThat(types(expand.expanded()), contains(DOUBLE, UNSUPPORTED, LONG, KEYWORD, UNSUPPORTED));
@@ -209,11 +214,22 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
     }
 
+    /** An index gets its private nested fields for any NESTED_EXPAND in the query, so they go also when only a dataset has one. */
+    public void testPrivateFieldsOfAnIndexBesideADataset() {
+        for (String query : List.of(
+            "FROM ne | WHERE id IN (FROM ds | NESTED_EXPAND items | KEEP id)",
+            "FROM ne, (FROM ds | NESTED_EXPAND items | KEEP id, items.sku)"
+        )) {
+            List<EsRelation> indices = analyze(query).collect(EsRelation.class);
+            assertThat(query, indices, hasSize(1));
+            assertThat(query, names(indices.getFirst().output()), not(hasItem(startsWith(NestedScopeField.PREFIX))));
+        }
+    }
+
     /** The list is a column, so unlike an index's nested field it can be renamed, and its elements go by the new name. */
     public void testRenamedList() {
         LogicalPlan plan = analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku, i.dims.w");
         DatasetNestedExpand expand = expand(plan);
-        assertThat(expand.path(), equalTo("i"));
         assertThat(expand.paths(), contains("dims.w", "parts", "qty", "sku", "tags"));
         assertThat(expand.column().name(), equalTo("i"));
         assertThat(expand.column().field(), sameInstance(ITEMS));

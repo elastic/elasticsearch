@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -378,8 +379,8 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }.withoutVerification();
     }
 
-    private static NestedExpand expand(LogicalPlan plan) {
-        return plan.collect(NestedExpand.class).getFirst();
+    private static AbstractNestedExpand expand(LogicalPlan plan) {
+        return plan.collect(AbstractNestedExpand.class).getFirst();
     }
 
     private static ExternalRelation relation(LogicalPlan plan) {

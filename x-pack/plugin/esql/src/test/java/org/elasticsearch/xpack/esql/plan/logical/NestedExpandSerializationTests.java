@@ -75,8 +75,9 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
 
     /** It exists only on the coordinator. */
     public void testDatasetExpansionIsNotSerialized() {
-        NestedExpand expand = datasetExpand(randomChild(0));
-        expectThrows(UnsupportedOperationException.class, () -> copyInstance(expand));
+        DatasetNestedExpand expand = datasetExpand(randomChild(0));
+        expectThrows(UnsupportedOperationException.class, () -> expand.writeTo(new BytesStreamOutput()));
+        expectThrows(UnsupportedOperationException.class, expand::getWriteableName);
     }
 
     public void testColumnIsPartOfEquality() {

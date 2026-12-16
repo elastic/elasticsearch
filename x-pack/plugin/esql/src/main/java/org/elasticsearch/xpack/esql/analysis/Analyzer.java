@@ -177,6 +177,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdow
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
@@ -1083,7 +1084,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
+            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2184,7 +2185,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // The same instance, as a rename leaves the field alone and two lists can have equal fields
             if (expand.child()
                 .anyMatch(
-                    p -> p instanceof NestedExpand outer
+                    p -> p instanceof DatasetNestedExpand outer
                         && outer.expanded().stream().anyMatch(a -> a instanceof DatasetFieldAttribute d && d.field() == column.field())
                 )) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");

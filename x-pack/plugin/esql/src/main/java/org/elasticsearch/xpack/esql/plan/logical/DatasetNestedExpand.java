@@ -22,10 +22,10 @@ import java.util.Objects;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
- * {@code NESTED_EXPAND} bound to a dataset's list of structs. The rows are the elements of a list in the parent row, not child
- * documents, so it reads that list's column and replaces it.
+ * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
+ * that list's column and replaces it.
  */
-public final class DatasetNestedExpand extends NestedExpand implements PostOptimizationVerificationAware {
+public final class DatasetNestedExpand extends AbstractNestedExpand implements PostOptimizationVerificationAware {
     private final DatasetFieldAttribute column;
 
     public DatasetNestedExpand(
@@ -35,7 +35,7 @@ public final class DatasetNestedExpand extends NestedExpand implements PostOptim
         List<Attribute> expanded,
         List<String> paths
     ) {
-        super(source, child, null, column.name(), expanded, paths);
+        super(source, child, expanded, paths);
         this.column = column;
     }
 
@@ -51,12 +51,17 @@ public final class DatasetNestedExpand extends NestedExpand implements PostOptim
 
     @Override
     public DatasetNestedExpand replaceChild(LogicalPlan newChild) {
-        return new DatasetNestedExpand(source(), newChild, column, expanded(), paths());
+        return new DatasetNestedExpand(source(), newChild, column, expanded, paths);
     }
 
     @Override
-    protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, DatasetNestedExpand::new, child(), column, expanded(), paths());
+    protected NodeInfo<DatasetNestedExpand> info() {
+        return NodeInfo.create(this, DatasetNestedExpand::new, child(), column, expanded, paths);
+    }
+
+    @Override
+    public boolean expressionsResolved() {
+        return column.resolved();
     }
 
     @Override
@@ -75,6 +80,7 @@ public final class DatasetNestedExpand extends NestedExpand implements PostOptim
         failures.add(fail(this, "NESTED_EXPAND is not supported on a dataset yet: [{}]", sourceText()));
     }
 
+    /** The scan is what expands the list, so only the relation is sent to a data node. */
     @Override
     public void writeTo(StreamOutput out) {
         throw new UnsupportedOperationException("not serialized");

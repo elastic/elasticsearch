@@ -101,8 +101,10 @@ import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.INF
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_QUERY_MULTIPLE_INFERENCE_IDS_TV;
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_SEARCH_CCS_SUPPORT;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQueryBuilder> {
@@ -564,10 +566,10 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
     public void testCaptureCoordinatorInferenceResults() {
         assumeTrue("requires an inference endpoint", inferenceResultType != InferenceResultType.NONE);
         var original = new SemanticQueryBuilder(SEMANTIC_TEXT_FIELD, "query text");
-        assertTrue(original.getInferenceResults().isEmpty());
+        assertThat(original.getInferenceResults().keySet(), empty());
         var rewritten = (SemanticQueryBuilder) rewriteAndFetch(original, createQueryRewriteContext());
-        assertFalse(rewritten.getInferenceResults().isEmpty());
-        assertTrue(original.getInferenceResults().isEmpty());
+        assertThat(rewritten.getInferenceResults().keySet(), not(empty()));
+        assertThat(original.getInferenceResults().keySet(), empty());
         // Capture consumers cannot modify the query builder's own map
         expectThrows(UnsupportedOperationException.class, () -> rewritten.getInferenceResults().clear());
         expectThrows(UnsupportedOperationException.class, () -> original.getInferenceResults().clear());

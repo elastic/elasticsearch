@@ -1175,21 +1175,22 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     // ---------------------------------------------------------------------------------------------
     // Repeated literal field names. A record that names one field twice within an object has no single
     // interpretation, so it is rejected rather than merged, which is what indexing it would do. The
-    // detection is Jackson's (see NdJsonUtils.JSON_FACTORY) and lands in the whole-line failure class
-    // routed through onNdjsonLineParseError. Repeats that are NOT this — two different spellings of one
+    // detection is the decoder's own (see NdJsonUtils.DECODE_JSON_FACTORY) and lands in the whole-line failure
+    // class routed through onNdjsonLineParseError. Repeats that are NOT this — two different spellings of one
     // column, or one name across array elements or records — still merge; see
     // testSameRecordDuplicateSpellingsMergeIntoMultivalue.
     // ---------------------------------------------------------------------------------------------
 
     /**
      * Under STRICT, every shape of the repeat fails the query: a plain name, a dotted name spelled flat, and a
-     * name repeated inside a nested object. The message names the row and the kind, "duplicate field name" rather
-     * than "malformed JSON" because the JSON parses; Jackson's own "Duplicate field" text stays on the cause only.
+     * name repeated inside a nested object, projected or skipped. The message names the row and the kind, "duplicate field name" rather
+     * than "malformed JSON" because the JSON parses; the "Duplicate field" text Jackson uses stays on the cause only.
      */
     public void testRepeatedLiteralKeyIsRejected() {
         assertRepeatedKeyRejectedUnderStrict("{\"b\":1,\"b\":2,\"id\":10}\n", "b", List.of(attribute("b", DataType.LONG)));
         assertRepeatedKeyRejectedUnderStrict("{\"a.b\":1,\"a.b\":2,\"id\":10}\n", "a.b", List.of(attribute("a.b", DataType.LONG)));
         assertRepeatedKeyRejectedUnderStrict("{\"a\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("a.b", DataType.LONG)));
+        assertRepeatedKeyRejectedUnderStrict("{\"id\":10,\"x\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("id", DataType.LONG)));
     }
 
     private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<DatasetField> projection) {
@@ -1203,6 +1204,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             Matchers.containsString("row [1]: duplicate field name; set [error_mode] to [skip_row] to skip the row instead")
         );
         assertThat(e.getMessage(), Matchers.not(Matchers.containsString("Duplicate field")));
+        assertThat(e.getCause(), Matchers.instanceOf(NdJsonDuplicateFieldException.class));
         assertThat(e.getCause().getMessage(), Matchers.containsString("Duplicate field '" + repeatedName + "'"));
         assertEquals(RestStatus.BAD_REQUEST, e.status());
     }
@@ -1250,10 +1252,9 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * The repeat is caught on a field no column projects, which is what makes the drop projection-INDEPENDENT:
-     * Jackson checks every name the tokeniser reads, and skipping an unprojected value advances through
-     * {@code nextToken}. A detector that only watched projected columns would answer this query and drop the
-     * record for a query that happened to project {@code x}, and the row count would then depend on the
-     * projection.
+     * the decoder checks every name in the record, the ones inside values it skips included. A detector that only
+     * watched projected columns would answer this query and drop the record for a query that happened to project
+     * {@code x}, and the row count would then depend on the projection.
      */
     public void testRepeatedLiteralKeyIsRejectedOnAnUnprojectedField() throws IOException {
         String ndjson = "{\"v\":1}\n{\"v\":2,\"x\":3,\"x\":4}\n{\"v\":5}\n";
@@ -1264,6 +1265,208 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             assertEquals(5L, v.getLong(1));
         }
         drainWarnings();
+    }
+
+    /**
+     * The decoder, not Jackson, polices repeats, so a repeat inside a subtree the projection skips undecoded (a nested
+     * object, an object inside an array, deeper still) must still drop the line, while the same name in sibling
+     * objects, array elements or different nesting levels must not.
+     */
+    public void testRepeatedKeyInsideSkippedSubtreeIsRejected() throws IOException {
+        for (String bad : List.of(
+            "{\"v\":2,\"x\":{\"a\":1,\"a\":2}}",
+            "{\"v\":2,\"x\":[1,{\"a\":1,\"b\":2,\"c\":3,\"a\":4}]}",
+            "{\"v\":2,\"x\":{\"y\":[{\"z\":{\"q\":1,\"q\":2}}]}}",
+            "{\"x\":{\"a\":1},\"v\":2,\"x\":3}"
+        )) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":5}\n";
+            try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+                LongBlock v = page.getBlock(0);
+                assertEquals(bad, 2, v.getPositionCount());
+                assertEquals(1L, v.getLong(0));
+                assertEquals(5L, v.getLong(1));
+            }
+            assertDroppedOnlyForARepeatedName();
+        }
+        String good = "{\"v\":1,\"x\":{\"v\":1,\"a\":{\"a\":1}},\"y\":[{\"a\":1},{\"a\":2}]}\n{\"v\":2,\"x\":{\"v\":1}}\n";
+        try (Page page = decodeOneColumn(good, DataType.LONG, ErrorPolicy.STRICT)) {
+            assertEquals(2, page.getPositionCount());
+        }
+    }
+
+    /**
+     * The scopes that hold a skipped subtree's names are reused from one skipped value to the next. Names left in
+     * one by an earlier object, including an object whose walk a repeat cut short and one wide enough that its set
+     * is thrown away, must not make a later object at the same depth look like it repeats them. A wide object's
+     * names are let go when it closes, which must not take the names of the object it sits in with them.
+     */
+    public void testSkippedSubtreeScopesDoNotCarryNamesBetweenObjects() throws IOException {
+        StringBuilder wide = new StringBuilder("{\"v\":1,\"x\":{\"a\":0");
+        for (int i = 0; i < 3000; i++) {
+            wide.append(",\"k").append(i).append("\":").append(i);
+        }
+        wide.append("}}\n");
+        // A wide object inside a wide object: the inner one closing must leave the outer one's names in place, so a
+        // name the outer one already read is still a repeat and a name only the inner one read is not.
+        String names = wide.substring("{\"v\":1,\"x\":{".length(), wide.length() - "}}\n".length());
+        String wideInsideRepeat = "{\"v\":7,\"x\":{" + names + ",\"n\":{" + names + ",\"inner\":1},\"k5\":1}}\n";
+        String wideInsideNoRepeat = "{\"v\":8,\"x\":{" + names + ",\"n\":{" + names + ",\"inner\":1},\"inner\":1}}\n";
+        String four = "\"x\":{\"y\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"z\":[{\"a\":1,\"b\":2,\"c\":3,\"d\":4}]}";
+        String ndjson = "{\"v\":2,"
+            + four
+            + "}\n"
+            + "{\"v\":3,\"x\":{\"y\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"c\":5}}}\n"
+            + "{\"v\":4,"
+            + four
+            + "}\n"
+            + wide
+            + "{\"v\":5,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k2999\":3}}\n"
+            + "{\"v\":6,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k1\":3}}\n"
+            + wideInsideRepeat
+            + wideInsideNoRepeat;
+        try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+            LongBlock v = page.getBlock(0);
+            assertEquals("only the three records that repeat a name drop", 5, v.getPositionCount());
+            assertEquals(2L, v.getLong(0));
+            assertEquals(4L, v.getLong(1));
+            assertEquals(1L, v.getLong(2));
+            assertEquals(5L, v.getLong(3));
+            assertEquals(8L, v.getLong(4));
+        }
+        assertDroppedOnlyForARepeatedName();
+    }
+
+    /**
+     * A repeated name is still rejected when the value after it cannot be read, but the line is then reported for
+     * that second fault: the tokeniser reads the start of a value before the decoder gets to check its name.
+     */
+    public void testRepeatedKeyBeforeUnreadableValueDropsAsMalformed() throws IOException {
+        for (String bad : List.of("{\"v\":2,\"v\":tru}", "{\"v\":2,\"v\" 3}", "{\"v\":2,\"x\":{\"a\":1,\"a\":tru}}")) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":5}\n";
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("v", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.PERMISSIVE,
+                    "test://duplicate",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                );
+                Page page = decoder.decodePage()
+            ) {
+                LongBlock v = page.getBlock(0);
+                assertEquals(bad, 2, v.getPositionCount());
+                assertEquals(1L, v.getLong(0));
+                assertEquals(5L, v.getLong(1));
+            }
+            assertThat(bad, String.join("\n", warnings), Matchers.containsString("row [2]: malformed JSON"));
+            drainWarnings();
+        }
+    }
+
+    /**
+     * The other two second faults a repeated name can be reported for. A number over the parser's length limit after
+     * it makes the line a parser-limit failure, which also marks the drop as one the projection may have decided. A
+     * file that ends right after it makes the line incomplete.
+     */
+    public void testRepeatedKeyBeforeAnOverLimitOrMissingValue() throws IOException {
+        String overLimit = "{\"v\":1}\n{\"v\":2,\"v\":" + "9".repeat(1001) + "}\n{\"v\":5}\n";
+        String cutOff = "{\"v\":1}\n{\"v\":5}\n{\"v\":2,\"v\"";
+        for (String ndjson : List.of(overLimit, cutOff)) {
+            boolean limit = ndjson.equals(overLimit);
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("v", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.PERMISSIVE,
+                    "test://duplicate",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                );
+                Page page = decoder.decodePage()
+            ) {
+                LongBlock v = page.getBlock(0);
+                assertEquals(2, v.getPositionCount());
+                assertEquals(1L, v.getLong(0));
+                assertEquals(5L, v.getLong(1));
+                assertEquals(limit, decoder.projectionDependentDrop());
+            }
+            String expected = limit ? "row [2]: JSON over a parser limit" : "row [3]: incomplete JSON";
+            assertThat(String.join("\n", warnings), Matchers.containsString(expected));
+            drainWarnings();
+        }
+    }
+
+    /**
+     * Names past the per-node slot cap are checked through a fallback set, so a repeat among them is still caught, and
+     * it is scoped to one object: the same overflow names on the next record are fine. The records are wider than the
+     * cap can grow to, so their last names have no slot on any record.
+     */
+    public void testRepeatedKeyPastSlotCapIsRejected() throws IOException {
+        StringBuilder wide = new StringBuilder("{\"v\":1");
+        int names = NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP + 300;
+        for (int i = 0; i < names; i++) {
+            wide.append(",\"k").append(i).append("\":").append(i);
+        }
+        String clean = wide + "}";
+        String repeat = wide + ",\"k" + (names - 7) + "\":0}";
+        String ndjson = clean + "\n" + repeat + "\n" + clean + "\n" + repeat + "\n" + clean + "\n";
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.PERMISSIVE,
+                "test://overflow",
+                new NdJsonReaderCounters()
+            );
+            Page page = decoder.decodePage()
+        ) {
+            assertEquals("only the records repeating an overflow name drop", 3, page.getPositionCount());
+            assertEquals("the repeated name is past the slots", NdJsonPageDecoder.IDENTITY_CACHE_MAX_CAP, decoder.rootSlotCount());
+        }
+        assertDroppedOnlyForARepeatedName();
+    }
+
+    /**
+     * A skipped value can nest deeper than the scopes the decoder has kept so far, and arrays add depth without
+     * holding names, so an object can open any number of levels past the last one that did.
+     */
+    public void testSkippedValueNestsPastTheScopesKeptSoFar() throws IOException {
+        String nineArrays = "{\"v\":1,\"x\":[[[[[[[[[{\"a\":1}]]]]]]]]]}";
+        String tree = "{\"v\":2,\"x\":[{\"c\":[{\"c\":[{\"c\":[{\"c\":[{\"leaf\":1}]}]}]}]}]}";
+        String deep = "{\"v\":3,\"x\":" + "[".repeat(40) + "{\"a\":1,\"b\":{\"a\":1}}" + "]".repeat(40) + "}";
+        String deepRepeat = "{\"v\":4,\"x\":" + "[".repeat(70) + "{\"a\":1,\"b\":2,\"a\":3}" + "]".repeat(70) + "}";
+        String ndjson = nineArrays + "\n" + tree + "\n" + deep + "\n" + deepRepeat + "\n" + nineArrays + "\n";
+        try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+            LongBlock v = page.getBlock(0);
+            assertEquals("only the record that repeats a name drops", 4, v.getPositionCount());
+            assertEquals(1L, v.getLong(0));
+            assertEquals(2L, v.getLong(1));
+            assertEquals(3L, v.getLong(2));
+            assertEquals(1L, v.getLong(3));
+        }
+        assertDroppedOnlyForARepeatedName();
+    }
+
+    /** A line was dropped since the last drain for repeating a name, and none for being malformed. */
+    private void assertDroppedOnlyForARepeatedName() {
+        String warnings = String.join("\n", drainWarnings());
+        assertThat(warnings, Matchers.containsString("duplicate field name"));
+        assertThat(warnings, Matchers.not(Matchers.containsString("malformed JSON")));
     }
 
     /**

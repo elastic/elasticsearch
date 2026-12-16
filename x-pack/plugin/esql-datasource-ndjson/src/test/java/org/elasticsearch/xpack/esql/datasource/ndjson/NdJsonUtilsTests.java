@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.ndjson;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.StreamReadFeature;
 
 import org.elasticsearch.test.ESTestCase;
@@ -73,6 +74,43 @@ public class NdJsonUtilsTests extends ESTestCase {
             "CANONICALIZE_FIELD_NAMES must be on; NdJsonPageDecoder's identity-keyed field-name cache depends on it",
             NdJsonUtils.JSON_FACTORY.isEnabled(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES)
         );
+    }
+
+    /**
+     * The decoder checks repeats itself, so the factory it reads through must leave Jackson's detector off, and must
+     * differ from the shared one in no other feature or parser limit.
+     */
+    public void testDecodeFactoryDiffersOnlyInDuplicateDetection() {
+        assertFalse(NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(StreamReadFeature.STRICT_DUPLICATE_DETECTION));
+        for (StreamReadFeature feature : StreamReadFeature.values()) {
+            if (feature != StreamReadFeature.STRICT_DUPLICATE_DETECTION) {
+                assertEquals(
+                    feature.name(),
+                    NdJsonUtils.JSON_FACTORY.isEnabled(feature),
+                    NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(feature)
+                );
+            }
+        }
+        for (JsonFactory.Feature feature : JsonFactory.Feature.values()) {
+            assertEquals(feature.name(), NdJsonUtils.JSON_FACTORY.isEnabled(feature), NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(feature));
+        }
+        for (JsonParser.Feature feature : JsonParser.Feature.values()) {
+            if (feature != JsonParser.Feature.STRICT_DUPLICATE_DETECTION) {
+                assertEquals(
+                    feature.name(),
+                    NdJsonUtils.JSON_FACTORY.isEnabled(feature),
+                    NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(feature)
+                );
+            }
+        }
+        StreamReadConstraints shared = NdJsonUtils.JSON_FACTORY.streamReadConstraints();
+        StreamReadConstraints decode = NdJsonUtils.DECODE_JSON_FACTORY.streamReadConstraints();
+        assertEquals(shared.getMaxNestingDepth(), decode.getMaxNestingDepth());
+        assertEquals(shared.getMaxDocumentLength(), decode.getMaxDocumentLength());
+        assertEquals(shared.getMaxTokenCount(), decode.getMaxTokenCount());
+        assertEquals(shared.getMaxNumberLength(), decode.getMaxNumberLength());
+        assertEquals(shared.getMaxStringLength(), decode.getMaxStringLength());
+        assertEquals(shared.getMaxNameLength(), decode.getMaxNameLength());
     }
 
     public void testFactoryEnablesStrictDuplicateDetection() {

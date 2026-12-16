@@ -349,8 +349,9 @@ public interface FormatReader extends Closeable {
      * <p>
      * A reader that ignored this would return the wrong number of rows without an error, so the default refuses.
      *
-     * @param column the list from the source's schema, {@link DatasetField#prune pruned} to the children to read. Its name is
-     *               the column's full name, also when the list is inside a struct.
+     * @param column the list, {@link DatasetField#prune pruned} to the children to read. Its name is the column's full name,
+     *               also when the list is inside a struct. A child has the type to read it as. Where the files of a dataset
+     *               were merged to a type that a file's own does not widen to, that is the file's own, and the caller converts.
      * @throws UnsupportedOperationException when this reader cannot expand {@code column}
      */
     default FormatReader withExpansion(DatasetField column) {

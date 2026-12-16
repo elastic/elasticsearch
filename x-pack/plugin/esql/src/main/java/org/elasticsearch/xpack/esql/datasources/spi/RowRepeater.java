@@ -9,15 +9,11 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
-import org.elasticsearch.compute.data.DoubleVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
-import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
-import org.elasticsearch.compute.data.Vector;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -69,23 +65,8 @@ public final class RowRepeater implements Releasable {
                 return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
             }
         }
-        Vector vector = block.asVector();
-        if (vector != null && vector.isConstant() == false) {
-            if (vector instanceof BytesRefVector strings) {
-                return withDictionary(rowOrdinals(), strings);
-            }
-            if (vector instanceof LongVector longs) {
-                return repeatLongs(longs);
-            }
-            if (vector instanceof IntVector ints) {
-                return repeatInts(ints);
-            }
-            if (vector instanceof DoubleVector doubles) {
-                return repeatDoubles(doubles);
-            }
-            if (vector instanceof BooleanVector booleans) {
-                return repeatBooleans(booleans);
-            }
+        if (block.asVector() instanceof BytesRefVector strings && strings.isConstant() == false) {
+            return withDictionary(rowOrdinals(), strings);
         }
         return block.filter(true, rows, 0, length);
     }
@@ -101,42 +82,6 @@ public final class RowRepeater implements Releasable {
         }
         rowOrdinals.incRef();
         return rowOrdinals.asBlock();
-    }
-
-    private Block repeatLongs(LongVector vector) {
-        try (LongVector.FixedBuilder builder = blockFactory.newLongVectorFixedBuilder(length)) {
-            for (int i = 0; i < length; i++) {
-                builder.appendLong(i, vector.getLong(rows[i]));
-            }
-            return builder.build().asBlock();
-        }
-    }
-
-    private Block repeatInts(IntVector vector) {
-        try (IntVector.FixedBuilder builder = blockFactory.newIntVectorFixedBuilder(length)) {
-            for (int i = 0; i < length; i++) {
-                builder.appendInt(i, vector.getInt(rows[i]));
-            }
-            return builder.build().asBlock();
-        }
-    }
-
-    private Block repeatDoubles(DoubleVector vector) {
-        try (DoubleVector.FixedBuilder builder = blockFactory.newDoubleVectorFixedBuilder(length)) {
-            for (int i = 0; i < length; i++) {
-                builder.appendDouble(i, vector.getDouble(rows[i]));
-            }
-            return builder.build().asBlock();
-        }
-    }
-
-    private Block repeatBooleans(BooleanVector vector) {
-        try (BooleanVector.FixedBuilder builder = blockFactory.newBooleanVectorFixedBuilder(length)) {
-            for (int i = 0; i < length; i++) {
-                builder.appendBoolean(i, vector.getBoolean(rows[i]));
-            }
-            return builder.build().asBlock();
-        }
     }
 
     @Override

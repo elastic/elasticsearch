@@ -916,8 +916,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, and this
-     * wrapper must override each one to hand the call down and re-wrap — otherwise the inner reader is never
+     * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, or to
+     * refusing, and this wrapper must override each one to hand the call down and re-wrap — otherwise the inner reader is never
      * configured and only warmth quietly disappears for compressed files. That has happened once already, for the
      * read-configuration stamp. A test pinning one wither would not stop the eighth from repeating it, so enumerate
      * them: every default method on {@link FormatReader} returning a {@link FormatReader} must be overridden here.
@@ -945,7 +945,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
         assertEquals(
             "the compression wrapper must forward every SPI wither and re-wrap the result; an unforwarded one is "
-                + "silent — the inner reader is never configured and warmth disappears for compressed files only",
+                + "not configured for compressed files only, mostly without an error",
             List.of(),
             unforwarded
         );

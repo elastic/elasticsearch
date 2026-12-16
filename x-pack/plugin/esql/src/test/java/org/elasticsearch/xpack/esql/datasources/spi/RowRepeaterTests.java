@@ -171,6 +171,7 @@ public class RowRepeaterTests extends ComputeTestCase {
                 assertMatchesFilter(repeater, constant, rows);
                 try (Block repeated = repeater.repeat(constant)) {
                     assertTrue(repeated.asVector().isConstant());
+                    assertFalse("no dictionary for one value", repeated instanceof OrdinalBytesRefBlock);
                 }
             }
         }

@@ -13,6 +13,7 @@ import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
+import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.NanoTime;
@@ -20,6 +21,9 @@ import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
@@ -37,6 +41,7 @@ import java.util.Map;
 import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 /** One child of a list, read by itself: a value per list entry, and which entries start a row or hold no element. */
 public class ChildPageReaderTests extends ListReadTestCase {
@@ -352,6 +357,34 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 );
             }
         }
+    }
+
+    /** The decoder of the levels keeps a copy of a packed run, so the levels of a page are charged until the reader closes. */
+    public void testLevelsAreCharged() {
+        int[] reps = new int[64];
+        int[] defs = new int[64];
+        for (int i = 0; i < reps.length; i++) {
+            reps[i] = i % 3 == 0 ? 0 : 1;
+            defs[i] = VALUE;
+        }
+        DataPageV2 page = (DataPageV2) v2(reps, defs, 1);
+        long[] charged = new long[1];
+        CircuitBreaker counting = new LimitedBreaker("levels", ByteSizeValue.ofMb(1)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+                if (label.equals("parquet list levels")) {
+                    charged[0] += bytes;
+                }
+            }
+        };
+        ColumnDescriptor x = plan().reference().descriptor();
+        try (ChildPageReader reader = new ChildPageReader(pages(page), x, "items.x", FILE, counting, DefinitionLevels.IGNORED)) {
+            assertNotNull(reader.readPage());
+            assertEquals(page.getRepetitionLevels().size(), charged[0]);
+            assertThat(counting.getUsed(), greaterThanOrEqualTo(charged[0]));
+        }
+        assertEquals(0, counting.getUsed());
     }
 
     /** A page that is cut off, or whose levels are said to be longer than it is. */

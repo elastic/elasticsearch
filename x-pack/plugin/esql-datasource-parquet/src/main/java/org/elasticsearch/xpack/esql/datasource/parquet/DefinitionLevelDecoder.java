@@ -96,6 +96,11 @@ final class DefinitionLevelDecoder {
         this.groupNext = 8;
     }
 
+    /** How many bytes of levels are left to decode, which is the most that the copy of one run can take. */
+    int bytesLeft() {
+        return in == null ? 0 : in.remaining();
+    }
+
     /**
      * Decodes the next {@code count} definition levels, setting null positions in {@code nulls}
      * starting at {@code offset}. Returns the number of non-null values.

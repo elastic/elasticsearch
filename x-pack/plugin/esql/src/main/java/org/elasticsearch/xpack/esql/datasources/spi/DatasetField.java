@@ -125,8 +125,13 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
      * @throws IllegalArgumentException when two of them have the same path, as {@code a.b} and {@code b} inside {@code a} do
      */
     public SortedMap<String, DatasetField> leaves() {
+        return leaves("");
+    }
+
+    /** {@link #leaves()} with {@code prefix} before each path. */
+    SortedMap<String, DatasetField> leaves(String prefix) {
         SortedMap<String, DatasetField> leaves = new TreeMap<>();
-        collectLeaves("", leaves);
+        collectLeaves(prefix, leaves);
         return leaves;
     }
 

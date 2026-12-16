@@ -499,6 +499,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * Binds a predicate over the elements of a dataset's list column. Each name it reads must be a field of the elements of one
      * column, and a value: a struct, a list or a map is not.
+     * <p>
+     * TODO: When the index path resolves a collection alias to its owning source and mapped path (see the TODO in
+     * {@code FieldNameUtils#addNestedExpand}), find the dataset's list through that resolver. The predicate path stays the list
+     * field's own name, {@code column.field().name()}, which is the dataset's mapped path whatever the query renamed the column to.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();

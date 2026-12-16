@@ -31,6 +31,7 @@ public class KibanaNamesTests extends ESTestCase {
         assertThat(KibanaNames.leafName("alert:execute .es-query"), equalTo("alert:execute .es-query"));
         assertThat(KibanaNames.leafName("alert:execute siem.queryRule"), equalTo("alert:execute siem.queryRule"));
         assertThat(KibanaNames.leafName("dashboard:dashboards"), equalTo("dashboard:dashboards"));
+        assertThat(KibanaNames.leafName("control:optionsList"), equalTo("control:optionsList"));
         assertThat(KibanaNames.leafName("task manager:run slo:" + randomAlphaOfLength(10)), equalTo("task manager:run slo:*"));
         assertThat(KibanaNames.leafName("security_solution:entity_analytics:home_page"), equalTo("security_solution:entity_analytics:*"));
     }

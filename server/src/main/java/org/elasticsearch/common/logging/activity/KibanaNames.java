@@ -259,6 +259,7 @@ final class KibanaNames {
             Set.of(
                 "lens",
                 "vega:Vega",
+                "control:optionsList",
                 "discover_session:discover",
                 "maps:maps",
                 "server:maps",

@@ -60,7 +60,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         );
         assertEquals(Arrays.asList(1L, 2L, null, null, null, null, 4L), readChild(file, value("qty", DataType.LONG)));
         assertEquals(
-            List.of("row", "", "row none", "row none", "row", "row none null", ""),
+            List.of("row", "", "row none", "row none", "row", "row none", ""),
             entries(file, plan(file, value("qty", DataType.LONG)))
         );
     }
@@ -94,7 +94,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             List<Object> row = new ArrayList<>();
             for (int e = between(1, 6); e > 0; e--) {
                 boolean nullElement = nullElements && between(0, 9) == 0;
-                marks.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none null" : ""));
+                marks.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none" : ""));
                 Long value = nullElement ? null : (long) values.size();
                 values.add(value);
                 row.add(nullElement ? null : Map.of("qty", value));
@@ -123,7 +123,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             Arrays.asList((Object) null),
             null
         );
-        assertEquals(List.of("row", "", "", "row", "row none null", "row none"), entries(file, plan(file)));
+        assertEquals(List.of("row", "", "", "row", "row none", "row none"), entries(file, plan(file)));
     }
 
     public void testEntriesOfAnInnerListInLongPages() throws IOException {
@@ -173,13 +173,13 @@ public class ChildPageReaderTests extends ListReadTestCase {
             ) {
                 assertEquals(Arrays.asList(1L, 2L, 3L, null, 4L), values(block));
                 List<Boolean> starts = new ArrayList<>();
-                List<Boolean> nulls = new ArrayList<>();
+                List<Boolean> none = new ArrayList<>();
                 for (int i = 0; i < 5; i++) {
                     starts.add(pages.rowStarts().get(i));
-                    nulls.add(missing.isNullElement(i));
+                    none.add(missing.isMissing(i));
                 }
                 assertEquals(List.of(true, false, false, false, true), starts);
-                assertEquals(List.of(false, false, false, true, false), nulls);
+                assertEquals(List.of(false, false, false, true, false), none);
             }
         }
     }
@@ -487,7 +487,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         });
     }
 
-    /** What each entry of the reference is: {@code row} starts a row, {@code none} is no element, {@code null} a null one. */
+    /** What each entry of the reference is: {@code row} starts a row, {@code none} has no element. */
     private List<String> entries(File file, ExpansionPlan plan) throws IOException {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
@@ -506,9 +506,6 @@ public class ChildPageReaderTests extends ListReadTestCase {
                         }
                         if (missing.isMissing(i)) {
                             marks.add("none");
-                        }
-                        if (missing.isNullElement(i)) {
-                            marks.add("null");
                         }
                         out.add(String.join(" ", marks));
                     }

@@ -20,24 +20,22 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * Reads the children of an expanded list in one row group: one output row per element, and one for a row whose list has none.
+ * Reads the children of an expanded list in one row group: one output row per entry of the list. An entry is an element, null
+ * ones included, or the one placeholder of a null or empty list, which gives a row with null children.
  * <p>
- * Each child has one entry per element in its own column, plus one for a null or empty list, so a child is decoded like a
- * flat column whose positions are entries. The leaf that drives the batches, {@link ExpansionPlan#reference}, says how many entries
- * the next batch has and how many file rows they cover. The other children must start their rows at the same entries, or the
- * values of different elements would be paired; a file where they do not fails the read.
+ * Each child has one position per entry in its own column, so a child is decoded like a flat column. The leaf that drives the
+ * batches, {@link ExpansionPlan#reference}, says how many entries the next batch has and how many file rows they cover. The
+ * other children must start their rows at the same entries, or the values of different elements would be paired; a file where
+ * they do not fails the read.
  * <p>
  * Use: {@link #nextBatch}, then read {@link #rows} rows of the columns outside the list, then {@link #read}.
  */
 final class ListExpander implements Releasable {
-
-    static final String NULL_ELEMENTS_SUMMARY = "Expanded lists hold null elements; dropping them";
 
     /**
      * The output rows of one batch.
@@ -137,7 +135,6 @@ final class ListExpander implements Releasable {
     private final String fileLocation;
     private final long rowsInGroup;
     private final long rowsBeforeGroup;
-    private final SkipWarnings nullElementWarnings;
 
     /** Every leaf that is read. */
     private final List<Leaf> leaves = new ArrayList<>();
@@ -155,9 +152,6 @@ final class ListExpander implements Releasable {
     private boolean continuesRow;
     private boolean rowMayContinue;
 
-    /** Whether the last row read has given an output row yet. */
-    private boolean lastRowGiven = true;
-
     /**
      * @param pages           the pages of a leaf in this row group
      * @param rowsInGroup     how many rows the file says the row group has
@@ -171,14 +165,12 @@ final class ListExpander implements Releasable {
         String fileLocation,
         CircuitBreaker breaker,
         @Nullable SkipWarnings coercionWarnings,
-        SkipWarnings nullElementWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
         this.plan = plan;
         this.fileLocation = fileLocation;
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
-        this.nullElementWarnings = nullElementWarnings;
         this.missingElements = MissingElements.of(plan, breaker);
         Leaf reference = null;
         for (int slot = 0; slot < plan.fields().size(); slot++) {
@@ -234,13 +226,6 @@ final class ListExpander implements Releasable {
         if (rowsRead == 0 && startsRow == false) {
             throw startsInsideRow(reference.name);
         }
-        if (startsRow && lastRowOwesARow()) {
-            entries = 0;
-            rows = 0;
-            continuesRow = true;
-            rowMayContinue = false;
-            return true;
-        }
         if (left == 0) {
             if (rowsRead != rowsInGroup) {
                 throw malformed(
@@ -279,12 +264,7 @@ final class ListExpander implements Releasable {
 
     /** Whether there is another batch. Reads on to the next page with entries, as the last pages can have none. */
     boolean hasMore() {
-        return reference.entriesLeftInPage() > 0 || lastRowOwesARow();
-    }
-
-    /** Whether the last row, if it has ended, had nothing but null elements: it still gives one row. */
-    private boolean lastRowOwesARow() {
-        return rowMayContinue && lastRowGiven == false;
+        return reference.entriesLeftInPage() > 0;
     }
 
     /** How many file rows start in this batch: what to read of the columns outside the list. 0 when it continues a row. */
@@ -299,14 +279,9 @@ final class ListExpander implements Releasable {
 
     /** Reads the children of the batch. */
     Expanded read(BlockFactory blockFactory) {
-        if (entries == 0) {
-            lastRowGiven = true;
-            return new Expanded(nullRow(blockFactory), new int[1], false);
-        }
         int[] rowOf = new int[entries];
         if (continuesRow == false) {
             reference.pages.rowStarts().rowOfEach(rowOf, entries);
-            lastRowGiven = false;
         }
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
@@ -315,35 +290,17 @@ final class ListExpander implements Releasable {
                 blocks[child.slot] = child.read(blockFactory);
                 checkRowStarts(child);
             }
-            int length = dropNullElements(blocks, rowOf, blockFactory);
+            checkNoValues(blocks);
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
-                    blocks[slot] = blockFactory.newConstantNullBlock(length);
+                    blocks[slot] = blockFactory.newConstantNullBlock(entries);
                 }
             }
             rowsRead += rows;
-            if (missingElements.hasNullElement(entries)) {
-                // Only now: a read that threw gave no answer, so there is nothing to warn of.
-                nullElementWarnings.addOnce(ParquetColumnDecoding.nullListElementsMessage(plan.column()));
-            }
             leaves.forEach(leaf -> leaf.pages.drop(entries));
             missingElements.drop(entries);
             success = true;
-            return new Expanded(blocks, length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length), rowMayContinue);
-        } finally {
-            if (success == false) {
-                Releasables.close(blocks);
-            }
-        }
-    }
-
-    private Block[] nullRow(BlockFactory blockFactory) {
-        Block[] blocks = new Block[plan.fields().size()];
-        boolean success = false;
-        try {
-            Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(1));
-            success = true;
-            return blocks;
+            return new Expanded(blocks, rowOf, rowMayContinue);
         } finally {
             if (success == false) {
                 Releasables.close(blocks);
@@ -371,53 +328,7 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /**
-     * Takes the null elements out of the output, except one for a row that has nothing else. They are rare, so the children are
-     * first read with them, which also shows whether a child has a value where the reference has no element. A child without a
-     * value where the reference has an element reads as null.
-     *
-     * @return the number of output rows
-     */
-    private int dropNullElements(Block[] blocks, int[] rowOf, BlockFactory blockFactory) {
-        checkNoValues(blocks);
-        if (missingElements.hasNullElement(entries) == false) {
-            lastRowGiven = true;
-            return entries;
-        }
-        int[] output = new int[entries];
-        int length = 0;
-        boolean given = continuesRow && lastRowGiven;
-        for (int entry = 0; entry < entries; entry++) {
-            if (entry > 0 && rowOf[entry] != rowOf[entry - 1]) {
-                if (given == false) {
-                    output[length++] = entry - 1;
-                }
-                given = false;
-            }
-            if (missingElements.isNullElement(entry) == false) {
-                output[length++] = entry;
-                given = true;
-            }
-        }
-        // Only the batch's last row can go on.
-        if (given == false && rowMayContinue == false) {
-            output[length++] = entries - 1;
-            given = true;
-        }
-        lastRowGiven = given;
-        if (length < entries) {
-            for (Child child : children) {
-                Block all = blocks[child.slot];
-                blocks[child.slot] = null;
-                blocks[child.slot] = PageColumnReader.filterAndRelease(all, output, length, blockFactory);
-            }
-            for (int i = 0; i < length; i++) {
-                rowOf[i] = rowOf[output[i]];
-            }
-        }
-        return length;
-    }
-
+    /** A child has no value where the reference has no element: in a null or empty list, or in a null element. */
     private void checkNoValues(Block[] blocks) {
         int entry = missingElements.nextMissing(0, entries);
         while (entry < entries) {

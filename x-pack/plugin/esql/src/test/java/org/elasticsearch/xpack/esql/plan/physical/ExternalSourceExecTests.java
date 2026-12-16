@@ -186,7 +186,7 @@ public class ExternalSourceExecTests extends ESTestCase {
             DatasetField copied = copy.apply(scan).expandedList();
             if (name.equals("withAttributes")) {
                 // Its field has no column any more
-                assertEquals(name, ITEMS.pruneToExisting(List.of()), copied);
+                assertEquals(name, ITEMS.retainLeaves(path -> false), copied);
             } else {
                 assertEquals(name, ITEMS, copied);
             }
@@ -217,6 +217,13 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("a scan that expands [items] needs a column for each field it reads there"));
         e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(ITEMS.element()));
         assertEquals("a scan cannot expand [_element], which is not a list", e.getMessage());
+
+        // The list is not read as a column beside its own expansion
+        ExternalSourceExec withTheList = plainScan().withAttributes(
+            List.of(field("items", DataType.UNSUPPORTED), field("items.qty", DataType.LONG))
+        );
+        e = expectThrows(IllegalStateException.class, () -> withTheList.withExpandedList(ITEMS));
+        assertEquals("a scan that expands [items] cannot also read it as a column", e.getMessage());
 
         // A column of that name is no field of the list
         ExternalSourceExec other = plainScan().withAttributes(
@@ -279,6 +286,32 @@ public class ExternalSourceExecTests extends ESTestCase {
             )
         );
         assertEquals(Set.of("qty"), narrowed.expandedList().element().children().keySet());
+    }
+
+    /** Narrowing the columns gives a scan that can be built, whatever a remaining column's name points into. */
+    public void testNarrowingByANameThatPointsIntoAStructBelowTheElement() {
+        DatasetField map = DatasetField.map(
+            "m",
+            true,
+            DatasetField.value("key", DataType.KEYWORD, false),
+            DatasetField.value("value", DataType.LONG, true)
+        );
+        DatasetField inner = DatasetField.struct("b", true, Map.of("c", DatasetField.value("c", DataType.LONG, true)));
+        DatasetField outer = DatasetField.struct("a", true, Map.of("m", map, "b", inner));
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true), "a", outer))
+        );
+        ExternalSourceExec expanding = plainScan().withAttributes(
+            List.of(field("items.qty", DataType.LONG), field("items.a.m", DataType.UNSUPPORTED), field("items.a.b.c", DataType.LONG))
+        ).withExpandedList(items);
+        for (String name : List.of("items.a.m._key", "items.a.b", "items.a")) {
+            ExternalSourceExec narrowed = expanding.withAttributes(
+                List.of(field("items.qty", DataType.LONG), field(name, DataType.KEYWORD))
+            );
+            assertEquals(name, Set.of("qty"), narrowed.expandedList().element().children().keySet());
+        }
     }
 
     /** A list cannot be set on a scan that already gave the reader a filter on one of its fields, or folded an aggregate. */

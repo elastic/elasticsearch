@@ -210,7 +210,7 @@ public class ExternalRelationTests extends ESTestCase {
             DatasetField copied = copy.apply(relation).expandedList();
             if (name.equals("withAttributes")) {
                 // Its field has no column any more
-                assertEquals(name, ITEMS.pruneToExisting(List.of()), copied);
+                assertEquals(name, ITEMS.retainLeaves(path -> false), copied);
             } else {
                 assertEquals(name, ITEMS, copied);
             }

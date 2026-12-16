@@ -3456,7 +3456,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
                     mapping = info.mapping();
-                    perFileReadSchema = info.fileSchema().attributes();
+                    perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
             List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);

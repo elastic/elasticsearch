@@ -1307,7 +1307,6 @@ public class FileSplitProvider implements SplitProvider {
         }
         return false;
     }
-
     private boolean isRangeAwareShape(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
         String pattern = context.metadata() == null ? null : context.metadata().location();
@@ -3446,6 +3445,9 @@ public class FileSplitProvider implements SplitProvider {
         long probedFileBytes,
         SplitDiscoveryContext context,
         Map<String, DataType> reconciledTypes,
+        // Columns the query has as unsupported, and each file schema with them so, shared by the files that have it.
+        Set<String> unsupportedColumns,
+        Map<ExternalSchema, ExternalSchema> readSchemas,
         Map<ColumnMapping, ColumnMapping> mappingCache,
         boolean anchorPinnedFirstFileWins,
         ExternalSchema fileBackedQuerySchema,
@@ -3644,6 +3646,8 @@ public class FileSplitProvider implements SplitProvider {
             probedFileBytes,
             context,
             reconciledTypes,
+            unifiedSchema == null ? Set.of() : unifiedSchema.unsupportedNames(),
+            new ConcurrentHashMap<>(),
             mappingCache,
             anchorPinnedFirstFileWins,
             fileBackedQuerySchema,
@@ -3911,7 +3915,12 @@ public class FileSplitProvider implements SplitProvider {
             if (mapping != null && mapping.isIdentity() == false) {
                 columnMapping = batch.mappingCache().computeIfAbsent(mapping, k -> k);
             }
-            readSchema = fileSchemaInfo.fileSchema().attributes();
+            ExternalSchema fileSchema = fileSchemaInfo.fileSchema();
+            if (batch.unsupportedColumns().isEmpty() == false) {
+                // An older node fails on a type it cannot cast to unsupported, so the split does not mention one.
+                fileSchema = batch.readSchemas().computeIfAbsent(fileSchema, s -> s.withUnsupported(batch.unsupportedColumns()));
+            }
+            readSchema = fileSchema.attributes();
         }
         boolean unknownNativeTypes = ExternalSourceResolver.nativeTypesUnknown(fileSchemaInfo, batch.anchorPinnedFirstFileWins());
         return new ResolvedFile(
@@ -6079,6 +6088,7 @@ public class FileSplitProvider implements SplitProvider {
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
+        stats = withoutUnsupportedCounts(stats, reconciledTypes);
         // Type authority for the raw footer values. Prefer inferredFileTypes when set (pre-pin / pre-overlay):
         // a text UNION_BY_NAME pin stores the reconciled type on readSchema, which would make
         // file == reconciled and skip the LONG->DOUBLE convert. Fall back to readSchema when nothing
@@ -6167,6 +6177,22 @@ public class FileSplitProvider implements SplitProvider {
             declaredReadSpec.declaredTypeColumns()
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+    }
+
+    /**
+     * {@code stats} without the columns the query has as unsupported. Their counts are of values every row reads as null.
+     * Returns {@code stats} itself when it counts no such column, so the caller can keep what it built from it.
+     */
+    private static Map<String, Object> withoutUnsupportedCounts(Map<String, Object> stats, Map<String, DataType> reconciledTypes) {
+        Set<String> counted = new HashSet<>();
+        for (Map.Entry<String, DataType> column : reconciledTypes.entrySet()) {
+            if (column.getValue() == DataType.UNSUPPORTED
+                && (stats.containsKey(SourceStatisticsSerializer.columnNullCountKey(column.getKey()))
+                    || stats.containsKey(SourceStatisticsSerializer.columnValueCountKey(column.getKey())))) {
+                counted.add(column.getKey());
+            }
+        }
+        return SourceStatisticsSerializer.removeColumnStatFamilies(stats, counted, false);
     }
 
     /**

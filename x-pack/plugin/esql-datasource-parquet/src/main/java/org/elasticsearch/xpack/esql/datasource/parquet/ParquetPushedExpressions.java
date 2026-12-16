@@ -23,6 +23,8 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
+import org.elasticsearch.common.network.CIDRUtils;
+import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -47,6 +49,7 @@ import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -58,6 +61,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
@@ -138,6 +142,8 @@ final class ParquetPushedExpressions {
      * automaton run, which executes outside the lock against the immutable {@link ByteRunAutomaton}.
      */
     private final IdentityHashMap<WildcardLike, CompiledWildcard> automatonCache = new IdentityHashMap<>();
+    private static final byte[][] INVALID_CIDR_INTERVALS = new byte[0][];
+    private final IdentityHashMap<CIDRMatch, byte[][]> cidrIntervalCache = new IdentityHashMap<>();
 
     /**
      * Literal sets of the {@link In} and {@link MvIntersects} expressions, built once instead of on every batch. Keyed and
@@ -2284,7 +2290,7 @@ final class ParquetPushedExpressions {
     Set<String> predicateColumnNames() {
         Set<String> names = new HashSet<>();
         for (Expression expr : expressions) {
-            collectColumnNames(expr, names);
+            collectRootColumnNames(expr, names);
         }
         return names;
     }
@@ -2304,8 +2310,19 @@ final class ParquetPushedExpressions {
      */
     static Set<String> columnNamesOf(Expression expr) {
         Set<String> names = new HashSet<>();
-        collectColumnNames(expr, names);
+        collectRootColumnNames(expr, names);
         return names;
+    }
+
+    private static void collectRootColumnNames(Expression expr, Set<String> names) {
+        if (ParquetFilterPushdownSupport.isRootCidr(expr)) {
+            CIDRMatch cm = (CIDRMatch) (expr instanceof Not not ? not.field() : expr);
+            if (cm.ipField() instanceof NamedExpression ne) {
+                names.add(ne.name());
+            }
+            return;
+        }
+        collectColumnNames(expr, names);
     }
 
     private static void collectColumnNames(Expression expr, Set<String> names) {
@@ -2406,7 +2423,9 @@ final class ParquetPushedExpressions {
         lastEvaluateExpressionCalls = 0;
         int evaluated = 0;
         for (Expression expr : subset) {
-            WordMask exprResult = evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
+            WordMask exprResult = ParquetFilterPushdownSupport.isRootCidrStructure(expr)
+                ? evaluateRootCidr(expr, predicateBlocks, rowCount)
+                : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
             evaluated++;
             if (exprResult != null) {
                 reusable.and(exprResult);
@@ -2864,6 +2883,104 @@ final class ParquetPushedExpressions {
             : "predicate blocks are decoded at exactly rowCount positions; got " + block.getPositionCount() + " for " + rowCount;
         assert mask.isEmpty() : "caller must reset the mask before the short-circuit";
         return block.areAllValuesNull();
+    }
+
+    @Nullable
+    static byte[][] parseCidrIntervals(CIDRMatch cm) {
+        if (!(cm.ipField() instanceof NamedExpression field)
+            || PushdownPredicates.isVirtualColumn(field)
+            || field.dataType() != DataType.IP
+            || cm.matches() == null
+            || cm.matches().isEmpty()) {
+            return null;
+        }
+        byte[][] intervals = new byte[cm.matches().size() * 2][];
+        for (int i = 0; i < cm.matches().size(); i++) {
+            if (!(cm.matches().get(i) instanceof Literal lit)) {
+                return null;
+            }
+            Object val = lit.value();
+            String cidr = val instanceof BytesRef br ? br.utf8ToString() : (val instanceof String s ? s : null);
+            if (cidr == null) {
+                return null;
+            }
+            try {
+                if (cidr.contains("/")) {
+                    Tuple<byte[], byte[]> range = CIDRUtils.getLowerUpper(InetAddresses.parseCidr(cidr));
+                    intervals[2 * i] = CIDRUtils.encode(range.v1());
+                    intervals[2 * i + 1] = CIDRUtils.encode(range.v2());
+                } else {
+                    byte[] addr = CIDRUtils.encode(InetAddresses.forString(cidr).getAddress());
+                    intervals[2 * i] = addr;
+                    intervals[2 * i + 1] = addr;
+                }
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        return intervals;
+    }
+
+    @Nullable
+    private byte[][] cachedCidrIntervals(CIDRMatch cm) {
+        synchronized (cidrIntervalCache) {
+            byte[][] cached = cidrIntervalCache.get(cm);
+            if (cached != null) {
+                return cached == INVALID_CIDR_INTERVALS ? null : cached;
+            }
+            byte[][] parsed = parseCidrIntervals(cm);
+            cidrIntervalCache.put(cm, parsed != null ? parsed : INVALID_CIDR_INTERVALS);
+            return parsed;
+        }
+    }
+
+    @Nullable
+    private WordMask evaluateRootCidr(Expression expr, Map<String, Block> blocks, int rowCount) {
+        lastEvaluateExpressionCalls++;
+        boolean negated = expr instanceof Not;
+        CIDRMatch cm = (CIDRMatch) (negated ? ((Not) expr).field() : expr);
+        Block block = namedBlock(cm.ipField(), blocks);
+        if (block == null) {
+            return cachedCidrIntervals(cm) == null ? null : missingColumnMask(cm.ipField(), blocks, rowCount);
+        }
+        WordMask mask = evaluateCidrMatch(cm, block, rowCount);
+        if (mask == null) {
+            return null;
+        }
+        return negated ? tvlNegate(mask, block, rowCount) : mask;
+    }
+
+    @Nullable
+    private WordMask evaluateCidrMatch(CIDRMatch cm, Block block, int rowCount) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        if (allNullShortCircuit(block, rowCount, mask)) {
+            return mask;
+        }
+        byte[][] intervals = cachedCidrIntervals(cm);
+        if (intervals == null || !(block instanceof BytesRefBlock bb)) {
+            return null;
+        }
+        // Phase 1 declared ip blocks hold 16-byte StringUtils.parseIP-encoded BytesRefs; decline non-16-byte values.
+        boolean mayHaveMv = block.mayHaveMultivaluedFields();
+        BytesRef scratch = new BytesRef();
+        for (int i = 0; i < rowCount; i++) {
+            if (mayHaveMv ? block.getValueCount(i) != 1 : block.isNull(i)) {
+                continue;
+            }
+            BytesRef br = bb.getBytesRef(mayHaveMv ? block.getFirstValueIndex(i) : i, scratch);
+            if (br.length != 16) {
+                return null;
+            }
+            for (int j = 0; j < intervals.length; j += 2) {
+                if (Arrays.compareUnsigned(br.bytes, br.offset, br.offset + 16, intervals[j], 0, 16) >= 0
+                    && Arrays.compareUnsigned(br.bytes, br.offset, br.offset + 16, intervals[j + 1], 0, 16) <= 0) {
+                    mask.set(i);
+                    break;
+                }
+            }
+        }
+        return mask;
     }
 
     static WordMask evaluateComparison(
@@ -4025,6 +4142,12 @@ final class ParquetPushedExpressions {
     int automatonCacheSizeForTesting() {
         synchronized (automatonCache) {
             return automatonCache.size();
+        }
+    }
+
+    int cidrIntervalCacheSizeForTesting() {
+        synchronized (cidrIntervalCache) {
+            return cidrIntervalCache.size();
         }
     }
 

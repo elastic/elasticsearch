@@ -133,7 +133,9 @@ public class StoredStreamPageProducer {
             long totalRows = metadata.completionInfo().rows();
             if (request.offset() > totalRows) {
                 failRequestBeforeStart(
-                    new IllegalArgumentException("offset [" + request.offset() + "] is beyond the end of the result [" + totalRows + "]")
+                    new StreamOffsetOutOfRangeException(
+                        "offset [" + request.offset() + "] is beyond the end of the result [" + totalRows + "]"
+                    )
                 );
                 return;
             }
@@ -272,7 +274,7 @@ public class StoredStreamPageProducer {
                 break;
             }
             if (document.offset() > nextRow) {
-                throw new IllegalArgumentException(
+                throw new StreamOffsetOutOfRangeException(
                     "the rows from [" + nextRow + "] to [" + document.offset() + "] of the stream are not stored"
                 );
             }

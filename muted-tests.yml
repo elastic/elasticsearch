@@ -635,14 +635,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testDatasetSchemaAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170377
-- class: org.elasticsearch.xpack.esql.usage.UsageReportingDeliveryTests
-  tasks:
-  - :x-pack:plugin:esql-usage-reporting:test
-  issue: https://github.com/elastic/elasticsearch/issues/170466
-- class: org.elasticsearch.xpack.esql.usage.UsageReportingClusterIT
-  tasks:
-  - :x-pack:plugin:esql-usage-reporting:internalClusterTest
-  issue: https://github.com/elastic/elasticsearch/issues/170468
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

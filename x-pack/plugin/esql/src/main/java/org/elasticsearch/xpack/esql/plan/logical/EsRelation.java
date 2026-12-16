@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.PruningConditions;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -215,6 +216,18 @@ public class EsRelation extends LeafPlan implements ClassifiedAs.Index, Prunable
 
     public IndexMode indexMode() {
         return indexMode;
+    }
+
+    /**
+     * The {@code index.mode} of every index this relation reads. Unlike {@link #indexMode()}, which is the mode the query asked
+     * for, these come from the indices themselves.
+     */
+    public Set<IndexMode> resolvedIndexModes() {
+        Set<IndexMode> indexModes = EnumSet.noneOf(IndexMode.class);
+        for (IndexProperties properties : indexProperties.values()) {
+            indexModes.add(properties.indexMode());
+        }
+        return indexModes;
     }
 
     public Map<String, List<String>> originalIndices() {

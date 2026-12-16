@@ -267,7 +267,9 @@ class ReplicatedContent {
     /**
      * Internal data range reader for the range of the internal file, that will be replicated in the beginning of a CC
      */
-    record InternalFileRangeReader(String filename, Directory directory, long rangeOffset, long rangeLength) implements BlobSliceReader {
+    record InternalFileRangeReader(String filename, Directory directory, long rangeOffset, long rangeLength)
+        implements
+            BlobSliceInputStreamProvider {
 
         @Override
         public long length() {

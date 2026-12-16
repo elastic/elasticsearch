@@ -10,8 +10,8 @@ package org.elasticsearch.xpack.stateless.commits;
 import java.io.IOException;
 import java.io.InputStream;
 
-/// Reads a slice of a blob, such as a file or the header, which the sources of a blob lay out one after the other.
-interface BlobSliceReader {
+/// Provides the streams of a slice of a blob, such as a file or the header, which the sources of a blob lay out one after the other.
+interface BlobSliceInputStreamProvider {
     /// The number of bytes of the slice. Always more than 0.
     long length();
 

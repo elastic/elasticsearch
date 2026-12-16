@@ -28,7 +28,7 @@ public class BlobSlicesTests extends ESTestCase {
 
     /// A slice that is made of the bytes of a part of the flat array. Like a file, it is verified when its stream from the start is read to
     /// its end, and a stream of a part of it is not.
-    private static class FakeSlice implements BlobSliceReader {
+    private static class FakeSlice implements BlobSliceInputStreamProvider {
         final byte[] bytes;
         final AtomicInteger streamsOpened = new AtomicInteger();
         final AtomicInteger streamsClosed = new AtomicInteger();
@@ -269,7 +269,7 @@ public class BlobSlicesTests extends ESTestCase {
 
     public void testWrappedReaderIsUsedEachTimeASliceIsOpened() throws IOException {
         final var wrapped = new AtomicInteger();
-        final UnaryOperator<BlobSliceReader> readerWrapper = reader -> {
+        final UnaryOperator<BlobSliceInputStreamProvider> readerWrapper = reader -> {
             wrapped.incrementAndGet();
             return reader;
         };

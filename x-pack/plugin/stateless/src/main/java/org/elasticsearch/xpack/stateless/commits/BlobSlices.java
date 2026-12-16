@@ -34,9 +34,9 @@ import static org.elasticsearch.common.io.Streams.limitStream;
 /// appended so far. [#openRange] needs it frozen.
 final class BlobSlices {
 
-    private final NavigableMap<Long, BlobSliceReader> readersByOffset = new ConcurrentSkipListMap<>();
+    private final NavigableMap<Long, BlobSliceInputStreamProvider> readersByOffset = new ConcurrentSkipListMap<>();
     private final AtomicLong length = new AtomicLong();
-    private final UnaryOperator<BlobSliceReader> readerWrapper;
+    private final UnaryOperator<BlobSliceInputStreamProvider> readerWrapper;
     private volatile boolean frozen;
 
     BlobSlices() {
@@ -45,14 +45,14 @@ final class BlobSlices {
 
     /// @param readerWrapper applied to the reader of a slice each time [#openStream] or [#openRange] opens it, to change how its stream is
     ///                      opened. [#writeRange] reads the slices as they are.
-    BlobSlices(UnaryOperator<BlobSliceReader> readerWrapper) {
+    BlobSlices(UnaryOperator<BlobSliceInputStreamProvider> readerWrapper) {
         this.readerWrapper = Objects.requireNonNull(readerWrapper);
     }
 
     /// Appends a slice at the end of the blob, which is as long as its slices.
     ///
     /// @throws IllegalStateException if the blob is frozen
-    synchronized void append(BlobSliceReader reader) {
+    synchronized void append(BlobSliceInputStreamProvider reader) {
         if (frozen) {
             throw new IllegalStateException("the blob is frozen");
         }
@@ -85,14 +85,14 @@ final class BlobSlices {
 
     /// A read-only view of the readers of the slices, by increasing offset, which reflects the slices that are appended after it is
     /// returned.
-    Collection<BlobSliceReader> readers() {
+    Collection<BlobSliceInputStreamProvider> readers() {
         return Collections.unmodifiableCollection(readersByOffset.values());
     }
 
     /// A stream of the whole blob, of the slices that are appended when it is created. A slice is opened when the stream reaches it, or
     /// when the stream is reset into it.
     InputStream openStream() {
-        final List<BlobSliceReader> readers = List.copyOf(readersByOffset.values());
+        final List<BlobSliceInputStreamProvider> readers = List.copyOf(readersByOffset.values());
         return new SlicedInputStream(readers.size()) {
             @Override
             protected InputStream openSlice(int slice) throws IOException {
@@ -102,8 +102,8 @@ final class BlobSlices {
     }
 
     /// A stream of the bytes of a range of the frozen blob. If the range starts inside a slice and contains the end of that slice, the
-    /// slice is opened from its start with [BlobSliceReader#getInputStream()] and the bytes before the range are skipped, so that a slice
-    /// that verifies itself when it is read to its end is verified. Otherwise it is opened at the offset of the range.
+    /// slice is opened from its start with [BlobSliceInputStreamProvider#getInputStream()] and the bytes before the range are skipped, so
+    /// that a slice that verifies itself when it is read to its end is verified. Otherwise it is opened at the offset of the range.
     ///
     /// @throws IllegalStateException if the blob is not frozen
     InputStream openRange(long offset, long length) {
@@ -121,8 +121,14 @@ final class BlobSlices {
         }, length);
     }
 
-    private InputStream openSliceOfRange(long blobLength, BlobSliceReader reader, long sliceOffset, int n, long offset, long length)
-        throws IOException {
+    private InputStream openSliceOfRange(
+        long blobLength,
+        BlobSliceInputStreamProvider reader,
+        long sliceOffset,
+        int n,
+        long offset,
+        long length
+    ) throws IOException {
         final long skipBytes = Math.max(0L, offset - sliceOffset);
         assert skipBytes == 0 || n == 0 : "can be non-zero only for the first entry, but got: " + skipBytes + " for slice " + n;
         final InputStream stream;
@@ -167,7 +173,7 @@ final class BlobSlices {
         assert remainingBytesToRead == 0 : "remaining bytes to read " + remainingBytesToRead;
     }
 
-    private NavigableMap<Long, BlobSliceReader> slicesOf(long offset, long length) {
+    private NavigableMap<Long, BlobSliceInputStreamProvider> slicesOf(long offset, long length) {
         return readersByOffset.subMap(
             readersByOffset.floorKey(offset),
             true,

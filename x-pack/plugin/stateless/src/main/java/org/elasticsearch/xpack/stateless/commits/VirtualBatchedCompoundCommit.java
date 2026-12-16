@@ -660,7 +660,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         }
 
         // Group the internal data readers by class
-        final Map<Class<?>, List<BlobSliceReader>> internalDataReaderGroups = slices.readers()
+        final Map<Class<?>, List<BlobSliceInputStreamProvider>> internalDataReaderGroups = slices.readers()
             .stream()
             .collect(groupingBy(internalHeaderOrFile -> internalHeaderOrFile.getClass()));
         assert internalDataReaderGroups.get(InternalHeaderReader.class).size() == pendingCompoundCommits.size()
@@ -765,9 +765,9 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     /**
      * Lets {@link UploadStreamHook} intercept how the files are opened.
      */
-    private BlobSliceReader withUploadStreamHook(BlobSliceReader reader) {
+    private BlobSliceInputStreamProvider withUploadStreamHook(BlobSliceInputStreamProvider reader) {
         if (reader instanceof FileSliceReader fileReader) {
-            return new BlobSliceReader() {
+            return new BlobSliceInputStreamProvider() {
                 @Override
                 public long length() {
                     return fileReader.length();
@@ -1164,7 +1164,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
      * {@code byte[]}. Inputs are the exact instances from append time and are never mutated, so re-materialization is byte-identical —
      * required because the same range may be served both before upload (via GetVBCCChunk) and after (from the object store).
      */
-    private final class InternalHeaderReader implements BlobSliceReader {
+    private final class InternalHeaderReader implements BlobSliceInputStreamProvider {
         private final StatelessCommitRef reference;
         private final TreeSet<InternalFile> internalFiles;
         private final InternalFilesReplicatedRanges replicatedRanges;
@@ -1233,7 +1233,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     /**
      * Internal data reader for padding bytes
      */
-    private record InternalPaddingReader(int padding) implements BlobSliceReader {
+    private record InternalPaddingReader(int padding) implements BlobSliceInputStreamProvider {
 
         public InternalPaddingReader {
             assert padding <= SharedBytes.PAGE_SIZE : "padding " + padding + " is more than page size " + SharedBytes.PAGE_SIZE;

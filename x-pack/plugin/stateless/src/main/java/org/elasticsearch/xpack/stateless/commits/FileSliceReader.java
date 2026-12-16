@@ -25,7 +25,7 @@ import java.io.InputStream;
 /// Reads the slice of a blob that is a file of a directory.
 ///
 /// @param length the length of the file
-record FileSliceReader(String filename, Directory directory, long length) implements BlobSliceReader {
+record FileSliceReader(String filename, Directory directory, long length) implements BlobSliceInputStreamProvider {
 
     private static final Logger logger = LogManager.getLogger(FileSliceReader.class);
 

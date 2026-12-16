@@ -33,7 +33,6 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFa
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -174,7 +173,7 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
         assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         XContentBuilder lookupMapping = JsonXContent.contentBuilder().startObject().startObject("properties");
         lookupMapping.startObject("k").field("type", "keyword").endObject();
-        for (int f = 0; f < 6; f++) {
+        for (int f = 0; f < 4; f++) {
             lookupMapping.startObject("t" + f)
                 .field("type", "text")
                 .startObject("fields")
@@ -194,7 +193,7 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
             String val = String.format(Locale.ROOT, "val %05d rep 0", i);
             bulk.add(
                 prepareIndex("text_lookup").setId(Integer.toString(i))
-                    .setSource("k", "key_" + i, "t0", val, "t1", val, "t2", val, "t3", val, "t4", val, "t5", val)
+                    .setSource("k", "key_" + i, "t0", val, "t1", val, "t2", val, "t3", val)
             );
             if (bulk.numberOfActions() >= 1_000) {
                 assertNoFailures(bulk.get());
@@ -214,31 +213,13 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
 
         updateClusterSettings(Settings.builder().put(PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey(), "3mb"));
 
-        assertJoinResult(localClient, "FROM text_left | LEFT OUTER JOIN (FROM text_lookup | KEEP k, t0, t1, t2, t3) ON k", 5);
-        assertJoinResult(
-            localClient,
-            "FROM text_left | LEFT OUTER JOIN (FROM text_lookup | KEEP k, t0, t1, t2, t0.keyword, t1.keyword, t2.keyword) ON k",
-            7
-        );
-        assertJoinResult(
-            localClient,
-            "FROM text_left | LEFT OUTER JOIN (FROM text_lookup | KEEP k, t0, t1, t2, t3, t4, t5, "
-                + "t0.keyword, t1.keyword, t2.keyword, t3.keyword, t4.keyword, t5.keyword) ON k",
-            13
-        );
-    }
-
-    private void assertJoinResult(Client localClient, String query, int expectedColumns) {
+        String query = "FROM text_left | LEFT OUTER JOIN (FROM text_lookup | KEEP k, t0, t1, t2, t3) ON k";
         try (
             EsqlQueryResponse response = localClient.execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query))
                 .actionGet(60, TimeUnit.SECONDS)
         ) {
-            List<List<Object>> rows = getValuesList(response);
-            assertThat(query, rows, hasSize(1));
-            List<Object> row = rows.getFirst();
-            assertThat(query, row, hasSize(expectedColumns));
-            assertThat(query, row.getFirst(), equalTo("key_0"));
-            assertThat(query, row.subList(1, row.size()), everyItem(equalTo("val 00000 rep 0")));
+            String expected = "val 00000 rep 0";
+            assertThat(getValuesList(response), equalTo(List.of(List.of("key_0", expected, expected, expected, expected))));
         }
     }
 

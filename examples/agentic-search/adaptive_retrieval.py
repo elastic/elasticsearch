@@ -4,6 +4,7 @@ Two-stage replacement fallback using the existing _search API. The deadline
 is best-effort across HTTP calls, not a hard server/inference resource limit.
 """
 import copy
+import io
 import json
 import time
 import urllib.error
@@ -19,6 +20,24 @@ def request(base_url, method, path, body, *, timeout, headers=None):
     )
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
+
+
+def _timeout_failure(exc):
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        # Distinguish a search timeout from an unrelated HTTP 429.
+        if exc.code != 429 or exc.fp is None:
+            return False
+        payload = exc.read()
+        exc.close()
+        exc.fp = exc.file = io.BytesIO(payload)
+        try:
+            error = json.loads(payload).get("error", {})
+            return isinstance(error, dict) and error.get("type") == "search_timeout_exception"
+        except (ValueError, AttributeError):
+            return False
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
 
 
 def adaptive_search(call, index, primary, fallback, *, timeout_ms=500,
@@ -87,11 +106,15 @@ def adaptive_search(call, index, primary, fallback, *, timeout_ms=500,
         started = clock()
         try:
             response = call("POST", path, body, timeout=budget)
-        except (TimeoutError, urllib.error.HTTPError) as exc:
+        except (TimeoutError, urllib.error.URLError) as exc:
             check_cancel()
-            # Explicit caller classification is required, and authentication,
-            # authorization, invalid queries and arbitrary errors cannot be retried.
-            allowed = isinstance(exc, TimeoutError) or (
+            timed_out = _timeout_failure(exc)
+            if name == "fallback" and timed_out and remaining() <= 0:
+                diagnostics.append({"stage": name, "status": "timeout",
+                                    "duration_ms": max(0, int((clock()-started)*1000))})
+                return None
+            # Explicit caller classification is required for a primary retry.
+            allowed = timed_out or (
                 isinstance(exc, urllib.error.HTTPError) and exc.code in (502, 503, 504)
             )
             if name != "primary" or not allowed or recoverable is None or not recoverable(exc):

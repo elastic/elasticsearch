@@ -75,9 +75,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testDatafeedWithCcsRemoteUnavailable
   issue: https://github.com/elastic/elasticsearch/issues/150541
-- class: org.elasticsearch.xpack.eql.qa.ccs_rolling_upgrade.EqlCcsRollingUpgradeIT
-  method: testSequences
-  issue: https://github.com/elastic/elasticsearch/issues/150762
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   method: test {yaml=aggregations/terms/Double test}
   issue: https://github.com/elastic/elasticsearch/issues/151793
@@ -245,11 +242,6 @@ tests:
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   method: test {yaml=aggregations/terms/Basic test}
   issue: https://github.com/elastic/elasticsearch/issues/161650
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testReshardWithDisruption
-  issue: https://github.com/elastic/elasticsearch/issues/161494
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -461,6 +453,7 @@ tests:
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
+  - :qa:mixed-cluster:v9.5.9#yamlRestTest
   - :qa:mixed-cluster:v9.6.0#yamlRestTest
   - :qa:mixed-cluster:v9.6.1#yamlRestTest
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
@@ -557,11 +550,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
   issue: https://github.com/elastic/elasticsearch/issues/170050
-- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testZeroSplitPageOneStillRefills
-  issue: https://github.com/elastic/elasticsearch/issues/170136
 - class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -635,24 +623,11 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testDatasetSchemaAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170377
-- class: org.elasticsearch.xpack.esql.usage.UsageReportingDeliveryTests
-  tasks:
-  - :x-pack:plugin:esql-usage-reporting:test
-  issue: https://github.com/elastic/elasticsearch/issues/170466
-- class: org.elasticsearch.xpack.esql.usage.UsageReportingClusterIT
-  tasks:
-  - :x-pack:plugin:esql-usage-reporting:internalClusterTest
-  issue: https://github.com/elastic/elasticsearch/issues/170468
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFanOutPagingHonorsCapChangeBetweenPages
-  issue: https://github.com/elastic/elasticsearch/issues/170474
 - class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
   tasks:
   - :x-pack:plugin:encryption:internalClusterTest
@@ -668,18 +643,13 @@ tests:
   - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
   method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
   issue: https://github.com/elastic/elasticsearch/issues/170505
-- class: org.elasticsearch.xpack.stateless.engine.SearchEngineTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSegmentGenerationListenerNotLeakedOnConcurrentClose
-  issue: https://github.com/elastic/elasticsearch/issues/170510
 - class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testCancellationOfSplitRightBeforeHandoff
   issue: https://github.com/elastic/elasticsearch/issues/170524
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testLimitTenListsOnePage
-  issue: https://github.com/elastic/elasticsearch/issues/170527
+  - :qa:smoke-test-multinode:yamlRestTest
+  method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
+  issue: https://github.com/elastic/elasticsearch/issues/170644

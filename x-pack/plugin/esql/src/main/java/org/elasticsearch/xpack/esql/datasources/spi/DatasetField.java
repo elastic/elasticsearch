@@ -11,7 +11,9 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -120,26 +122,22 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
 
     /**
      * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
-     * value inside the struct {@code price}.
-     *
-     * @throws IllegalArgumentException when two of them have the same path, as {@code a.b} and {@code b} inside {@code a} do
+     * value inside the struct {@code price}. A path has more than one of them when a field has a dot in its name, as
+     * {@code a.b} next to {@code b} inside {@code a}.
      */
-    public SortedMap<String, DatasetField> leaves() {
-        SortedMap<String, DatasetField> leaves = new TreeMap<>();
+    public SortedMap<String, List<DatasetField>> leaves() {
+        SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
         collectLeaves("", leaves);
         return leaves;
     }
 
-    private void collectLeaves(String prefix, SortedMap<String, DatasetField> leaves) {
+    private void collectLeaves(String prefix, SortedMap<String, List<DatasetField>> leaves) {
         for (DatasetField child : children.values()) {
             String path = prefix + child.name();
             if (child.kind == Kind.STRUCT) {
                 child.collectLeaves(path + ".", leaves);
             } else {
-                DatasetField samePath = leaves.put(path, child);
-                if (samePath != null) {
-                    throw new IllegalArgumentException("more than one field has the path [" + path + "]");
-                }
+                leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
             }
         }
     }

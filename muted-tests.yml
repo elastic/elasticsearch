@@ -383,10 +383,6 @@ tests:
   - :server:internalClusterTest
   method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
   issue: https://github.com/elastic/elasticsearch/issues/166260
-- class: org.elasticsearch.ingest.attachment.heappressure.AttachmentTextCopiesHeapPressureIT
-  issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
-  issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -475,11 +471,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
-- class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testTripFailsQueryWithoutPartialResults
-  issue: https://github.com/elastic/elasticsearch/issues/169008
 - class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
@@ -641,18 +632,69 @@ tests:
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testRequestFilterOnDatasetAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170367
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testExternalSourceWireCompatibilityInBothDirections
   issue: https://github.com/elastic/elasticsearch/issues/170370
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testDatasetSchemaAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170377
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingDeliveryTests
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/170466
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingClusterIT
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:internalClusterTest
+  issue: https://github.com/elastic/elasticsearch/issues/170468
+- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testStressWithRelocationFailures
+  issue: https://github.com/elastic/elasticsearch/issues/170470
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFanOutPagingHonorsCapChangeBetweenPages
+  issue: https://github.com/elastic/elasticsearch/issues/170474
+- class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
+  tasks:
+  - :x-pack:plugin:encryption:internalClusterTest
+  method: testKeyIsGeneratedOnFreshCluster
+  issue: https://github.com/elastic/elasticsearch/issues/170499
+- class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
+  tasks:
+  - :x-pack:plugin:ccr:internalClusterTest
+  method: testCrossClusterReplicationForTSDBWithSyntheticId
+  issue: https://github.com/elastic/elasticsearch/issues/170503
+- class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
+  tasks:
+  - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
+  method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
+  issue: https://github.com/elastic/elasticsearch/issues/170505
+- class: org.elasticsearch.xpack.stateless.engine.SearchEngineTests
+  tasks:
+  - :x-pack:plugin:stateless:test
+  method: testSegmentGenerationListenerNotLeakedOnConcurrentClose
+  issue: https://github.com/elastic/elasticsearch/issues/170510
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testCancellationOfSplitRightBeforeHandoff
+  issue: https://github.com/elastic/elasticsearch/issues/170524
+- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testLimitTenListsOnePage
+  issue: https://github.com/elastic/elasticsearch/issues/170527

@@ -1643,30 +1643,6 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
     }
 
-    private String registerParquetValDataset(String name, int fileCount, int rowsPerFile, int sampleSize, IntPredicate matchingFile)
-        throws IOException {
-        Path dir = createTempDir();
-        for (int f = 0; f < fileCount; f++) {
-            int val = matchingFile.test(f) ? 1 : 0;
-            writeParquet(
-                dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f)),
-                "message test { required int64 id; required int32 val; }",
-                rowsPerFile,
-                1024 * 1024,
-                (g, i) -> {
-                    g.add("id", (long) i);
-                    g.add("val", val);
-                }
-            );
-        }
-        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
-        return registerDataset(
-            name,
-            glob,
-            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", sampleSize)
-        );
-    }
-
     private String registerCsvDataset(String name, int fileCount, int rowsPerFile) throws IOException {
         return registerCsvDatasetWithLocation(name, fileCount, rowsPerFile).name();
     }

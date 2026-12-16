@@ -19,7 +19,6 @@ import org.elasticsearch.action.index.IndexResponse;
 import org.elasticsearch.action.ingest.SimulateIndexResponse;
 import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -32,7 +31,6 @@ import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 
 /**
  * Represents a single item response for an action executed as part of the bulk API. Holds the index/type/id
@@ -83,11 +81,7 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
 
         private final String index;
         private final String id;
-        // at most one of cause and serializedCause is set
-        @Nullable
         private final Exception cause;
-        @Nullable
-        private final BytesReference serializedCause;
         private final RestStatus status;
         private final long seqNo;
         private final long term;
@@ -196,42 +190,14 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
             boolean aborted,
             IndexDocFailureStoreStatus failureStoreStatus
         ) {
-            this(index, id, cause, null, status, seqNo, term, aborted, failureStoreStatus);
-        }
-
-        private Failure(
-            String index,
-            String id,
-            @Nullable Exception cause,
-            @Nullable BytesReference serializedCause,
-            RestStatus status,
-            long seqNo,
-            long term,
-            boolean aborted,
-            IndexDocFailureStoreStatus failureStoreStatus
-        ) {
-            assert cause == null || serializedCause == null : "the cause and the serialized cause cannot both be set";
             this.index = index;
             this.id = id;
             this.cause = cause;
-            this.serializedCause = serializedCause;
             this.status = status;
             this.seqNo = seqNo;
             this.term = term;
             this.aborted = aborted;
             this.failureStoreStatus = failureStoreStatus;
-        }
-
-        /**
-         * Returns a copy of this failure that holds its cause in the given serialized form instead, as written by
-         * {@link ElasticsearchException#writeExceptionWithoutStackTrace}. A failure is retained for as long as it takes to write the
-         * response to the client, and its cause is most of its size on the heap, but takes much less space serialized. The cause is read
-         * back each time it is needed, without a stack trace, which is never rendered for an item failure anyway.
-         */
-        Failure withSerializedCause(BytesReference serializedCause) {
-            final Failure failure = new Failure(index, id, null, serializedCause, status, seqNo, term, aborted, failureStoreStatus);
-            failure.failureStoreCause = failureStoreCause;
-            return failure;
         }
 
         /**
@@ -241,7 +207,6 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
             index = in.readString();
             id = in.readOptionalString();
             cause = in.readException();
-            serializedCause = null;
             status = ExceptionsHelper.status(cause);
             seqNo = in.readZLong();
             term = in.readVLong();
@@ -259,7 +224,7 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
             out.writeOptionalString(id);
             // older nodes expect the failure store cause as a suppressed exception of the cause
             ElasticsearchException.writeException(
-                getCause(),
+                cause,
                 out,
                 supportsFailureStoreCause ? ElasticsearchException.NO_ADDITIONAL_SUPPRESSED : additionalSuppressed()
             );
@@ -290,7 +255,7 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
          * The failure message.
          */
         public String getMessage() {
-            return getCause().toString();
+            return this.cause.toString();
         }
 
         /**
@@ -301,19 +266,10 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
         }
 
         /**
-         * The actual cause of the failure. If the cause is held serialized, see {@link #withSerializedCause}, then each call reads a new
-         * instance of it.
+         * The actual cause of the failure.
          */
         public Exception getCause() {
-            if (serializedCause == null) {
-                return cause;
-            }
-            try (StreamInput in = serializedCause.streamInput()) {
-                return in.readException();
-            } catch (IOException e) {
-                assert false : e;
-                throw new UncheckedIOException("failed to read the serialized cause of a bulk item failure", e);
-            }
+            return cause;
         }
 
         /**
@@ -376,7 +332,7 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
                 builder.field(ID_FIELD, id);
             }
             builder.startObject(CAUSE_FIELD);
-            ElasticsearchException.generateThrowableXContent(builder, params, getCause(), additionalSuppressed());
+            ElasticsearchException.generateThrowableXContent(builder, params, cause, additionalSuppressed());
             builder.endObject();
             builder.field(STATUS_FIELD, status.getStatus());
             failureStoreStatus.toXContent(builder, params);

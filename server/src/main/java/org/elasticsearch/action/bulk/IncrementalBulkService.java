@@ -197,8 +197,8 @@ public class IncrementalBulkService {
     /**
      * Collects the responses to the sub-requests of one incremental bulk request. These are retained until the response to the whole
      * request has been written to the client, which takes as long as the client takes to read it, so the causes of their failed items,
-     * which are most of what they take on the heap, are held serialized, see {@link BulkItemResponse.Failure#withSerializedCause}, and
-     * accounted for in the indexing pressure.
+     * which are most of what they take on the heap, are held serialized, see {@link SerializedException}, and accounted for in the
+     * indexing pressure.
      * <p>
      * The accounting is released together with the last reference to this. The handler holds the initial reference, whatever is going
      * to complete the request holds another, and the response that {@link #build()} returns takes that one over and holds it until it is
@@ -257,20 +257,29 @@ public class IncrementalBulkService {
                 logger.warn("failed to serialize the causes of bulk item failures, retaining them as they are", e);
                 return response;
             }
-            final Map<Exception, BytesReference> slices = new IdentityHashMap<>(bounds.size());
+            // one stand-in per distinct cause, so that the items that share a cause still do
+            final Map<Exception, SerializedException> standIns = new IdentityHashMap<>(bounds.size());
             final BulkItemResponse[] compactItems = new BulkItemResponse[items.length];
             for (int i = 0; i < items.length; i++) {
                 final BulkItemResponse item = items[i];
                 if (item.isFailed()) {
-                    final BytesReference serializedCause = slices.computeIfAbsent(item.getFailure().getCause(), cause -> {
+                    final BulkItemResponse.Failure failure = item.getFailure();
+                    final SerializedException standIn = standIns.computeIfAbsent(failure.getCause(), cause -> {
                         final int[] causeBounds = bounds.get(cause);
-                        return serializedCauses.slice(causeBounds[0], causeBounds[1]);
+                        return new SerializedException(serializedCauses.slice(causeBounds[0], causeBounds[1]));
                     });
-                    compactItems[i] = BulkItemResponse.failure(
-                        item.getItemId(),
-                        item.getOpType(),
-                        item.getFailure().withSerializedCause(serializedCause)
+                    // The status cannot be derived from the stand-in, so it is given explicitly. The constructor that takes it leaves
+                    // the sequence number, primary term and aborted flag unset, which is fine since the REST response renders none of
+                    // them, and nothing else reads this response.
+                    final BulkItemResponse.Failure compactFailure = new BulkItemResponse.Failure(
+                        failure.getIndex(),
+                        failure.getId(),
+                        standIn,
+                        failure.getStatus()
                     );
+                    compactFailure.setFailureStoreStatus(failure.getFailureStoreStatus());
+                    compactFailure.setFailureStoreCause(failure.getFailureStoreCause());
+                    compactItems[i] = BulkItemResponse.failure(item.getItemId(), item.getOpType(), compactFailure);
                 } else {
                     compactItems[i] = item;
                 }

@@ -458,7 +458,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             assertTrue(bulkResponse.hasFailures());
             BulkItemResponse[] items = bulkResponse.getItems();
             assertThat(Arrays.stream(items).filter(r -> r.isFailed() == false).count(), equalTo(hits.get()));
-            assertThat(items[items.length - 1].getFailure().getCause(), instanceOf(EsRejectedExecutionException.class));
+            assertThat(cause(items[items.length - 1]), instanceOf(EsRejectedExecutionException.class));
 
             refresh(index);
 
@@ -535,7 +535,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 assertFalse(item.isFailed());
             } else {
                 assertTrue(item.isFailed());
-                assertThat(item.getFailure().getCause().getCause(), instanceOf(EsRejectedExecutionException.class));
+                assertThat(cause(item).getCause(), instanceOf(EsRejectedExecutionException.class));
             }
         }
     }
@@ -625,7 +625,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         for (int i = (int) hits.get(); i < bulkResponse.getItems().length; ++i) {
             BulkItemResponse item = bulkResponse.getItems()[i];
             assertTrue(item.isFailed());
-            assertThat(item.getFailure().getCause().getCause(), instanceOf(EsRejectedExecutionException.class));
+            assertThat(cause(item).getCause(), instanceOf(EsRejectedExecutionException.class));
         }
     }
 
@@ -1108,5 +1108,14 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             }
         }
         throw new AssertionError("IndexShard instance not found for shard " + new ShardId(index, shardId));
+    }
+
+    /**
+     * The cause of a failed item. The handler's response holds it serialized, in a {@link SerializedException} that stands in for it.
+     */
+    private static Throwable cause(BulkItemResponse item) {
+        final Exception standIn = item.getFailure().getCause();
+        assertThat(standIn, instanceOf(SerializedException.class));
+        return standIn.getCause();
     }
 }

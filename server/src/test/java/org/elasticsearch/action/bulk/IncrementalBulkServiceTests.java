@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
@@ -391,7 +392,13 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             assertThat(item.isFailed(), equalTo(expected.isFailed()));
             if (expected.isFailed()) {
                 assertThat(item.getFailure(), not(sameInstance(expected.getFailure())));
-                assertThat(item.getFailure().getCause(), instanceOf(expected.getFailure().getCause().getClass()));
+                // the cause is a stand-in that holds the original serialized, and that unwraps to a copy of it
+                assertThat(item.getFailure().getCause(), instanceOf(SerializedException.class));
+                assertThat(
+                    ExceptionsHelper.unwrapCause(item.getFailure().getCause()),
+                    instanceOf(expected.getFailure().getCause().getClass())
+                );
+                assertThat(item.getFailure().getMessage(), equalTo(expected.getFailure().getMessage()));
                 assertThat(item.getFailure().getStatus(), equalTo(expected.getFailure().getStatus()));
                 // stack traces are never rendered for an item, and are most of the size of a serialized exception
                 for (Throwable t = item.getFailure().getCause(); t != null; t = t.getCause()) {

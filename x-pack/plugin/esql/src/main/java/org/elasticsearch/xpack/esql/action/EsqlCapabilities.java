@@ -5265,7 +5265,7 @@ public class EsqlCapabilities {
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
-         * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
+         * per row and a last line (with {@code complete}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
          * Also covers the body fields {@code max_rows} and {@code max_bytes}, which end the response early, and
          * {@code store}, of which only {@code none} is accepted.
@@ -5350,9 +5350,9 @@ public class EsqlCapabilities {
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
-         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         * for "no filter on this".
          */
-        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+        PARAM_ANY_VALUE,
 
         /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the

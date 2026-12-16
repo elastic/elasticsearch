@@ -98,6 +98,12 @@ import static org.mockito.Mockito.when;
  */
 public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
+    /** For tests in which the cluster state supplier given to the warming listener is never called. */
+    private static final Supplier<ClusterState> UNUSED_CLUSTER_STATE_SUPPLIER = () -> {
+        fail("Cluster state called unexpectedly");
+        return null;
+    };
+
     private static Set<Setting<?>> warmingServiceSettings() {
         return Stream.concat(
             ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream(),
@@ -731,7 +737,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             PlainActionFuture<Void> resume = new PlainActionFuture<>();
             var warmingListener = service.searchRecoveryWarmingListener(
                 new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
-                () -> null, // unused in this test case: re-evaluation is disabled, so the cluster state is never read
+                UNUSED_CLUSTER_STATE_SUPPLIER,
                 randomMockIndexShard(),
                 mockDirectory(),
                 randomNonNegativeLong(),
@@ -784,7 +790,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             final PlainActionFuture<Void> resume = new PlainActionFuture<>();
             final var warmingListener = service.searchRecoveryWarmingListener(
                 new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
-                () -> null, // unused in this test case: re-evaluation is disabled, so the cluster state is never read
+                UNUSED_CLUSTER_STATE_SUPPLIER,
                 indexShard,
                 mockDirectory(),
                 randomNonNegativeLong(),
@@ -829,7 +835,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             final PlainActionFuture<Void> resume = new PlainActionFuture<>();
             final var warmingListener = service.searchRecoveryWarmingListener(
                 new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
-                () -> null, // unused in this test case: re-evaluation is disabled, so the cluster state is never read
+                UNUSED_CLUSTER_STATE_SUPPLIER,
                 indexShard,
                 mockDirectory(),
                 randomNonNegativeLong(),
@@ -862,7 +868,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                         TimeValue.timeValueMillis(randomLongBetween(1, 100_000)),
                         TimeoutContext.RESHARD_SPLIT_TARGET
                     ),
-                    () -> null, // unused in this test case: re-evaluation is disabled, so the cluster state is never read
+                    UNUSED_CLUSTER_STATE_SUPPLIER,
                     randomMockIndexShard(),
                     mockDirectory(),
                     randomNonNegativeLong(),

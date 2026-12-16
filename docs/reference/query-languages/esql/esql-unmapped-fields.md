@@ -94,7 +94,7 @@ Mapped fields are returned as columns as usual. Every unmapped field is returned
 - **Partially mapped fields behave as in `LOAD`.** Where a field is mapped in some of the queried indices only, {{esql}} reads it from the mapping where it exists and from `_source` where it doesn't, as long as the value can be converted to the type of the field. For a field whose type has no implicit conversion from `keyword`, such as `text`, the column is `null` for the documents of an index that doesn't map it, and a warning says so. For the documents of an index that doesn't map the field, the field stays part of `_unmapped_fields` either way, with its value from `_source`.
 
 :::{note}
-`_unmapped_fields` isn't a reserved name. If your query already has a column named `_unmapped_fields`, because the query refers to or creates it, or because a view outputs it, that column is used instead and the unmapped fields aren't returned in it.
+`_unmapped_fields` isn't a reserved name. If your query already has a column named `_unmapped_fields`, because the query refers to or creates it, because a view outputs it, or because an index maps a field of that name, that column is used instead and the unmapped fields aren't returned in it. A mapped field of that name does this for every index in the same `FROM`, and renaming the column doesn't bring the `_unmapped_fields` column back.
 :::
 
 For what `LOAD_ALL` doesn't support, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).
@@ -174,6 +174,8 @@ In addition to the restrictions above, `LOAD_ALL` has these limitations:
 - It supports most commands, and a query that uses another command fails with an error that lists the supported ones.
 - It doesn't apply inside [views](/reference/query-languages/esql/esql-views.md). The setting stops at a view's boundary: `LOAD_ALL` doesn't add an `_unmapped_fields` column to a view, and the query returns `null` with a warning for an unmapped field that the view doesn't output. To load such fields, the view definition must itself `SET unmapped_fields="load"` and reference them. A view definition can't use `LOAD_ALL`. Indices and subqueries next to a view are loaded as usual, with one exception:
   - A view can output a column named `_unmapped_fields` of its own. As for any column of that name in the query, that column is used and no `_unmapped_fields` column is generated, so the indices and subqueries next to the view don't return their unmapped fields in it. Fields that the query names are still loaded as usual.
+- The keys of `_unmapped_fields` are flattened, so a key such as `obj.hid` is one name. To select it with `filter_path`, use a pattern that matches the whole key, for example `values.obj*`: `values.obj.hid` doesn't match it.
+- The text formats (`csv`, `tsv` and `txt`) print the column as Java map text, such as `{obj.hid=h, arr=[1, 2]}`, not as JSON, as they do for [`METADATA _source`](/reference/query-languages/esql/esql-metadata-fields.md). Use the JSON format to get the column as JSON.
 - Reading every unmapped field uses more memory than `LOAD`, especially on documents with many fields or large arrays. If you know which fields you need, name them and use `LOAD`.
 
 ## Unmapped fields and runtime fields [esql-unmapped-fields-vs-runtime-fields]

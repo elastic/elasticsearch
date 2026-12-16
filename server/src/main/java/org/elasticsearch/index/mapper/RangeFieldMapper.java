@@ -53,7 +53,6 @@ import java.net.InetAddress;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -62,6 +61,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.elasticsearch.index.query.RangeQueryBuilder.GTE_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.GT_FIELD;
@@ -763,31 +763,74 @@ public class RangeFieldMapper extends FieldMapper {
         }
     }
 
-    static class BinaryRangesDocValuesField extends CustomDocValuesField {
+    /** All the ranges of a document's range field, encoded into a single binary doc value. */
+    abstract static class BinaryRangesDocValuesField extends CustomDocValuesField {
 
-        // A List in source order, duplicates included, when keeping array order; otherwise a Set, encoded sorted.
-        private final Collection<Range> ranges;
-        private final RangeType rangeType;
-        private final boolean keepArrayOrder;
+        protected final RangeType rangeType;
 
-        BinaryRangesDocValuesField(String name, Range range, RangeType rangeType, boolean keepArrayOrder) {
+        private BinaryRangesDocValuesField(String name, RangeType rangeType) {
             super(name);
             this.rangeType = rangeType;
-            this.keepArrayOrder = keepArrayOrder;
-            ranges = keepArrayOrder ? new ArrayList<>() : new HashSet<>();
-            add(range);
         }
 
-        void add(Range range) {
-            ranges.add(range);
+        /**
+         * A field holding {@code range}, which keeps the ranges added later in source order with duplicates when
+         * {@code keepArrayOrder} is set, and otherwise sorts and deduplicates them.
+         */
+        static BinaryRangesDocValuesField create(String name, Range range, RangeType rangeType, boolean keepArrayOrder) {
+            BinaryRangesDocValuesField field = keepArrayOrder ? new InOrder(name, rangeType) : new Unique(name, rangeType);
+            field.add(range);
+            return field;
         }
+
+        abstract void add(Range range);
+
+        protected abstract BytesRef encode() throws IOException;
 
         @Override
         public BytesRef binaryValue() {
             try {
-                return keepArrayOrder ? rangeType.encodeRangesInOrder(ranges) : rangeType.encodeRanges(ranges);
+                return encode();
             } catch (IOException e) {
                 throw new ElasticsearchException("failed to encode ranges", e);
+            }
+        }
+
+        /** Sorts and deduplicates the ranges, as every index other than a strict columnar one stores them. */
+        private static final class Unique extends BinaryRangesDocValuesField {
+            private final Set<Range> ranges = new HashSet<>();
+
+            Unique(String name, RangeType rangeType) {
+                super(name, rangeType);
+            }
+
+            @Override
+            void add(Range range) {
+                ranges.add(range);
+            }
+
+            @Override
+            protected BytesRef encode() throws IOException {
+                return rangeType.encodeRanges(ranges);
+            }
+        }
+
+        /** Keeps the ranges in source order with duplicates, as strict columnar indices store them. */
+        private static final class InOrder extends BinaryRangesDocValuesField {
+            private final List<Range> ranges = new ArrayList<>();
+
+            InOrder(String name, RangeType rangeType) {
+                super(name, rangeType);
+            }
+
+            @Override
+            void add(Range range) {
+                ranges.add(range);
+            }
+
+            @Override
+            protected BytesRef encode() throws IOException {
+                return rangeType.encodeRangesInOrder(ranges);
             }
         }
     }

@@ -23,13 +23,24 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 
 public enum BinaryRangeUtil {
 
     ;
 
+    /** The most bytes the vint count of ranges takes. */
+    private static final int MAX_RANGE_COUNT_BYTES = 5;
+    /** The most bytes {@link #encodeLong} returns. */
+    private static final int MAX_ENCODED_LONG_BYTES = 9;
+
+    /** Room for the range count and the {@code from} and {@code to} of every range. */
+    private static int maxEncodedLength(int numRanges, int maxBoundBytes) {
+        return MAX_RANGE_COUNT_BYTES + 2 * maxBoundBytes * numRanges;
+    }
+
     static BytesRef encodeIPRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput(5 + (16 * 2) * ranges.size());
+        BytesStreamOutput out = new BytesStreamOutput(maxEncodedLength(ranges.size(), InetAddressPoint.BYTES));
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
             InetAddress fromValue = (InetAddress) range.from;
@@ -53,7 +64,7 @@ public enum BinaryRangeUtil {
         return InetAddressPoint.decode(slice);
     }
 
-    static BytesRef encodeLongRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+    static BytesRef encodeLongRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
         List<RangeFieldMapper.Range> sortedRanges = new ArrayList<>(ranges);
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingLong(range -> ((Number) range.from).longValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingLong(range -> ((Number) range.to).longValue());
@@ -62,8 +73,8 @@ public enum BinaryRangeUtil {
     }
 
     /** Encodes the ranges in the order given, keeping duplicates, where {@link #encodeLongRanges} sorts them. */
-    static BytesRef encodeLongRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput(5 + (9 * 2) * ranges.size());
+    static BytesRef encodeLongRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput(maxEncodedLength(ranges.size(), MAX_ENCODED_LONG_BYTES));
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
             byte[] encodedFrom = encodeLong(((Number) range.from).longValue());
@@ -78,7 +89,7 @@ public enum BinaryRangeUtil {
         return decodeRanges(encodedRanges, RangeType.LONG, BinaryRangeUtil::decodeLong);
     }
 
-    static BytesRef encodeDoubleRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+    static BytesRef encodeDoubleRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
         List<RangeFieldMapper.Range> sortedRanges = new ArrayList<>(ranges);
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingDouble(range -> ((Number) range.from).doubleValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingDouble(range -> ((Number) range.to).doubleValue());
@@ -87,8 +98,8 @@ public enum BinaryRangeUtil {
     }
 
     /** Encodes the ranges in the order given, keeping duplicates, where {@link #encodeDoubleRanges} sorts them. */
-    static BytesRef encodeDoubleRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput(5 + (8 * 2) * ranges.size());
+    static BytesRef encodeDoubleRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput(maxEncodedLength(ranges.size(), Double.BYTES));
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
             byte[] encodedFrom = encodeDouble(((Number) range.from).doubleValue());
@@ -197,7 +208,7 @@ public enum BinaryRangeUtil {
         return out.bytes().toBytesRef();
     }
 
-    static BytesRef encodeFloatRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+    static BytesRef encodeFloatRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
         List<RangeFieldMapper.Range> sortedRanges = new ArrayList<>(ranges);
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingDouble(range -> ((Number) range.from).floatValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingDouble(range -> ((Number) range.to).floatValue());
@@ -206,8 +217,8 @@ public enum BinaryRangeUtil {
     }
 
     /** Encodes the ranges in the order given, keeping duplicates, where {@link #encodeFloatRanges} sorts them. */
-    static BytesRef encodeFloatRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput(5 + (4 * 2) * ranges.size());
+    static BytesRef encodeFloatRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput(maxEncodedLength(ranges.size(), Float.BYTES));
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
             byte[] encodedFrom = encodeFloat(((Number) range.from).floatValue());

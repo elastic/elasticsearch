@@ -545,13 +545,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
-# The two ip entries below have no public issue here: the batch path does not yet support ip fields that index points.
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParitySingle {*type=ip,*field.index=true,*}"
-  issue: ""
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParitySingle {*type=ip,*field.index=absent,*index.index_disabled_by_default=false,*}"
-  issue: ""
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980

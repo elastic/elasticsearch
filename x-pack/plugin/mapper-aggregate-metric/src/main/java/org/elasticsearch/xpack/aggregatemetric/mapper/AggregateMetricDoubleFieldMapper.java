@@ -22,6 +22,9 @@ import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.time.DateMathParser;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfNumbers;
+import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
@@ -30,6 +33,7 @@ import org.elasticsearch.index.fielddata.ScriptDocValues;
 import org.elasticsearch.index.fielddata.ScriptDocValues.DoublesSupplier;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortedNumericDoubleValues;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -43,6 +47,7 @@ import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.mapper.SimpleMappedFieldType;
 import org.elasticsearch.index.mapper.SortedNumericDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.mapper.TimeSeriesParams.MetricType;
@@ -79,6 +84,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
@@ -713,6 +719,9 @@ public class AggregateMetricDoubleFieldMapper extends FieldMapper {
     /** A set of metrics supported */
     private final EnumSet<Metric> metrics;
 
+    /** The metric each relative path of the batch path stands for: one per supported metric, named as the metric. */
+    private final Map<SubFieldPath, Metric> metricsByPath;
+
     /** Deprecated, we default to average or the single metric, if there is only one configured */
     @Deprecated(since = "9.4.0", forRemoval = true)
 
@@ -728,6 +737,7 @@ public class AggregateMetricDoubleFieldMapper extends FieldMapper {
         super(simpleName, mappedFieldType, builderParams);
         this.ignoreMalformed = builder.ignoreMalformed.getValue();
         this.metrics = builder.metrics.getValue();
+        this.metricsByPath = metrics.stream().collect(Collectors.toUnmodifiableMap(m -> SubFieldPath.of(m.name()), m -> m));
         this.metricFieldMappers = metricFieldMappers;
         this.indexSettings = builder.indexSettings;
     }
@@ -875,6 +885,127 @@ public class AggregateMetricDoubleFieldMapper extends FieldMapper {
             delegateFieldMapper.indexValue(context, parsed.getValue());
         }
         context.path().remove();
+    }
+
+    /** The encoder explodes the metrics object into one leaf per metric below the field, such as {@code <field>.min}. */
+    @Override
+    public ColumnGroup resolvesColumnGroup() {
+        return ColumnGroup.SINGLE_OBJECT;
+    }
+
+    /**
+     * Each metric's column is handed to that metric's number mapper, as {@link #parseCreateField} hands it each metric's value, so the
+     * field takes the batch path only where all of those mappers do. A batch whose paths are not exactly the mapped metrics falls back
+     * here: the row path rejects an unknown or unmapped metric, a dotted key, and an object missing a metric. Other unsupported shapes
+     * are refused per batch in {@link #mapColumnGroupBatch}.
+     */
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        if (relativePaths.isEmpty() == false && metricsByPath.keySet().equals(relativePaths) == false) {
+            return false;
+        }
+        for (NumberFieldMapper metricFieldMapper : metricFieldMappers.values()) {
+            if (metricFieldMapper.supportsColumnarParse(indexSettings, Set.of()) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Makes the checks {@link #parseCreateField} makes itself on every document of the batch, then hands each metric's column to its
+     * number mapper, which parses and indexes the values as it does for the row path's {@link NumberFieldMapper#value} and
+     * {@link NumberFieldMapper#indexValue}.
+     *
+     * <p>Any document the row path would reject raises an exception, falling the whole batch back to the row path — the only path
+     * that can record a malformed value in {@code _ignored_source}, or raise the per-document parse error when {@code ignore_malformed}
+     * is off.
+     */
+    @Override
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
+        final EnumMap<Metric, EscfColumn> columnsByMetric = new EnumMap<>(Metric.class);
+        for (int k = 0; k < relativePaths.length; k++) {
+            final Metric metric = metricsByPath.get(relativePaths[k]);
+            if (metric == null) {
+                throw unsupported("column group has unexpected sub-field path " + relativePaths[k]);
+            }
+            if (columnsByMetric.put(metric, columns[k]) != null) {
+                throw unsupported("column group has duplicate [" + metric + "] key");
+            }
+        }
+        if (columns.length == 0) {
+            return;
+        }
+        if (columnsByMetric.size() != metrics.size()) {
+            throw unsupported("column group must contain all metrics " + metrics);
+        }
+        validateColumns(columnsByMetric, columns[0].docCount());
+        for (Map.Entry<Metric, EscfColumn> entry : columnsByMetric.entrySet()) {
+            metricFieldMappers.get(entry.getKey()).mapColumnBatch(ctx, entry.getValue());
+        }
+    }
+
+    /**
+     * The checks of {@link #parseCreateField} that its number mappers do not make: every document with the field has all metrics, each
+     * a number, the max is not below the min, and the value count is not negative. The number mappers then parse each value as for the
+     * row path.
+     */
+    private void validateColumns(EnumMap<Metric, EscfColumn> columnsByMetric, int docCount) {
+        final EnumMap<Metric, Function<String, RuntimeException>> errors = new EnumMap<>(Metric.class);
+        for (Metric metric : columnsByMetric.keySet()) {
+            errors.put(metric, message -> unsupported("[" + metric + "] " + message));
+        }
+        final EscfColumn minColumn = columnsByMetric.get(Metric.min);
+        final EscfColumn maxColumn = columnsByMetric.get(Metric.max);
+        final EscfColumn valueCountColumn = columnsByMetric.get(Metric.value_count);
+        for (int row = 0; row < docCount; row++) {
+            int presentMetrics = 0;
+            for (EscfColumn column : columnsByMetric.values()) {
+                if (column.isPresent(row)) {
+                    presentMetrics++;
+                }
+            }
+            if (presentMetrics == 0) {
+                continue;
+            }
+            if (presentMetrics != columnsByMetric.size()) {
+                throw unsupported("in document [" + row + "] must contain all metrics " + metrics);
+            }
+            // parseCreateField demands a number for each metric before its number mapper parses it, so no string or null is coerced.
+            for (Map.Entry<Metric, EscfColumn> entry : columnsByMetric.entrySet()) {
+                EscfNumbers.doubleValue(entry.getValue(), row, errors.get(entry.getKey()));
+            }
+            if (minColumn != null && maxColumn != null) {
+                final double min = EscfNumbers.doubleValue(minColumn, row, errors.get(Metric.min));
+                final double max = EscfNumbers.doubleValue(maxColumn, row, errors.get(Metric.max));
+                if (max < min) {
+                    throw unsupported("in document [" + row + "] max value cannot be smaller than min value");
+                }
+            }
+            if (valueCountColumn != null && EscfNumbers.longValue(valueCountColumn, row, errors.get(Metric.value_count)) < 0) {
+                throw unsupported("in document [" + row + "] [" + Metric.value_count + "] cannot be a negative number");
+            }
+        }
+    }
+
+    /**
+     * Handles the leaf at the field's own path, which the encoder produces for {@code {"field": null}}. A null value indexes nothing,
+     * so an all-null column emits no output column; every other value form there, such as an empty object, is malformed or
+     * multi-valued and belongs to the row path.
+     */
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
+        final PresentDocIterator presentDocs = column.presentDocs();
+        for (int row = presentDocs.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = presentDocs.nextDoc()) {
+            if (column.isNull(row) == false) {
+                throw unsupported("at own path uses an unsupported value form for columnar batch indexing");
+            }
+        }
+    }
+
+    private UnsupportedOperationException unsupported(String message) {
+        return new UnsupportedOperationException(CONTENT_TYPE + " [" + fullPath() + "] " + message);
     }
 
     @Override

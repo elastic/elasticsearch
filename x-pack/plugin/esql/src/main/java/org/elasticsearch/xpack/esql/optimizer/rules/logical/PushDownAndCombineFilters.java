@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -63,6 +64,72 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         super(OptimizerRules.TransformDirection.DOWN);
     }
 
+    /**
+     * Narrow post-substitution pass: skips untouched already-optimized subtrees (those with
+     * {@code optimized() == true} other than the root) and pushes filters only past the operators
+     * exposed by sub-plan substitution ({@code Filter}, {@code Eval}, {@code Project}, {@code OrderBy},
+     * {@code Join}).
+     */
+    public static ParameterizedRule<LogicalPlan, LogicalPlan, LogicalOptimizerContext> postSubstitution() {
+        return new ParameterizedRule<>() {
+            @Override
+            public String name() {
+                return "PostSubstitutionFilterPushdown";
+            }
+
+            @Override
+            public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext ctx) {
+                return plan.transformDownSkipBranch((node, skipBranch) -> {
+                    // SubPlans.rewritePieces marks only the root node optimized; untouched subtrees keep
+                    // optimized() == true from the initial pass, while newly substituted/rebuilt nodes do not.
+                    if (node != plan && node.optimized()) {
+                        skipBranch.set(true);
+                        return node;
+                    }
+                    return node instanceof Filter filter ? rulePostSubstitution(filter, ctx) : node;
+                });
+            }
+        };
+    }
+
+    private static LogicalPlan rulePostSubstitution(Filter filter, LogicalOptimizerContext ctx) {
+        LogicalPlan child = filter.child();
+        if (child instanceof Filter f) {
+            return f.with(Predicates.combineAnd(List.of(f.condition(), filter.condition())));
+        } else if (child instanceof Eval eval) {
+            return pushDownPastEval(filter, eval);
+        } else if (child instanceof Project) {
+            return PushDownUtils.pushDownPastProject(filter);
+        } else if (child instanceof OrderBy orderBy) {
+            return orderBy.replaceChild(filter.with(orderBy.child(), filter.condition()));
+        } else if (child instanceof Join join) {
+            return pushDownPastJoin(filter, join, ctx.foldCtx());
+        }
+        return filter;
+    }
+
+    private static LogicalPlan pushDownPastEval(Filter filter, Eval eval) {
+        // Don't push if Filter (still) contains references to Eval's fields.
+        // Account for simple aliases in the Eval, though - these shouldn't stop us.
+        AttributeMap.Builder<Expression> aliasesBuilder = AttributeMap.builder();
+        for (Alias alias : eval.fields()) {
+            aliasesBuilder.put(alias.toAttribute(), alias.child());
+        }
+        AttributeMap<Expression> evalAliases = aliasesBuilder.build();
+
+        Function<Expression, Expression> resolveRenames = expr -> expr.transformDown(ReferenceAttribute.class, r -> {
+            Expression resolved = evalAliases.resolve(r, null);
+            // Avoid resolving to an intermediate attribute that only lives inside the Eval - only replace if the attribute existed
+            // before the Eval.
+            if (resolved instanceof Attribute && eval.inputSet().contains(resolved)) {
+                return resolved;
+            }
+            return r;
+        });
+
+        return maybePushDownPastUnary(filter, eval, evalAliases::containsKey, resolveRenames);
+    }
+
     @Override
     protected LogicalPlan rule(Filter filter, LogicalOptimizerContext ctx) {
         LogicalPlan plan = filter;
@@ -77,25 +144,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // combine nodes into a single Filter with updated ANDed condition
             plan = f.with(Predicates.combineAnd(List.of(f.condition(), condition)));
         } else if (child instanceof Eval eval) {
-            // Don't push if Filter (still) contains references to Eval's fields.
-            // Account for simple aliases in the Eval, though - these shouldn't stop us.
-            AttributeMap.Builder<Expression> aliasesBuilder = AttributeMap.builder();
-            for (Alias alias : eval.fields()) {
-                aliasesBuilder.put(alias.toAttribute(), alias.child());
-            }
-            AttributeMap<Expression> evalAliases = aliasesBuilder.build();
-
-            Function<Expression, Expression> resolveRenames = expr -> expr.transformDown(ReferenceAttribute.class, r -> {
-                Expression resolved = evalAliases.resolve(r, null);
-                // Avoid resolving to an intermediate attribute that only lives inside the Eval - only replace if the attribute existed
-                // before the Eval.
-                if (resolved instanceof Attribute && eval.inputSet().contains(resolved)) {
-                    return resolved;
-                }
-                return r;
-            });
-
-            plan = maybePushDownPastUnary(filter, eval, evalAliases::containsKey, resolveRenames);
+            plan = pushDownPastEval(filter, eval);
         } else if (child instanceof RegexExtract re) {
             // Push down filters that do not rely on attributes created by RegexExtract
             var attributes = AttributeSet.of(Expressions.asAttributes(re.extractedFields()));

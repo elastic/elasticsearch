@@ -302,17 +302,17 @@ public class ClusterInfoSimulator {
 
     public ClusterInfo getClusterInfo() {
         return allocation.clusterInfo()
-            .updateWith(
-                leastAvailableSpaceUsage,
-                mostAvailableSpaceUsage,
-                shardSizes,
-                Map.of(),
-                computeNodeHeapMetrics(),
-                estimatedShardHeapUsages,
-                shardMovementWriteLoadSimulator.simulatedNodeUsageStatsForThreadPools(),
-                shardMoveNodeCacheCommitmentSimulator.getShardCacheRequirements(),
-                shardMoveNodeCacheCommitmentSimulator.getSimulatedNodeCacheSizeAndCommitments()
-            );
+            .toBuilder()
+            .leastAvailableSpaceUsage(leastAvailableSpaceUsage)
+            .mostAvailableSpaceUsage(mostAvailableSpaceUsage)
+            .shardSizes(shardSizes)
+            // reserved space is already deducted from the simulated disk usage, see getAdjustedDiskSpace
+            .reservedSpace(Map.of())
+            .nodeHeapMetrics(computeNodeHeapMetrics())
+            .nodeUsageStatsForThreadPools(shardMovementWriteLoadSimulator.simulatedNodeUsageStatsForThreadPools())
+            .shardCacheRequirements(shardMoveNodeCacheCommitmentSimulator.getShardCacheRequirements())
+            .nodeCacheSizeAndCommitments(shardMoveNodeCacheCommitmentSimulator.getSimulatedNodeCacheSizeAndCommitments())
+            .build();
     }
 
 }

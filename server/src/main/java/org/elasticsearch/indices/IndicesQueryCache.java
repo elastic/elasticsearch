@@ -340,17 +340,22 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         cache.cleanUp();
     }
 
+    /**
+     * Removes the entries of closed segments. Lucene only marks them when a segment closes, so they keep their heap and count in the
+     * stats until this runs. {@link IndicesService} calls it every {@code indices.cache.cleanup_interval}.
+     */
+    public void cleanUp() {
+        cache.cleanUp();
+    }
+
     @Override
     public void close() {
         assert shardKeyMap.size() == 0 : shardKeyMap.size();
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): restore after hook migration
-        // assert shardStats.isEmpty() : shardStats.keySet();
-        // assert stats2.isEmpty() : stats2;
         assert cache.inFlightPopulations.isEmpty() : cache.inFlightPopulations;
-
-        // Entries of closed segments stay in the cache until cleanUp() runs, so clear() reclaims them and their queries. This runs once
-        // the node has closed all shards, so no search can race with clear(), which resets the stats without a lock.
-        cache.clear();
+        // all shards are closed, so this removes every entry
+        cache.cleanUp();
+        assert shardStats.isEmpty() : shardStats.keySet();
+        assert stats2.isEmpty() : stats2;
     }
 
     private static class Stats implements Cloneable {
@@ -403,16 +408,9 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         }
     }
 
-    private static boolean empty(Stats stats) {
-        if (stats == null) {
-            return true;
-        }
-        return stats.cacheSize == 0 && stats.ramBytesUsed == 0;
-    }
-
     public void onClose(ShardId shardId) {
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): restore after hook migration
-        // assert empty(shardStats.get(shardId));
+        // The shard's entries can still be in the cache until the next cleanUp(), so its stats may not be empty yet. Their evictions
+        // update stats2 after this, which close() checks.
         shardStats.remove(shardId);
     }
 
@@ -446,23 +444,9 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             return shardStats.computeIfAbsent(shardId, Stats::new);
         }
 
-        // It's ok to not protect these callbacks by a lock since it is
-        // done in LRUQueryCache
-        @Override
-        protected void onClear() {
-            super.onClear();
-            for (Stats stats : shardStats.values()) {
-                // don't throw away hit/miss
-                stats.cacheSize = 0;
-                stats.ramBytesUsed = 0;
-            }
-            stats2.clear();
-            sharedRamBytesUsed = 0;
-        }
-
         // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523):
         // these hooks now fire per (segment, query); shard QueryCacheStats and sharedRam
-        // can over/undercount; close() / onClose asserts depend on that.
+        // can over/undercount.
         @Override
         protected void onQueryCache(Query filter, long ramBytesUsed) {
             super.onQueryCache(filter, ramBytesUsed);

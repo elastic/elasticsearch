@@ -122,6 +122,14 @@ public class EqlSearchRequestTests extends AbstractBWCSerializationTestCase<EqlS
         assertArrayEquals(new String[] { "logs-0001" }, received.originalIndices());
     }
 
+    public void testTurningOffTheSourceIsCoordinatorLocal() throws IOException {
+        EqlSearchRequest request = createTestInstance();
+        assertTrue(request.fetchSource());
+        assertTrue(copyInstance(request).fetchSource());
+        request.fetchSource(false);
+        expectThrows(AssertionError.class, () -> copyInstance(request));
+    }
+
     @Override
     protected Writeable.Reader<EqlSearchRequest> instanceReader() {
         return EqlSearchRequest::new;

@@ -93,6 +93,47 @@ public class NodeHeapUsageCalculatorTests extends ESTestCase {
         assertThat(result.nonShardHeapUsage(), equalTo(nonShardHeapUsage));
     }
 
+    public void testLargestIndexHeapIsUsedWhenShardsOfAnIndexDisagree() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shard0 = new ShardId(index, 0);
+        final ShardId shard1 = new ShardId(index, 1);
+
+        // A mapping update may not have reached every shard yet, so the shards report different index heap.
+        final var result = NodeHeapUsageCalculator.calculateForShardEstimates(
+            0L,
+            new ShardHeapUsageEstimates(
+                Map.of(shard0, new ShardAndIndexHeapUsage(10L, 100L, 5L), shard1, new ShardAndIndexHeapUsage(20L, 150L, 7L)),
+                ShardAndIndexHeapUsage.ZERO
+            )
+        );
+
+        assertThat(result.hostedShardsHeapUsage(), equalTo(180L)); // 10 + 20 + max(100, 150)
+    }
+
+    public void testLargestIndexHeapIsUsedForMissingAndStaleShardMetricsOnOtherNodes() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shard0 = new ShardId(index, 0);
+        final ShardId shard1 = new ShardId(index, 1);
+        final ShardId shard2 = new ShardId(index, 2);
+        final ClusterState clusterState = clusterStateWithStartedShards(
+            Map.of("node-a", DiscoveryNodeRole.INDEX_ROLE, "node-b", DiscoveryNodeRole.INDEX_ROLE),
+            Map.of(shard0, "node-a", shard1, "node-b", shard2, "node-b")
+        );
+
+        final var result = NodeHeapUsageCalculator.calculateForRoutingNodes(
+            clusterState,
+            50L,
+            new ShardHeapUsageEstimates(
+                Map.of(shard0, new ShardAndIndexHeapUsage(10L, 150L, 5L), shard1, new ShardAndIndexHeapUsage(20L, 100L, 7L)),
+                new ShardAndIndexHeapUsage(30L, 10L, 3L)
+            )
+        );
+
+        // Node B's shards have an older index estimate or no metrics, but both nodes are charged the largest reported index heap.
+        assertThat(result.nodeHeapEstimates().get("node-a"), equalTo(new NodeHeapEstimates(215L, 160L, 50L)));
+        assertThat(result.nodeHeapEstimates().get("node-b"), equalTo(new NodeHeapEstimates(250L, 200L, 50L)));
+    }
+
     public void testRoutingNodeCalculationIgnoresInactiveShards() {
         final ShardId shard = new ShardId(new Index("index", "uuid"), 0);
         final long nonShardHeapUsage = 50L;

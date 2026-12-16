@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.TemporalInference;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
 
@@ -34,6 +35,7 @@ import java.io.InputStream;
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Deque;
 import java.util.EnumSet;
@@ -95,8 +97,11 @@ public class NdJsonSchemaInferrer {
     private final CircuitBreaker breaker;
     private long reservedBytes = 0;
 
-    private NdJsonSchemaInferrer(int maxFields, DateFormatter dateFormatter, CircuitBreaker breaker) {
+    private final int maxRecordBytes;
+
+    private NdJsonSchemaInferrer(int maxFields, DateFormatter dateFormatter, CircuitBreaker breaker, int maxRecordBytes) {
         this.maxFields = maxFields;
+        this.maxRecordBytes = maxRecordBytes;
         this.dateFormatter = dateFormatter != null ? dateFormatter : STRICT_DATE_OPTIONAL_TIME;
         this.breaker = breaker;
     }
@@ -163,7 +168,11 @@ public class NdJsonSchemaInferrer {
         return inferSampledSchema(inputStream, maxLines, maxFields, datetimeFormatter, breaker, new ArrayList<>());
     }
 
-    /** As above, reporting every within-sample widen worth surfacing to the user into {@code widenings}. */
+    /**
+     * As above, reporting every within-sample widen worth surfacing to the user into {@code widenings}. Lines are held to
+     * the default record limit. Planning-time inference uses this form, because the query's {@code external_max_record_size}
+     * is not known there, so with a non-default limit it can skip or keep different lines than the read does.
+     */
     public static SampledSchema inferSampledSchema(
         InputStream inputStream,
         int maxLines,
@@ -172,7 +181,31 @@ public class NdJsonSchemaInferrer {
         CircuitBreaker breaker,
         List<Widening> widenings
     ) throws IOException {
-        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker);
+        return inferSampledSchema(
+            inputStream,
+            maxLines,
+            maxFields,
+            datetimeFormatter,
+            breaker,
+            widenings,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES
+        );
+    }
+
+    /**
+     * As above, with the record limit the read honours ({@code external_max_record_size}). A line over it is skipped, as
+     * the read skips or refuses it, and the lines after it are still sampled.
+     */
+    public static SampledSchema inferSampledSchema(
+        InputStream inputStream,
+        int maxLines,
+        int maxFields,
+        DateFormatter datetimeFormatter,
+        CircuitBreaker breaker,
+        List<Widening> widenings,
+        int maxRecordBytes
+    ) throws IOException {
+        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker, maxRecordBytes);
         try {
             List<Attribute> schema = inferrer.doInferSchema(inputStream, maxLines, widenings);
             return new SampledSchema(schema, inferrer.lineCount);
@@ -189,14 +222,21 @@ public class NdJsonSchemaInferrer {
     private List<Attribute> doInferSchema(InputStream inputStream, int maxLines, List<Widening> widenings) throws IOException {
         this.widenings = widenings;
         FieldInfo root = new FieldInfo(null, null);
-        NdJsonUtils.LineTerminatorTrackingStream tracking = new NdJsonUtils.LineTerminatorTrackingStream(inputStream);
-        JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(tracking);
-        try {
-            while (lineCount < maxLines) {
+        LineReader lines = new LineReader(inputStream);
+        // One line is one record, parsed from its own first byte, as the decoder does after a failure. A line that
+        // fails, or does not hold exactly one record, therefore cannot reach the line after it.
+        while (lineCount < maxLines && lines.next()) {
+            if (lines.tooLong) {
+                logger.debug("NDJSON line over the record limit [{}] skipped at line {}", maxRecordBytes, lineCount);
+                continue;
+            }
+            if (lines.isBlank()) {
+                continue;
+            }
+            boolean accepted = false;
+            try (JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(lines.line, 0, lines.length)) {
                 try {
-                    if (parser.nextToken() == null) {
-                        break; // End of stream
-                    }
+                    parser.nextToken();
                 } catch (JsonParseException | StreamConstraintsException e) {
                     // Schema inference is a best-effort sampling pass: malformed lines here are
                     // safe to skip because every such line will be re-encountered during the
@@ -211,53 +251,227 @@ public class NdJsonSchemaInferrer {
                     // the fields it introduced are discarded, so it contributes no columns to the sample,
                     // and the slice read is where it either fails the query or drops with a warning.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);
-                    inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                    parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
                     continue;
                 }
 
                 int lineStart = fields.size();
+                beginRecord();
                 try {
                     inferObjectSchema(parser, root);
-                    lineCount++;
+                    if (parser.nextToken() == null) {
+                        lineCount++;
+                        accepted = true;
+                    } else {
+                        // Another value follows the record on its line. The slice read drops the whole line, so the
+                        // sample must not keep the columns of its first record either.
+                        logger.debug("Mis-framed NDJSON at line {}: more than one value on a line", lineCount);
+                        rollbackRecord(lineStart);
+                    }
                 } catch (JsonParseException | StreamConstraintsException e) {
                     // See comment above: deferred to the slice read for policy-driven handling.
                     logger.debug("Malformed NDJSON at line {}: {}", lineCount, e);
-                    discardFieldsFrom(lineStart);
-                    inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                    parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                    rollbackRecord(lineStart);
                 } catch (FieldCapExceeded e) {
                     // Fields are created while the line is still being parsed, so the line that crossed the cap may
-                    // yet turn out to be malformed. Only a well-formed line fails inference; a malformed one is
-                    // skipped like any other, without its fields counting toward the cap.
-                    if (restOfRecordParses(parser)) {
+                    // yet turn out to be malformed or mis-framed. Only a well-formed, well-framed line fails
+                    // inference; any other is skipped like it is by the read, without its fields counting toward the cap.
+                    if (restOfRecordParses(parser) && endsTheLine(parser)) {
                         // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that every
                         // rail keeps the message, and the same refusal CSV, TSV and Parquet give.
                         throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
                     }
-                    logger.debug("Malformed NDJSON at line {} past the field cap", lineCount);
-                    discardFieldsFrom(lineStart);
-                    inputStream = NdJsonUtils.moveToNextLine(parser, tracking);
-                    parser = NdJsonUtils.JSON_FACTORY.createParser(inputStream);
+                    logger.debug("Malformed or mis-framed NDJSON at line {} past the field cap", lineCount);
+                    rollbackRecord(lineStart);
                 }
+            }
 
-                // Mark fields we haven't seen in this round as nullable
+            // Only an accepted line makes the fields it lacks nullable: a rejected line is not a row of the read.
+            if (accepted) {
                 for (int i = 0; i < fields.size(); i++) {
                     if (fieldsSeen.get(i) == false) {
                         fields.get(i).nullable = true;
                     }
                 }
-                fieldsSeen.clear();
-
             }
-        } finally {
-            parser.close();
+            fieldsSeen.clear();
         }
 
         // Convert FieldInfo map to Attribute list
         List<Attribute> attributes = new ArrayList<>();
         buildSchema(root, attributes);
         return attributes;
+    }
+
+    /** Whether nothing but end of input follows the parser's current token. */
+    private static boolean endsTheLine(JsonParser parser) throws IOException {
+        try {
+            return parser.nextToken() == null;
+        } catch (JsonParseException | StreamConstraintsException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Reads one line at a time. A line ends at {@code '\n'}, {@code '\r'} or {@code "\r\n"}, as it does for the splitter
+     * and the decoder. The blanks around a record are dropped, because the decoder measures a record from just after
+     * its opening brace to its closing one, so blanks outside it do not count towards the limit, and the same lines are
+     * excluded here. The line buffer is charged to the breaker as it grows. A line over the record limit is not
+     * buffered: it is drained to its terminator and flagged {@link #tooLong}, so the lines after it are still read.
+     */
+    private final class LineReader {
+        private final InputStream in;
+        private final byte[] chunk = new byte[8 * 1024];
+        private int pos;
+        private int limit;
+        private boolean eof;
+        private boolean skipLf;
+        // One more than the limit, for the opening brace the decoder does not count.
+        private final int maxLineBytes = (int) Math.min(maxRecordBytes + 1L, Integer.MAX_VALUE - 8L);
+        private byte[] line = new byte[0];
+        private int length;
+        /** End of the record in {@link #line}: the blanks after it are buffered but not part of it. */
+        private int contentEnd;
+        /** A run of blanks outgrew the limit, so nothing but the end of the line can follow it in a record. */
+        private boolean blankOverflow;
+        private boolean tooLong;
+
+        LineReader(InputStream in) {
+            this.in = in;
+        }
+
+        private boolean fill() throws IOException {
+            while (pos == limit) {
+                if (eof) {
+                    return false;
+                }
+                int n = in.read(chunk, 0, chunk.length);
+                if (n < 0) {
+                    eof = true;
+                    return false;
+                }
+                pos = 0;
+                limit = n;
+            }
+            return true;
+        }
+
+        /** Loads the next line into {@link #line}, or returns false when the input is exhausted. */
+        boolean next() throws IOException {
+            length = 0;
+            contentEnd = 0;
+            blankOverflow = false;
+            tooLong = false;
+            if (skipLf) {
+                skipLf = false;
+                if (fill() && chunk[pos] == '\n') {
+                    pos++;
+                }
+            }
+            if (fill() == false) {
+                return false;
+            }
+            while (fill()) {
+                int start = pos;
+                while (pos < limit && chunk[pos] != '\n' && chunk[pos] != '\r') {
+                    pos++;
+                }
+                append(start, pos - start);
+                if (pos < limit) {
+                    skipLf = chunk[pos++] == '\r';
+                    length = contentEnd;
+                    return true;
+                }
+            }
+            length = contentEnd;
+            return true;
+        }
+
+        private void append(int from, int count) {
+            for (int i = from; i < from + count && tooLong == false; i++) {
+                byte b = chunk[i];
+                boolean blank = b == ' ' || b == '\t';
+                if (blank && (length == 0 || blankOverflow)) {
+                    continue;
+                }
+                // Blanks are buffered as they were, so one that is followed by more of the record is copied as it was: a
+                // raw tab inside a string must still be rejected by the parser. A run that no longer leaves room for
+                // another byte of the record within the limit is not buffered: only the end of the line may follow it,
+                // and the blanks before that are not part of the record.
+                if (length + 1L > maxLineBytes) {
+                    if (blank) {
+                        blankOverflow = true;
+                    } else {
+                        tooLong = true;
+                        length = 0;
+                        contentEnd = 0;
+                    }
+                    continue;
+                }
+                if (blank == false && blankOverflow) {
+                    tooLong = true;
+                    length = 0;
+                    contentEnd = 0;
+                    continue;
+                }
+                if (length + 1 > line.length) {
+                    int grown = (int) Math.min(Math.max(256L, line.length * 2L), maxLineBytes);
+                    charge(grown - line.length);
+                    line = Arrays.copyOf(line, grown);
+                }
+                line[length++] = b;
+                if (blank == false) {
+                    contentEnd = length;
+                }
+            }
+        }
+
+        boolean isBlank() {
+            return length == 0;
+        }
+    }
+
+    /** A field's state before the current record first changed it, so a rejected record can be undone. */
+    private record FieldSnapshot(
+        FieldInfo field,
+        EnumSet<DataType> types,
+        boolean isArray,
+        boolean nullable,
+        DataType runningType,
+        boolean sawPrecisionLosingLong
+    ) {
+        void restore() {
+            field.types.clear();
+            field.types.addAll(types);
+            field.isArray = isArray;
+            field.nullable = nullable;
+            field.runningType = runningType;
+            field.sawPrecisionLosingLong = sawPrecisionLosingLong;
+        }
+    }
+
+    private final List<FieldSnapshot> journal = new ArrayList<>();
+    private int recordEpoch;
+    private int wideningsAtRecordStart;
+
+    private void beginRecord() {
+        recordEpoch++;
+        journal.clear();
+        wideningsAtRecordStart = widenings.size();
+    }
+
+    /**
+     * Undoes the current record: what it did to columns that already existed, the widenings it reported, and the
+     * columns it created. A record the read drops must leave no trace in the sample.
+     */
+    private void rollbackRecord(int lineStart) {
+        for (int i = journal.size() - 1; i >= 0; i--) {
+            journal.get(i).restore();
+        }
+        journal.clear();
+        if (widenings.size() > wideningsAtRecordStart) {
+            widenings.subList(wideningsAtRecordStart, widenings.size()).clear();
+        }
+        discardFieldsFrom(lineStart);
     }
 
     /**
@@ -357,6 +571,7 @@ public class NdJsonSchemaInferrer {
     private void inferValueSchema(JsonParser parser, FieldInfo field) throws IOException {
         switch (parser.currentToken()) {
             case START_ARRAY -> {
+                field.journal();
                 field.isArray = true;
                 while (parser.nextToken() != JsonToken.END_ARRAY) {
                     inferValueSchema(parser, field);
@@ -386,7 +601,10 @@ public class NdJsonSchemaInferrer {
             } // conservative size
             case VALUE_NUMBER_FLOAT -> field.addType(DataType.DOUBLE, lineCount + 1, parser::getText); // conservative size
             case VALUE_TRUE, VALUE_FALSE -> field.addType(DataType.BOOLEAN, lineCount + 1, parser::getText);
-            case VALUE_NULL -> field.nullable = true;
+            case VALUE_NULL -> {
+                field.journal();
+                field.nullable = true;
+            }
             // Ignore all other events
         }
     }
@@ -492,6 +710,15 @@ public class NdJsonSchemaInferrer {
          * there, since every value round-trips through double exactly. See {@link #addLongType}.
          */
         boolean sawPrecisionLosingLong;
+        private int journaledEpoch = -1;
+
+        /** Saves this field's state the first time the current record changes it. */
+        void journal() {
+            if (journaledEpoch != recordEpoch) {
+                journaledEpoch = recordEpoch;
+                journal.add(new FieldSnapshot(this, EnumSet.copyOf(types), isArray, nullable, runningType, sawPrecisionLosingLong));
+            }
+        }
 
         FieldInfo(FieldInfo parent, String name) {
             // fields holds the root too, so this admits exactly maxFields fields below it.
@@ -562,6 +789,7 @@ public class NdJsonSchemaInferrer {
          * {@code JsonParser} stays positioned on the current token for the whole call.
          */
         void addType(DataType type, int row, CheckedSupplier<String, IOException> value) throws IOException {
+            journal();
             fieldsSeen.set(idx);
             if (types.add(type) == false) {
                 return;
@@ -609,6 +837,7 @@ public class NdJsonSchemaInferrer {
          * field is already settled on {@code LONG}.
          */
         void addLongType(int row, long longValue, CheckedSupplier<String, IOException> value) throws IOException {
+            journal();
             fieldsSeen.set(idx);
             boolean precisionLatchJustSet = false;
             if (sawPrecisionLosingLong == false) {

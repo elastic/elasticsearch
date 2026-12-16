@@ -1783,13 +1783,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         // hold for the shard's primary term (any update to it goes through the same synchronized
         // path), but Shard doesn't currently expose it, so that part isn't asserted here.
         final Shard shard = indicesService.getShardOrNull(shardRouting.shardId());
+        final IndexShardState shardState = shard == null ? null : shard.state();
         assert shard == null || shard.routingEntry().isSameAllocation(shardRouting)
             : "found shard for different allocation despite live ticket: " + shard.routingEntry() + " vs " + shardRouting;
-        assert shard == null
-            || shard.state() == IndexShardState.CREATED
-            || shard.state() == IndexShardState.RECOVERING
-            || shard.state() == IndexShardState.POST_RECOVERY
-            : "found shard in unexpected state despite live ticket: " + shardRouting + " in state " + shard.state();
+        // IndicesService can close without clearing the ticket (e.g. node stop).
+        assert shardState != IndexShardState.STARTED
+            : "found shard in unexpected state despite live ticket: " + shardRouting + " in state " + shardState;
 
         final FailureStrategy finalStrategy;
         if (failureStrategy == FailureStrategy.RETRY) {

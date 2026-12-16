@@ -156,8 +156,6 @@ public class IndicesServiceCloseTests extends ESTestCase {
         assertEquals(0, indicesService.indicesRefCount.refCount());
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): passes only because the IndicesQueryCache close/onClose
-    // asserts are commented out. Closed shards keep their entries until LRUQueryCache#cleanUp() runs, so close leaves shardStats non-empty.
     public void testCloseAfterRequestHasUsedQueryCache() throws Exception {
         Node node = startNode();
         IndicesService indicesService = node.injector().getInstance(IndicesService.class);
@@ -193,10 +191,11 @@ public class IndicesServiceCloseTests extends ESTestCase {
 
         node.close();
         assertEquals(0, indicesService.indicesRefCount.refCount());
-        assertEquals(0L, cache.getStats(shard.shardId(), () -> 0L).getCacheSize());
+        // the shard's stats are gone once it closes, so check the Lucene cache itself
+        assertEquals(0L, cache.getCache().getCacheSize());
+        assertEquals(0L, cache.getCache().ramBytesUsed());
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testCloseAfterRequestHasUsedQueryCache.
     public void testCloseWhileOngoingRequestUsesQueryCache() throws Exception {
         Node node = startNode();
         IndicesService indicesService = node.injector().getInstance(IndicesService.class);
@@ -231,7 +230,9 @@ public class IndicesServiceCloseTests extends ESTestCase {
 
         searcher.close();
         assertEquals(0, indicesService.indicesRefCount.refCount());
-        assertEquals(0L, cache.getStats(shard.shardId(), () -> 0L).getCacheSize());
+        // the shard's stats are gone once it closes, so check the Lucene cache itself
+        assertEquals(0L, cache.getCache().getCacheSize());
+        assertEquals(0L, cache.getCache().ramBytesUsed());
     }
 
     public void testCloseWhileOngoingRequestUsesRequestCache() throws Exception {

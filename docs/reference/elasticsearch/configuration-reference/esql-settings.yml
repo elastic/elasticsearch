@@ -1,0 +1,88 @@
+# Renders the ES|QL settings page. Schema:
+# https://github.com/elastic/docs-builder/blob/main/docs/syntax/automated_settings.md
+
+product: Elasticsearch
+collection: ES|QL settings
+id: esql-settings
+page_description: |
+  These settings cap how many rows an {{esql}} query returns. To update a dynamic cluster setting, refer to [Elastic Stack settings](docs-content://deploy-manage/stack-settings.md). For how a query without `LIMIT` is capped, refer to [Result set size limit](/reference/query-languages/esql/limitations.md#esql-max-rows).
+
+groups:
+  - group: Result size
+    id: esql-result-size-settings
+    example: |
+      ```console
+      PUT _cluster/settings
+      {
+        "persistent": {
+          "esql.query.result_truncation_default_size": 500
+        }
+      }
+      ```
+    settings:
+      - setting: esql.query.result_truncation_default_size
+        id: esql-query-result-truncation-default-size
+        description: |
+          Sets how many rows an {{esql}} query returns when it has no `LIMIT`. This includes a `TS` query that has no `STATS`, such as `TS metrics-*`. This is a dynamic cluster setting. Allowed values are `1` to `10000`.
+        datatype: integer
+        type: dynamic
+        default: 1000
+        applies_to:
+          stack: ga
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.result_truncation_max_size
+        id: esql-query-result-truncation-max-size
+        description: |
+          Sets the highest `LIMIT` an {{esql}} query can return. This includes a `TS` query that has no `STATS`, such as `TS metrics-*`. This is a dynamic cluster setting. Allowed values are `1` to `1000000`. Raising this setting raises the ceiling for an explicit `LIMIT`. It does not raise the cap for a query that omits `LIMIT`.
+        datatype: integer
+        type: dynamic
+        default: 10000
+        important: |
+          A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.
+        applies_to:
+          stack: ga
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.timeseries_result_truncation_default_size
+        id: esql-query-timeseries-result-truncation-default-size
+        description: |
+          Sets how many rows a `TS` query that uses `STATS`, or a `PROMQL` query, returns when it has no `LIMIT`. This includes a request to the [{{promql}} HTTP API](/reference/query-languages/promql/promql-http-api.md). A `TS` query without `STATS` uses [`esql.query.result_truncation_default_size`](#esql-query-result-truncation-default-size). This is a dynamic cluster setting. Allowed values are `1` to `10000000`.
+        datatype: integer
+        type: dynamic
+        default: 10000
+        note: |
+          :applies_to: stack: ga 9.2-9.3
+          The default is `1000000`.
+        applies_to:
+          stack: ga 9.2
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.timeseries_result_truncation_max_size
+        id: esql-query-timeseries-result-truncation-max-size
+        description: |
+          Sets the highest `LIMIT` a `TS` query that uses `STATS`, or a `PROMQL` query, can return. This includes a request to the [{{promql}} HTTP API](/reference/query-languages/promql/promql-http-api.md). A `TS` query without `STATS` uses [`esql.query.result_truncation_max_size`](#esql-query-result-truncation-max-size). This is a dynamic cluster setting. Allowed values are `1` to `1000000000`. Raising this setting raises the ceiling for an explicit `LIMIT`. It does not raise the cap for a query that omits `LIMIT`.
+        datatype: integer
+        type: dynamic
+        default: 10000000
+        important: |
+          A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.
+        applies_to:
+          stack: ga 9.2
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable

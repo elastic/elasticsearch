@@ -1092,3 +1092,220 @@ serial_event_id:long
 11
 12
 ;
+
+eventQueryMetadataSourceIsTheStoredDocument
+required_capability: eql_command
+required_capability: eql_command_metadata
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "process where pid == 100" METADATA _source WITH {"event_category_field": "category"}
+| KEEP name, _source
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+name:keyword | _source:_source
+cmd.exe      | "{""@timestamp"":""2026-07-22T10:00:00.000Z"",""ingested"":""2026-07-22T12:00:00.000Z"",""category"":""process"",""name"":""cmd.exe"",""pid"":100}"
+;
+
+sequenceQueryMetadataSourceIsEachEventsDocument
+required_capability: eql_command
+required_capability: eql_command_metadata
+required_capability: fn_json_extract
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "sequence by pid [process where true] [network where true]" METADATA _source WITH {"event_category_field": "category"}
+| EVAL source_category = JSON_EXTRACT(_source, "category"), source_pid = JSON_EXTRACT(_source, "pid")
+| KEEP pid, _sequence_stage, source_category, source_pid
+| SORT pid, _sequence_stage
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+pid:long | _sequence_stage:integer | source_category:keyword | source_pid:keyword
+100      | 0                       | process                 | 100
+100      | 1                       | network                 | 100
+200      | 0                       | process                 | 200
+200      | 1                       | network                 | 200
+;
+
+sampleQueryMetadataSourceIsEachEventsDocument
+required_capability: eql_command
+required_capability: eql_command_metadata
+required_capability: fn_json_extract
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "sample by pid [process where true] [network where true]" METADATA _source WITH {"event_category_field": "category"}
+| EVAL source_category = JSON_EXTRACT(_source, "category"), source_pid = JSON_EXTRACT(_source, "pid")
+| KEEP pid, source_category, source_pid
+| SORT pid, source_category
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+pid:long | source_category:keyword | source_pid:keyword
+100      | network                 | 100
+100      | process                 | 100
+200      | network                 | 200
+200      | process                 | 200
+;
+
+eventQueryLoadsUnmappedFieldFromStoredAndSyntheticSource
+required_capability: eql_command
+required_capability: eql_command_metadata
+required_capability: eql_command_unmapped_fields
+
+SET unmapped_fields="load"\;
+EQL partial_mapping_sample_data,synthetic_source_partial_mapping "any where true" METADATA _index WITH {"size": 100}
+| STATS events = COUNT(*), loaded = COUNT(unmapped_message) BY _index
+| SORT _index
+;
+
+events:long | loaded:long | _index:keyword
+7           | 7           | partial_mapping_sample_data
+7           | 7           | synthetic_source_partial_mapping
+;
+
+sequenceQueryLoadsUnmappedFieldFromSyntheticSource
+required_capability: eql_command
+required_capability: eql_command_unmapped_fields
+required_capability: eql_command_size_independent_of_limit
+
+SET unmapped_fields="load"\;
+EQL synthetic_source_partial_mapping "sequence [any where event_duration == 725447] [any where event_duration == 1756466]"
+| KEEP _sequence_stage, unmapped_message
+| SORT _sequence_stage
+;
+warning:Line 2:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+_sequence_stage:integer | unmapped_message:keyword
+0                       | Disconnection error
+1                       | Disconnected from 10.1.0.1
+;
+
+eventQueryReadsMappedFieldsFromSyntheticSource
+required_capability: eql_command
+
+EQL synthetic_source_partial_mapping "any where event_duration > 3000000" WITH {"size": 100}
+| KEEP message, event_duration
+| SORT event_duration
+;
+
+message:keyword        | event_duration:long
+Connected to 10.1.0.3! | 3450232
+Connection error?      | 5033754
+Connection error?      | 8268152
+;
+
+sequenceQueryReadsMappedFieldsFromSyntheticSource
+required_capability: eql_command
+
+EQL synthetic_source_partial_mapping "sequence [any where event_duration == 725447] [any where event_duration == 1756466]" WITH {"size": 100}
+| KEEP _sequence_stage, message, event_duration
+| SORT _sequence_stage
+;
+
+_sequence_stage:integer | message:keyword        | event_duration:long
+0                       | Connection error?      | 725447
+1                       | Connected to 10.1.0.1! | 1756466
+;
+
+sequenceQueryCountsEventsWhenNoColumnIsRead
+required_capability: eql_command
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category"}
+| STATS events = COUNT(*)
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+events:long
+4
+;
+
+dedupAfterEqlComparesEveryKeptColumn
+required_capability: eql_command
+required_capability: dedup_command
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "any where true" WITH {"event_category_field": "category"}
+| KEEP name, pid
+| DEDUP
+| STATS events = COUNT(*)
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+events:long
+4
+;
+
+inlineStatsAfterEqlAggregatesAColumnTheOutputDrops
+required_capability: eql_command
+required_capability: inline_stats
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "any where true" WITH {"event_category_field": "category"}
+| INLINE STATS earliest = MIN(ingested) BY category
+| KEEP name, earliest
+| SORT name
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+name:keyword   | earliest:datetime
+cmd.exe        | 2026-07-22T12:00:00.000Z
+powershell.exe | 2026-07-22T12:00:00.000Z
+null           | 2026-07-22T12:00:01.000Z
+null           | 2026-07-22T12:00:01.000Z
+;
+
+lookupJoinAfterEqlThatReadsNoColumn
+required_capability: eql_command
+required_capability: join_lookup_v12
+required_capability: eql_command_lookup_join
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "process where true" WITH {"event_category_field": "category"}
+| EVAL language_code = 2
+| LOOKUP JOIN languages_lookup ON language_code
+| KEEP language_name
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+language_name:keyword
+French
+French
+;
+
+forkBranchReadingTheSourceBesideOneReadingNoColumn
+required_capability: eql_command
+required_capability: eql_command_metadata
+required_capability: fork_v9
+required_capability: fn_json_extract
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "process where true" METADATA _source WITH {"event_category_field": "category"}
+| FORK (EVAL source_name = JSON_EXTRACT(_source, "name") | KEEP source_name) (STATS events = COUNT(*))
+| KEEP _fork, source_name, events
+| SORT _fork, source_name
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+_fork:keyword | source_name:keyword | events:long
+fork1         | cmd.exe             | null
+fork1         | powershell.exe      | null
+fork2         | null                | 2
+;
+
+forkBranchesReadingNoColumn
+required_capability: eql_command
+required_capability: fork_v9
+required_capability: eql_command_size_independent_of_limit
+
+EQL eql_test "process where true" WITH {"event_category_field": "category"}
+| FORK (LIMIT 1) (LIMIT 2)
+| STATS events = COUNT(*) BY _fork
+| SORT _fork
+;
+warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
+
+events:long | _fork:keyword
+1           | fork1
+2           | fork2
+;

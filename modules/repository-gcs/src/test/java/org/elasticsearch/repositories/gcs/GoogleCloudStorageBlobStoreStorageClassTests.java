@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.google.cloud.storage.StorageClass;
 import com.sun.net.httpserver.HttpServer;
@@ -77,7 +78,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
 
     @Before
     public void configureHandler() {
-        handler = new GoogleCloudStorageHttpHandler(BUCKET);
+        handler = new GoogleCloudStorageHttpHandler(BUCKET, ListFieldsMode.REQUIRED);
         httpServer.createContext("/", handler);
         httpServer.createContext("/token", new FakeOAuth2HttpHandler());
     }

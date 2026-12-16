@@ -95,7 +95,18 @@ public class SqlCompatIT extends BaseRestSqlTestCase {
     private void indexDocs() throws IOException {
         Request putIndex = new Request("PUT", "/test");
         putIndex.setJsonEntity("""
-            {"settings":{"index":{"number_of_shards":3}}}""");
+            {
+              "settings": {
+                "index":{"number_of_shards":3}
+              },
+              "mappings":{
+                "properties": {
+                  "int": {"type": "integer"},
+                  "kw": {"type": "keyword"}
+                }
+              }
+            }
+            """);
         client().performRequest(putIndex);
 
         Request indexDocs = new Request("POST", "/test/_bulk");
@@ -106,7 +117,9 @@ public class SqlCompatIT extends BaseRestSqlTestCase {
         }
 
         indexDocs.setJsonEntity(bulk.toString());
-        client().performRequest(indexDocs);
+
+        Response result = client().performRequest(indexDocs);
+        assertThat(result.getStatusLine().getStatusCode(), Matchers.equalTo(200));
     }
 
     @SuppressWarnings("unchecked")
@@ -189,6 +202,9 @@ public class SqlCompatIT extends BaseRestSqlTestCase {
      * Tests covering https://github.com/elastic/elasticsearch/issues/83581
      */
     public void testCreateCursorWithFormatTxt(RestClient client) throws IOException {
+        // a dynamic mapping update may not have reached every node when the query resolves its columns
+        createIndex("test", null, """
+            "properties": {"foo": {"type": "long"}}""");
         index("{\"foo\":1}", "{\"foo\":2}");
 
         Request query = new Request("POST", "_sql");

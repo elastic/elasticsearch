@@ -60,7 +60,7 @@ class MissingElements implements Releasable {
 
     /** Whether any of the first {@code count} is a null element. */
     boolean hasNullElement(int count) {
-        return nullElements != null && nullElements.nextSet(0, count) < count;
+        return false;
     }
 
     boolean isNullElement(int entry) {
@@ -103,6 +103,11 @@ class MissingElements implements Releasable {
         void append(int word, long entries) {
             super.append(word, entries);
             nullElements.appendSelected(noElement.word(word) & ~noListEntry.word(word), entries);
+        }
+
+        @Override
+        boolean hasNullElement(int count) {
+            return nullElements.nextSet(0, count) < count;
         }
 
         @Override

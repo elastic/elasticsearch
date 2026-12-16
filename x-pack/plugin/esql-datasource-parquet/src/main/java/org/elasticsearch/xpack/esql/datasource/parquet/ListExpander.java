@@ -256,7 +256,7 @@ final class ListExpander implements Releasable {
                     breaker,
                     isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
-                boolean mayFail = DeclaredTypeCoercions.fusedInDecode(info.fileEsqlType(), info.esqlType()) == false;
+                boolean mayFail = DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
                 Child child = dropsFailed && mayFail
                     ? new ConvertedChild(slot, field.name(), leafPages, info, coercionWarnings, informationalWarningSink)
                     : new Child(slot, field.name(), leafPages, info, coercionWarnings, informationalWarningSink);

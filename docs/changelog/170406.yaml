@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170406
+summary: "ESQL:DS: Build Parquet IN literal sets once, not per batch"
+type: enhancement

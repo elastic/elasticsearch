@@ -354,3 +354,81 @@ order:keyword | items.sku:keyword
 2             | null
 3             | c
 ;
+
+// A node below NESTED_EXPAND that is unresolved until an unmapped field is loaded must not make the collection itself look like one.
+
+dropUnmappedBeforeExpandNullify
+required_capability: nested_expand
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| DROP does_not_exist
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.qty
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items.qty:long
+1          | a                 | 1
+1          | b                 | 2
+2          | null              | null
+3          | c                 | 5
+;
+
+dropUnmappedBeforeExpandLoad
+required_capability: nested_expand
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| DROP does_not_exist
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.qty
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items.qty:long
+1          | a                 | 1
+1          | b                 | 2
+2          | null              | null
+3          | c                 | 5
+;
+
+dropUnmappedBeforeExpandInForkBranchesNullify
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| DROP does_not_exist
+| FORK (NESTED_EXPAND items | WHERE items.qty > 1) (NESTED_EXPAND items | WHERE items.qty <= 1)
+| KEEP _fork, id, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword
+fork1         | 1          | b
+fork1         | 3          | c
+fork2         | 1          | a
+;
+
+dropUnmappedBeforeExpandInForkBranchesLoad
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| DROP does_not_exist
+| FORK (NESTED_EXPAND items | WHERE items.qty > 1) (NESTED_EXPAND items | WHERE items.qty <= 1)
+| KEEP _fork, id, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword
+fork1         | 1          | b
+fork1         | 3          | c
+fork2         | 1          | a
+;

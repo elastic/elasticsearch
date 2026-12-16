@@ -448,7 +448,7 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
             );
         }
         // reject `TS metrics | NESTED_EXPAND ... | STATS ...`
-        if (p instanceof NestedExpand nestedExpand) {
+        if (p instanceof AbstractNestedExpand nestedExpand) {
             failures.add(
                 fail(
                     nestedExpand,

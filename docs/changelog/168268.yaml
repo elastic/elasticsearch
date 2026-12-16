@@ -1,6 +1,0 @@
-area: "ES|QL"
-issues:
- - 166776
-pr: 168268
-summary: Compile the ignored source filter lazily
-type: bug

@@ -481,4 +481,89 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | LIMIT 10
             """, STAGES);
     }
+
+    // -- full-text functions on subquery columns --
+
+    /**
+     * A conversion that changes how the values match searches the converted values, row by row, as it does for a field of a
+     * {@code LOOKUP JOIN}. The search stays in a filter above the join instead of being pushed down to Lucene.
+     */
+    public void testFullTextFunctionOnConvertedSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * A column that {@code FILLNULL} fills holds computed values, which are searched row by row as well.
+     */
+    public void testFullTextFunctionOnFilledSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | WHERE MATCH(language_name, "French")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * {@code HIGHLIGHT} only analyzes the values of each row, so it accepts a subquery column, as it accepts a field of a
+     * {@code LOOKUP JOIN}.
+     */
+    public void testHighlightOnSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | HIGHLIGHT MATCH(language_name, "French") ON language_name
+            """, STAGES);
+    }
+
+    /**
+     * After a {@code UNION ALL}, the column of the last branch decides, as for a field of a {@code LOOKUP JOIN}. Here it is a field
+     * of {@code languages}, so the search is of that field. The {@code LIMIT} keeps the search above the merge.
+     */
+    public void testFullTextFunctionAfterUnionAllOnFieldOfLastBranch() {
+        runGoldenTest("""
+            FROM
+              (FROM employees | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, STAGES);
+    }
+
+    /**
+     * Each branch of the {@code FORK} outputs a copy of the subquery column, which is searched row by row, as a copy of a field of a
+     * {@code LOOKUP JOIN} is.
+     */
+    public void testFullTextFunctionAfterForkOnEvalCopyOfSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "French")
+            """, STAGES);
+    }
+
+    /**
+     * Each branch of the {@code FORK} outputs the subquery column as {@code FILLNULL} filled it, which is searched row by row.
+     */
+    public void testFullTextFunctionAfterForkOnFilledSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
+            """, STAGES);
+    }
 }

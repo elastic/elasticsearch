@@ -32,7 +32,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
      * The settings each resolved view's body runs with, as {@code {view: {setting: value}}}: what its definition
      * {@code SET}s, and the default for the rest.
      */
-    public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "view_settings";
+    public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.view_settings";
     public static final String DATASETS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.datasets";
     public static final String DATA_SOURCES_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.data_sources";
     public static final String VIEWS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.views";
@@ -42,8 +42,8 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
      * with relative bounds resolved against the query's now. Each is absent if the query does not bound that end. Logged as dates rather
      * than as a length so that the length, the age of the data, or whether the range is in the past can all be derived.
      */
-    public static final String TIME_RANGE_FILTER_FROM_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.from";
-    public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.to";
+    public static final String TIME_RANGE_FILTER_FROM_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter.from";
+    public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter.to";
 
     @Override
     public Optional<ESLogMessage> produce(

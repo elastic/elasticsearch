@@ -119,7 +119,13 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
             Runnable::run
         ).build();
         SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
-        factory.setMinCompetitiveSupplier(new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)), "name", true, false);
+        factory.setMinCompetitiveSupplier(
+            new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)),
+            "name",
+            ElementType.BYTES_REF,
+            true,
+            false
+        );
 
         // The read path builds the threshold, which takes the only reference on the side channel.
         SourceOperator operator = factory.get(driverContext());
@@ -193,6 +199,236 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
         assertTrue(operator.isFinished());
         operator.close();
         threshold.close();
+    }
+
+    public void testMultiKeyNumericMinCompetitiveWiringAndCloseLifecycle() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        ManualAsyncReader reader = new ManualAsyncReader();
+        AsyncExternalSourceOperatorFactory factory = baseFactory(reader).build();
+        SharedMinCompetitive.KeyConfig key0 = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            false,
+            false
+        );
+        SharedMinCompetitive.KeyConfig key1 = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
+        factory.setMinCompetitiveSupplier(
+            new SharedMinCompetitive.Supplier(breaker, List.of(key0, key1)),
+            "value",
+            ElementType.LONG,
+            false,
+            false
+        );
+
+        SourceOperator first = factory.get(driverContext());
+        SourceOperator second = factory.get(driverContext());
+        try {
+            assertEquals(2, reader.thresholds.size());
+            assertThat(reader.thresholds.get(1), sameInstance(reader.thresholds.get(0)));
+            assertEquals(ElementType.LONG, reader.thresholds.getFirst().elementType());
+            assertThat(breaker.getUsed(), greaterThan(0L));
+
+            reader.completeAll();
+        } finally {
+            first.close();
+            // Still held by second operator when only first is closed
+            assertThat(breaker.getUsed(), greaterThan(0L));
+            second.close();
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testSliceQueueBestFirstReorderAndPreOpenSkipZeroOpens() {
+        List<StoragePath> openedPaths = new ArrayList<>();
+        StorageProvider trackingStorage = new TestStorageProvider() {
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                synchronized (openedPaths) {
+                    openedPaths.add(path);
+                }
+                return super.newObject(path);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                return newObject(path);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                return newObject(path);
+            }
+        };
+        CountingReader reader = new CountingReader(false);
+        FileSplit low = splitWithRange("s3://bucket/low.parquet", "value", 1L, 5L, 0L);
+        FileSplit tie = splitWithRange("s3://bucket/tie.parquet", "value", 10L, 15L, 0L);
+        FileSplit high = splitWithRange("s3://bucket/high.parquet", "value", 20L, 30L, 0L);
+        // Queue starts worst-first [high, tie, low]; DESC best-first reorders to [high, tie, low],
+        // ASC best-first reorders to [low, tie, high].
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(high, tie, low));
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            trackingStorage,
+            reader,
+            PATH,
+            ATTRIBUTES,
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(queue).build();
+
+        SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(true, false);
+        SharedNumericThreshold channel = supplier.get();
+        // Publish bound=10 before execution: low [1..5] and tie [10..15] must open; high [20..30] must skip with 0 opens.
+        channel.offer(10L);
+        factory.setNumericThresholdSupplier(supplier, "value", ElementType.LONG, true, false);
+        factory.reorderSplitsForThreshold();
+
+        // First split claimed must be low (reordered best-first for ASC), tie stays, high is skipped.
+        SourceOperator operator = factory.get(driverContext());
+        operator.close();
+        channel.close();
+
+        assertEquals(2, reader.reads.get());
+        assertEquals(1, queue.skippedByThreshold());
+        assertEquals(List.of(StoragePath.of("s3://bucket/low.parquet"), StoragePath.of("s3://bucket/tie.parquet")), openedPaths);
+    }
+
+    public void testCoalescedSplitSkipsDominatedLeavesBeforeOpen() {
+        List<StoragePath> openedPaths = new ArrayList<>();
+        StorageProvider trackingStorage = new TestStorageProvider() {
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                synchronized (openedPaths) {
+                    openedPaths.add(path);
+                }
+                return super.newObject(path);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                return newObject(path);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                return newObject(path);
+            }
+        };
+        CountingReader reader = new CountingReader(false);
+        FileSplit low = splitWithRange("s3://bucket/low.parquet", "value", 1L, 5L, 0L);
+        FileSplit high = splitWithRange("s3://bucket/high.parquet", "value", 20L, 30L, 0L);
+        CoalescedSplit coalesced = new CoalescedSplit("test", List.of(low, high));
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(coalesced));
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            trackingStorage,
+            reader,
+            PATH,
+            ATTRIBUTES,
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(queue).build();
+
+        SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(true, false);
+        SharedNumericThreshold channel = supplier.get();
+        channel.offer(10L);
+        factory.setNumericThresholdSupplier(supplier, "value", ElementType.LONG, true, false);
+        factory.reorderSplitsForThreshold();
+
+        SourceOperator operator = factory.get(driverContext());
+        operator.close();
+        channel.close();
+
+        assertEquals(1, reader.reads.get());
+        assertEquals(1, queue.skippedByThreshold());
+        assertEquals(List.of(StoragePath.of("s3://bucket/low.parquet")), openedPaths);
+    }
+
+    public void testUnknownNullCountAndAbsentColumnDoNotFalseSkip() {
+        List<StoragePath> openedPaths = new ArrayList<>();
+        StorageProvider trackingStorage = new TestStorageProvider() {
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                synchronized (openedPaths) {
+                    openedPaths.add(path);
+                }
+                return super.newObject(path);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                return newObject(path);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                return newObject(path);
+            }
+        };
+        CountingReader reader = new CountingReader(false);
+
+        // Case 1: unknown nullCount == -1 under NULLS FIRST must NOT be skipped even if range is dominated
+        FileSplit unknownNullCount = splitWithRange("s3://bucket/unknown_nulls.csv", "value", 100L, 200L, -1L);
+        ExternalSliceQueue q1 = new ExternalSliceQueue(List.of(unknownNullCount));
+        AsyncExternalSourceOperatorFactory f1 = AsyncExternalSourceOperatorFactory.builder(
+            trackingStorage,
+            reader,
+            PATH,
+            ATTRIBUTES,
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(q1).build();
+        SharedNumericThreshold.Supplier sup1 = new SharedNumericThreshold.Supplier(true, true);
+        SharedNumericThreshold ch1 = sup1.get();
+        ch1.offer(10L);
+        f1.setNumericThresholdSupplier(sup1, "value", ElementType.LONG, true, true);
+        f1.reorderSplitsForThreshold();
+        f1.get(driverContext()).close();
+        ch1.close();
+        assertEquals(0, q1.skippedByThreshold());
+        assertEquals(1, openedPaths.size());
+
+        openedPaths.clear();
+        // Case 2: absent column (hasColumn == false) under NULLS LAST must NOT be skipped as all-null
+        SplitStats.Builder otherColBuilder = new SplitStats.Builder().rowCount(10);
+        otherColBuilder.addColumn("other", 0L, 1L, 2L, 8L);
+        FileSplit absentColSplit = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://bucket/partial.csv"),
+            0,
+            1024,
+            "csv",
+            Map.of(),
+            Map.of(),
+            null,
+            otherColBuilder.build()
+        );
+        ExternalSliceQueue q2 = new ExternalSliceQueue(List.of(absentColSplit));
+        AsyncExternalSourceOperatorFactory f2 = AsyncExternalSourceOperatorFactory.builder(
+            trackingStorage,
+            reader,
+            PATH,
+            ATTRIBUTES,
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(q2).build();
+        SharedNumericThreshold.Supplier sup2 = new SharedNumericThreshold.Supplier(true, false);
+        SharedNumericThreshold ch2 = sup2.get();
+        ch2.offer(10L);
+        f2.setNumericThresholdSupplier(sup2, "value", ElementType.LONG, true, false);
+        f2.reorderSplitsForThreshold();
+        f2.get(driverContext()).close();
+        ch2.close();
+        assertEquals(0, q2.skippedByThreshold());
+        assertEquals(1, openedPaths.size());
+    }
+
+    private static FileSplit splitWithRange(String path, String column, long min, long max, long nullCount) {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(10);
+        builder.addColumn(column, nullCount, min, max, 8L);
+        return FileSplit.withSplitStats("test", StoragePath.of(path), 0, 1024, "parquet", Map.of(), Map.of(), null, builder.build());
     }
 
     private static AsyncExternalSourceOperatorFactory.Builder baseFactory(FormatReader reader) {

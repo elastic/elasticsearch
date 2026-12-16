@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.auth.oauth2.ServiceAccountCredentials;
@@ -153,7 +154,7 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
                 TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
             )
         );
-        googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET);
+        googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET, ListFieldsMode.REQUIRED);
         httpServer.createContext("/", new RequestLoggingHttpHandler(googleCloudStorageHttpHandler));
         httpServer.createContext("/token", new RequestLoggingHttpHandler(new FakeOAuth2HttpHandler()));
         containerAndStore = createBlobContainer(randomIdentifier());

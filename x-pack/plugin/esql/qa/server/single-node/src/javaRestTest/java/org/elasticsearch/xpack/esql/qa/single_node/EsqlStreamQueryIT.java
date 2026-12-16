@@ -42,7 +42,6 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.parseNdjson;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.tolerateDefaultLimitWarning;
-import static org.elasticsearch.xpack.esql.core.util.TestUtils.isServerless;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -57,7 +56,6 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.startsWith;
-import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
@@ -1087,7 +1085,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testStoredStreamCanBeReadWithGet() throws Exception {
-        assumeStreamGetIsAuthorized();
         Streamed posted = storeQueryResult();
         Streamed read = getStoredStream(posted.streamId());
         assertThat("the first line is the one of the POST", read.header(), equalTo(posted.header()));
@@ -1099,7 +1096,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testStoredStreamCanBeReadFromAnOffsetAndInParts() throws Exception {
-        assumeStreamGetIsAuthorized();
         String streamId = storeQueryResult().streamId();
         Streamed first = getStoredStream(streamId, "offset=1", "max_rows=2");
         assertThat(first.rows(), equalTo(List.of(List.of(2), List.of(3))));
@@ -1112,7 +1108,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testOverflowIsReadWithGetFromWhereThePostEnded() throws Exception {
-        assumeStreamGetIsAuthorized();
         enableBatchIndexing();
         Streamed posted = stream("""
             {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "store": "overflow", "max_rows": 2}
@@ -1131,7 +1126,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testGetBelowTheStoredOverflowIsRejected() throws Exception {
-        assumeStreamGetIsAuthorized();
         enableBatchIndexing();
         Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
         StringBuilder docs = new StringBuilder();
@@ -1162,8 +1156,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat(all.stream().map(row -> (Integer) row.get(0)).sorted().toList(), equalTo(IntStream.range(0, 100).boxed().toList()));
     }
 
-    public void testGetOfAnUnknownStreamIsNotFound() throws IOException {
-        assumeStreamGetIsAuthorized();
+    public void testGetOfAnUnknownStreamIsNotFound() {
         ResponseException e = expectThrows(
             ResponseException.class,
             () -> client().performRequest(new Request("GET", "/_query/stream/an-id-that-is-not-a-stream"))
@@ -1332,17 +1325,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         long headerFrameCount() {
             return lines.stream().filter(line -> line instanceof Map<?, ?> object && object.containsKey("columns")).count();
         }
-    }
-
-    /**
-     * Skips a test of {@code GET /_query/stream/{id}} on serverless, which runs this suite with security. The request carries a stream id
-     * and no indices, and {@code RBACEngine} does not know the action as one of those yet, so it fails the request with an assertion that
-     * stops the node.
-     * <p>
-     * TODO (follow-up): remove once the action is added to {@code RBACEngine#isAsyncRelatedAction}.
-     */
-    private static void assumeStreamGetIsAuthorized() throws IOException {
-        assumeFalse("RBACEngine does not authorize the stream GET yet, and serverless always has security", isServerless(adminClient()));
     }
 
     /**

@@ -27,6 +27,7 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.RepositoriesMetadata;
+import org.elasticsearch.cluster.metadata.RepositoryMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
@@ -142,12 +143,21 @@ public class SnapshotsServiceUtils {
     }
 
     /**
-     * Throws {@link RepositoryMissingException} if no repository by the given name is found in the given cluster state.
+     * Throws {@link RepositoryMissingException} if the named repository is absent from the project metadata.
      */
     public static void ensureRepositoryExists(String repoName, ProjectMetadata projectMetadata) {
-        if (RepositoriesMetadata.get(projectMetadata).repository(repoName) == null) {
+        getRepositoryMetadataSafe(repoName, projectMetadata);
+    }
+
+    /**
+     * Returns the metadata for the named repository, or throws {@link RepositoryMissingException} if it is absent.
+     */
+    public static RepositoryMetadata getRepositoryMetadataSafe(String repoName, ProjectMetadata projectMetadata) {
+        final var repositoryMetadata = RepositoriesMetadata.get(projectMetadata).repository(repoName);
+        if (repositoryMetadata == null) {
             throw new RepositoryMissingException(repoName);
         }
+        return repositoryMetadata;
     }
 
     /**
@@ -158,9 +168,7 @@ public class SnapshotsServiceUtils {
      * @param projectMetadata   current project metadata
      */
     public static void validate(String repositoryName, String snapshotName, ProjectMetadata projectMetadata) {
-        if (RepositoriesMetadata.get(projectMetadata).repository(repositoryName) == null) {
-            throw new RepositoryMissingException(repositoryName);
-        }
+        ensureRepositoryExists(repositoryName, projectMetadata);
         validate(repositoryName, snapshotName);
     }
 

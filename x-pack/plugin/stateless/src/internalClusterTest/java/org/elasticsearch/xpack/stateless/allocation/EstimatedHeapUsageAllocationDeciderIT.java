@@ -283,7 +283,7 @@ public class EstimatedHeapUsageAllocationDeciderIT extends AbstractStatelessPlug
                     "reroute for the node remaining above the high watermark",
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
-                    "estimated heap usages exceeded the high watermark * triggering reroute"
+                    "estimated heap usages for nodes * remain above the high watermark *, retrying reroute"
                 )
             );
 

@@ -194,8 +194,9 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
                     Strings.format(
-                        "estimated heap usages exceeded the high watermark [%.2f] for nodes * triggering reroute",
-                        (double) highWatermarkPercentage
+                        "estimated heap usages exceeded the high watermark [%.2f] for nodes [%s], triggering reroute",
+                        (double) highWatermarkPercentage,
+                        nodeIds.get(1)
                     )
                 )
             );
@@ -218,9 +219,9 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
                     Strings.format(
-                        "estimated heap usages exceeded the high watermark [%.2f] for nodes [%s], triggering reroute",
-                        (double) highWatermarkPercentage,
-                        nodeIds.get(1)
+                        "estimated heap usages for nodes [%s] remain above the high watermark [%.2f], retrying reroute",
+                        nodeIds.get(1),
+                        (double) highWatermarkPercentage
                     )
                 )
             );
@@ -276,8 +277,9 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         for (int i = 0; i < refreshesAboveHighWatermark; i++) {
             monitor.onNewInfo(aboveHighWatermark);
         }
-        verify(rerouteService, times(refreshesAboveHighWatermark)).reroute(
-            eq("estimated heap usages exceeded high watermark"),
+        verify(rerouteService, times(1)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+        verify(rerouteService, times(refreshesAboveHighWatermark - 1)).reroute(
+            eq("estimated heap usages remain above high watermark"),
             eq(Priority.NORMAL),
             any()
         );
@@ -339,7 +341,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             )
         );
         monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
-        verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+        verify(rerouteService).reroute(eq("estimated heap usages remain above high watermark"), eq(Priority.NORMAL), any());
         verifyNoMoreInteractions(rerouteService);
     }
 

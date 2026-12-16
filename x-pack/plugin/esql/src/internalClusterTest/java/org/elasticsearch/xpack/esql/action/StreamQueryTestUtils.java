@@ -49,6 +49,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_BYTES;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.hamcrest.Matchers.equalTo;
@@ -297,7 +299,16 @@ public final class StreamQueryTestUtils {
         if (cancelBefore) {
             TaskCancelHelper.cancel(task, "test");
         }
-        new StoredStreamPageProducer(task, request, metadata, reader, blockFactory, listener).start();
+        new StoredStreamPageProducer(
+            task,
+            request,
+            metadata,
+            reader,
+            blockFactory,
+            listener,
+            DEFAULT_MAX_BATCH_ROWS,
+            DEFAULT_MAX_BATCH_BYTES
+        ).start();
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             List<String> lines = response.isChunked() ? drain(response) : response.content().utf8ToString().lines().toList();
             return new StoredRead(response.status().getStatus(), lines);

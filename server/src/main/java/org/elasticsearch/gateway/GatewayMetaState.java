@@ -611,10 +611,12 @@ public class GatewayMetaState implements Closeable {
             return ClusterState.builder(clusterState)
                 .metadata(
                     Metadata.builder(clusterState.metadata())
-                        .coordinationMetadata(CoordinationMetadata.builder(clusterState.coordinationMetadata())
-                            .lastAcceptedConfiguration(STALE_STATE_CONFIGURATION)
-                            .lastCommittedConfiguration(STALE_STATE_CONFIGURATION)
-                            .build())
+                        .coordinationMetadata(
+                            CoordinationMetadata.builder(clusterState.coordinationMetadata())
+                                .lastAcceptedConfiguration(STALE_STATE_CONFIGURATION)
+                                .lastCommittedConfiguration(STALE_STATE_CONFIGURATION)
+                                .build()
+                        )
                         .forEachProject(ProjectMetadata.Builder::removeAllIndices)
                 )
                 .build();

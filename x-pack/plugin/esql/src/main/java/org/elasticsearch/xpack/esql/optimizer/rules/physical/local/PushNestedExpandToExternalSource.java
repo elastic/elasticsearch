@@ -11,11 +11,9 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
-import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain.Step;
 import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -43,9 +41,9 @@ import java.util.Map;
  *       \_ExternalSourceExec[id, items]
  * </pre>
  * It is a pushdown, like a filter or a limit, and runs after every other rule of the local physical optimizer, so that each
- * of them sees an ordinary scan below the expansion. The commands between then run on the element rows; which commands may
- * be there is {@link DatasetExpansionChain}'s, which the coordinator asks too, so a plan this leaves unchanged never gets
- * here. A plan it leaves unchanged fails where it is turned into operators.
+ * of them sees an ordinary scan below the expansion. Which commands may be between the two is
+ * {@link DatasetExpansionChain}'s, which the coordinator asks too; the few plans this declines beyond those are listed
+ * there. A plan this leaves unchanged fails where it is turned into operators.
  */
 public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     PhysicalPlan,
@@ -54,15 +52,26 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     @Override
     protected PhysicalPlan rule(PhysicalPlan plan, LocalPhysicalOptimizerContext ctx) {
         if (plan instanceof LimitExec limit && limit.child() instanceof DatasetNestedExpandExec expand) {
-            PhysicalPlan moved = move(expand, rows(limit, ctx.foldCtx()), ctx.foldCtx());
+            PhysicalPlan moved = move(expand, (int) limit.limit().fold(ctx.foldCtx()));
             return moved == expand ? limit : limit.replaceChild(moved);
         }
-        return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.ALL_ROWS, ctx.foldCtx()) : plan;
+        return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.ALL_ROWS) : plan;
     }
 
     /** The plan with the expansion in the scan, or {@code expand} itself when it cannot be moved. */
-    private static PhysicalPlan move(DatasetNestedExpandExec expand, int needed, FoldContext foldCtx) {
-        PhysicalPlan moved = expandBelow(expand, expand.child(), expand.column(), needed, foldCtx);
+    private static PhysicalPlan move(DatasetNestedExpandExec expand, int needed) {
+        if (DatasetExpansionChain.check(
+            expand,
+            expand.column(),
+            expand.expanded(),
+            expand.paths(),
+            expand.child(),
+            needed,
+            DatasetExpansionChain::step
+        ) != null) {
+            return expand;
+        }
+        PhysicalPlan moved = expandBelow(expand, expand.child(), expand.column());
         if (moved == null) {
             return expand;
         }
@@ -70,63 +79,36 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     }
 
     /**
-     * Rebuilds {@code plan} over the expanding scan, or returns {@code null} when it cannot be.
+     * Rebuilds the chain {@link DatasetExpansionChain#check} accepted over the expanding scan, or returns {@code null} when the
+     * scan cannot be built. The decisions are the shared walk's; this second pass only rebuilds, which needs the physical
+     * nodes' own constructors.
      *
      * @param column the attribute of {@code plan}'s output that is the column to expand
-     * @param needed how many of {@code plan}'s rows are enough for the query, whichever they are
      */
     @Nullable
-    private static PhysicalPlan expandBelow(
-        DatasetNestedExpandExec expand,
-        PhysicalPlan plan,
-        Attribute column,
-        int needed,
-        FoldContext foldCtx
-    ) {
-        Step step = DatasetExpansionChain.step(plan);
-        boolean usesColumn = plan instanceof UnaryExec && plan.references().contains(column);
-        if (DatasetExpansionChain.checkCommand(expand, plan, plan.output(), step, usesColumn, column, expand.expanded()) != null) {
-            return null;
-        }
-        if (step == Step.SOURCE) {
-            return expandScan(expand, (ExternalSourceExec) plan, column);
-        }
-        int neededBelow = DatasetExpansionChain.rowsNeededBelow(step, needed, plan instanceof LimitExec limit ? rows(limit, foldCtx) : 0);
-        if (neededBelow == DatasetExpansionChain.CANNOT_MOVE_BELOW) {
-            return null;
+    private static PhysicalPlan expandBelow(DatasetNestedExpandExec expand, PhysicalPlan plan, Attribute column) {
+        if (plan instanceof ExternalSourceExec scan) {
+            return expandScan(expand, scan, column);
         }
         if (plan instanceof ProjectExec project) {
-            return expandBelowProject(expand, project, column, neededBelow, foldCtx);
+            // A projection passes the column on, once; below it the column has the name the projection's child gives it
+            Attribute below = DatasetExpansionChain.columnBelow(project.projections(), column);
+            PhysicalPlan child = expandBelow(expand, project.child(), below);
+            if (child == null) {
+                return null;
+            }
+            List<NamedExpression> projections = new ArrayList<>();
+            for (NamedExpression projection : project.projections()) {
+                if (projection.id().equals(column.id()) == false) {
+                    projections.add(projection);
+                }
+            }
+            projections.addAll(expand.expanded());
+            return new ProjectExec(project.source(), child, projections);
         }
         UnaryExec unary = (UnaryExec) plan;
-        PhysicalPlan child = expandBelow(expand, unary.child(), column, neededBelow, foldCtx);
+        PhysicalPlan child = expandBelow(expand, unary.child(), column);
         return child == null ? null : unary.replaceChild(child);
-    }
-
-    /** A projection passes the column to expand on, once; below it the column has the name the projection's child gives it. */
-    @Nullable
-    private static PhysicalPlan expandBelowProject(
-        DatasetNestedExpandExec expand,
-        ProjectExec project,
-        Attribute column,
-        int needed,
-        FoldContext foldCtx
-    ) {
-        Attribute below = null;
-        List<NamedExpression> projections = new ArrayList<>();
-        for (NamedExpression projection : project.projections()) {
-            if (projection.id().equals(column.id())) {
-                below = (Attribute) Alias.unwrap(projection);
-            } else {
-                projections.add(projection);
-            }
-        }
-        PhysicalPlan child = below == null ? null : expandBelow(expand, project.child(), below, needed, foldCtx);
-        if (child == null) {
-            return null;
-        }
-        projections.addAll(expand.expanded());
-        return new ProjectExec(project.source(), child, projections);
     }
 
     /**
@@ -137,28 +119,9 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     @Nullable
     private static PhysicalPlan expandScan(DatasetNestedExpandExec expand, ExternalSourceExec scan, Attribute column) {
         Map<String, String> renames = scan.declaredReadSpec().renames();
-        DatasetField field = expand.field();
-        Iterable<String> schema = scan.unifiedSchema() != null
-            ? scan.unifiedSchema().names()
-            : scan.output().stream().map(Attribute::name).toList();
-        if (DatasetExpansionChain.checkSource(
-            expand,
-            field,
-            column.name(),
-            expand.expanded(),
-            expand.paths(),
-            schema,
-            scan.output(),
-            renames
-        ) != null) {
-            return null;
-        }
+        DatasetField field = expand.column().field();
         DatasetField inFile = field.withName(PhysicalNames.translate(field.name(), renames));
-        // No plan the coordinator accepts gives the scan these here, and its constructor refuses each with a column to expand
-        if (scan.expandedList() != null || scan.matchInitialPage() != null || scan.pushedTopN() != null) {
-            return null;
-        }
-        // The reader filters file rows on the other columns only
+        // The reader filters file rows, on the other columns only
         for (Expression pushed : scan.pushedExpressions()) {
             if (pushed.references().contains(column) || ExpandedListFields.referencesBelow(inFile, pushed, renames)) {
                 return null;
@@ -187,11 +150,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
             }
         }
 
-        DatasetField readable = DatasetExpansionChain.readableFields(inFile);
-        DatasetField described = ExpandedListFields.narrowTo(readable, columns, renames);
-        if (readable.element() == null || readsEveryRequestedField(expand, readable, described) == false) {
-            return null;
-        }
+        DatasetField described = ExpandedListFields.narrowTo(DatasetExpansionChain.readableFields(inFile), columns, renames);
         try {
             ExpansionRequest.of(described);
         } catch (IllegalArgumentException e) {
@@ -199,21 +158,5 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         }
         ExternalSourceExec expanding = scan.withAttributes(columns).withExpandedList(described);
         return renamed ? new ProjectExec(expand.source(), expanding, projections) : expanding;
-    }
-
-    /** Whether every element field with values that the expansion asks for is among those the scan will read. */
-    private static boolean readsEveryRequestedField(DatasetNestedExpandExec expand, DatasetField readable, DatasetField described) {
-        var canRead = readable.element().leaves();
-        var willRead = described.element().leaves();
-        for (String path : expand.paths()) {
-            if (canRead.containsKey(path) && willRead.containsKey(path) == false) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static int rows(LimitExec limit, FoldContext foldCtx) {
-        return (int) limit.limit().fold(foldCtx);
     }
 }

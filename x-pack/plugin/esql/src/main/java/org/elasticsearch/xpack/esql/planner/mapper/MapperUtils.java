@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.planner.mapper;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
@@ -257,8 +256,7 @@ public class MapperUtils {
         }
 
         if (p instanceof DatasetNestedExpand expand) {
-            DatasetFieldAttribute column = expand.column();
-            return new DatasetNestedExpandExec(expand.source(), child, column, column.field(), expand.expanded(), expand.paths());
+            return new DatasetNestedExpandExec(expand.source(), child, expand.column(), expand.expanded(), expand.paths());
         }
 
         if (p instanceof Fetch fetch) {

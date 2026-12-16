@@ -8,19 +8,16 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
-import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain.Step;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
 import java.util.Objects;
@@ -113,60 +110,21 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         );
     }
 
-    /** Walks down from the expansion to the dataset as the rule that moves it does; each expansion has its own chain. */
+    @Nullable
     private static Failure whyNot(DatasetNestedExpand expand, int needed) {
-        // The dataset's names come first: they decide whatever the commands between are
-        LogicalPlan leaf = expand.child();
-        while (leaf.children().isEmpty() == false) {
-            leaf = leaf.children().getFirst();
-        }
-        // Nothing to read, as after LIMIT 0, which the optimizer leaves below the expansion
-        if (leaf instanceof ExternalRelation == false) {
+        // Nothing is read, as after LIMIT 0, which the optimizer leaves below the expansion
+        if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
             return null;
         }
-        ExternalRelation relation = (ExternalRelation) leaf;
-        Failure failure = DatasetExpansionChain.checkSource(
+        return DatasetExpansionChain.check(
             expand,
-            expand.column().field(),
-            expand.column().name(),
+            expand.column(),
             expand.expanded(),
             expand.paths(),
-            relation.metadata().schema().stream().map(DatasetField::name).toList(),
-            relation.output(),
-            relation.declaredReadSpec().renames()
+            expand.child(),
+            needed,
+            DatasetExpansionChain::step
         );
-        if (failure != null) {
-            return failure;
-        }
-        Attribute column = expand.column();
-        LogicalPlan plan = expand.child();
-        while (true) {
-            Step step = DatasetExpansionChain.step(plan);
-            boolean usesColumn = plan instanceof UnaryPlan && plan.references().contains(column);
-            failure = DatasetExpansionChain.checkCommand(expand, plan, plan.output(), step, usesColumn, column, expand.expanded());
-            if (failure != null || step == Step.SOURCE) {
-                return failure;
-            }
-            needed = DatasetExpansionChain.rowsNeededBelow(step, needed, plan instanceof Limit limit ? rows(limit) : 0);
-            if (needed == DatasetExpansionChain.CANNOT_MOVE_BELOW) {
-                String other = plan instanceof DatasetNestedExpand e ? e.column().name() : null;
-                return DatasetExpansionChain.cannotMoveBelow(expand, plan, step, other, column.name());
-            }
-            if (plan instanceof Project project) {
-                column = below(project, column);
-            }
-            plan = ((UnaryPlan) plan).child();
-        }
-    }
-
-    /** The column a projection outputs as {@code column}, by the name its child has for it. */
-    private static Attribute below(Project project, Attribute column) {
-        for (NamedExpression projection : project.projections()) {
-            if (projection.id().equals(column.id())) {
-                return (Attribute) Alias.unwrap(projection);
-            }
-        }
-        throw new IllegalStateException("[" + project + "] does not output [" + column + "]");
     }
 
     private static int rows(Limit limit) {

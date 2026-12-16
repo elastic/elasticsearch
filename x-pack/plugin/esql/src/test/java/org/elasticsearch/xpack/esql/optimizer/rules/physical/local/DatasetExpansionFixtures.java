@@ -40,8 +40,12 @@ public final class DatasetExpansionFixtures {
 
     /** {@code NESTED_EXPAND items} above {@code child}, which outputs {@code items}, adding {@code items.qty}. */
     public static DatasetNestedExpandExec expandItems(PhysicalPlan child) {
-        Attribute items = child.output().stream().filter(a -> a.name().equals("items")).findFirst().orElseThrow();
+        DatasetFieldAttribute items = (DatasetFieldAttribute) child.output()
+            .stream()
+            .filter(a -> a.name().equals("items"))
+            .findFirst()
+            .orElseThrow();
         Attribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
-        return new DatasetNestedExpandExec(Source.EMPTY, child, items, ITEMS, List.of(qty), List.of("qty"));
+        return new DatasetNestedExpandExec(Source.EMPTY, child, items, List.of(qty), List.of("qty"));
     }
 }

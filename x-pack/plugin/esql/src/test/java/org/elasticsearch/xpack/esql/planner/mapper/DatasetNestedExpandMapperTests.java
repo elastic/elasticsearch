@@ -58,7 +58,6 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
 
         DatasetNestedExpandExec exec = mapped.collect(DatasetNestedExpandExec.class).getFirst();
         assertThat(exec.column(), equalTo(expand.column()));
-        assertThat(exec.field(), equalTo(expand.column().field()));
         assertThat(exec.expanded(), equalTo(expand.expanded()));
         assertThat(exec.paths(), equalTo(expand.paths()));
         assertThat(exec.output(), equalTo(expand.output()));

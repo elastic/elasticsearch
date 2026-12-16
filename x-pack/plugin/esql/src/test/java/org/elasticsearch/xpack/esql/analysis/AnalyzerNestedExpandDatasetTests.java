@@ -135,6 +135,14 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         return withDefaultLimitWarning(super.filteredWarnings());
     }
 
+    /** The column to expand cannot get a second name, so nothing below the expansion can read it under another one. */
+    public void testColumnToExpandHasNoSecondName() {
+        assertError(
+            "FROM ds | EVAL j = items | NESTED_EXPAND items",
+            containsString("1:16: EVAL does not support type [unsupported] as the return data type of expression [items]")
+        );
+    }
+
     /** One column per value, list and map below the element, in name order as for an index; a struct is walked into. */
     public void testBindsElementColumns() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");

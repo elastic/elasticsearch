@@ -10,9 +10,9 @@ package org.elasticsearch.xpack.esql.plan.physical;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 
 import java.util.ArrayList;
@@ -27,34 +27,26 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  * that assume file rows act on that scan as on any other. It is made on the node that reads the dataset and never sent.
  */
 public final class DatasetNestedExpandExec extends UnaryExec {
-    private final Attribute column;
-    private final DatasetField field;
+    private final DatasetFieldAttribute column;
     private final List<Attribute> expanded;
     private final List<String> paths;
 
     public DatasetNestedExpandExec(
         Source source,
         PhysicalPlan child,
-        Attribute column,
-        DatasetField field,
+        DatasetFieldAttribute column,
         List<Attribute> expanded,
         List<String> paths
     ) {
         super(source, child);
         this.column = column;
-        this.field = field;
         this.expanded = List.copyOf(expanded);
         this.paths = List.copyOf(paths);
     }
 
-    /** The column to expand, as the child outputs it. */
-    public Attribute column() {
+    /** The column to expand, as the child outputs it; its field describes it under its name in the dataset. */
+    public DatasetFieldAttribute column() {
         return column;
-    }
-
-    /** The column to expand as the dataset describes it, under its name in the dataset. */
-    public DatasetField field() {
-        return field;
     }
 
     /** One column per element field, named by its full path. */
@@ -95,17 +87,17 @@ public final class DatasetNestedExpandExec extends UnaryExec {
 
     @Override
     protected NodeInfo<DatasetNestedExpandExec> info() {
-        return NodeInfo.create(this, DatasetNestedExpandExec::new, child(), column, field, expanded, paths);
+        return NodeInfo.create(this, DatasetNestedExpandExec::new, child(), column, expanded, paths);
     }
 
     @Override
     public DatasetNestedExpandExec replaceChild(PhysicalPlan newChild) {
-        return new DatasetNestedExpandExec(source(), newChild, column, field, expanded, paths);
+        return new DatasetNestedExpandExec(source(), newChild, column, expanded, paths);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(child(), column, field, expanded, paths);
+        return Objects.hash(child(), column, expanded, paths);
     }
 
     @Override
@@ -117,10 +109,6 @@ public final class DatasetNestedExpandExec extends UnaryExec {
             return false;
         }
         DatasetNestedExpandExec other = (DatasetNestedExpandExec) obj;
-        return child().equals(other.child())
-            && column.equals(other.column)
-            && field.equals(other.field)
-            && expanded.equals(other.expanded)
-            && paths.equals(other.paths);
+        return child().equals(other.child()) && column.equals(other.column) && expanded.equals(other.expanded) && paths.equals(other.paths);
     }
 }

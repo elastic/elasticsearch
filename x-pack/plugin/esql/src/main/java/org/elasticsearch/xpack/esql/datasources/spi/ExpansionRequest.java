@@ -32,14 +32,13 @@ public final class ExpansionRequest {
         if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
-        SortedMap<String, DatasetField> leaves;
-        try {
-            leaves = element.leaves(list.name() + ".");
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("cannot expand [" + list.name() + "]: " + e.getMessage(), e);
-        }
         SortedMap<String, DatasetField> children = new TreeMap<>();
-        leaves.forEach((name, child) -> {
+        element.leaves().forEach((path, fields) -> {
+            String name = list.name() + "." + path;
+            if (fields.size() > 1) {
+                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
+            }
+            DatasetField child = fields.getFirst();
             if (child.kind() != DatasetField.Kind.VALUE) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
             }

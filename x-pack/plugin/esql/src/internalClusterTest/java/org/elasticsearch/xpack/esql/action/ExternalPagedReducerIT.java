@@ -256,8 +256,8 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * Release-build {@code WHERE | LIMIT} query that must refill through the last listing page
      * (only the last file matches). Runs with default pragmas (no snapshot-only
      * {@code external_paged_reducers}), so Page-1-only scan or planning-I/O accounting fails.
-     * Uses {@code partition_sample_size = 1} so the {@code LIMIT 1} schema warmup does not cache
-     * a complete unbounded listing that warm slicing would reuse instead of live paging.
+     * Uses {@code partition_sample_size = 1} without a warmup query so neither Phase 1 nor a prior
+     * warmup populates the prefix or complete listing cache before the profiled query runs.
      */
     public void testReleaseBuildLimitRefillProfile() throws Exception {
         String dataset = registerCsvActionDataset(
@@ -268,7 +268,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             Map.of("partition_sample_size", 1)
         );
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1", QueryPragmas.EMPTY).close();
 
         long planningBytesPerList = 128L;
         String q = "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10";
@@ -284,8 +283,11 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         assertThat(pagedProfile.filesScanned(), equalTo(FILES));
         assertThat(pagedProfile.splitsScanned(), equalTo(FILES));
         assertThat(pagedProfile.bytesPlanned(), greaterThan(0L));
-        assertThat(pagedProfile.externalPlanningRequests(), equalTo((long) FILES / PAGE_SIZE));
-        assertThat(pagedProfile.externalPlanningBytesRead(), equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList));
+        assertThat(pagedProfile.externalPlanningRequests() - pagedProfile.externalResolutionRequests(), equalTo((long) FILES / PAGE_SIZE));
+        assertThat(
+            pagedProfile.externalPlanningBytesRead() - pagedProfile.externalResolutionBytesRead(),
+            equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList)
+        );
 
         QueryPragmas eager = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
         CountingStorageProvider.reset();
@@ -306,7 +308,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("adaptive_single", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchema(coordinator, dataset);
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
@@ -324,7 +325,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String streamed = registerCsvDataset("union_streamed", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String eager = registerCsvDataset("union_eager", 1, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchema(coordinator, streamed);
         warmSchema(coordinator, eager);
 
         String q = "FROM " + streamed + ", " + eager + " | SORT id";
@@ -468,7 +468,9 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     private void warmSchema(String coordinator, String dataset) {
-        query(coordinator, "FROM " + dataset + " | LIMIT 1", eagerPragmas()).close();
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        query(coordinator, "FROM " + dataset + " | LIMIT 0", eagerPragmas()).close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
     }

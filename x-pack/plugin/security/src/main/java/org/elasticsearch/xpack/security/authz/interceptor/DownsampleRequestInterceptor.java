@@ -8,7 +8,6 @@ package org.elasticsearch.xpack.security.authz.interceptor;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.downsample.DownsampleAction;
-import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -55,17 +54,18 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
     }
 
     @Override
-    public SubscribableListener<Void> intercept(
+    public void intercept(
         RequestInfo requestInfo,
         AuthorizationEngine authorizationEngine,
-        AuthorizationInfo authorizationInfo
+        AuthorizationInfo authorizationInfo,
+        ActionListener<Void> listener
     ) {
         if (requestInfo.getRequest() instanceof DownsampleAction.Request request) {
             if (requestInfo.getAuthentication().getEffectiveSubject().getUser() instanceof InternalUser) {
-                return SubscribableListener.nullSuccess();
+                listener.onResponse(null);
+                return;
             }
             final AuditTrail auditTrail = auditTrailService.get();
-            final SubscribableListener<Void> listener = new SubscribableListener<>();
             authorizationEngine.validateIndexPermissionsAreSubset(
                 requestInfo,
                 authorizationInfo,
@@ -96,9 +96,8 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
                     }
                 }, listener::onFailure), threadContext)
             );
-            return listener;
         } else {
-            return SubscribableListener.nullSuccess();
+            listener.onResponse(null);
         }
     }
 
@@ -107,7 +106,7 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
         AuthorizationInfo authorizationInfo,
         DownsampleAction.Request request,
         AuditTrail auditTrail,
-        SubscribableListener<Void> listener
+        ActionListener<Void> listener
     ) {
         auditTrail.accessDenied(
             extractRequestId(threadContext),

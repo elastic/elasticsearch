@@ -14,8 +14,6 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.Metadata;
-import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Tuple;
@@ -23,7 +21,6 @@ import org.elasticsearch.license.MockLicenseState;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.Authentication.RealmRef;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationTestHelper;
@@ -41,7 +38,6 @@ import org.elasticsearch.xpack.security.authz.store.CompositeRolesStore;
 import org.junit.Before;
 
 import java.util.List;
-import java.util.Set;
 
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.xpack.core.security.test.TestRestrictedIndices.RESTRICTED_INDICES;
@@ -75,11 +71,9 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
         MockLicenseState licenseState = mock(MockLicenseState.class);
         when(licenseState.copyCurrentLicenseState()).thenReturn(licenseState);
         when(licenseState.isAllowed(Security.AUDITING_FEATURE)).thenReturn(true);
-        ClusterService clusterService = mock(ClusterService.class);
-        when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(Settings.EMPTY, Set.of(XPackSettings.AUDIT_ENABLED)));
         interceptor = new DownsampleRequestInterceptor(
             new ThreadContext(Settings.EMPTY),
-            new AuditTrailService(null, licenseState, clusterService),
+            new AuditTrailService(null, licenseState),
             () -> metadata
         );
     }
@@ -121,7 +115,7 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
 
     public void testGrantedWhenSourceBackingIndexInheritsPrivilegesFromDataStream() {
         DataStream dataStream = updateMockedMetadataWithDataStream("metrics-" + randomAlphaOfLength(4));
-        String backingIndex = dataStream.getIndices().getFirst().getName();
+        String backingIndex = dataStream.getIndices().get(0).getName();
         String target = "downsample-1h-" + backingIndex;
         Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.ALL, "metrics-*", "downsample-*").build();
         intercept(userAuthentication(), role, backingIndex, target).actionGet();
@@ -129,7 +123,7 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
 
     public void testDeniedWhenTargetHasMorePrivilegesThanTheDataStreamOfTheSource() {
         DataStream dataStream = updateMockedMetadataWithDataStream("metrics-" + randomAlphaOfLength(4));
-        String backingIndex = dataStream.getIndices().getFirst().getName();
+        String backingIndex = dataStream.getIndices().get(0).getName();
         String target = "downsample-1h-" + backingIndex;
         Role role = Role.builder(RESTRICTED_INDICES, "role")
             .add(IndexPrivilege.READ, "metrics-*")
@@ -180,13 +174,7 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
 
         RequestInfo requestInfo = new RequestInfo(
             authentication,
-            new DownsampleAction.Request(
-                TEST_REQUEST_TIMEOUT,
-                source,
-                target,
-                null,
-                new DownsampleConfig(DateHistogramInterval.HOUR, null)
-            ),
+            new DownsampleAction.Request(TEST_REQUEST_TIMEOUT, source, target, null, new DownsampleConfig(DateHistogramInterval.HOUR)),
             DownsampleAction.NAME,
             null
         );
@@ -194,7 +182,7 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
         engine.resolveAuthorizationInfo(requestInfo, authorizationInfo);
 
         PlainActionFuture<Void> future = new PlainActionFuture<>();
-        interceptor.intercept(requestInfo, engine, authorizationInfo.actionGet()).addListener(future);
+        interceptor.intercept(requestInfo, engine, authorizationInfo.actionGet(), future);
         return future;
     }
 }

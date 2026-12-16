@@ -333,6 +333,17 @@ setup:
           index.blocks.write: true
 
 ---
+teardown:
+  - do:
+      indices.delete_data_stream:
+        name: inherited-metrics-foo
+        ignore: 404
+  - do:
+      indices.delete_index_template:
+        name: inherited-metrics-template
+        ignore: 404
+
+---
 "Downsample index":
   - requires:
       cluster_features: ["gte_v8.13.0"]
@@ -579,14 +590,3 @@ setup:
             "fixed_interval": "1h"
           }
   - is_true: acknowledged
-
----
-teardown:
-  - do:
-      indices.delete_data_stream:
-        name: inherited-metrics-foo
-        ignore: 404
-  - do:
-      indices.delete_index_template:
-        name: inherited-metrics-template
-        ignore: 404

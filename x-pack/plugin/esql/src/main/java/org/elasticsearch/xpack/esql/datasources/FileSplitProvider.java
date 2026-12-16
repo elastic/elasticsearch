@@ -1322,8 +1322,8 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         if (isRangeAwareShape(context)) {
-            if (hints.isEmpty() == false || context.reducingScan() || context.filteredLimit() == false) {
-                LOGGER.debug("paged listing declined: range-aware format with hints, reducing scan, or without filtered LIMIT");
+            if (hints.isEmpty() == false || (context.reducingScan() == false && context.filteredLimit() == false)) {
+                LOGGER.debug("paged listing declined: range-aware format with hints or without filtered LIMIT or reducing scan");
                 return false;
             }
             if (hasCompleteListing(context, "range-aware")) {
@@ -1671,10 +1671,11 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         ListedPage nextListedPage(SplitDiscoveryContext context, int residentUnclaimed) {
+            throwIfCancelled(context);
             if (this.snapshot == null) {
+                throwIfCancelled(context);
                 throw new IllegalStateException("cached listing pager closed");
             }
-            throwIfCancelled(context);
             int offset = context.resume() == null ? 0 : context.resume().slotIndex();
             if (offset < 0 || (offset > 0 && offset >= totalEntries)) {
                 throw new IllegalStateException("cached listing offset [" + offset + "] out of bounds for [" + totalEntries + "]");
@@ -1708,6 +1709,7 @@ public class FileSplitProvider implements SplitProvider {
                 synchronized (this) {
                     FileList list = this.snapshot;
                     if (list == null) {
+                        throwIfCancelled(context);
                         throw new IllegalStateException("cached listing pager closed");
                     }
                     entries = entriesSlice(list, offset, end);

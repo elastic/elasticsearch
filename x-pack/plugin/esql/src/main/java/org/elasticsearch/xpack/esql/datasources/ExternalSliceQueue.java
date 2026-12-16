@@ -581,6 +581,7 @@ public final class ExternalSliceQueue {
         final PrefetchedPage discarded;
         final SubscribableListener<Void> waitingPrefetch;
         final PlanPage planner;
+        final boolean closeOnSkip;
         synchronized (lock) {
             if (inFlight != null && inFlight.isDone() == false) {
                 return inFlight;
@@ -590,24 +591,38 @@ public final class ExternalSliceQueue {
                 failed.onFailure(failure);
                 return failed;
             }
-            if (closed || continuation == null || pendingSizeLocked() > lowWater) {
-                return SubscribableListener.nullSuccess();
+            closeOnSkip = closed == false && skipPlan();
+            if (closed || closeOnSkip || continuation == null || pendingSizeLocked() > lowWater) {
+                listener = null;
+                cont = null;
+                ready = null;
+                discarded = null;
+                waitingPrefetch = null;
+                planner = null;
+                loader = null;
+            } else {
+                listener = new SubscribableListener<>();
+                inFlight = listener;
+                cont = continuation;
+                PrefetchedPage stored = prefetched;
+                PrefetchedPage discardedMismatch = null;
+                if (stored != null && matchesContinuation(stored, cont) == false) {
+                    discardedMismatch = stored;
+                    prefetched = null;
+                    stored = null;
+                }
+                ready = stored;
+                discarded = discardedMismatch;
+                waitingPrefetch = prefetchInFlight;
+                planner = planPage;
+                loader = refill;
             }
-            listener = new SubscribableListener<>();
-            inFlight = listener;
-            cont = continuation;
-            PrefetchedPage stored = prefetched;
-            PrefetchedPage discardedMismatch = null;
-            if (stored != null && matchesContinuation(stored, cont) == false) {
-                discardedMismatch = stored;
-                prefetched = null;
-                stored = null;
+        }
+        if (listener == null) {
+            if (closeOnSkip) {
+                close();
             }
-            ready = stored;
-            discarded = discardedMismatch;
-            waitingPrefetch = prefetchInFlight;
-            planner = planPage;
-            loader = refill;
+            return SubscribableListener.nullSuccess();
         }
         disposePrefetched(discarded, false);
         if (ready != null && planner != null) {
@@ -723,6 +738,10 @@ public final class ExternalSliceQueue {
                 synchronized (lock) {
                     closed = true;
                     continuation = null;
+                    pending.clear();
+                    if (rankedPending != null) {
+                        rankedPending.clear();
+                    }
                     refunds = takeAllPageLeasesLocked();
                 }
             }
@@ -862,10 +881,10 @@ public final class ExternalSliceQueue {
             return;
         }
         if (closed) {
-            closeAndSettleDetached(page, listener, null);
+            closeAndSettleDetached(page, listener, false, null);
             return;
         }
-        BooleanSupplier boundCancelled = () -> closed || isCancelled.getAsBoolean();
+        BooleanSupplier boundCancelled = () -> closed || skipPlan() || isCancelled.getAsBoolean();
         try {
             planner.plan(page, cont, boundCancelled, ActionListener.wrap(result -> {
                 try {
@@ -873,35 +892,51 @@ public final class ExternalSliceQueue {
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
-            }, e -> {
-                if (isCloseOnlyCancellation(e, isCancelled)) {
-                    succeedRefill(listener);
-                } else {
-                    failRefill(listener, e);
-                }
-            }));
+            }, e -> handleAsyncRefillFailure(listener, isCancelled, e)));
         } catch (Exception e) {
-            closeAndSettleDetached(page, listener, isCloseOnlyCancellation(e, isCancelled) ? null : e);
+            boolean settleCancel = shouldSettleClosedCancellation(isCancelled, e);
+            closeAndSettleDetached(page, listener, settleCancel && closed == false && skipPlan(), settleCancel ? null : e);
         }
     }
 
     private void closeAndSettleDetached(
         @Nullable PrefetchedPage page,
         SubscribableListener<Void> listener,
+        boolean closeOnSkip,
         @Nullable Exception syncFailure
     ) {
         Throwable failure = syncFailure != null ? syncFailure : this.failure;
         Error fatal = null;
         try {
-            disposePrefetched(page, false);
-        } catch (Throwable closeErr) {
-            if (closeErr instanceof Error err) {
-                fatal = err;
+            try {
+                disposePrefetched(page, false);
+            } catch (Throwable closeErr) {
+                if (closeErr instanceof Error err) {
+                    fatal = err;
+                }
+                if (failure == null) {
+                    failure = closeErr;
+                } else if (failure != closeErr) {
+                    failure.addSuppressed(closeErr);
+                }
             }
-            if (failure == null) {
-                failure = closeErr;
-            } else if (failure != closeErr) {
-                failure.addSuppressed(closeErr);
+            if (closeOnSkip) {
+                try {
+                    close();
+                } catch (Throwable closeErr) {
+                    if (closeErr instanceof Error err) {
+                        if (fatal == null) {
+                            fatal = err;
+                        } else if (fatal != err) {
+                            fatal.addSuppressed(err);
+                        }
+                    }
+                    if (failure == null) {
+                        failure = closeErr;
+                    } else if (failure != closeErr) {
+                        failure.addSuppressed(closeErr);
+                    }
+                }
             }
         } finally {
             settleClosed(listener, failure);
@@ -916,15 +951,15 @@ public final class ExternalSliceQueue {
             succeedRefill(listener);
             return;
         }
-        if (closed) {
-            settleClosed(listener);
+        if (closed || skipPlan()) {
+            closeOnSkipAndSettle(closed == false && skipPlan(), listener, failure);
             return;
         }
         if (loader == null) {
             failRefill(listener, new IllegalStateException("paged listing refill is not wired"));
             return;
         }
-        BooleanSupplier boundCancelled = () -> closed || isCancelled.getAsBoolean();
+        BooleanSupplier boundCancelled = () -> closed || skipPlan() || isCancelled.getAsBoolean();
         try {
             loader.load(cont, boundCancelled, ActionListener.wrap(result -> {
                 try {
@@ -932,19 +967,9 @@ public final class ExternalSliceQueue {
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
-            }, e -> {
-                if (isCloseOnlyCancellation(e, isCancelled)) {
-                    succeedRefill(listener);
-                } else {
-                    failRefill(listener, e);
-                }
-            }));
+            }, e -> handleAsyncRefillFailure(listener, isCancelled, e)));
         } catch (Exception e) {
-            if (isCloseOnlyCancellation(e, isCancelled)) {
-                succeedRefill(listener);
-            } else {
-                failRefill(listener, e);
-            }
+            handleAsyncRefillFailure(listener, isCancelled, e);
         }
     }
 
@@ -960,20 +985,13 @@ public final class ExternalSliceQueue {
         }
     }
 
-    private boolean isCloseOnlyCancellation(Throwable e, BooleanSupplier isCancelled) {
-        return closed
-            && this.failure == null
-            && isCancelled.getAsBoolean() == false
-            && taskCancelled() == false
-            && ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
-    }
-
     private void finishAppend(SplitDiscoveryResult result, SubscribableListener<Void> listener) {
         final ListingContinuation prefetchCont;
         final Prefetch loader;
         final SubscribableListener<Void> started;
         final Releasable leftover;
         final boolean drop;
+        final boolean closeOnSkip;
         final Exception storedFailure;
         final boolean fanOutDone;
         boolean owned = false;
@@ -987,7 +1005,8 @@ public final class ExternalSliceQueue {
                 if (inFlight == listener) {
                     inFlight = null;
                 }
-                if (closed) {
+                closeOnSkip = closed == false && skipPlan();
+                if (closed || closeOnSkip) {
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
@@ -1025,13 +1044,7 @@ public final class ExternalSliceQueue {
             closeFanOut();
         }
         if (drop) {
-            if (listener.isDone() == false) {
-                if (storedFailure != null) {
-                    listener.onFailure(storedFailure);
-                } else {
-                    succeedRefill(listener);
-                }
-            }
+            closeOnSkipAndSettle(closeOnSkip && storedFailure == null, listener, storedFailure);
             return;
         }
         if (started != null) {
@@ -1175,10 +1188,41 @@ public final class ExternalSliceQueue {
         try {
             disposePrefetched(abandoned, failure == null && taskCancelled() == false);
         } finally {
-            if (listener.isDone() == false) {
-                listener.onResponse(null);
+            closeOnSkipAndSettle(closed == false && skipPlan(), listener, null);
+        }
+    }
+
+    private void closeOnSkipAndSettle(boolean closeOnSkip, SubscribableListener<Void> listener, @Nullable Exception failure) {
+        try {
+            if (closeOnSkip) {
+                close();
+            }
+        } finally {
+            settleClosed(listener, failure);
+        }
+    }
+
+    private void handleAsyncRefillFailure(SubscribableListener<Void> listener, BooleanSupplier isCancelled, Exception e) {
+        if (shouldSettleClosedCancellation(isCancelled, e)) {
+            closeOnSkipAndSettle(closed == false && skipPlan(), listener, null);
+            return;
+        }
+        failRefill(listener, e);
+    }
+
+    private boolean shouldSettleClosedCancellation(BooleanSupplier isCancelled, Throwable e) {
+        final boolean stopped;
+        if (lock == null) {
+            stopped = false;
+        } else {
+            synchronized (lock) {
+                stopped = (closed || skipPlan()) && failure == null;
             }
         }
+        return stopped
+            && taskCancelled() == false
+            && isCancelled.getAsBoolean() == false
+            && ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
     }
 
     private void disposePrefetched(@Nullable PrefetchedPage page, boolean publish) {
@@ -1365,9 +1409,14 @@ public final class ExternalSliceQueue {
         }
         ExternalSplit claimedSplit = null;
         boolean kick = false;
+        boolean closeOnSkip = false;
         List<Releasable> refunds = null;
         synchronized (lock) {
             while (true) {
+                if (skipPlan() || (closed && failure == null)) {
+                    closeOnSkip = closed == false;
+                    break;
+                }
                 QueuedSplit polled = pollPendingLocked();
                 if (polled == null) {
                     kick = shouldKickLowWaterLocked();
@@ -1385,7 +1434,9 @@ public final class ExternalSliceQueue {
             }
         }
         closeRefunds(refunds);
-        if (kick) {
+        if (closeOnSkip) {
+            close();
+        } else if (kick) {
             refill(this::taskCancelled);
         }
         return claimedSplit;
@@ -1507,15 +1558,23 @@ public final class ExternalSliceQueue {
             return List.copyOf(taken);
         }
         boolean kick = false;
+        boolean closeOnSkip = false;
         List<ExternalSplit> taken;
         List<Releasable> refunds = null;
         synchronized (lock) {
-            if (pendingIsEmptyLocked()) {
+            if (skipPlan() || (closed && failure == null)) {
+                closeOnSkip = closed == false;
+                taken = List.of();
+            } else if (pendingIsEmptyLocked()) {
                 kick = shouldKickLowWaterLocked();
                 taken = List.of();
             } else {
                 taken = new ArrayList<>(Math.min(max, pendingSizeLocked()));
                 while (taken.size() < max && pendingIsEmptyLocked() == false) {
+                    if (skipPlan() || (closed && failure == null)) {
+                        closeOnSkip = closed == false;
+                        break;
+                    }
                     QueuedSplit polled = pollPendingLocked();
                     refunds = collectRefund(refunds, onPolledLocked(polled));
                     ExternalSplit split = polled.split();
@@ -1525,18 +1584,27 @@ public final class ExternalSliceQueue {
                 }
                 claimed += taken.size();
                 taken = List.copyOf(taken);
-                kick = shouldKickLowWaterLocked();
+                if (closeOnSkip == false) {
+                    kick = shouldKickLowWaterLocked();
+                }
             }
         }
         closeRefunds(refunds);
-        if (kick) {
+        if (closeOnSkip) {
+            close();
+        } else if (kick) {
             refill(this::taskCancelled);
         }
         return taken;
     }
 
     private boolean shouldKickLowWaterLocked() {
-        return lowWater > 0 && continuation != null && pendingSizeLocked() <= lowWater && (inFlight == null || inFlight.isDone());
+        return closed == false
+            && skipPlan() == false
+            && lowWater > 0
+            && continuation != null
+            && pendingSizeLocked() <= lowWater
+            && (inFlight == null || inFlight.isDone());
     }
 
     private Releasable onPolledLocked(QueuedSplit polled) {

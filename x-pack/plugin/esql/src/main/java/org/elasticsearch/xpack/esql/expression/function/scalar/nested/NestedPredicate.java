@@ -55,7 +55,6 @@ import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
-import org.elasticsearch.xpack.esql.planner.RuntimeSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -244,8 +243,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         parsed.putIfAbsent(QueryStringQueryBuilder.DEFAULT_FIELD_FIELD.getPreferredName(), UNNAMED);
         Set<String> fields = new TreeSet<>();
         try {
-            RuntimeSearchExecutionContext.recordingFields(fields)
-                .toQuery(new QueryStringQuery(source, query, Map.of(), parsed).toQueryBuilder());
+            new QueryStringFieldRecorder(fields).toQuery(new QueryStringQuery(source, query, Map.of(), parsed).toQueryBuilder());
         } catch (QueryShardException | IllegalArgumentException e) {
             throw new IllegalArgumentException("NESTED_ANY cannot read the fields of QSTR [" + query + "]: " + e.getMessage(), e);
         }

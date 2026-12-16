@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -431,6 +432,128 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
             ExceptionsHelper.stackTrace(e),
             containsString("without the file's header columns")
         );
+    }
+
+    /**
+     * Reads a CSV payload larger than the streaming chunk size with a quoted multiline field exceeding one chunk
+     * through {@link StreamingParallelParsingCoordinator} ({@code growUntilRecordBoundary}) and checks exact row
+     * parity against a serial {@link CsvFormatReader#read} pass.
+     */
+    public void testCoordinatorGrowPathWithMultilineFieldLongerThanChunk() throws Exception {
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("note", DataType.KEYWORD, false));
+        CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
+            Map.of("header_row", true, "multiline_fields", true)
+        ).withDeclaredProvenanceBinding(true).withSchema(schema);
+        long chunkSize = reader.minimumSegmentSize();
+
+        StringBuilder csv = new StringBuilder("id,note\n");
+        long id = 0;
+        for (int i = 0; i < 40; i++) {
+            csv.append(id++).append(",\"pre-").append(i).append("\nline2\"\n");
+        }
+        // Single quoted multiline field longer than one streaming chunk (> chunkSize), forcing growUntilRecordBoundary.
+        csv.append(id++).append(",\"");
+        StringBuilder bigField = new StringBuilder();
+        while (bigField.length() < chunkSize + 32 * 1024) {
+            bigField.append("chunk-spanning-\"\"line\"\"-").append(bigField.length()).append('\n');
+        }
+        csv.append(bigField).append("\"\n");
+        for (int i = 0; i < 4000; i++) {
+            csv.append(id++).append(",\"post-").append(i).append("\nline2\"\n");
+        }
+        byte[] csvBytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+
+        List<String> serialRows = new ArrayList<>();
+        try (
+            CloseableIterator<Page> serialPages = reader.read(
+                new BytesObject(csvBytes),
+                FormatReadContext.builder()
+                    .firstSplit(true)
+                    .lastSplit(true)
+                    .recordAligned(true)
+                    .batchSize(1000)
+                    .readSchema(schema)
+                    .projectedColumns(List.of("id", "note"))
+                    .build()
+            )
+        ) {
+            collectRows(serialPages, serialRows);
+        }
+
+        // Cap each read at 8 KiB ending at the last '\n' in that slice so growUntilNewline stops inside the
+        // still-open multiline field at an embedded newline before the closing quote.
+        InputStream shortGrowStream = new InputStream() {
+            private int pos;
+
+            @Override
+            public int read() {
+                return pos < csvBytes.length ? csvBytes[pos++] & 0xff : -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= csvBytes.length) {
+                    return -1;
+                }
+                int max = Math.min(len, Math.min(8192, csvBytes.length - pos));
+                int n = max;
+                for (int i = max - 1; i >= 0; i--) {
+                    if (csvBytes[pos + i] == '\n') {
+                        n = i + 1;
+                        break;
+                    }
+                }
+                System.arraycopy(csvBytes, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+        };
+
+        List<String> parallelRows = new ArrayList<>();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> parallelPages = StreamingParallelParsingCoordinator.parallelRead(
+                reader,
+                shortGrowStream,
+                null,
+                List.of("id", "note"),
+                1000,
+                4,
+                executor,
+                ErrorPolicy.STRICT,
+                schema,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE
+            )
+        ) {
+            collectRows(parallelPages, parallelRows);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(id, serialRows.size());
+        assertEquals(serialRows, parallelRows);
+    }
+
+    private static void collectRows(CloseableIterator<Page> pages, List<String> out) {
+        BytesRef scratch = new BytesRef();
+        while (pages.hasNext()) {
+            Page page = pages.next();
+            try {
+                LongBlock ids = (LongBlock) page.getBlock(0);
+                BytesRefBlock notes = (BytesRefBlock) page.getBlock(1);
+                for (int i = 0; i < page.getPositionCount(); i++) {
+                    out.add(ids.getLong(i) + ":" + notes.getBytesRef(notes.getFirstValueIndex(i), scratch).utf8ToString());
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+        }
     }
 
     private static int appendRows(StringBuilder csv, int from, long untilLength) {

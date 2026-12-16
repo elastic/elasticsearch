@@ -132,23 +132,27 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
                 throw new IllegalArgumentException("field [" + name + "] has nothing at [" + path + "]");
             }
         }
-        return keep(paths);
+        return keep(paths, true);
     }
 
-    /** As {@link #prune}, but a path that names nothing is left out. */
+    /**
+     * As {@link #prune}, but a path that names nothing is left out, and so is one that names a struct: a struct's children
+     * are kept only by their own paths.
+     */
     public DatasetField pruneToExisting(Collection<String> paths) {
-        return keep(paths);
+        return keep(paths, false);
     }
 
-    private DatasetField keep(Collection<String> paths) {
+    private DatasetField keep(Collection<String> paths, boolean wholeStructs) {
         Map<String, List<String>> below = new HashMap<>();
         if (kind == Kind.LIST) {
             below.put(ELEMENT_NAME, new ArrayList<>());
         }
         Map<String, DatasetField> kept = new HashMap<>();
         for (String path : paths) {
-            if (children.containsKey(path)) {
-                kept.put(path, children.get(path));
+            DatasetField named = children.get(path);
+            if (named != null && (wholeStructs || named.kind != Kind.STRUCT)) {
+                kept.put(path, named);
             }
             forEachSplit(path, (child, rest) -> {
                 if (child.has(rest)) {
@@ -157,7 +161,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
                 return false;
             });
         }
-        below.forEach((child, rest) -> kept.computeIfAbsent(child, n -> children.get(n).keep(rest)));
+        below.forEach((child, rest) -> kept.computeIfAbsent(child, n -> children.get(n).keep(rest, wholeStructs)));
         return new DatasetField(name, kind, dataType, nullable, kept);
     }
 

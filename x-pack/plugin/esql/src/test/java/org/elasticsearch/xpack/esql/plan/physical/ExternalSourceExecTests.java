@@ -9,8 +9,10 @@ package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -20,6 +22,8 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -223,6 +227,37 @@ public class ExternalSourceExecTests extends ESTestCase {
         ExternalSourceExec renamed = plainScan().withAttributes(List.of(field("amount", DataType.LONG)))
             .withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
         assertEquals(ITEMS, renamed.withExpandedList(ITEMS).expandedList());
+    }
+
+    /** A top-level column that has the name of a struct in the element stands for none of the struct's fields. */
+    public void testAColumnNamedLikeAStructIsNoColumnForItsFields() {
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.LONG, true)));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("meta", meta)));
+        ExternalSourceExec structOnly = plainScan().withAttributes(List.of(field("items.meta", DataType.KEYWORD)));
+        expectThrows(IllegalStateException.class, () -> structOnly.withExpandedList(items));
+
+        ExternalSourceExec both = plainScan().withAttributes(
+            List.of(field("items.meta", DataType.KEYWORD), field("items.meta.code", DataType.LONG))
+        ).withExpandedList(items);
+        assertEquals(items, both.expandedList());
+        assertEquals(0, both.withAttributes(List.of(field("items.meta", DataType.KEYWORD))).expandedList().element().children().size());
+    }
+
+    /** A list cannot be set on a scan that already gave the reader a filter on one of its fields, or folded an aggregate. */
+    public void testExpandedListRefusesWhatWasPushedBefore() {
+        Expression onQty = new IsNotNull(Source.EMPTY, field("items.qty", DataType.LONG));
+        Expression onId = new IsNotNull(Source.EMPTY, field("id", DataType.LONG));
+        ExternalSourceExec filtered = plainScan().withPushedFilterAndExpressions("filter", List.of(onId, onQty));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> filtered.withExpandedList(ITEMS));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+        ExternalSourceExec expanding = plainScan().withExpandedList(ITEMS);
+        expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of(onQty)));
+        // A filter on a column of the file is the reader's as before
+        assertEquals(ITEMS, expanding.withPushedFilterAndExpressions("filter", List.of(onId)).expandedList());
+
+        ExternalSourceExec folded = plainScan().withMatchInitialPage(LocalSupplier.of(new Page(0)));
+        e = expectThrows(IllegalStateException.class, () -> folded.withExpandedList(ITEMS));
+        assertEquals("a scan that expands [items] cannot answer from file statistics", e.getMessage());
     }
 
     public void testExpandedListInEqualityAndNodeString() {

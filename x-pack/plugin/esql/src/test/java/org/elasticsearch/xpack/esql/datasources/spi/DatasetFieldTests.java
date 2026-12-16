@@ -17,6 +17,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
@@ -348,5 +349,20 @@ public class DatasetFieldTests extends ESTestCase {
         );
         assertThat(items.pruneToExisting(List.of("_element.sku", "_element.other")).element().children().keySet(), contains("sku"));
         expectThrows(IllegalArgumentException.class, () -> items.prune(List.of("_element.other")));
+    }
+
+    /** A struct is kept for the children that are named, never whole for its own name. A list or a map is kept whole. */
+    public void testPruneToExistingKeepsAStructOnlyForItsNamedChildren() {
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", LONG_VALUE.withName("code"), "at", LONG_VALUE.withName("at")));
+        DatasetField tags = DatasetField.list("tags", true, LONG_VALUE.withName("e"));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("meta", meta, "tags", tags)));
+
+        assertThat(items.pruneToExisting(List.of("_element.meta")).element().children().keySet(), empty());
+        DatasetField narrowed = items.pruneToExisting(List.of("_element.meta", "_element.meta.code", "_element.tags"));
+        assertThat(narrowed.element().children().keySet(), containsInAnyOrder("meta", "tags"));
+        assertThat(narrowed.element().children().get("meta").children().keySet(), contains("code"));
+        assertEquals(tags, narrowed.element().children().get("tags"));
+        // The strict form keeps what a path names whole
+        assertEquals(meta, items.prune(List.of("_element.meta")).element().children().get("meta"));
     }
 }

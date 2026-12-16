@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
@@ -40,15 +41,35 @@ public final class ExpandedListFields {
         if (expandedList == null) {
             return null;
         }
-        String prefix = expandedList.name() + ".";
         List<String> paths = new ArrayList<>();
         for (Attribute column : columns) {
-            String nameInFile = PhysicalNames.translate(column.name(), renames);
-            if (nameInFile.startsWith(prefix)) {
-                paths.add(DatasetField.ELEMENT_NAME + "." + nameInFile.substring(prefix.length()));
+            if (isBelow(expandedList, column.name(), renames)) {
+                String nameInFile = PhysicalNames.translate(column.name(), renames);
+                paths.add(DatasetField.ELEMENT_NAME + nameInFile.substring(expandedList.name().length()));
             }
         }
         return expandedList.pruneToExisting(paths);
+    }
+
+    /**
+     * Fails for a scan that expands a list and has a filter for the reader on one of its fields. The reader matches such a
+     * filter against a file's own columns and statistics, and the list's fields are not among them.
+     *
+     * @throws IllegalStateException when {@code pushed} has such a filter
+     */
+    public static void checkNoneBelow(@Nullable DatasetField expandedList, List<Expression> pushed, Map<String, String> renames) {
+        if (expandedList == null) {
+            return;
+        }
+        for (Expression filter : pushed) {
+            for (Attribute reference : filter.references()) {
+                if (isBelow(expandedList, reference.name(), renames)) {
+                    throw new IllegalStateException(
+                        "a scan that expands [" + expandedList.name() + "] cannot give the reader the filter [" + filter + "]"
+                    );
+                }
+            }
+        }
     }
 
     /**

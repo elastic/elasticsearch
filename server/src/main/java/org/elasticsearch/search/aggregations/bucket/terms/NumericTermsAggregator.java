@@ -603,6 +603,8 @@ public final class NumericTermsAggregator extends TermsAggregator {
 
         @Override
         void buildSubAggs(ObjectArray<SignificantLongTerms.Bucket[]> topBucketsPerOrd, LongArray ordsArray) throws IOException {
+            // Called after the frequencies of every bucket are looked up.
+            backgroundFrequencies.releaseBackgroundFilterMatches();
             buildSubAggsForAllBuckets(topBucketsPerOrd, ordsArray, (b, aggs) -> b.aggregations = aggs);
         }
 

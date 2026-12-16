@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170333
+summary: Promote completed paged external listings to listing cache on EOF
+type: enhancement

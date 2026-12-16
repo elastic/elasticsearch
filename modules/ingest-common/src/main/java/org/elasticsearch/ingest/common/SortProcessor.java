@@ -16,8 +16,9 @@ import org.elasticsearch.ingest.FieldPath;
 import org.elasticsearch.ingest.IngestDocument;
 import org.elasticsearch.ingest.Processor;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -95,14 +96,26 @@ public final class SortProcessor extends AbstractProcessor {
 
         List<? extends Comparable<Object>> copy = new ArrayList<>(list);
 
-        if (order.equals(SortOrder.ASCENDING)) {
-            Collections.sort(copy);
-        } else {
-            Collections.sort(copy, Collections.reverseOrder());
+        Comparator<Comparable<Object>> comparator = Comparator.naturalOrder();
+        if (copy.size() > 1 && copy.stream().map(Object::getClass).distinct().count() > 1) {
+            if (copy.stream().allMatch(Number.class::isInstance)) {
+                comparator = (left, right) -> compareNumbers((Number) left, (Number) right);
+            } else if (copy.stream().allMatch(value -> value instanceof Number || value instanceof String)) {
+                comparator = Comparator.comparing(Object::toString);
+            }
         }
+        copy.sort(order == SortOrder.ASCENDING ? comparator : comparator.reversed());
 
         document.setFieldValue(targetField, copy);
         return document;
+    }
+
+    private static int compareNumbers(Number left, Number right) {
+        // Preserve the ordering of non-finite floating-point values without rounding large integers.
+        if (Double.isFinite(left.doubleValue()) == false || Double.isFinite(right.doubleValue()) == false) {
+            return Double.compare(left.doubleValue(), right.doubleValue());
+        }
+        return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString()));
     }
 
     @Override

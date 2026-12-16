@@ -506,7 +506,7 @@ public class ElementLeavesTests extends ESTestCase {
         assertEquals(Set.of(leafPath), plan.leafPaths());
     }
 
-    public void testFieldsKeepRequestOrder() {
+    public void testFieldsAreInPathOrder() {
         String text = collection(
             "standard",
             "optional binary sku (STRING); optional int64 qty; optional group addr { optional binary city (STRING); }",
@@ -515,10 +515,10 @@ public class ElementLeavesTests extends ESTestCase {
         Plan plan = resolve(
             text,
             "items",
-            value("addr.city", DataType.KEYWORD),
-            value("missing", DataType.LONG),
+            value("sku", DataType.KEYWORD),
             value("qty", DataType.LONG),
-            value("sku", DataType.KEYWORD)
+            value("missing", DataType.LONG),
+            value("addr.city", DataType.KEYWORD)
         );
         assertEquals(List.of("addr.city", "missing", "qty", "sku"), plan.fields().stream().map(ElementLeaves.Field::name).toList());
         assertEquals("items.list.element.addr.city", String.join(".", plan.fields().get(0).info().descriptor().getPath()));

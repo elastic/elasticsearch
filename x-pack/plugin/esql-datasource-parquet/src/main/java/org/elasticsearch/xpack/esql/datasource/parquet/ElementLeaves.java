@@ -362,7 +362,7 @@ final class ElementLeaves {
     }
 
     private static String notAListOfStructs(String column, String inFile) {
-        return "column [" + column + "]: [" + inFile + "] in the file, [a list of structs] in the query";
+        return DeclaredTypeCoercions.uncoercibleColumnDetail(column, inFile, "a list of structs");
     }
 
     private static IllegalArgumentException refusal(String column, String fileLocation, String why) {

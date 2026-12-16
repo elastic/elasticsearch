@@ -126,7 +126,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             .orElseGet(() -> countLeaf(fileColumns, elementPath, column, fileLocation));
         ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference);
         checkUnambiguous(fileColumns, plan, fileLocation);
-        return new Resolved(plan, childrenInFile, nullReasons);
+        return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
     }
 
     private static Resolved otherShape(ExpansionRequest request, String inFile) {
@@ -153,19 +153,24 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
      */
     @Nullable
     static String[] find(GroupType group, String name) {
-        boolean literal = group.containsField(name);
-        if (literal && ParquetFormatReader.isStruct(group.getType(name)) == false) {
+        String[] listOrValue = find(group, name, false);
+        return listOrValue != null ? listOrValue : find(group, name, true);
+    }
+
+    @Nullable
+    private static String[] find(GroupType group, String name, boolean struct) {
+        if (group.containsField(name) && ParquetFormatReader.isStruct(group.getType(name)) == struct) {
             return new String[] { name };
         }
         for (Type field : group.getFields()) {
             if (name.startsWith(field.getName() + ".") && ParquetFormatReader.isStruct(field)) {
-                String[] below = find(field.asGroupType(), name.substring(field.getName().length() + 1));
+                String[] below = find(field.asGroupType(), name.substring(field.getName().length() + 1), struct);
                 if (below != null) {
                     return append(new String[] { field.getName() }, below);
                 }
             }
         }
-        return literal ? new String[] { name } : null;
+        return null;
     }
 
     /** How the child at {@code path} is read, or {@code null} when it is null in every element. */

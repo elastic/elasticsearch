@@ -56,7 +56,6 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * <ul>
  *     <li>a filter given to the reader reads the column to expand, or a column below it: the coordinator refuses every
  *     query that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
- *     <li>{@code ExpansionRequest.of} refuses the description the scan would hold;</li>
  *     <li>the scan's schema leaves out partition columns, which the coordinator's check sees, so a name only a partition
  *     column takes is refused on the coordinator alone.</li>
  * </ul>

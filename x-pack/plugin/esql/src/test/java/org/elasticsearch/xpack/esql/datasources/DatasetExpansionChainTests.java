@@ -1,0 +1,109 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasources;
+
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
+import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
+import org.elasticsearch.xpack.esql.tree.EsqlNodeSubclassTests;
+import org.junit.Before;
+
+import java.io.IOException;
+import java.lang.reflect.Modifier;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+
+import static org.hamcrest.Matchers.empty;
+
+/**
+ * The coordinator classifies the logical commands between a dataset's expansion and the dataset, and the rule that moves the
+ * expansion classifies their physical forms. The two lists are written apart, so this maps every command of the samples
+ * with the production mapper and checks that both give the same kind of step.
+ */
+public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTests {
+
+    /** One sample per command the logical classifier accepts, and some it does not. */
+    private static final List<String> SAMPLES = List.of(
+        "WHERE id == \"1\"",
+        "EVAL x = CONCAT(id, \"a\")",
+        "DISSECT id \"%{a} %{b}\"",
+        "GROK id \"%{WORD:a}\"",
+        "URI_PARTS u = id",
+        "USER_AGENT ua = id",
+        "REGISTERED_DOMAIN rd = id",
+        "IP_LOCATION g = TO_IP(id)",
+        "KEEP id, items",
+        "DROP events",
+        "RENAME id AS x",
+        "LIMIT 5",
+        "SAMPLE 0.5",
+        "MV_EXPAND id",
+        "SORT id | LIMIT 5",
+        "LIMIT 2 BY id",
+        "NESTED_EXPAND events"
+    );
+
+    public DatasetExpansionChainTests(VersionMode versionMode) {
+        super(versionMode);
+    }
+
+    @Before
+    public void requireCapabilities() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+    }
+
+    public void testBothClassifiersGiveTheSameStep() throws IOException {
+        Set<Class<?>> accepted = new HashSet<>();
+        for (String command : SAMPLES) {
+            LogicalPlan plan = optimizeUnverified(analyze("FROM ds | " + command + " | NESTED_EXPAND items"));
+            plan.forEachDown(node -> {
+                DatasetExpansionChain.Step logical = DatasetExpansionChain.step(node);
+                PhysicalPlan mapped = LocalMapper.INSTANCE.map(node);
+                DatasetExpansionChain.Step physical = DatasetExpansionChain.step(mapped);
+                assertEquals(command + ": " + node.nodeName() + " as " + mapped.nodeName(), logical.getClass(), physical.getClass());
+                if (logical instanceof DatasetExpansionChain.Step.Other == false) {
+                    accepted.add(node.getClass());
+                }
+            });
+        }
+        // A new command of an accepted kind needs a sample here, which then checks its physical form
+        Set<String> missing = new TreeSet<>();
+        for (Class<?> base : List.of(RegexExtract.class, CompoundOutputEval.class)) {
+            for (Class<?> subclass : EsqlNodeSubclassTests.subclassesOf(base)) {
+                if (Modifier.isAbstract(subclass.getModifiers()) == false && accepted.contains(subclass) == false) {
+                    missing.add(subclass.getSimpleName());
+                }
+            }
+        }
+        assertThat(missing, empty());
+    }
+
+    private LogicalPlan analyze(String query) {
+        TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        return AnalyzerNestedExpandDatasetTests.analyze(query, version);
+    }
+
+    private LogicalPlan optimizeUnverified(LogicalPlan analyzed) {
+        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
+            LogicalPlan withoutVerification() {
+                return execute(analyzed);
+            }
+        }.withoutVerification();
+    }
+}

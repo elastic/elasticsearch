@@ -16,8 +16,8 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
 import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
+import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
-import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
@@ -42,8 +42,14 @@ import java.util.Map;
  * </pre>
  * It is a pushdown, like a filter or a limit, and runs after every other rule of the local physical optimizer, so that each
  * of them sees an ordinary scan below the expansion. Which commands may be between the two is
- * {@link DatasetExpansionChain}'s, which the coordinator asks too; the few plans this declines beyond those are listed
- * there. A plan this leaves unchanged fails where it is turned into operators.
+ * {@link DatasetExpansionChain}'s, which the coordinator asks too; the plans this declines beyond those are listed there.
+ * A plan this leaves unchanged fails where it is turned into operators.
+ * <p>
+ * Until this runs the expansion is a step of its own, so a rule that matches a fixed shape over the scan, such as a filter,
+ * a limit or an aggregate directly above it, cannot see the scan through it and needs no guard. Code that walks down through
+ * any unary node to the scan does see it, and has to stop at the expansion: {@code InsertExternalFieldExtraction}'s
+ * {@code findExternalSource} and {@code ExternalStatsRequirementExtractor}'s {@code blocksEagerHarvest} do. A new walk of
+ * that kind needs the same stop.
  */
 public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     PhysicalPlan,
@@ -129,8 +135,11 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         }
 
         List<Attribute> columns = new ArrayList<>();
+        Attribute rowPosition = null;
         for (Attribute attribute : scan.output()) {
-            if (attribute.semanticEquals(column) == false) {
+            if (SyntheticColumns.isRowPosition(attribute)) {
+                rowPosition = attribute;
+            } else if (attribute.semanticEquals(column) == false) {
                 columns.add(attribute);
             }
         }
@@ -149,13 +158,13 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
                 renamed = true;
             }
         }
+        // The reader emits the row position after every other file column, so it stays last
+        if (rowPosition != null) {
+            columns.add(rowPosition);
+            projections.add(rowPosition);
+        }
 
         DatasetField described = ExpandedListFields.narrowTo(DatasetExpansionChain.readableFields(inFile), columns, renames);
-        try {
-            ExpansionRequest.of(described);
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
         ExternalSourceExec expanding = scan.withAttributes(columns).withExpandedList(described);
         return renamed ? new ProjectExec(expand.source(), expanding, projections) : expanding;
     }

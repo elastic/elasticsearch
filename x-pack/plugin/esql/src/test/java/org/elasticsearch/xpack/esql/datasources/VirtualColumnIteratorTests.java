@@ -218,6 +218,38 @@ public class VirtualColumnIteratorTests extends ESTestCase {
      * optimizer injects whenever it is requested. When the slot is present but the channel is missing, the
      * iterator fails loud rather than emitting wrong tokens.
      */
+    /**
+     * A scan that expands a column, in the order {@code PushNestedExpandToExternalSource} builds it: the element columns
+     * come before the row position, which every reader emits last, so the record reference is built from the positions.
+     */
+    public void testRecordRefOfAScanThatExpandsAColumn() {
+        List<Attribute> fullOutput = List.of(
+            attr("id", DataType.LONG),
+            partAttr(FileMetadataColumns.RECORD_REF, DataType.LONG),
+            attr("items.qty", DataType.LONG),
+            attr(ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG)
+        );
+        Set<String> partitionCols = new LinkedHashSet<>(List.of(FileMetadataColumns.RECORD_REF));
+        VirtualColumnIterator it = new VirtualColumnIterator(emptyDelegate(), fullOutput, partitionCols, Map.of(), blockFactory);
+        // The producer's layout: data columns in projection order, the position channel last
+        Page data = new Page(
+            2,
+            blockFactory.newLongArrayVector(new long[] { 1, 2 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 70, 80 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 5, 6 }, 2).asBlock()
+        );
+        Page injected = it.inject(data);
+        try {
+            LongBlock refs = injected.getBlock(1);
+            assertEquals(5L, refs.getLong(0));
+            assertEquals(6L, refs.getLong(1));
+            LongBlock qty = injected.getBlock(2);
+            assertEquals(70L, qty.getLong(0));
+        } finally {
+            injected.releaseBlocks();
+        }
+    }
+
     public void testRecordRefRequiresRowPositionChannel() {
         List<Attribute> fullOutput = List.of(attr("data", DataType.INTEGER), partAttr(FileMetadataColumns.RECORD_REF, DataType.LONG));
         Set<String> partitionCols = new LinkedHashSet<>(List.of(FileMetadataColumns.RECORD_REF));

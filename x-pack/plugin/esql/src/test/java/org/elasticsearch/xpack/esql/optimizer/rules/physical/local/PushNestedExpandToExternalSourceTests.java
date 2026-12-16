@@ -303,7 +303,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
 
         assertMoved(plan);
         ExternalSourceExec expanding = scan(plan);
-        assertThat(names(expanding.output()), contains("id", FileMetadataColumns.RECORD_REF, "_rowPosition", "items.qty"));
+        // Every reader emits the row position last, so the element columns come before it
+        assertThat(names(expanding.output()), contains("id", FileMetadataColumns.RECORD_REF, "items.qty", "_rowPosition"));
         assertThat(expanding.expandedList(), equalTo(DatasetExpansionFixtures.ITEMS));
         assertThat(plan.output(), equalTo(expand.output()));
     }

@@ -148,6 +148,38 @@ tasks.register("updateCIBwcVersions") {
     }
   }
 
+  // The number of CI parts per suite is `parts` in .ci/test-parts/<suite>.json, which the weekly rebalance job rewrites.
+  // Templates name the part lists with the same placeholders as .buildkite/scripts/pull-request/pipeline.ts, so changing
+  // `parts` and running this task is the whole change. The files are read here, at execution time.
+  def partNumbers = { String suite ->
+    def file = projectDir.file(".ci/test-parts/${suite}.json").asFile
+    JsonNode parts = new ObjectMapper().readTree(file).get("parts")
+    if (parts == null || parts.isInt() == false || parts.intValue() < 1) {
+      throw new GradleException("${file}: parts must be a positive integer, got ${parts}")
+    }
+    (1..parts.intValue()).collect { it.toString() }
+  }
+
+  // $CHECK_PARTS / $BWC_PARTS become a list of part numbers for a matrix, e.g. PART: $CHECK_PARTS.
+  // A list item `- $CHECK_PART_TASKS` becomes one item per checkPartN task, at the same indentation.
+  def expandPartPlaceholders = { String pipeline, String templatePath ->
+    if (pipeline.contains('$CHECK_PART')) {
+      def checkParts = partNumbers("check")
+      pipeline = pipeline.replaceAll('(?m)^( *)- \\$CHECK_PART_TASKS$') { all, indent ->
+        checkParts.collect { "${indent}- checkPart${it}" }.join("\n")
+      }
+      pipeline = pipeline.replaceAll('\\$CHECK_PARTS\\b', "[" + checkParts.collect { "\"${it}\"" }.join(", ") + "]")
+    }
+    if (pipeline.contains('$BWC_PARTS')) {
+      pipeline = pipeline.replaceAll('\\$BWC_PARTS\\b', "[" + partNumbers("bwc").collect { "\"${it}\"" }.join(", ") + "]")
+    }
+    def leftover = pipeline =~ '\\$[A-Z_]+_PART(S|_TASKS)\\b'
+    if (leftover.find()) {
+      throw new GradleException("${templatePath}: unsupported part placeholder ${leftover.group()}")
+    }
+    pipeline
+  }
+
   def writeBuildkitePipeline = { String outputFilePath,
                                  String pipelineTemplatePath,
                                  List<ListExpansion> listExpansions,
@@ -169,6 +201,8 @@ tasks.register("updateCIBwcVersions") {
       }
       pipeline = pipeline.replaceAll(' *\\$' + expansion.variable, steps)
     }
+
+    pipeline = expandPartPlaceholders(pipeline, pipelineTemplatePath)
 
     outputFile.text = "# This file is auto-generated. See ${pipelineTemplatePath}\n" + pipeline
   }
@@ -246,6 +280,19 @@ tasks.register("updateCIBwcVersions") {
       ".buildkite/pipelines/periodic-packaging.template.yml",
       ".buildkite/pipelines/periodic-packaging.bwc.template.yml",
       filterIntermediatePatches(indexCompatible)
+    )
+
+    // These templates only list CI parts
+    writeBuildkitePipeline(".buildkite/pipelines/periodic.weekly.yml", ".buildkite/pipelines/periodic.weekly.template.yml", [])
+    writeBuildkitePipeline(
+      ".buildkite/pipelines/periodic-platform-support.yml",
+      ".buildkite/pipelines/periodic-platform-support.template.yml",
+      []
+    )
+    writeBuildkitePipeline(
+      ".buildkite/pipelines/cuvs-snapshot/run-tests.yml",
+      ".buildkite/pipelines/cuvs-snapshot/run-tests.template.yml",
+      []
     )
   }
 }

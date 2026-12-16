@@ -22,9 +22,9 @@ Non-pull request pipelines that include BWC version matrices must also be genera
 
 Pull request pipelines are generated dynamically at CI time based on numerous properties of the pull request. See [scripts/pull-request](scripts/pull-request) for details.
 
-#### BWC Version Matrices
+#### BWC Version Matrices and CI Parts
 
-For pipelines that include BWC version matrices, you will see one or more template files (e.g. [periodic.template.yml](pipelines/periodic.template.yml)) and a corresponding generated file (e.g. [periodic.yml](pipelines/periodic.yml)). The generated file is the one that is actually used by Buildkite.
+For pipelines that include BWC version matrices or lists of CI parts (see [.ci/test-parts](../.ci/test-parts/README.md)), you will see one or more template files (e.g. [periodic.template.yml](pipelines/periodic.template.yml)) and a corresponding generated file (e.g. [periodic.yml](pipelines/periodic.yml)). The generated file is the one that is actually used by Buildkite.
 
 These files are updated by running:
 

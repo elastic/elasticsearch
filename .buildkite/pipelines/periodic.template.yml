@@ -41,14 +41,7 @@ steps:
             ES_RUNTIME_JAVA:
               - openjdk21
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS
               - checkRestCompat
         agents:
           provider: gcp
@@ -110,14 +103,7 @@ steps:
             ES_RUNTIME_JAVA:
               - openjdk21
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS
               - checkRestCompat
         agents:
           provider: gcp
@@ -181,14 +167,7 @@ steps:
               - openjdk25
               - openjdk26
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS
               - checkRestCompat
         agents:
           provider: gcp
@@ -226,14 +205,7 @@ steps:
         matrix:
           setup:
             CHECK_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS
         retry:
           automatic:
             - exit_status: "-1"

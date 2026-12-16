@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { DEFAULT_TEST_PARTS_DIR, PART_TASKS, SUITES, partNumbers } from "./ci-parts/parts.ts";
 import type { Suite } from "./ci-parts/parts.ts";
-import { syncPipelines } from "./ci-parts/sync-pipelines.ts";
 import { generatePipelines, setTestPartsDir } from "./pull-request/pipeline.ts";
 import { setBranchesJson } from "./pull-request/later-branches.ts";
 
@@ -73,9 +72,11 @@ const yamlFiles = (dir: string): string[] =>
     return name.endsWith(".yml") ? [path] : [];
   });
 
-/** Every pipeline file Buildkite reads as it is, and the templates Gradle generates some of them from. */
+const isTemplate = (file: string): boolean => file.endsWith(".template.yml");
+
+/** Every pipeline file Buildkite reads as it is: not the pull request templates, and not the Gradle templates. */
 const fixedPipelineFiles = (pipelinesDir: string): string[] =>
-  yamlFiles(pipelinesDir).filter((file) => !relative(pipelinesDir, file).startsWith("pull-request"));
+  yamlFiles(pipelinesDir).filter((file) => !relative(pipelinesDir, file).startsWith("pull-request") && !isTemplate(file));
 
 // Labels that let every pull request pipeline with an allow-labels list run.
 const ALL_PR_LABELS = "test-arm,test-fips,test-windows,test-release,test-ipv6,test-gpu,Team:Security";
@@ -127,11 +128,9 @@ const expectAllPartsRun = (pipelinesDir: string, testPartsDir: string): void => 
   const where = (users: { where: string; suite: Suite }[], suite: Suite) =>
     users.filter((user) => user.suite === suite).map((user) => user.where);
   expect(where(fixed, "check")).toEqual(
-    expect.arrayContaining([expect.stringMatching(/^intake\.template\.yml: part/), expect.stringMatching(/^intake\.yml: part/)]),
+    expect.arrayContaining([expect.stringMatching(/^intake\.yml: part/), expect.stringMatching(/^periodic\.weekly\.yml: /)]),
   );
-  expect(where(fixed, "bwc")).toEqual(
-    expect.arrayContaining([expect.stringMatching(/^intake\.template\.yml: /), expect.stringMatching(/^intake\.yml: /)]),
-  );
+  expect(where(fixed, "bwc")).toEqual(expect.arrayContaining([expect.stringMatching(/^intake\.yml: /)]));
   expect(where(pullRequest, "check")).toEqual(
     expect.arrayContaining(
       ["", "-arm", "-fips", "-fips-140-3", "-windows"].map((variant) => `pull-request/part-N${variant}`),
@@ -161,8 +160,29 @@ describe("CI parts", () => {
     expectAllPartsRun(PIPELINES, DEFAULT_TEST_PARTS_DIR);
   });
 
-  test("the fixed pipelines' part lists match the part counts", () => {
-    expect(syncPipelines(PIPELINES, DEFAULT_TEST_PARTS_DIR, false).map((file) => relative(PROJECT_ROOT, file))).toEqual([]);
+  // Gradle's updateCIBwcVersions writes the part lists into the fixed pipelines from their templates, so a part-count
+  // change is the JSON plus that task's output, and no pipeline file is edited by hand.
+  test("the Gradle templates list no parts of their own", () => {
+    const templates = yamlFiles(PIPELINES).filter(isTemplate);
+    expect(templates.map((file) => relative(PIPELINES, file))).toEqual(
+      expect.arrayContaining(["intake.template.yml", "periodic.template.yml", "periodic.weekly.template.yml"]),
+    );
+    for (const file of templates) {
+      const text = readFileSync(file, "utf-8");
+      expect(text, file).not.toMatch(/\b(checkPart|bwcTestPart|bcUpgradeTestPart)\d/);
+      expect(text, file).not.toMatch(/\bPART: \[/);
+    }
+  });
+
+  test("every fixed pipeline that runs part tasks is generated from a template", () => {
+    const files = [...new Set(fixedPipelineUsers(PIPELINES).map((user) => user.where.split(":")[0]))];
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const template = file.replace(/\.yml$/, ".template.yml");
+      const firstLine = readFileSync(join(PIPELINES, file), "utf-8").split("\n")[0];
+      expect(firstLine, file).toBe(`# This file is auto-generated. See .buildkite/pipelines/${template}`);
+      expect(statSync(join(PIPELINES, template)).isFile(), template).toBe(true);
+    }
   });
 
   test("each pull request part pipeline runs its own part", () => {
@@ -202,13 +222,13 @@ describe("CI parts", () => {
     expect([...new Set(entries.map(([, part]) => part))].sort((a, b) => (a as number) - (b as number))).toEqual(parts);
   });
 
+  // The fixed pipelines need Gradle to follow a part-count change; the pull request pipelines follow it when generated.
   describe("after a part-count change", () => {
     let dir = "";
 
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), "ci-parts-"));
-      cpSync(PIPELINES, join(dir, "pipelines"), { recursive: true });
-      cpSync(DEFAULT_TEST_PARTS_DIR, join(dir, "test-parts"), { recursive: true });
+      cpSync(DEFAULT_TEST_PARTS_DIR, dir, { recursive: true });
     });
 
     afterEach(() => {
@@ -216,24 +236,24 @@ describe("CI parts", () => {
     });
 
     const setParts = (suite: Suite, parts: number) => {
-      const file = join(dir, "test-parts", `${suite}.json`);
+      const file = join(dir, `${suite}.json`);
       writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf-8")), parts }));
     };
 
     test.each([
       { check: 5, bwc: 3 },
       { check: 11, bwc: 9 },
-    ])("syncing the pipelines runs every part again: %o", (counts) => {
+    ])("the pull request pipelines run every part: %o", (counts) => {
       setParts("check", counts.check);
       setParts("bwc", counts.bwc);
-      const testParts = join(dir, "test-parts");
-      setTestPartsDir(testParts);
+      setTestPartsDir(dir);
 
-      const changed = syncPipelines(join(dir, "pipelines"), testParts).map((file) => relative(join(dir, "pipelines"), file));
-      expect(changed).toEqual(expect.arrayContaining(["intake.template.yml", "intake.yml", "periodic.yml"]));
-      expect(syncPipelines(join(dir, "pipelines"), testParts)).toEqual([]);
-
-      expectAllPartsRun(join(dir, "pipelines"), testParts);
+      const users = pullRequestUsers(PIPELINES);
+      for (const user of users) {
+        expect(user.parts, `${user.where} (${user.suite})`).toEqual(partNumbers(user.suite, dir));
+      }
+      expect(users.filter((user) => user.suite === "check").map((user) => user.where)).toContain("pull-request/part-N");
+      expect(users.filter((user) => user.suite === "bwc").map((user) => user.where)).toContain("pull-request/bwc-snapshots");
     });
   });
 });

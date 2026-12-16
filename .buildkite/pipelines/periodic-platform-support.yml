@@ -1,3 +1,4 @@
+# This file is auto-generated. See .buildkite/pipelines/periodic-platform-support.template.yml
 steps:
   - group: platform-support-unix
     steps:

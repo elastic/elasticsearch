@@ -31,11 +31,11 @@ file is that model's estimate for each part.
   pipelines: `part-N<variant>.yml` templates expand into one pipeline per part, and `$CHECK_PARTS`, `$BWC_PARTS` and
   `- $CHECK_PART_TASKS` into the part lists.
 - `run-pr-upgrade-tests.sh` and `run-bc-upgrade-tests.sh` read it with `jq` when they run.
-- The other pipeline files, and the templates Gradle's `updateCIBwcVersions` generates some of them from, list their
-  parts. After changing `parts`, rewrite those lists with:
+- The other pipelines are generated from `*.template.yml` by Gradle, which expands the same placeholders. After
+  changing `parts`, regenerate them and commit the result:
 
   ```bash
-  node .buildkite/scripts/ci-parts/sync-pipelines.ts
+  ./gradlew updateCIBwcVersions
   ```
 
 `.buildkite/scripts/ci-parts.test.ts` checks that every pipeline runs every part of every suite.

@@ -2,8 +2,8 @@ import { readFileSync } from "fs";
 import { join, resolve } from "path";
 
 // The number of CI parts of each split suite lives only in `parts` of .ci/test-parts/<suite>.json. Pipelines derive
-// their part lists from it: the pull request pipeline generator at upload time, the fixed pipeline files through
-// sync-pipelines.ts, and the upgrade scripts with jq at run time. See .ci/test-parts/README.md.
+// their part lists from it: the pull request pipeline generator at upload time, the fixed pipeline files when
+// Gradle's updateCIBwcVersions generates them, and the upgrade scripts with jq at run time. See .ci/test-parts/README.md.
 
 export const SUITES = ["check", "bwc", "bc-upgrade"] as const;
 export type Suite = (typeof SUITES)[number];

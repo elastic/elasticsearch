@@ -2,7 +2,7 @@
 
 Read `README.md` first. Scripts, hooks and pipelines here run on every CI job, on reused agents, across Linux, Windows and ARM. Review findings here are mostly **silent failures**. Make every change fail loudly, explain itself, and leave no state behind.
 
-Directory-specific rules live next to the code: `hooks/AGENTS.md`, `pipelines/AGENTS.md`, `scripts/AGENTS.md`, `scripts/flakiness-detection/AGENTS.md`, `scripts/ci-parts/AGENTS.md`.
+Directory-specific rules live next to the code: `hooks/AGENTS.md`, `pipelines/AGENTS.md`, `scripts/AGENTS.md`.
 
 ## Conventions
 

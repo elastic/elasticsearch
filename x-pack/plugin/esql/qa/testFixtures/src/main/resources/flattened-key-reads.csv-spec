@@ -560,6 +560,7 @@ f1
 
 // Each of the two hosts is a group of its own, with one row, which is what the warning says
 changePointByAChildOfARenamedMap
+skip_flattened_rewrite: bare_attribute_command_on_flattened
 required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: change_point

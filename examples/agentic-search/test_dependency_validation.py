@@ -88,5 +88,29 @@ class DependencyValidationTests(unittest.TestCase):
         result = validate_dependencies(lambda *a: next(replies), [ref("a", routing="x"), ref("b", routing="y")], max_chunk=1)
         self.assertEqual(["unknown", "unknown"], [x["status"] for x in result["dependencies"]])
 
+    def test_wrapped_connection_timeout_is_unknown_at_each_request(self):
+        for failed_call in range(3):
+            with self.subTest(failed_call=failed_call):
+                replies = [settings(), {"docs": [observed(found=True, _seq_no=4,
+                                                          _primary_term=2)]}, settings()]
+                replies[failed_call] = urllib.error.URLError(TimeoutError("connect timeout"))
+                responses = iter(replies)
+
+                def call(*args):
+                    value = next(responses)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+
+                result = validate_dependencies(call, [ref()])
+                self.assertEqual("unknown", result["dependencies"][0]["status"])
+
+    def test_other_url_errors_propagate(self):
+        def call(*args):
+            raise urllib.error.URLError(OSError("unrelated connection error"))
+        with self.assertRaises(urllib.error.URLError):
+            validate_dependencies(call, [ref()])
+
+
 if __name__ == "__main__":
     unittest.main()

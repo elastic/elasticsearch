@@ -408,15 +408,32 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * leave the field readable.
      */
     private static Attribute datasetChild(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
+        DatasetFieldAttribute column = datasetOwner(attribute, output);
+        return column == null ? null : datasetChild(attribute, column, output, assigned);
+    }
+
+    /**
+     * The list column of {@code output} that holds the field {@code name} reads below its elements. Of the columns that do, the one
+     * with the longest name wins, so the choice does not depend on the order of the output.
+     */
+    private static DatasetFieldAttribute datasetOwner(Attribute name, List<Attribute> output) {
+        DatasetFieldAttribute owner = null;
         for (Attribute candidate : output) {
-            if (candidate instanceof DatasetFieldAttribute column && attribute.name().startsWith(column.name() + ".")) {
-                Attribute child = datasetChild(attribute, column, output, assigned);
-                if (child != null) {
-                    return child;
-                }
+            if (candidate instanceof DatasetFieldAttribute column
+                && name.name().startsWith(column.name() + ".")
+                && (owner == null || column.name().length() > owner.name().length())
+                && holds(column, name)) {
+                owner = column;
             }
         }
-        return null;
+        return owner;
+    }
+
+    /** Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. */
+    private static boolean holds(DatasetFieldAttribute column, Attribute name) {
+        String relative = name.name().substring(column.name().length() + 1);
+        SortedMap<String, DatasetField> leaves = datasetLeaves(column, name);
+        return leaves.containsKey(relative) || leaves.keySet().stream().anyMatch(path -> path.startsWith(relative + "."));
     }
 
     private static Attribute datasetChild(
@@ -428,9 +445,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         String relative = attribute.name().substring(column.name().length() + 1);
         SortedMap<String, DatasetField> leaves = datasetLeaves(column, attribute);
         DatasetField field = leaves.get(relative);
-        if (field == null && leaves.keySet().stream().noneMatch(path -> path.startsWith(relative + "."))) {
-            return null;
-        }
         if (assigned.contains(column.name())
             || assigned.contains(attribute.name())
             || output.stream().anyMatch(other -> other.synthetic() == false && other.name().equals(attribute.name()))) {
@@ -473,12 +487,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (attribute.getClass() != ReferenceAttribute.class || attribute.synthetic() == false) {
             return null;
         }
-        for (Attribute candidate : input.output()) {
-            if (candidate instanceof DatasetFieldAttribute column && attribute.name().startsWith(column.name() + ".")) {
-                return column;
-            }
-        }
-        return null;
+        return datasetOwner(attribute, input.output());
     }
 
     private static boolean listOfStructs(DatasetFieldAttribute column) {

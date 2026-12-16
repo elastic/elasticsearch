@@ -163,6 +163,54 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         }
     }
 
+    public void testOverlappingListColumnsResolveToTheListThatHoldsTheField() {
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("e", true, Map.of("x", DatasetField.value("x", LONG, true))));
+        DatasetField ab = DatasetField.list(
+            "a.b",
+            true,
+            DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
+        );
+        for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
+            for (String query : List.of("FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)", "FROM dns | WHERE NESTED_ANY(a.b, a.b.ttl < 60)")) {
+                NestedPredicate predicate = predicate(bind(columns, query));
+                assertThat(predicate.path(), equalTo("a.b"));
+                assertThat(predicate.relativePaths(), contains("ttl"));
+            }
+        }
+    }
+
+    public void testOverlappingListColumnsThatBothHoldTheFieldResolveToTheLongerName() {
+        DatasetField a = DatasetField.list(
+            "a",
+            true,
+            DatasetField.struct(
+                "e",
+                true,
+                Map.of("b", DatasetField.struct("b", true, Map.of("ttl", DatasetField.value("ttl", LONG, true))))
+            )
+        );
+        DatasetField ab = DatasetField.list(
+            "a.b",
+            true,
+            DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
+        );
+        for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
+            NestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b.ttl < 60)"));
+            assertThat(predicate.path(), equalTo("a.b"));
+            assertThat(predicate.relativePaths(), contains("ttl"));
+        }
+    }
+
+    public void testRenameCanMakeListColumnsOverlap() {
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("e", true, Map.of("x", DatasetField.value("x", LONG, true))));
+        DatasetField q = DatasetField.list("q", true, DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true))));
+        for (List<DatasetField> columns : List.of(List.of(a, q), List.of(q, a))) {
+            NestedPredicate predicate = predicate(bind(columns, "FROM dns | RENAME q AS a.b | WHERE NESTED_ANY(a.b.ttl < 60)"));
+            assertThat(predicate.path(), equalTo("q"));
+            assertThat(predicate.relativePaths(), contains("ttl"));
+        }
+    }
+
     public void testNegationAndOtherOperatorsAroundThePredicateBind() {
         assertThat(predicate(bind("FROM dns | WHERE NOT NESTED_ANY(answers, answers.ttl < 60)")).path(), equalTo("answers"));
         assertThat(predicate(bind("FROM dns | WHERE question == \"x\" OR NESTED_ANY(answers.ttl < 60)")).path(), equalTo("answers"));
@@ -556,6 +604,12 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
 
     private static String error(String query, Matcher<String> messageMatcher) {
         return error(datasetAnalyzer(), query, messageMatcher);
+    }
+
+    private static LogicalPlan bind(List<DatasetField> columns, String query) {
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, columns)
+            .minimumTransportVersion(NestedPredicate.VERSION);
+        return new UnverifiedAnalyzer(analyzer.buildContext()).bind(rewrite(query));
     }
 
     private static LogicalPlan bind(String query) {

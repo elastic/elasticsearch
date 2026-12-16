@@ -178,6 +178,7 @@ public final class ValueStream {
         private int[] runReps = new int[0];
         private int pendingCount = 0;
         private int pendingLength = 0;
+        private int lastBlockChunk = -1;
 
         public Writer(ChunkCodec codec, ChunkBounds chunkBounds, BlockWindows windows, int valuesPerBlock, ColumnOutputs outputs) {
             this.valuesPerBlock = valuesPerBlock;
@@ -208,6 +209,11 @@ public final class ValueStream {
             }
         }
 
+        /** The chunk that holds the first byte of the block emitted last, which is all of it unless a value outgrows a chunk. */
+        int lastBlockChunk() {
+            return lastBlockChunk;
+        }
+
         /**
          * Emits the buffered block in whichever layout fits it best.
          *
@@ -224,6 +230,7 @@ public final class ValueStream {
          */
         private void flushBlock() throws IOException {
             chunks.boundary(pendingCount);
+            lastBlockChunk = chunks.chunkBeingFilled();
             offsets.add(chunks.uncompressedLength());
             // A run of equal values is stored once with a repeat, which is what a column sorted on this
             // field is made of. Worth it only where the runs are long enough to pay for the repeats, so the

@@ -17,6 +17,7 @@ import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.columnar.numeric.MultiLevelSkipIndexCodec;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.core.CheckedFunction;
 
 import java.io.IOException;
@@ -69,6 +70,29 @@ public class DictionaryStringColumnSkipperTests extends ColumnarStringTestCase {
             assertNotNull(skipperOf(metadata));
             assertNotNull(dictionary.escapeFilters());
             assertThat(dictionary.escapeFilters().entryCount(), greaterThan(0));
+        });
+    }
+
+    public void testTheEscapeFiltersHaveNoMoreEntriesThanTheChunksOfEscapes() throws IOException {
+        final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
+        final StringColumnOptions.Sizes sizes = new StringColumnOptions.Sizes(
+            defaults.valuesPerBlock(),
+            defaults.plainChunks(),
+            new ChunkBounds(between(256, 1024), between(16, 64)),
+            defaults.packedOrdinalBlockSize(),
+            defaults.compressedOrdinalBlockSize(),
+            defaults.escapeRankBlockSize(),
+            defaults.slotCountsBlockSize(),
+            defaults.lengthBlockSize()
+        );
+        final int count = INTERVAL * between(8, 12);
+        final BytesRef[][] docSlots = withEscapes(clustered(count, 2, between(20, 80)), between(2, 5));
+        withColumn(docSlots, filtering(between(4, 32)).withSizes(sizes), (metadata, reader) -> {
+            final StringColumnMetadata.Dictionary dictionary = (StringColumnMetadata.Dictionary) metadata;
+            assertThat(dictionary.escapes().chunks().numChunks(), greaterThan(1));
+            // A chunk that fills inside a block starts no entry of its own: a block belongs to the chunk that takes its first byte.
+            assertThat(dictionary.escapeFilters().entryCount(), greaterThan(1));
+            assertThat(dictionary.escapeFilters().entryCount(), lessThanOrEqualTo(dictionary.escapes().chunks().numChunks()));
         });
     }
 

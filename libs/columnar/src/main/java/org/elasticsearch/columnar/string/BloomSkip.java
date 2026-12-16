@@ -25,7 +25,7 @@ import java.io.IOException;
  * order, so the entries say nothing about a range or a prefix. A column whose values ascend takes no region.
  *
  * <p>The escaped values of a dictionary column take the same region as {@link #ESCAPES_ID}: an entry is
- * {@link #ESCAPES_PER_ENTRY} of them, and the slots are the escapes. Such a region is always wanted, even of one entry,
+ * the escapes of a chunk, and the slots are the escapes. Such a region is always wanted, even of one entry,
  * and the column's documents say which entries an interval of them reaches.
  */
 final class BloomSkip implements PlainSkipKind {
@@ -34,9 +34,6 @@ final class BloomSkip implements PlainSkipKind {
 
     /** The id of the region of the escaped values of a dictionary column. */
     static final byte ESCAPES_ID = 3;
-
-    /** Escaped values an entry of the escapes holds. */
-    static final int ESCAPES_PER_ENTRY = 2048;
 
     /** The most terms of a set query that are put to the filters of the chunks, whatever the column holds. */
     static final int ANY_OF_MAX_TERMS = 256;

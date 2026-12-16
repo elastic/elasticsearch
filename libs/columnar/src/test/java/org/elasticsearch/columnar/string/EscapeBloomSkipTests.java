@@ -25,6 +25,9 @@ import static org.hamcrest.Matchers.greaterThan;
 
 public class EscapeBloomSkipTests extends ESTestCase {
 
+    /** Escapes an entry holds in these tests, which feed the writer the chunk of each escape. */
+    private static final int PER_ENTRY = 2048;
+
     private record Escape(int doc, BytesRef value) {}
 
     private static List<Escape> randomEscapes(int count) {
@@ -52,7 +55,7 @@ public class EscapeBloomSkipTests extends ESTestCase {
             final PlainSkipKind.Writer writer = BloomSkip.forWritingEscapes(10)
                 .newWriter(dir, IOContext.DEFAULT, "escapes", PlainSkipKind.UNKNOWN_VALUES);
             for (int i = 0; i < escapes.size(); i++) {
-                writer.add(i, escapes.get(i).doc(), i / BloomSkip.ESCAPES_PER_ENTRY, escapes.get(i).value(), false);
+                writer.add(i, escapes.get(i).doc(), i / PER_ENTRY, escapes.get(i).value(), false);
             }
             skipper = writer.finish(out);
         }
@@ -69,7 +72,7 @@ public class EscapeBloomSkipTests extends ESTestCase {
         final int lastDoc = escapes.get(count - 1).doc();
         try (Directory dir = newDirectory()) {
             withReader(dir, escapes, reader -> {
-                assertEquals((count + BloomSkip.ESCAPES_PER_ENTRY - 1) / BloomSkip.ESCAPES_PER_ENTRY, reader.entryCount());
+                assertEquals((count + PER_ENTRY - 1) / PER_ENTRY, reader.entryCount());
                 for (int q = 0; q < 300; q++) {
                     final int from = between(0, lastDoc + 5);
                     final int to = between(from, from + randomFrom(0, 3, 50, 5000));

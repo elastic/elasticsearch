@@ -12,6 +12,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -25,6 +26,7 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
@@ -40,6 +42,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -89,8 +92,8 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * Both are about correctness only. {@link #paysOff} then decides whether an accepted plan is likely faster with the
  * fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and the rule logs why at debug level.
  * <p>
- * {@link ForkFetch} plans the fetch phase for the rows of a {@code FORK}. Its cost is not modeled yet, so only
- * {@link FetchPhaseMode#ALWAYS} plans it.
+ * {@link ForkFetch} plans the fetch phase for the rows of a {@code FORK}, with or without {@code FUSE}. Its cost is not
+ * modeled yet, so only {@link FetchPhaseMode#ALWAYS} plans it.
  * <p>
  * {@link #mode} turns the rule on and picks its mode. {@link FetchPhaseMode#ALWAYS} skips {@link #paysOff}. The rule
  * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}.
@@ -115,7 +118,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // the query still runs, eagerly, also when it asks for the fetch phase
             return declined(plan, "a node of the cluster can't read fetch requests");
         }
-        Shape shape = shape(plan);
+        Shape shape = shape(plan, context.configuration());
         if (mode == FetchPhaseMode.AUTO) {
             shape = switch (shape) {
                 case Declined declined -> declined;
@@ -185,7 +188,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * of a relation goes to {@link ForkFetch}. A plan that already fetches is left as it is. Any other plan keeps loading
      * its columns eagerly, which is always correct.
      */
-    private static Shape shape(LogicalPlan plan) {
+    private static Shape shape(LogicalPlan plan, Configuration configuration) {
         List<UnaryPlan> chain = new ArrayList<>();
         LogicalPlan leaf = plan;
         while (leaf instanceof UnaryPlan unary) {
@@ -196,7 +199,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             leaf = unary.child();
         }
         if (leaf instanceof Fork fork) {
-            return namesADocColumn(plan) ? new Declined("the query names a column [_doc]") : ForkFetch.shape(plan, chain, fork);
+            if (namesADocColumn(plan)) {
+                return new Declined("the query names a column [_doc]");
+            }
+            return ForkFetch.shape(plan, chain, fork, configuration);
         }
         if (leaf.children().isEmpty() == false) {
             return new Declined("[" + leaf.nodeName() + "] combines several plans");
@@ -430,7 +436,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             cut.replaceChild(beforeTheCut),
             CollectionUtils.prependToCopy(doc, candidate.demand().eager())
         );
-        LogicalPlan rewritten = fetchAfterTheCut(plan, cut, narrowed, doc, candidate.demand().deferred(), candidate.relation());
+        LogicalPlan rewritten = fetchAfterTheCut(plan, cut, narrowed, doc, candidate.demand().deferred(), List.of(), candidate.relation());
         logger.debug("fetch phase planned: eager {}, deferred {}", candidate.demand().eager(), candidate.demand().deferred());
         return rewritten;
     }
@@ -461,8 +467,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * Puts the fetch of {@code fetched} above {@code rowsOfTheCut}, which takes the place of {@code originalCut} in
      * {@code plan}. The rewritten plan returns the columns {@code plan} returned, never {@code _doc}.
      *
-     * @param doc      the {@code _doc} column of the rows of the cut
-     * @param relation the relation the documents come from, which authorizes the fetch
+     * @param doc       the {@code _doc} column of the rows of the cut
+     * @param relabeled columns computed from the fetched ones right after the fetch, under the ids of the columns they
+     *                  stand for. Each takes the name of a fetched column, and hides it.
+     * @param relation  the relation the documents come from, which authorizes the fetch
      */
     static LogicalPlan fetchAfterTheCut(
         LogicalPlan plan,
@@ -470,10 +478,12 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan rowsOfTheCut,
         Attribute doc,
         List<Attribute> fetched,
+        List<Alias> relabeled,
         EsRelation relation
     ) {
         Fetch fetch = new Fetch(originalCut.source(), rowsOfTheCut, doc, fetched, relation.indexPattern(), localIndices(relation));
-        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == originalCut ? fetch : node);
+        LogicalPlan afterTheFetch = relabeled.isEmpty() ? fetch : new Eval(originalCut.source(), fetch, relabeled);
+        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == originalCut ? afterTheFetch : node);
         if (sameIds(rewritten.output(), plan.output()) == false) {
             rewritten = new Project(plan.source(), rewritten, plan.output());
         }

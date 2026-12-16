@@ -7,16 +7,20 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
+import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
@@ -104,6 +108,30 @@ public class PhysicalVerifierFetchTests extends ESTestCase {
         assertThat(verify(plan).toString(), containsString("document identity [_doc] can only cross an exchange for a fetch"));
     }
 
+    /**
+     * {@code FUSE} groups the merged rows by document and keeps the first {@code _doc} of each group, so the fetch reads
+     * the documents that crossed the exchange of each branch through the aggregation.
+     */
+    public void testTheDocumentsOfEveryForkBranchReachTheFetchThroughFuse() {
+        Attribute mergedDoc = newDoc();
+        Attribute mergedA = field("a", DataType.LONG);
+        MergeExec fork = fork(List.of(mergedDoc, mergedA), exchange(newDoc(), a), exchange(newDoc(), a));
+        Alias firstDoc = firstDocOf(mergedDoc);
+        PhysicalPlan plan = new ProjectExec(Source.EMPTY, fetch(byDocument(fork, mergedA, firstDoc), firstDoc.toAttribute()), List.of(b));
+        Failures failures = verify(plan);
+        assertFalse(failures.toString(), failures.hasFailures());
+    }
+
+    /** The aggregation keeps the first {@code _doc} of each group, and one branch never sent its documents. */
+    public void testTheFirstDocumentsOfFuseMustCrossAnExchange() {
+        Attribute mergedDoc = newDoc();
+        Attribute mergedA = field("a", DataType.LONG);
+        MergeExec fork = fork(List.of(mergedDoc, mergedA), exchange(newDoc(), a), fragment(newDoc(), a));
+        Alias firstDoc = firstDocOf(mergedDoc);
+        PhysicalPlan plan = new ProjectExec(Source.EMPTY, fetch(byDocument(fork, mergedA, firstDoc), firstDoc.toAttribute()), List.of(b));
+        assertThat(verify(plan).toString(), containsString("must read a [_doc] that crossed an exchange"));
+    }
+
     private FetchExec fetch(PhysicalPlan child, Attribute documents) {
         return new FetchExec(Source.EMPTY, child, documents, List.of(b), "idx", List.of("idx"), null);
     }
@@ -130,6 +158,15 @@ public class PhysicalVerifierFetchTests extends ESTestCase {
 
     private static MergeExec fork(List<Attribute> output, PhysicalPlan... branches) {
         return new MergeExec(Source.EMPTY, List.of(branches), output, MergeExec.Kind.FORK);
+    }
+
+    private static Alias firstDocOf(Attribute doc) {
+        return new Alias(Source.EMPTY, doc.name(), new FirstDocId(Source.EMPTY, doc));
+    }
+
+    /** The aggregation of {@code FUSE}, which groups the rows by a key of their document. */
+    private static AggregateExec byDocument(PhysicalPlan child, Attribute key, Alias firstDoc) {
+        return new AggregateExec(Source.EMPTY, child, List.of(key), List.of(key, firstDoc), AggregatorMode.SINGLE, List.of(), null);
     }
 
     private static Attribute newDoc() {

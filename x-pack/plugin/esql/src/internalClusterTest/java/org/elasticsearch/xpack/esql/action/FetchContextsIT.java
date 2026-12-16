@@ -296,6 +296,46 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * Both branches find {@code 54}, each in a context of its own, and {@code FUSE} keeps the {@code _doc} of one of them.
+     * The context of the other is freed before the fetch, like the contexts of the losers.
+     */
+    public void testFuseFreesTheContextOfTheDocumentItDropsBeforeTheFetch() throws Exception {
+        Set<ShardSearchContextId> fetched = ConcurrentHashMap.newKeySet();
+        CountDownLatch fetchArrived = new CountDownLatch(1);
+        CountDownLatch releaseFetches = new CountDownLatch(1);
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    fetchArrived.countDown();
+                    safeAwait(releaseFetches);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        // 54 is the third row of the first branch and the second of the other, so it scores the highest
+        String query = "FROM "
+            + INDEX
+            + " METADATA _id, _index, _score"
+            + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 5) (WHERE ts % 3 == 0 | SORT ts DESC | LIMIT 5)"
+            + " | FUSE | SORT _score DESC, ts DESC | LIMIT 1 | KEEP a, b, ts";
+        ActionFuture<EsqlQueryResponse> response = client().execute(EsqlQueryAction.INSTANCE, request(query, true));
+        try {
+            safeAwait(fetchArrived);
+            assertBusy(() -> assertThat("only the winner stays open", Set.copyOf(registeredIds), equalTo(Set.copyOf(fetched))));
+        } finally {
+            releaseFetches.countDown();
+        }
+        try (EsqlQueryResponse result = response.actionGet(30, TimeUnit.SECONDS)) {
+            assertThat(getValuesList(result), equalTo(List.of(List.of("a-54", 540L, 54L))));
+        }
+        assertThat(fetched, hasSize(1));
+        assertThat("a registered context per shard and branch", registered.get(), equalTo(2 * shards));
+        assertBusy(() -> assertThat(freed.get(), equalTo(registered.get())));
+    }
+
+    /**
      * Stopping a query discards the pages that still wait in the sinks of the data nodes. Their rows never leave, so the
      * coordinator never hears of their contexts, and the data nodes free them themselves, long before the reaper would.
      */

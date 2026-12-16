@@ -245,6 +245,21 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
         return ClusterState.builder(clusterState).nodes(nodes).build();
     }
 
+    public void testDefaultTotalTimeoutCapFollowsExtendShutdownPeriodSetting() {
+        assertThat(
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING.get(Settings.EMPTY),
+            equalTo(TimeValue.timeValueMinutes(14))
+        );
+        assertThat(
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING.get(
+                Settings.builder()
+                    .put(SharedBlobCacheWarmingService.OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING.getKey(), true)
+                    .build()
+            ),
+            equalTo(TimeValue.timeValueMinutes(59))
+        );
+    }
+
     private static ShardRouting relocatingSearchReplicaTarget(ClusterState state, String indexName) {
         return relocatingSearchReplicaTarget(state, new ShardId(indexName, IndexMetadata.INDEX_UUID_NA_VALUE, 0));
     }

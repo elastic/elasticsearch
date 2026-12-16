@@ -357,11 +357,13 @@ final class DefinitionLevelDecoder {
         } else {
             rleMode = false;
             int numGroups = header >>> 1;
-            packedRemaining = numGroups * 8;
-            int byteLen = numGroups * bitWidth;
-            if (in.remaining() < byteLen) {
+            // As longs: a corrupt header can say more groups than an int can count levels or bytes for.
+            long levels = (long) numGroups * 8;
+            if ((long) numGroups * bitWidth > in.remaining() || levels > Integer.MAX_VALUE) {
                 throw new IllegalArgumentException("Truncated bit-packed level data");
             }
+            packedRemaining = (int) levels;
+            int byteLen = numGroups * bitWidth;
             if (packedBytes == null || packedBytes.length < byteLen) {
                 packedBytes = UninitializedArrays.newByteArray(byteLen);
             }

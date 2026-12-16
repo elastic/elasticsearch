@@ -53,10 +53,10 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 
 /**
- * A column that is a number in some files, a map in others and BSON in the rest, read through a current coordinator with older nodes scanning
- * some of the files. The current version makes the column unsupported, and an older node must read it as null too, rather
- * than cast the numbers or count them from a file's statistics. Through an older coordinator the column is a keyword the
- * map files cannot be read as, so only a current one is tested.
+ * A column that is a number in some files, a map in others and BSON in the rest, read through a current coordinator with
+ * older nodes scanning some of the files. The current version makes the column unsupported, and an older node must read
+ * it as null too, rather than cast the numbers or count them from a file's statistics. Through an older coordinator the
+ * column is a keyword the map files cannot be read as, so only a current one is tested.
  */
 @ThreadLeakFilters(filters = { TestClustersThreadFilter.class, AzureReactorThreadFilter.class })
 public class ParquetColumnKindConflictBwcIT extends ESRestTestCase {

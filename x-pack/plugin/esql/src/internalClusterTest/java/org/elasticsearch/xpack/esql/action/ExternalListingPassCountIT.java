@@ -139,9 +139,10 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A row-reading {@code LIMIT} over the same hive glob. Schema listing is one {@code listObjects};
-     * paged split discovery does not reuse that cache, so LIMIT pays one extra {@code listObjectsPage}.
-     * A discarded bounded pass that then re-lists unbounded would be two {@code listObjects} and zero pages.
+     * A row-reading {@code LIMIT} over the same hive glob. Schema listing is one {@code listObjects} that
+     * drains all 9 matching folders untruncated (under the default {@code partition_sample_size}) and
+     * publishes the complete {@code UNBOUNDED} listing; paged split discovery reuses that cached listing via
+     * synthetic paging with zero extra {@code listObjectsPage} calls.
      */
     public void testRowReadingQueryDoesNotListRepeatedly() throws Exception {
         String dataset = registerCountingDataset("pass_rows", PADDING_FOLDERS);
@@ -153,11 +154,11 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         }
 
         assertThat(
-            "schema listing plus one paged LIMIT LIST; not a discarded unbounded re-list",
+            "schema listing populates UNBOUNDED and paged LIMIT reuses it; no discarded re-list",
             CountingStorageProvider.listingPasses(),
-            equalTo(2L)
+            equalTo(1L)
         );
-        assertThat("the extra pass is a LIST page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("paged LIMIT hits the cached listing without issuing LIST pages", CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**
@@ -448,7 +449,8 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A coordinator-only paged STATS issues one LIST page per listing page and does not relist.
+     * A coordinator-only paged STATS after a warm Phase 1 UNBOUNDED listing reuses that complete
+     * listing without issuing Phase 2 LIST pages.
      */
     public void testPagedStatsListsOncePerPage() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
@@ -473,7 +475,8 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
             assertThat(getValuesList(response).get(0).get(0), equalTo((long) files));
         }
-        assertThat("one LIST per page, no relist", CountingStorageProvider.listingPages(), equalTo(3L));
+        assertThat("warm STATS reuses Phase 1 listing without Phase 2 passes", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("warm STATS reuses Phase 1 listing without Phase 2 pages", CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**
@@ -508,8 +511,8 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A coordinator-only paged STATS over a multi-folder hive glob with padding siblings fans out
-     * across matching folders only (skipping padding), issuing one LIST page per matching folder.
+     * A coordinator-only paged STATS over a multi-folder hive glob reuses Phase 1's complete
+     * listing (which already skipped padding via Phase 1 fan-out) with zero Phase 2 LISTs.
      */
     public void testPagedStatsFansOutAcrossMatchingFolders() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
@@ -527,24 +530,19 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
             assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS));
         }
-        assertThat(
-            "one LIST page per matching folder, padding skipped",
-            CountingStorageProvider.listingPasses(),
-            equalTo((long) MATCHING_FOLDERS)
-        );
-        assertThat("all passes are LIST pages", CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS));
-        assertThat("fan-out asks for prefix children", CountingStorageProvider.childListings(), greaterThan(0L));
+        assertThat("warm STATS reuses Phase 1 listing without Phase 2 passes", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("warm STATS reuses Phase 1 listing without Phase 2 pages", CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**
-     * A coordinator-only paged filtered STATS ({@code WHERE ... | STATS}) keeps {@code filteredLimit}
-     * false and still fans out across matching folders only.
+     * A coordinator-only paged filtered SORT ({@code WHERE ... | SORT}) after a 1-file schema
+     * sample keeps {@code filteredLimit} false and still fans out across matching folders only.
      */
     public void testPagedFilteredStatsFansOutAcrossMatchingFolders() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String dataset = registerCountingDataset("paged_filtered_stats_fanout", PADDING_FOLDERS);
+        String dataset = registerCountingDataset("paged_filtered_stats_fanout", PADDING_FOLDERS, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         QueryPragmas paged = new QueryPragmas(
@@ -553,8 +551,9 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
                 .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
                 .build()
         );
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE id > 3 | STATS c = COUNT(*)", paged)) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo(6L));
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE id > 3 | SORT id", paged)) {
+            List<Integer> ids = getValuesList(response).stream().map(row -> (Integer) row.get(0)).toList();
+            assertThat(ids, equalTo(List.of(4, 5, 6, 7, 8, 9)));
         }
         assertThat(
             "one LIST page per matching folder, padding skipped",
@@ -566,8 +565,8 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * Multi-page folders under coordinator-only paged STATS page each matching folder without mixing
-     * tokens across slots and return every row.
+     * Multi-page folders under coordinator-only paged SORT (after a 1-file schema sample) page each
+     * matching folder without mixing tokens across slots and return every row.
      */
     public void testPagedStatsFansOutAcrossMultiPageFolders() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
@@ -589,10 +588,10 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         String dataset = registerDataset(
             "paged_stats_fanout_multipage",
             glob,
-            Map.of("format", "csv", "schema_resolution", "first_file_wins")
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
         );
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(1);
@@ -602,8 +601,13 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
                 .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
                 .build()
         );
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
+        String q = "FROM " + dataset + " | SORT id";
+        List<List<Object>> pagedRows;
+        EsqlQueryProfile pagedProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, paged)) {
+            pagedRows = getValuesList(response);
+            assertThat(pagedRows.size(), equalTo(MATCHING_FOLDERS * filesPerFolder));
+            pagedProfile = response.getExecutionInfo().queryProfile();
         }
         assertThat(
             "two pages per matching folder, padding skipped",
@@ -612,6 +616,21 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         );
         assertThat(CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
         assertThat(CountingStorageProvider.childListings(), greaterThan(0L));
+
+        QueryPragmas eager = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
+        );
+        EsqlQueryProfile eagerProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eager)) {
+            assertThat(getValuesList(response), equalTo(pagedRows));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(eagerProfile.filesScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
+        assertThat(eagerProfile.splitsScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
+        assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));
+        assertThat(pagedProfile.filesScanned(), equalTo(eagerProfile.filesScanned()));
+        assertThat(pagedProfile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
+        assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
     }
 
     /**

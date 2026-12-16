@@ -50,6 +50,7 @@ import org.apache.lucene.util.compress.LZ4;
 import org.apache.lucene.util.packed.DirectMonotonicReader;
 import org.apache.lucene.util.packed.PackedInts;
 import org.elasticsearch.core.Assertions;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
@@ -282,6 +283,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                     final BytesRef bytes = new BytesRef(new byte[length], 0, length);
 
                     @Override
+                    public long bytesToCharge() {
+                        return length;
+                    }
+
+                    @Override
                     PrefetchableDocValues newPrefetcher() throws IOException {
                         return fixedLengthBinaryPrefetcher(entry);
                     }
@@ -352,6 +358,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 final LongValues addresses = DirectMonotonicReader.getInstance(entry.addressesMeta, addressesData, merging);
                 return new DenseBinaryDocValues(maxDoc) {
                     final BytesRef bytes = new BytesRef(new byte[entry.maxLength], 0, entry.maxLength);
+
+                    @Override
+                    public long bytesToCharge() {
+                        return entry.maxLength;
+                    }
 
                     @Override
                     PrefetchableDocValues newPrefetcher() {
@@ -450,6 +461,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                     final BytesRef bytes = new BytesRef(new byte[length], 0, length);
 
                     @Override
+                    public long bytesToCharge() {
+                        return length;
+                    }
+
+                    @Override
                     PrefetchableDocValues newPrefetcher() throws IOException {
                         return fixedLengthBinaryPrefetcher(entry);
                     }
@@ -471,6 +487,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 final LongValues addresses = DirectMonotonicReader.getInstance(entry.addressesMeta, addressesData, merging);
                 return new SparseBinaryDocValues(disi) {
                     final BytesRef bytes = new BytesRef(new byte[entry.maxLength], 0, entry.maxLength);
+
+                    @Override
+                    public long bytesToCharge() {
+                        return entry.maxLength;
+                    }
 
                     @Override
                     PrefetchableDocValues newPrefetcher() {
@@ -522,7 +543,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 );
 
                 @Override
-                public long maxDecodeBytes() {
+                public long bytesToCharge() {
                     return entry.maxUncompressedChunkSize + (long) Integer.BYTES * (entry.maxNumDocsInAnyBlock + 1);
                 }
 
@@ -631,7 +652,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 );
 
                 @Override
-                public long maxDecodeBytes() {
+                public long bytesToCharge() {
                     return entry.maxUncompressedChunkSize + (long) Integer.BYTES * (entry.maxNumDocsInAnyBlock + 1);
                 }
 
@@ -1105,7 +1126,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         implements
             BlockLoader.OptionalColumnAtATimeReader,
             BlockLoader.OptionalLengthReader,
-            BlockLoader.OptionalDecodeMemoryUsageEstimator,
+            BytesChargeable,
             PrefetchableDocValues {
 
         private PrefetchableDocValues prefetcher;

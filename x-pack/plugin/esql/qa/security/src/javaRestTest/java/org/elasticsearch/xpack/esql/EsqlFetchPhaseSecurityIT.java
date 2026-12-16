@@ -344,9 +344,6 @@ public class EsqlFetchPhaseSecurityIT extends ESRestTestCase {
         assertThat(fetchedFrom(withoutTheFetch), empty());
     }
 
-    /**
-     * Runs {@link #QUERY} as {@link #USER}, profiled, with the {@code fetch_phase} pragma set to {@code fetchPhase}.
-     */
     private Map<String, Object> query(String query, boolean fetchPhase) throws IOException {
         XContentBuilder json = JsonXContent.contentBuilder().startObject();
         json.field("query", query);

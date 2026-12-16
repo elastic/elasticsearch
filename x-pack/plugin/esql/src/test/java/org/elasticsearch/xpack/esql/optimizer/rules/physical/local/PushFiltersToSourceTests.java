@@ -334,7 +334,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
     public void testHoldsBackFiltersBelowAnExpandedList() {
         FieldAttribute id = fieldAttr("id");
         FieldAttribute qty = fieldAttr("items.qty");
-        // Not requested: a file can have it, and the reader refuses a filter on it as well.
+        // Not requested, but held back as well: the rule goes by the name alone.
         FieldAttribute sku = fieldAttr("items.sku");
         Expression onId = new Equals(SRC, id, intLiteral(1));
         Expression onQty = new Equals(SRC, qty, intLiteral(2));
@@ -354,6 +354,14 @@ public class PushFiltersToSourceTests extends ESTestCase {
 
         FilterExec onlyBelow = new FilterExec(SRC, source, onSku);
         assertSame(onlyBelow, applyRule(onlyBelow, registry(true)));
+
+        // The reader would be given this one as items.qty.
+        FieldAttribute amount = fieldAttr("amount");
+        ExternalSourceExec renamed = parquetSourceWithSplits(List.of(id, amount)).withDeclaredReadSpec(
+            DeclaredReadSpec.of(Map.of("amount", "items.qty"))
+        ).withExpandedList(items);
+        FilterExec onRenamed = new FilterExec(SRC, renamed, new Equals(SRC, amount, intLiteral(4)));
+        assertSame(onRenamed, applyRule(onRenamed, registry(true)));
     }
 
     private static Expression likeOn(FieldAttribute field, String pattern) {

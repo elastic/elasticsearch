@@ -41,7 +41,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -425,19 +424,15 @@ public class CountPushdownWiringTests extends ESTestCase {
         );
     }
 
-    /** The count of an expanded list is not in the statistics, so the files have to be discovered to be read. */
+    /** The count is not folded for a relation that expands a list, so its files have to be discovered to be read. */
     public void testCannotSkipSplitDiscoveryForAnExpandedList() {
         Aggregate agg = countStarAggregate();
-        NestedExpand expand = new NestedExpand(
-            Source.EMPTY,
-            agg.child(),
-            null,
-            "items",
-            List.of(referenceAttribute("items.qty", DataType.LONG)),
-            List.of("qty")
-        );
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of()));
+        Aggregate expanding = agg.replaceChild(((ExternalRelation) agg.child()).withExpandedList(items));
         assertTrue(ComputeService.canSkipSplitDiscovery(new FragmentExec(agg), buildParquetRegistry()));
-        assertFalse(ComputeService.canSkipSplitDiscovery(new FragmentExec(agg.replaceChild(expand)), buildParquetRegistry()));
+        assertFalse(ComputeService.canSkipSplitDiscovery(new FragmentExec(expanding), buildParquetRegistry()));
+        // The local plan keeps the aggregate too, which shows that the scan gets the list from the relation.
+        as(runLocalPlanWithSplits(expanding, createSplitsWithStats(2, 500L)), AggregateExec.class);
     }
 
     /**

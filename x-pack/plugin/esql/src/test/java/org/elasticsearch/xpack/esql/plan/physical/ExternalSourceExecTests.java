@@ -151,7 +151,7 @@ public class ExternalSourceExecTests extends ESTestCase {
         );
     }
 
-    /** Every method that returns a copy of the scan, with an argument that changes something else. */
+    /** Every method that returns a copy of the scan. */
     private static Map<String, UnaryOperator<ExternalSourceExec>> copies() {
         Map<String, UnaryOperator<ExternalSourceExec>> copies = new HashMap<>();
         copies.put("withMatchInitialPage", e -> e.withMatchInitialPage(null));
@@ -220,7 +220,14 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertTrue("also when it was not requested", expanding.isBelowExpandedList("items.sku"));
         assertFalse(expanding.isBelowExpandedList("id"));
         assertFalse(expanding.isBelowExpandedList("items_total"));
+        assertFalse("the list itself", expanding.isBelowExpandedList("items"));
+        assertTrue(expanding.isBelowExpandedList("items.size.width"));
         assertFalse(plainScan().isBelowExpandedList("items.qty"));
+
+        ExternalSourceExec insideStruct = plainScan().withExpandedList(ITEMS.withName("order.items"));
+        assertTrue(insideStruct.isBelowExpandedList("order.items.qty"));
+        assertFalse(insideStruct.isBelowExpandedList("order.id"));
+        assertFalse(insideStruct.isBelowExpandedList("items.qty"));
     }
 
     private static FieldAttribute field(String name, DataType type) {

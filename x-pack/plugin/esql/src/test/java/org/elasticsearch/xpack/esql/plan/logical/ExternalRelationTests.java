@@ -7,10 +7,12 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -30,9 +32,16 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.session.Versioned;
 
+import java.lang.reflect.Method;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Tests for ExternalRelation and ExternalSourceExec FileList threading.
@@ -175,6 +184,63 @@ public class ExternalRelationTests extends ESTestCase {
         assertNotNull(info);
         assertSame(fileList, relation.fileList());
     }
+
+    /** A copy that lost the list would be read as one row per file row. */
+    public void testEveryCopyKeepsTheExpandedList() {
+        ExternalRelation relation = createRelation(createFileList()).withExpandedList(ITEMS);
+        Map<String, UnaryOperator<ExternalRelation>> copies = Map.of(
+            "withPruningConditions",
+            r -> r.withPruningConditions(List.of(Literal.TRUE)),
+            "withPagedListing",
+            r -> r.withPagedListing(true),
+            "withListingContinuation",
+            r -> r.withListingContinuation(null),
+            "withAttributes",
+            r -> r.withAttributes(List.of()),
+            "withFileList",
+            r -> r.withFileList(FileList.EMPTY),
+            "withSchemaMap",
+            r -> r.withSchemaMap(Map.of()),
+            "withExpandedList",
+            r -> r.withExpandedList(r.expandedList())
+        );
+        copies.forEach((name, copy) -> assertEquals(name, ITEMS, copy.apply(relation).expandedList()));
+        // A new copy method fails here until it is in the map.
+        Set<String> declared = new HashSet<>();
+        for (Method method : ExternalRelation.class.getMethods()) {
+            if (method.getDeclaringClass() == ExternalRelation.class && method.getReturnType() == ExternalRelation.class) {
+                declared.add(method.getName());
+            }
+        }
+        assertEquals(declared, copies.keySet());
+
+        LogicalPlan rebuilt = relation.transformPropertiesOnly(String.class, s -> s == null ? null : s + "x");
+        assertNotSame(relation, rebuilt);
+        assertEquals(ITEMS, ((ExternalRelation) rebuilt).expandedList());
+        assertEquals(ITEMS, relation.toPhysicalExec().expandedList());
+    }
+
+    public void testExpandedListInEqualityAndNodeString() {
+        ExternalRelation plain = createRelation(createFileList());
+        ExternalRelation expanding = plain.withExpandedList(ITEMS);
+        assertNotEquals(plain, expanding);
+        assertEquals(expanding, plain.withExpandedList(ITEMS));
+        assertEquals(expanding.hashCode(), plain.withExpandedList(ITEMS).hashCode());
+        assertThat(expanding.nodeString(), containsString("[expand=items]"));
+        assertThat(plain.nodeString(), not(containsString("[expand=")));
+    }
+
+    public void testRelationWithExpandedListIsNotSerialized() {
+        ExternalRelation expanding = createRelation(createFileList()).withExpandedList(ITEMS);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
+        assertEquals("a relation that expands [items] cannot be sent to another node", e.getMessage());
+    }
+
+    private static final DatasetField ITEMS = DatasetField.list(
+        "items",
+        true,
+        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
+    );
 
     // ===== ExternalSourceExec FileList threading tests =====
 

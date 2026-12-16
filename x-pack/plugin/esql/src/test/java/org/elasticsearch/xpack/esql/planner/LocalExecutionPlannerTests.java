@@ -538,6 +538,9 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "id"));
         assertFalse(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "items.qty"));
         assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedList(null), "items.qty"));
+
+        ExternalSourceExec renamed = scan.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
+        assertFalse("the file's name for it", LocalExecutionPlanner.thresholdMatchesFileColumn(renamed, "amount"));
     }
 
     /**

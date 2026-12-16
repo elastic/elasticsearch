@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -76,7 +77,9 @@ import java.util.Set;
  *       {@code splits}, {@code datasetName}, {@code pagedListing}. These are what a data-node operator
  *       needs to read; in the distributed path the data node reads the files via the serialized
  *       {@code splits}. {@code pagedListing} is the serialized stand-in for the coordinator-only
- *       continuation: if it is true and the continuation is missing, the receiver fails closed.</li>
+ *       continuation: if it is true and the continuation is missing, the receiver fails closed.
+ *       {@code declaredReadSpec} and {@code pruningConditions} belong here too. So does {@code expandedList}, but it has
+ *       no wire format yet, and {@link #writeTo} refuses a scan that has one.</li>
  *   <li><b>Build-time state (not serialized):</b> {@code fileList}, {@code schemaMap},
  *       {@code unifiedSchema}, {@code listingContinuation}. These are coordinator-resolved and read
  *       off the exec by split discovery and {@code planExternalSource}. {@code fileList},
@@ -185,8 +188,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final PruningConditions pruningConditions;
     /**
      * The list this scan expands, or {@code null}: the scan then returns one row per element, so a file's row count is not
-     * the number of rows it gives. It has the list's full name and only the element fields to read, which are columns of the
-     * scan named {@code <list>.<path>}. {@link #writeTo} refuses a scan that has one.
+     * the number of rows it gives. It has the list's full name in the file and only the element fields to read, which are
+     * columns of the scan named {@code <list>.<path>}. {@link #writeTo} refuses a scan that has one.
      */
     @Nullable
     private final DatasetField expandedList;
@@ -1430,11 +1433,13 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
-     * Whether the column is below the {@link #expandedList()}, requested or not. Such a column is not one of the file's, so
-     * the file's schema and statistics say nothing about it, and the reader takes no filter on it.
+     * Whether the column's name in the file is below the {@link #expandedList()}, so that it must not be used as a column of
+     * the file. This is wide on purpose: it also covers fields that were not requested, and a top-level column of the file
+     * that has such a name. For those it only costs speed.
      */
     public boolean isBelowExpandedList(String columnName) {
-        return expandedList != null && columnName.startsWith(expandedList.name() + ".");
+        return expandedList != null
+            && PhysicalNames.translate(columnName, declaredReadSpec.renames()).startsWith(expandedList.name() + ".");
     }
 
     public ExternalSourceExec withExpandedList(@Nullable DatasetField newExpandedList) {

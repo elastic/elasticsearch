@@ -12,6 +12,7 @@ package org.elasticsearch.index.engine;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -35,6 +36,7 @@ import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.zstd.Zstd;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -739,6 +741,12 @@ public final class IndexOperationBatch {
          */
         public static final int EXPERIMENTAL_PRE_RELEASE = 0;
 
+        /**
+         * Like {@link #EXPERIMENTAL_PRE_RELEASE}, but {@link #batchData} is stored zstd-compressed, preceded by its raw length.
+         * Records read back always carry raw bytes.
+         */
+        public static final int EXPERIMENTAL_ZSTD_PAYLOAD = 1;
+
         /** The row was successfully indexed and replays as a {@link Translog.Index}. */
         public static final byte ROW_INDEXED = 0;
         /** The row failed after consuming a seqNo and replays as a {@link Translog.NoOp}. */
@@ -852,8 +860,16 @@ public final class IndexOperationBatch {
 
         public static TranslogRecord readFrom(StreamInput in) throws IOException {
             final int format = in.readVInt();
-            if (format != EXPERIMENTAL_PRE_RELEASE) {
-                throw new IOException("unsupported translog batch format [" + format + "], expected [" + EXPERIMENTAL_PRE_RELEASE + "]");
+            if (format != EXPERIMENTAL_PRE_RELEASE && format != EXPERIMENTAL_ZSTD_PAYLOAD) {
+                throw new IOException(
+                    "unsupported translog batch format ["
+                        + format
+                        + "], expected ["
+                        + EXPERIMENTAL_PRE_RELEASE
+                        + "] or ["
+                        + EXPERIMENTAL_ZSTD_PAYLOAD
+                        + "]"
+                );
             }
             final long primaryTerm = in.readLong();
             final int docCount = in.readVInt();
@@ -885,8 +901,32 @@ public final class IndexOperationBatch {
             }
             final String[] routings = readOptionalRowArray(in, "routings", docCount);
             final String[] reasons = readOptionalRowArray(in, "noOpReasons", docCount);
-            final BytesReference batchData = in.readBytesReference();
+            final BytesReference batchData;
+            if (format == EXPERIMENTAL_ZSTD_PAYLOAD) {
+                final int rawLength = in.readVInt();
+                batchData = decompressPayload(in.readBytesReference(), rawLength);
+            } else {
+                batchData = in.readBytesReference();
+            }
             return new TranslogRecord(primaryTerm, rowStatuses, seqNos, versions, timestamps, types, uids, routings, reasons, batchData);
+        }
+
+        private static BytesReference decompressPayload(BytesReference compressed, int rawLength) throws IOException {
+            if (rawLength < 0) {
+                throw new IOException("invalid batch payload length [" + rawLength + "]");
+            }
+            final BytesRef src = compressed.toBytesRef();
+            final byte[] raw = new byte[rawLength];
+            final int decompressed;
+            try {
+                decompressed = Zstd.instance().decompress(raw, 0, rawLength, src.bytes, src.offset, src.length);
+            } catch (IllegalArgumentException e) {
+                throw new IOException("failed to decompress batch payload", e);
+            }
+            if (decompressed != rawLength) {
+                throw new IOException("batch payload decompressed to [" + decompressed + "] bytes, expected [" + rawLength + "]");
+            }
+            return new BytesArray(raw);
         }
 
         @Nullable
@@ -910,7 +950,22 @@ public final class IndexOperationBatch {
          * length prefix is included). See {@link Translog#writeBatchHeaderWithSize}
          */
         public void writeHeader(StreamOutput out) throws IOException {
-            out.writeVInt(EXPERIMENTAL_PRE_RELEASE);
+            writeFields(out, EXPERIMENTAL_PRE_RELEASE);
+            out.writeVInt(batchData.length());
+        }
+
+        /**
+         * Like {@link #writeHeader}, for a record whose stored payload is {@link #batchData} zstd-compressed to
+         * {@code compressedLength} bytes. The caller appends the compressed bytes.
+         */
+        public void writeCompressedHeader(StreamOutput out, int compressedLength) throws IOException {
+            writeFields(out, EXPERIMENTAL_ZSTD_PAYLOAD);
+            out.writeVInt(batchData.length());
+            out.writeVInt(compressedLength);
+        }
+
+        private void writeFields(StreamOutput out, int format) throws IOException {
+            out.writeVInt(format);
             out.writeLong(primaryTerm);
             final int docCount = rowStatuses.length;
             out.writeVInt(docCount);
@@ -936,7 +991,6 @@ public final class IndexOperationBatch {
             assert nonNullValueInNonNullArray(noOpReasons) : "a non-null noOpReasons array must contain at least one non-null value";
             out.writeOptionalArray(StreamOutput::writeOptionalString, routings);
             out.writeOptionalArray(StreamOutput::writeOptionalString, noOpReasons);
-            out.writeVInt(batchData.length());
         }
 
         /**

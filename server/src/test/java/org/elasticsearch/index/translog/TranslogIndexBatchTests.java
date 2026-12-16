@@ -58,6 +58,9 @@ import java.util.function.LongConsumer;
 import static org.elasticsearch.index.engine.IndexOperationBatch.TranslogRecord.ROW_INDEXED;
 import static org.elasticsearch.index.engine.IndexOperationBatch.TranslogRecord.ROW_NO_OP;
 import static org.elasticsearch.index.engine.IndexOperationBatch.TranslogRecord.ROW_PREFLIGHT_ERROR;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 public class TranslogIndexBatchTests extends ESTestCase {
 
@@ -743,6 +746,73 @@ public class TranslogIndexBatchTests extends ESTestCase {
         assertEquals(1L, idx.seqNo());
         assertEquals(Uid.encodeId("doc-1"), idx.uid());
         assertEquals("v1", XContentHelper.convertToMap(idx.source(), false, XContentType.JSON).v2().get("k"));
+    }
+
+    /**
+     * Large batch payloads are stored zstd-compressed and small ones raw. Both replay after a reopen with compression
+     * turned off, because readers decode whatever format each record carries.
+     */
+    public void testCompressedBatchesReplayAfterReopen() throws IOException {
+        final long term = primaryTerm.get();
+        final Path dir = createTempDir();
+        final List<Map<String, Object>> largeDocs = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            largeDocs.add(Map.of("k", "value-" + i + " " + "lorem ipsum dolor ".repeat(20)));
+        }
+        final IndexOperationBatch.TranslogRecord large = buildBatch(largeDocs, XContentType.JSON, 0L, term);
+        final IndexOperationBatch.TranslogRecord small = buildBatch(
+            List.of(Map.of("k", "s0"), Map.of("k", "s1")),
+            XContentType.JSON,
+            300L,
+            term
+        );
+        assertThat(large.batchData().length(), greaterThanOrEqualTo(64 * 1024));
+
+        final String translogUUID;
+        try (Translog compressing = create(dir)) {
+            translogUUID = compressing.getTranslogUUID();
+            final Translog.Location largeLocation = compressing.add(large);
+            final Translog.Location smallLocation = compressing.add(small);
+            compressing.add(new Translog.Index(Uid.encodeId("solo"), 302L, term, 1L, new BytesArray("{\"k\":\"solo\"}"), null, -1L));
+            assertThat("large payload is stored compressed", largeLocation.size(), lessThan(large.batchData().length() / 2));
+            assertThat("small payload is stored raw", smallLocation.size(), greaterThan(small.batchData().length()));
+            // read back through the writer before any sync
+            final Translog.Index row = (Translog.Index) compressing.readOperation(largeLocation, 7);
+            assertEquals(Uid.encodeId("doc-7"), row.uid());
+            assertEquals(largeDocs.get(7), XContentHelper.convertToMap(row.source(), false, XContentType.JSON).v2());
+            compressing.sync();
+        }
+
+        System.setProperty("es.translog.batch_compression_level", "0");
+        try (
+            Translog reopened = new Translog(
+                translogConfig(dir, (d, s, l) -> {}),
+                translogUUID,
+                new TranslogDeletionPolicy(),
+                () -> SequenceNumbers.NO_OPS_PERFORMED,
+                primaryTerm::get,
+                longsRef -> {},
+                TranslogOperationAsserter.DEFAULT
+            );
+            Translog.Snapshot snapshot = reopened.newSnapshot()
+        ) {
+            final Map<Long, Translog.Operation> bySeqNo = new HashMap<>();
+            Translog.Operation op;
+            while ((op = snapshot.next()) != null) {
+                assertNull("duplicate seqNo " + op.seqNo(), bySeqNo.put(op.seqNo(), op));
+            }
+            assertEquals(303, bySeqNo.size());
+            for (int i = 0; i < largeDocs.size(); i++) {
+                final Translog.Index idx = (Translog.Index) bySeqNo.get((long) i);
+                assertEquals(largeDocs.get(i), XContentHelper.convertToMap(idx.source(), false, XContentType.JSON).v2());
+            }
+            assertEquals(
+                "s1",
+                XContentHelper.convertToMap(((Translog.Index) bySeqNo.get(301L)).source(), false, XContentType.JSON).v2().get("k")
+            );
+        } finally {
+            System.clearProperty("es.translog.batch_compression_level");
+        }
     }
 
     public void testReadByLocationThrowsForBatch() throws IOException {

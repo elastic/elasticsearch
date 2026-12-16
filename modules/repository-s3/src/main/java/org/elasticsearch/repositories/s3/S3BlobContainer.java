@@ -546,7 +546,8 @@ class S3BlobContainer extends AbstractBlobContainer {
                 final var currentPage = iterator.next();
                 for (final var s3Object : currentPage.contents()) {
                     final var blobName = s3Object.key().substring(keyPath.length());
-                    if (results.put(blobName, new BlobMetadata(blobName, s3Object.size())) != null) {
+                    final var metadata = new BlobMetadata(blobName, s3Object.size(), s3Object.lastModified(), s3Object.eTag());
+                    if (results.put(blobName, metadata) != null) {
                         throw new IllegalStateException(
                             "listing objects by prefix [" + blobNamePrefix + "] yielded multiple blobs with key [" + s3Object.key() + "]"
                         );

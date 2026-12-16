@@ -75,7 +75,7 @@ public class DocValuesParameterTests extends MapperServiceTestCase {
             b.field("b", 1);
             b.endObject();
         }));
-        // The disabled subtree is not dropped in columnar: it is given a
+        // The disabled subtree is not dropped in columnar: it is given
         // doc values, so columnar never needs the generic source fallback for it.
         assertEquals(
             "disable is ignored, the [meta.a] field is stored in doc value",

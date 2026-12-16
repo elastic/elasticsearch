@@ -358,7 +358,7 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
     }
 
     /**
-     * A disabled object are not considered, so the settings of the objects it held are forcibly recorded by prefix: a longer
+     * A disabled object is not considered, so the settings of the objects it held are forcibly recorded by prefix: a longer
      * prefix inside the disabled one would let a field there be mapped dynamically.
      */
     public void testPrefixPropertiesBelowADisabledObjectAreRecorded() throws IOException {

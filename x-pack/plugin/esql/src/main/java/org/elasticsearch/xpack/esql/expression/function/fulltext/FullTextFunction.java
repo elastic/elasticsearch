@@ -50,6 +50,7 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearchVerifier;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -59,7 +60,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
@@ -707,7 +707,7 @@ public abstract class FullTextFunction extends Function
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
             if (NestedExpand.isExpandedChild(plan, fieldAttribute)) {
-                Failure failure = expandedChildFailure(plan, function, field);
+                Failure failure = NestedChildSearchVerifier.failure(plan, function, field);
                 if (failure != null) {
                     failures.add(failure);
                     return;
@@ -759,65 +759,14 @@ public abstract class FullTextFunction extends Function
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
     }
 
-    /**
-     * After optimization, a search of an expanded child must sit where the physical plan can read the child documents of the rows
-     * it filters: directly over its expansion, with at most evaluations between them. The analyzer accepts more, as a filter over
-     * a join or another expansion that the optimizer moves below it is fine, so a filter left above one is refused here.
-     */
     final void verifyExpandedChildReachable(LogicalPlan plan, Expression field, Failures failures) {
-        if (plan instanceof Filter == false
-            || (this instanceof Match == false && this instanceof MatchPhrase == false)
-            || isRuntimeSearch()
-            || isInCurrentNode(plan, this) == false) {
+        if (plan instanceof Filter == false || isRuntimeSearch() || isInCurrentNode(plan, this) == false) {
             return;
         }
         FieldAttribute child = resolveSearchedColumn(plan, field).field();
-        if (child == null || NestedExpand.isExpandedChild(plan, child) == false) {
-            return;
+        if (child != null) {
+            NestedChildSearchVerifier.verifyReachable(plan, this, field, child, failures);
         }
-        LogicalPlan below = plan.children().get(0);
-        while (below instanceof Eval) {
-            below = below.children().get(0);
-        }
-        if (below instanceof NestedExpand expand && expand.expanded().stream().anyMatch(column -> column.id().equals(child.id()))) {
-            return;
-        }
-        failures.add(
-            cannotSearchExpandedChild(this, field, "only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched")
-        );
-    }
-
-    /**
-     * The failure for a search of a child of an expanded nested field, or {@code null} when it can search the
-     * child documents the expansion read: a {@code MATCH} or {@code MATCH_PHRASE} in a {@code WHERE}. Whether that {@code WHERE} sits
-     * over the expansion is checked after optimization, by {@link #verifyExpandedChildReachable}.
-     */
-    @Nullable
-    private static Failure expandedChildFailure(LogicalPlan plan, FullTextFunction function, Expression field) {
-        if (function instanceof Match == false && function instanceof MatchPhrase == false) {
-            return fail(
-                field,
-                "Full-text matching on expanded nested fields is not supported yet: [{}] {} cannot operate on [{}]",
-                function.functionName(),
-                function.functionType(),
-                field.sourceText()
-            );
-        }
-        if (field instanceof Attribute == false) {
-            return cannotSearchExpandedChild(
-                function,
-                field,
-                "only a field of an expanded nested field itself can be searched, not an expression over it"
-            );
-        }
-        if (plan instanceof Filter == false) {
-            return cannotSearchExpandedChild(function, field, "it is a field of an expanded nested field, searched outside a WHERE");
-        }
-        return null;
-    }
-
-    private static Failure cannotSearchExpandedChild(FullTextFunction function, Expression field, String reason) {
-        return fail(field, "[{}] {} cannot search [{}]: {}", function.functionName(), function.functionType(), field.sourceText(), reason);
     }
 
     /**

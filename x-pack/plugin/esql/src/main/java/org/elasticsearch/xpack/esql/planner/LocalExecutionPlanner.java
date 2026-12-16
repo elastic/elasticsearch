@@ -580,7 +580,8 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             singleNodeOptimizations,
             sortBound,
-            reducingExternalScan
+            reducingExternalScan,
+            new IdentityHashMap<>()
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -724,7 +725,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof MvExpandExec mvExpand) {
             return planMvExpand(mvExpand, context);
         } else if (node instanceof NestedExpandExec nestedExpand) {
-            return planNestedExpand(nestedExpand, context, null);
+            return planNestedExpand(nestedExpand, context);
         } else if (node instanceof TimeSeriesCollapseExec tsCollapse) {
             return planTimeSeriesCollapse(tsCollapse, context);
         } else if (node instanceof HighlightExec highlight) {
@@ -1853,10 +1854,7 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planEval(EvalExec eval, LocalExecutionPlannerContext context) {
-        return planEval(eval, plan(eval.child(), context), context);
-    }
-
-    private PhysicalOperation planEval(EvalExec eval, PhysicalOperation source, LocalExecutionPlannerContext context) {
+        PhysicalOperation source = plan(eval.child(), context);
         if (eval.fields().isEmpty()) {
             return source;
         }
@@ -2962,7 +2960,8 @@ public class LocalExecutionPlanner {
             return planFilter(filter, plan(filter.child(), context), context);
         }
         ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
-        PhysicalOperation source = planWithChildDocs(filter.child(), search.expand(), childDocs, context);
+        context.childDocsByExpansion().put(search.expand(), childDocs);
+        PhysicalOperation source = plan(filter.child(), context);
         FilterExec childSearch = new FilterExec(filter.source(), filter.child(), search.wrap(filter.condition(), childDocs));
         PhysicalOperation filtered = planFilter(childSearch, source, context);
         List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
@@ -3052,28 +3051,6 @@ public class LocalExecutionPlanner {
             ),
             filterOperation.layout
         );
-    }
-
-    private PhysicalOperation planWithChildDocs(
-        PhysicalPlan node,
-        NestedExpandExec expand,
-        ReferenceAttribute childDocs,
-        LocalExecutionPlannerContext context
-    ) {
-        PhysicalOperation operation;
-        if (node == expand) {
-            operation = planNestedExpand(expand, context, childDocs);
-        } else if (node instanceof EvalExec eval) {
-            operation = planEval(eval, planWithChildDocs(eval.child(), expand, childDocs, context), context);
-        } else {
-            FieldExtractExec extract = (FieldExtractExec) node;
-            operation = physicalOperationProviders.fieldExtractPhysicalOperation(
-                extract,
-                planWithChildDocs(extract.child(), expand, childDocs, context),
-                context
-            );
-        }
-        return operation.tagPlanNode(node.planId().toString());
     }
 
     private static PhysicalOperation planFilterCondition(
@@ -3737,12 +3714,9 @@ public class LocalExecutionPlanner {
         );
     }
 
-    private PhysicalOperation planNestedExpand(
-        NestedExpandExec expand,
-        LocalExecutionPlannerContext context,
-        @Nullable ReferenceAttribute childDocs
-    ) {
+    private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
+        ReferenceAttribute childDocs = context.childDocsByExpansion().get(expand);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {
             if (EsQueryExec.isDocAttribute(attribute)) {
@@ -4179,7 +4153,8 @@ public class LocalExecutionPlanner {
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
-        boolean reducingExternalScan
+        boolean reducingExternalScan,
+        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);

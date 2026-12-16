@@ -72,12 +72,14 @@ final class EntryBits implements Releasable {
             int length = Math.max(needed, Math.max(16, words.length * 2));
             bytes = RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) Long.BYTES * length);
             breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
+            // Before the allocation, so that closing releases it also when that fails.
+            charged += bytes;
             target = new long[length];
         }
         System.arraycopy(words, from, target, 0, used);
         head &= 63;
         if (grow) {
-            breaker.addWithoutBreaking(-charged);
+            breaker.addWithoutBreaking(bytes - charged);
             charged = bytes;
             words = target;
         } else {

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -54,6 +55,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
@@ -233,6 +235,82 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(parquet, FileList.EMPTY, FFW, PartitionMetadata.EMPTY, List.of())
             .withPagedListing(true);
         assertFalse(provider.listingShapeAllowsPaging(ctx));
+    }
+
+    public void testParquetAndOrcFilteredLimitGlobPages() {
+        FileSplitProvider provider = new FileSplitProvider();
+        for (String ext : List.of("parquet", "orc")) {
+            String pattern = "s3://bucket/logs/*." + ext;
+            FileList truncated = GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/part-0." + ext)), pattern);
+            SplitDiscoveryContext ctx = rangeAwareContext(pattern, truncated, FFW, true).withPagedListing(true);
+            assertTrue("filtered LIMIT on truncated " + ext + " glob must page", provider.listingShapeAllowsPaging(ctx));
+        }
+    }
+
+    public void testParquetAndOrcIneligibleShapesStayEager() throws Exception {
+        FileSplitProvider provider = new FileSplitProvider();
+        for (String ext : List.of("parquet", "orc")) {
+            String pattern = "s3://bucket/logs/*." + ext;
+            StorageEntry file = entry("s3://bucket/logs/part-0." + ext);
+            FileList truncated = GlobExpander.truncatedFileListOf(List.of(file), pattern);
+            FileList complete = GlobExpander.fileListOf(List.of(file), pattern);
+            assertFalse(
+                "unfiltered LIMIT on " + ext + " must stay eager",
+                provider.listingShapeAllowsPaging(rangeAwareContext(pattern, truncated, FFW, false).withPagedListing(true))
+            );
+            assertFalse(
+                "complete Phase-1 listing on " + ext + " must stay eager",
+                provider.listingShapeAllowsPaging(rangeAwareContext(pattern, complete, FFW, true).withPagedListing(true))
+            );
+            assertFalse(
+                "reducing scan on " + ext + " must stay eager",
+                provider.listingShapeAllowsPaging(
+                    rangeAwareContext(pattern, truncated, FFW, false).withPagedListing(true).withReducingScan(true)
+                )
+            );
+            assertFalse(
+                "reducing scan with filteredLimit=true on " + ext + " must stay eager",
+                provider.listingShapeAllowsPaging(
+                    rangeAwareContext(pattern, truncated, FFW, true).withPagedListing(true).withReducingScan(true)
+                )
+            );
+            for (String mode : List.of("union_by_name", "strict")) {
+                assertFalse(
+                    mode + " on " + ext + " must stay eager",
+                    provider.listingShapeAllowsPaging(
+                        rangeAwareContext(pattern, truncated, Map.of("schema_resolution", mode), true).withPagedListing(true)
+                    )
+                );
+            }
+        }
+    }
+
+    private static SplitDiscoveryContext rangeAwareContext(
+        String pattern,
+        FileList fileList,
+        Map<String, Object> config,
+        boolean filteredLimit
+    ) {
+        return new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "file", pattern),
+            fileList,
+            Map.of(),
+            config,
+            PartitionMetadata.EMPTY,
+            List.of(),
+            ExternalSchema.EMPTY,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE,
+            Set.of(),
+            null,
+            FormatReader.NO_LIMIT,
+            null,
+            1,
+            TransportVersion.current(),
+            filteredLimit
+        );
     }
 
     public void testGlobstarPrefixPages() {
@@ -3926,6 +4004,16 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), paths);
 
             // Arm 2: wired LIMIT path (lowWater = 0, prefetch active); live tail prefetch + plan must fit after final cached slice.
+            cache.invalidateListingsAt(StoragePath.of(PATTERN), "");
+            assertTrue(
+                cache.publishPrefixListingIfLonger(
+                    key,
+                    files.subList(0, prefixCount),
+                    Integer.toString(prefixCount),
+                    prefixCount,
+                    cache.captureListingGeneration(key)
+                ) > 0
+            );
             AtomicLong wiredHeld = new AtomicLong();
             SplitDiscoveryContext wiredCtx = pagedContext().withLive(
                 () -> false,
@@ -3956,10 +4044,21 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             } finally {
                 wiredQueue.close();
             }
+            assertEquals("wired LIMIT arm must issue 1 live tail LIST", 2, harness.listObjectPages());
             assertEquals(0L, wiredHeld.get());
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), wiredPaths);
 
             // Arm 3: wired reducing path (lowWater = 1) with prefetch + planPage; live tail prefetch and plan must both fit.
+            cache.invalidateListingsAt(StoragePath.of(PATTERN), "");
+            assertTrue(
+                cache.publishPrefixListingIfLonger(
+                    key,
+                    files.subList(0, prefixCount),
+                    Integer.toString(prefixCount),
+                    prefixCount,
+                    cache.captureListingGeneration(key)
+                ) > 0
+            );
             AtomicLong reducingHeld = new AtomicLong();
             SplitDiscoveryContext reducingCtx = reducingPagedContext(PATTERN).withLive(
                 () -> false,
@@ -3992,6 +4091,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             } finally {
                 reducingQueue.close();
             }
+            assertEquals("wired reducing arm must issue 1 live tail LIST", 3, harness.listObjectPages());
             assertEquals(0L, reducingHeld.get());
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), reducingPaths);
         } finally {
@@ -4641,6 +4741,170 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertNull(p2.resume());
             assertEquals(2, p2.splits().size());
             assertNull("failed promotion must leave listing uncached", cache.getListingIfPresent(defaultPrefixKey()));
+        }
+    }
+
+    /**
+     * Pins Parquet filtered-LIMIT EOF promotion on terminal page 1 and multi-page full drains, plus the
+     * concurrent cold-miss LIST budget (S2b-2 publishes after {@code listObjectsPage}, so two racing cold
+     * callers issue two first-page LISTs vs one on eager {@code InFlightCache} before caching for repeats).
+     */
+    public void testParquetFilteredLimitTerminalFirstPageFullDrainAndConcurrentColdMisses() throws Exception {
+        String parquetPattern = "s3://bucket/logs/*.parquet";
+        ListingCacheKey parquetKey = DatasetListingService.listingCacheKey(
+            parquetPattern,
+            StoragePath.of(parquetPattern),
+            "",
+            "",
+            null,
+            FFW,
+            ListingExtents.UNBOUNDED,
+            null
+        );
+
+        // 1. Terminal first page (3 files, page size 5) promotes to listingStore; repeat pays 0 LISTs.
+        List<StorageEntry> files3 = List.of(
+            entry("s3://bucket/logs/part-0.parquet"),
+            entry("s3://bucket/logs/part-1.parquet"),
+            entry("s3://bucket/logs/part-2.parquet")
+        );
+        FileList sample3 = GlobExpander.truncatedFileListOf(List.of(files3.get(0)), parquetPattern);
+        ListingWalkHarness termHarness = new ListingWalkHarness(files3, 5);
+        withCachedEnv(CACHE_SETTINGS, termHarness, (cache, reg, fsp) -> {
+            SplitDiscoveryContext ctx = rangeAwareContext(parquetPattern, sample3, FFW, true).withPagedListing(true);
+            assertTrue(fsp.listingShapeAllowsPaging(ctx));
+            SplitDiscoveryResult p1 = fsp.discoverSplits(ctx);
+            assertNull(p1.resume());
+            assertEquals(3, p1.splits().size());
+            assertEquals(1, termHarness.listObjectPages());
+            assertNotNull("terminal parquet page 1 must promote", cache.getListingIfPresent(parquetKey));
+
+            assertTrue("warm listing must trigger cached eager fallback", fsp.hasCachedUnboundedListing(ctx));
+            SplitDiscoveryResult repeat = fsp.discoverSplits(ctx);
+            assertNull(repeat.resume());
+            assertEquals(3, repeat.splits().size());
+            assertEquals(1, termHarness.listObjectPages());
+        });
+
+        // 2. Multi-page full drain (5 files, page size 2 -> 3 pages) promotes on EOF; repeat pays 0 LISTs.
+        List<StorageEntry> files5 = List.of(
+            entry("s3://bucket/logs/part-0.parquet"),
+            entry("s3://bucket/logs/part-1.parquet"),
+            entry("s3://bucket/logs/part-2.parquet"),
+            entry("s3://bucket/logs/part-3.parquet"),
+            entry("s3://bucket/logs/part-4.parquet")
+        );
+        FileList sample5 = GlobExpander.truncatedFileListOf(List.of(files5.get(0)), parquetPattern);
+        ListingWalkHarness multiHarness = new ListingWalkHarness(files5, 2);
+        withCachedEnv(CACHE_SETTINGS, multiHarness, (cache, reg, fsp) -> {
+            SplitDiscoveryContext ctx = rangeAwareContext(parquetPattern, sample5, FFW, true).withPagedListing(true);
+            assertWalksAllUnique(fsp, ctx, 5);
+            assertEquals(3, multiHarness.listObjectPages());
+            FileList promoted = cache.getListingIfPresent(parquetKey);
+            assertNotNull("multi-page parquet EOF must promote", promoted);
+            assertEquals(5, promoted.fileCount());
+
+            assertTrue(fsp.hasCachedUnboundedListing(ctx));
+            SplitDiscoveryResult repeat = fsp.discoverSplits(ctx);
+            assertNull(repeat.resume());
+            assertEquals(5, repeat.splits().size());
+            assertEquals(3, multiHarness.listObjectPages());
+        });
+
+        // 3. Concurrent cold misses: two racing page-1 calls both enter listObjectsPage before publication
+        // (2 first-page LISTs vs 1 on eager InFlightCache); winner populates listingStore and repeat pays 0.
+        ListingWalkHarness concurrentHarness = new ListingWalkHarness(files3, 5);
+        CountDownLatch bothEntered = new CountDownLatch(2);
+        CountDownLatch releaseBoth = new CountDownLatch(1);
+        StorageProvider barrierProvider = parkedListProvider(concurrentHarness, (dir, tok) -> tok == null, () -> {
+            bothEntered.countDown();
+            awaitQuietly(releaseBoth);
+        });
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = new StorageProviderRegistry(Settings.EMPTY)
+        ) {
+            reg.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> barrierProvider));
+            FileSplitProvider fsp = cachedProvider(reg, cache);
+            SplitDiscoveryContext ctx = rangeAwareContext(parquetPattern, sample3, FFW, true).withPagedListing(true);
+            PlainActionFuture<SplitDiscoveryResult> f1 = new PlainActionFuture<>();
+            PlainActionFuture<SplitDiscoveryResult> f2 = new PlainActionFuture<>();
+            fsp.discoverSplitsAsync(ctx, io, f1);
+            fsp.discoverSplitsAsync(ctx, io, f2);
+            assertTrue(bothEntered.await(10, TimeUnit.SECONDS));
+            releaseBoth.countDown();
+            SplitDiscoveryResult r1 = f1.actionGet(10, TimeUnit.SECONDS);
+            SplitDiscoveryResult r2 = f2.actionGet(10, TimeUnit.SECONDS);
+            assertEquals(3, r1.splits().size());
+            assertEquals(3, r2.splits().size());
+            assertEquals("concurrent cold misses issue one page-1 LIST each", 2, concurrentHarness.listObjectPages());
+            assertNotNull(cache.getListingIfPresent(parquetKey));
+
+            assertTrue(fsp.hasCachedUnboundedListing(ctx));
+            SplitDiscoveryResult r3 = fsp.discoverSplits(ctx);
+            assertNull(r3.resume());
+            assertEquals(3, r3.splits().size());
+            assertEquals("third query after concurrent cold misses pays 0 LISTs", 2, concurrentHarness.listObjectPages());
+        } finally {
+            releaseBoth.countDown();
+            terminate(io);
+        }
+    }
+
+    /**
+     * P3 pin: {@link FileSplitProvider#discoverSplitsAsync} must run the provider-backed cache probe
+     * on the discovery executor rather than on the calling ({@code SEARCH}) thread.
+     */
+    public void testParquetCacheProbeRunsOffCallingThread() throws Exception {
+        String parquetPattern = "s3://bucket/logs/*.parquet";
+        List<StorageEntry> files3 = List.of(
+            entry("s3://bucket/logs/part-0.parquet"),
+            entry("s3://bucket/logs/part-1.parquet"),
+            entry("s3://bucket/logs/part-2.parquet")
+        );
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(files3.get(0)), parquetPattern);
+        ListingWalkHarness harness = new ListingWalkHarness(files3, 5);
+        Thread callerThread = Thread.currentThread();
+        List<Thread> factoryThreads = Collections.synchronizedList(new ArrayList<>());
+        ExecutorService io = Executors.newSingleThreadExecutor();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry coldReg = new StorageProviderRegistry(Settings.EMPTY);
+            StorageProviderRegistry warmReg = new StorageProviderRegistry(Settings.EMPTY)
+        ) {
+            StorageProviderFactory factory = StorageProviderFactory.noConfigKeys(() -> {
+                factoryThreads.add(Thread.currentThread());
+                return harness;
+            });
+            coldReg.registerFactory("s3", factory);
+            warmReg.registerFactory("s3", factory);
+            FileSplitProvider coldFsp = cachedProvider(coldReg, cache);
+            FileSplitProvider warmFsp = cachedProvider(warmReg, cache);
+            SplitDiscoveryContext ctx = rangeAwareContext(parquetPattern, sample, FFW, true).withPagedListing(true);
+
+            // Cold run: probe and page-1 listing run off caller thread and promote on EOF.
+            SplitDiscoveryResult cold = discoverAsync(coldFsp, ctx, io);
+            assertNull(cold.resume());
+            assertEquals(3, cold.splits().size());
+            assertFalse(factoryThreads.isEmpty());
+            for (Thread t : factoryThreads) {
+                assertNotSame("storage provider must not be created on calling thread", callerThread, t);
+            }
+
+            // Warm run on a fresh registry (provider miss + cache hit): probe runs off caller thread
+            // and routes to eager cache hit with 0 additional LISTs.
+            factoryThreads.clear();
+            SplitDiscoveryResult warm = discoverAsync(warmFsp, ctx, io);
+            assertNull(warm.resume());
+            assertEquals(3, warm.splits().size());
+            assertEquals(1, harness.listObjectPages());
+            assertFalse(factoryThreads.isEmpty());
+            for (Thread t : factoryThreads) {
+                assertNotSame("warm cache probe must not acquire provider on calling thread", callerThread, t);
+            }
+        } finally {
+            terminate(io);
         }
     }
 

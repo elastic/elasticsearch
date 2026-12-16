@@ -57,6 +57,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQuery
 import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
@@ -299,6 +300,220 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             equalTo(0L)
         );
         assertThat("repeat after multi-page EOF must issue 0 child LISTs", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * Cold Parquet {@code WHERE | LIMIT} pages Phase-2 discovery, satisfies {@code LIMIT} from Page 1
+     * without ever requesting Page 2 ({@link CountingStorageProvider#failOnResume()} proves no resume
+     * LIST runs when {@code lowWater == 0}), and avoids walking the full glob.
+     */
+    public void testParquetWhereLimitPagesAndStartsGetBeforeListingCompletes() throws Exception {
+        String dataset = registerParquetValDataset("parquet_where_limit_cold", FILES, 10, 2, f -> f == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.failOnResume();
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(5));
+            for (List<Object> row : rows) {
+                assertThat(row.get(1), equalTo(1));
+            }
+        }
+        assertThat("cold Parquet WHERE | LIMIT must issue only Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("must pay only 1 Phase-1 LIST + 1 Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat(
+            "backend LIST pages must stay at 2-3 (Phase-1 + 1 Page-1) vs 7-8 on eager",
+            CountingStorageProvider.backendListingPages(),
+            both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L))
+        );
+        assertThat(
+            "paged listing must visit fewer keys than eager 12-file Phase-2 walk",
+            CountingStorageProvider.keysVisited(),
+            lessThanOrEqualTo(5L)
+        );
+        assertThat(
+            "must only touch Page-1 files, read=" + CountingStorageProvider.pathsRead(),
+            CountingStorageProvider.pathsRead().size(),
+            lessThanOrEqualTo(2)
+        );
+        assertThat(CountingStorageProvider.pathsRead().stream().anyMatch(p -> p.contains("part-0000")), is(true));
+        for (int f = 2; f < FILES; f++) {
+            String suffix = String.format(Locale.ROOT, "part-%04d", f);
+            assertThat(
+                "later file must not be read: " + suffix,
+                CountingStorageProvider.pathsRead().stream().noneMatch(p -> p.contains(suffix)),
+                is(true)
+            );
+        }
+        assertThat("bounded range GET count", CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(8L)));
+        assertThat("bounded range GET bytes", CountingStorageProvider.bytesRead(), both(greaterThan(0L)).and(lessThanOrEqualTo(8192L)));
+    }
+
+    /**
+     * When Page-1 Parquet files are all pruned by row-group stats, {@code ListingContinuation} refills Page 2
+     * and satisfies {@code LIMIT} without walking the full 12-file glob.
+     */
+    public void testParquetWhereLimitEmptyPage1RefillsPage2() throws Exception {
+        String dataset = registerParquetValDataset("parquet_where_limit_refill", FILES, 10, 2, f -> f >= 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(5));
+            for (List<Object> row : rows) {
+                assertThat(row.get(1), equalTo(1));
+            }
+        }
+        assertThat(
+            "empty Page 1 must refill Page 2 (plus at most one refill race before LIMIT closes)",
+            CountingStorageProvider.listingPages(),
+            both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L))
+        );
+        assertThat(
+            "empty Page 1 refill pays Phase-1 + 2-3 paged LISTs",
+            CountingStorageProvider.listingPasses(),
+            both(greaterThanOrEqualTo(3L)).and(lessThanOrEqualTo(4L))
+        );
+        assertThat(
+            "backend LIST pages on refill must stay strictly below eager 7-8-page walk",
+            CountingStorageProvider.backendListingPages(),
+            both(greaterThanOrEqualTo(3L)).and(lessThanOrEqualTo(5L))
+        );
+        assertThat(
+            "refill must visit fewer keys than full 12-file Phase-2 walk",
+            CountingStorageProvider.keysVisited(),
+            lessThanOrEqualTo(9L)
+        );
+        assertThat(
+            "refill must touch at most Pages 1 and 2, read=" + CountingStorageProvider.pathsRead(),
+            CountingStorageProvider.pathsRead().size(),
+            lessThanOrEqualTo(4)
+        );
+        for (int f = 4; f < FILES; f++) {
+            String suffix = String.format(Locale.ROOT, "part-%04d", f);
+            assertThat(
+                "later file must not be read: " + suffix + ", read=" + CountingStorageProvider.pathsRead(),
+                CountingStorageProvider.pathsRead().stream().noneMatch(p -> p.contains(suffix)),
+                is(true)
+            );
+        }
+        assertThat("bounded range GET count", CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(12L)));
+        assertThat("bounded range GET bytes", CountingStorageProvider.bytesRead(), both(greaterThan(0L)).and(lessThanOrEqualTo(12288L)));
+    }
+
+    /**
+     * B1 pin: a small Parquet glob whose Phase-1 listing is already complete must pay 0 Phase-2 LISTs.
+     */
+    public void testParquetSmallWhereLimitPaysZeroPhase2Lists() throws Exception {
+        String dataset = registerParquetValDataset("parquet_small_where_limit", 4, 10, 1000, f -> f == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("small glob must pay only Phase-1 LIST", CountingStorageProvider.listingPasses(), equalTo(1L));
+        assertThat("small glob must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(CountingStorageProvider.keysVisited(), equalTo(4L));
+    }
+
+    /**
+     * B2 pin: once an UNBOUNDED listing is cached, {@code WHERE | LIMIT} takes the eager cache-hit path (0 Phase-2 LISTs).
+     */
+    public void testParquetWarmWhereLimitAfterCachedListingPaysZeroPhase2Lists() throws Exception {
+        String dataset = registerParquetValDataset("parquet_warm_where_limit", FILES, 10, 2, f -> f == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | STATS avg = AVG(val)").close();
+
+        // First WHERE | LIMIT after STATS: Phase 1 lists the 2-file sample, Phase 2 hits the cached UNBOUNDED listing (0 Phase-2 LISTs).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat(
+            "only Phase-1 sample LIST is allowed; Phase 2 must hit cached UNBOUNDED listing",
+            CountingStorageProvider.listingPasses(),
+            equalTo(1L)
+        );
+        assertThat("warm UNBOUNDED cache hit must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(
+            "warm UNBOUNDED cache hit must pay at most 1-2 Phase-1 backend LIST pages",
+            CountingStorageProvider.backendListingPages(),
+            both(greaterThanOrEqualTo(1L)).and(lessThanOrEqualTo(2L))
+        );
+        assertThat(CountingStorageProvider.keysVisited(), lessThanOrEqualTo(3L));
+
+        // Repeat WHERE | LIMIT: both Phase 1 sample and Phase 2 UNBOUNDED listings are now warm (0 LISTs total).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("warm repeat must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("warm repeat must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("warm repeat must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
+    }
+
+    /**
+     * Cold-repeat terminal-first-page pin: two identical filtered-{@code LIMIT} queries on a 12-file
+     * Parquet glob with a two-file schema sample and {@code listPageSize(12)} hit EOF on Page 1,
+     * promote the listing on EOF, and pay zero backend LISTs on the repeat query.
+     */
+    public void testParquetColdRepeatWhereLimitPaysZeroListsOnSecondQuery() throws Exception {
+        String dataset = registerParquetValDataset("parquet_cold_repeat_where_limit", FILES, 10, 2, f -> f == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // Cold first query: Phase-1 sample LIST + terminal Phase-2 Page-1 LIST (EOF promotes to listingStore).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(12);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("cold query pays Phase-1 + terminal Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat("cold query issues terminal Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+
+        // Identical repeat query from cold start: must pay 0 LISTs via S2b-2 EOF promotion.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(12);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("cold-repeat filtered LIMIT must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("cold-repeat filtered LIMIT must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("cold-repeat filtered LIMIT must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
+    }
+
+    /**
+     * Full-drain repeat pin: a multi-page Parquet {@code WHERE | LIMIT} drain reaching EOF across
+     * multiple pages promotes the full listing on EOF, so the repeat query pays zero backend LISTs.
+     */
+    public void testParquetFullDrainWhereLimitPromotesAndRepeatPaysZeroLists() throws Exception {
+        String dataset = registerParquetValDataset("parquet_full_drain_where_limit", 5, 5, 2, f -> f == 4);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 5 files, listPageSize=2 -> Page 1 (2) + Page 2 (2) + Page 3 (1, EOF) before LIMIT 5 is satisfied.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("cold full drain pays Phase-1 + 3 Phase-2 pages", CountingStorageProvider.listingPasses(), equalTo(4L));
+        assertThat("cold full drain issues 3 Phase-2 LIST pages", CountingStorageProvider.listingPages(), equalTo(3L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("repeat after full drain EOF must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("repeat after full drain EOF must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("repeat after full drain EOF must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
     }
 
     /**
@@ -1111,6 +1326,30 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         String glob = location + "/*.parquet";
         String registered = registerDataset(name, glob, Map.of("format", "parquet", "schema_resolution", "first_file_wins"));
         return new RegisteredDataset(registered, location);
+    }
+
+    private String registerParquetValDataset(String name, int fileCount, int rowsPerFile, int sampleSize, IntPredicate matchingFile)
+        throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            int val = matchingFile.test(f) ? 1 : 0;
+            writeParquet(
+                dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f)),
+                "message test { required int64 id; required int32 val; }",
+                rowsPerFile,
+                1024 * 1024,
+                (g, i) -> {
+                    g.add("id", (long) i);
+                    g.add("val", val);
+                }
+            );
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
+        return registerDataset(
+            name,
+            glob,
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", sampleSize)
+        );
     }
 
     private String registerCsvDataset(String name, int fileCount, int rowsPerFile) throws IOException {

@@ -1202,7 +1202,7 @@ public class FileSplitProvider implements SplitProvider {
      */
     private SplitDiscoveryResult discoverPagedSplits(SplitDiscoveryContext handedContext) {
         boolean refill = handedContext.resume() != null;
-        if (refill == false && listingShapeAllowsPaging(handedContext) == false) {
+        if (refill == false && (listingShapeAllowsPaging(handedContext) == false || shouldFallbackToCachedEager(handedContext))) {
             return discoverSplitsOnce(handedContext.withPagedListing(false), false);
         }
         try {
@@ -1279,18 +1279,63 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
-        String formatName = FormatNameResolver.resolve(config, pattern);
-        String extension = FormatNameResolver.extractCleanExtension(pattern);
-        String sourceType = context.metadata() == null ? null : context.metadata().sourceType();
-        if (isRangeAwareFormat(formatName) || isRangeAwareFormat(extension) || isRangeAwareFormat(sourceType)) {
-            LOGGER.debug("paged listing declined: range-aware format [{}/{}/{}]", formatName, extension, sourceType);
-            return false;
-        }
-        if (rangeAwareReader(context) instanceof RangeAwareFormatReader) {
-            LOGGER.debug("paged listing declined: range-aware reader");
-            return false;
+        if (isRangeAwareShape(context)) {
+            if (context.reducingScan() || context.filteredLimit() == false) {
+                LOGGER.debug("paged listing declined: range-aware format without non-reducing filtered LIMIT");
+                return false;
+            }
+            FileList files = context.fileList();
+            if (files != null && files.isResolved() && DatasetDiscovery.shared(files).schemaListingIsComplete()) {
+                LOGGER.debug("paged listing declined: range-aware listing already complete");
+                return false;
+            }
         }
         return true;
+    }
+
+    private boolean isRangeAwareShape(SplitDiscoveryContext context) {
+        Map<String, Object> config = context.config();
+        String pattern = context.metadata() == null ? null : context.metadata().location();
+        if (pattern == null) {
+            return false;
+        }
+        String formatName = FormatNameResolver.resolve(config, pattern);
+        String extension = FormatNameResolver.extractCleanExtension(pattern);
+        String sourceType = context.metadata().sourceType();
+        return isRangeAwareFormat(formatName)
+            || isRangeAwareFormat(extension)
+            || isRangeAwareFormat(sourceType)
+            || rangeAwareReader(context) instanceof RangeAwareFormatReader;
+    }
+
+    private boolean shouldFallbackToCachedEager(SplitDiscoveryContext context) {
+        if (isRangeAwareShape(context) && hasCachedUnboundedListing(context)) {
+            LOGGER.debug("paged listing declined: range-aware listing cached");
+            return true;
+        }
+        return false;
+    }
+
+    boolean hasCachedUnboundedListing(SplitDiscoveryContext context) {
+        ExternalSourceCacheService cache = listingService.cacheService();
+        if (storageRegistry == null || cache == null || cache.isEnabled() == false) {
+            return false;
+        }
+        QueryListing l = openQueryListing(context, ListingExtents.UNBOUNDED);
+        try {
+            return listingService.hasCachedUnboundedListing(
+                l.pattern,
+                l.storagePath,
+                l.provider,
+                l.storageIdentity,
+                l.secretIdentity,
+                l.narrowing,
+                l.config,
+                l.folderRange
+            );
+        } finally {
+            StorageProviderCache.closeLease(l.provider);
+        }
     }
 
     /**
@@ -2867,6 +2912,11 @@ public class FileSplitProvider implements SplitProvider {
                 return;
             }
             requestedExecutor.execute(ActionRunnable.wrap(listener, l -> {
+                if (handedResume == null && shouldFallbackToCachedEager(handedContext)) {
+                    SplitDiscoveryContext eager = handedContext.withPagedListing(false);
+                    discoverSplitsAsyncOnce(eager, requestedExecutor, false, relistAwareListener(eager, requestedExecutor, l));
+                    return;
+                }
                 SplitDiscoveryResult result;
                 try {
                     result = listAndPlanOnePage(handedContext);
@@ -2892,7 +2942,15 @@ public class FileSplitProvider implements SplitProvider {
             return;
         }
         SplitDiscoveryContext eager = handedContext.withPagedListing(false);
-        discoverSplitsAsyncOnce(eager, requestedExecutor, false, ActionListener.wrap(listener::onResponse, e -> {
+        discoverSplitsAsyncOnce(eager, requestedExecutor, false, relistAwareListener(eager, requestedExecutor, listener));
+    }
+
+    private ActionListener<SplitDiscoveryResult> relistAwareListener(
+        SplitDiscoveryContext eager,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        return ActionListener.wrap(listener::onResponse, e -> {
             if (shouldRelistStaleObject(eager, e) == false) {
                 listener.onFailure(e);
                 return;
@@ -2905,7 +2963,7 @@ public class FileSplitProvider implements SplitProvider {
             );
             invalidateListingsFor(eager);
             discoverSplitsAsyncOnce(eager, requestedExecutor, true, listener);
-        }));
+        });
     }
 
     static boolean isReducingPagedScan(SplitDiscoveryContext context) {

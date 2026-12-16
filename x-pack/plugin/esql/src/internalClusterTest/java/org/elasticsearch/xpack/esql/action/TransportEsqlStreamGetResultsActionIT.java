@@ -98,9 +98,6 @@ import static org.hamcrest.Matchers.startsWith;
  *   <li>{@link #createStream}: a {@link SystemIndexStreamWriter} that the test drives.</li>
  * </ul>
  * The cluster has three data nodes, so that a stream can be read from a node that did not run it.
- * <p>
- * TODO (follow-up): {@code wait_timeout} is accepted but not honored, so a read never waits for rows. When it is honored, test rows
- *  that arrive and a stream that completes during a wait, and a client that disconnects while it waits.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
 public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTestCase {
@@ -162,11 +159,11 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(empty.values(), equalTo(List.of()));
         assertThat(empty.last().get("complete"), equalTo(false));
         assertThat(empty.last().get("next_offset"), equalTo(0));
-        // Rows are stored while the stream is still running: they come back at once, even with a long wait_timeout. Nothing else
-        // would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
+        // Rows are stored while the stream is still running: they come back at once when they reach max_rows, even with a long
+        // wait_timeout. Nothing else would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
         writer.append(4).append(3);
         long start = System.nanoTime();
-        Read running = get("basic", "wait_timeout", "60s");
+        Read running = get("basic", "wait_timeout", "60s", "max_rows", "7");
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start), lessThan(30L));
         assertThat(running.values(), equalTo(range(0, 7)));
         assertThat(running.last().get("complete"), equalTo(false));
@@ -177,7 +174,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read end = get("basic", "offset", "7");
         assertThat(end.values(), equalTo(range(7, 12)));
         assertThat(end.last().get("complete"), equalTo(true));
-        assertThat(end.last().get("next_offset"), equalTo(12));
+        assertThat(end.last(), not(hasKey("next_offset")));
         // the stored result can be read again, from any offset
         assertThat(get("basic").values(), equalTo(range(0, 12)));
         assertThat(get("basic", "offset", "5", "max_rows", "3").values(), equalTo(range(5, 8)));
@@ -200,7 +197,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             assertThat(read.last().get("status"), equalTo(200));
             assertThat(read.last().get("is_partial"), equalTo(false));
             assertThat(read.last().get("complete"), equalTo(true));
-            assertThat(read.last().get("next_offset"), equalTo(docCount));
+            assertThat(read.last(), not(hasKey("next_offset")));
             assertThat(read.last(), not(hasKey("error")));
         }
     }
@@ -267,7 +264,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(statusOnly.values(), equalTo(List.of()));
         assertThat(statusOnly.first().get("stream_id"), equalTo(id("limits")));
         assertThat("status only: complete is about the stream, which has ended", statusOnly.last().get("complete"), equalTo(true));
-        assertThat(statusOnly.last().get("next_offset"), equalTo(0));
+        assertThat(statusOnly.last(), not(hasKey("next_offset")));
         assertThat(get("limits", "max_bytes", "0").values(), equalTo(List.of()));
         Read rowLimit = get("limits", "max_rows", "5");
         assertThat(rowLimit.values(), equalTo(range(0, 5)));
@@ -283,7 +280,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read toTheEnd = get("limits", "offset", "7", "max_rows", "5");
         assertThat(toTheEnd.values(), equalTo(range(7, 12)));
         assertThat(toTheEnd.last().get("complete"), equalTo(true));
-        assertThat(toTheEnd.last().get("next_offset"), equalTo(12));
+        assertThat(toTheEnd.last(), not(hasKey("next_offset")));
     }
 
     /**
@@ -305,7 +302,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
         assertThat(whole.values(), equalTo(range(0, rows)));
         assertThat(whole.last().get("complete"), equalTo(true));
-        assertThat(whole.last().get("next_offset"), equalTo((int) rows));
+        assertThat(whole.last(), not(hasKey("next_offset")));
         assertThat("one read of pages for each batch", PageReads.count.get(), equalTo(batches));
 
         assertThat(resume("large", () -> new String[] { "max_rows", Integer.toString(between(1, 700)) }), equalTo(range(0, rows)));
@@ -380,7 +377,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
                 Read fromOffset = get("batched", "offset", Integer.toString(offset));
                 assertThat(fromOffset.values(), equalTo(range(offset, rows)));
                 assertThat(fromOffset.last().get("complete"), equalTo(true));
-                assertThat(fromOffset.last().get("next_offset"), equalTo(rows));
+                assertThat(fromOffset.last(), not(hasKey("next_offset")));
             }
             Read middle = get("batched", "offset", "15", "max_rows", "30");
             assertThat(middle.values(), equalTo(range(15, 45)));
@@ -453,13 +450,13 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read atTheEnd = get("errors", "offset", "3");
         assertThat(atTheEnd.values(), equalTo(List.of()));
         assertThat(atTheEnd.last().get("complete"), equalTo(true));
-        assertThat(atTheEnd.last().get("next_offset"), equalTo(3));
+        assertThat(atTheEnd.last(), not(hasKey("next_offset")));
         ResponseException beyond = assertBadRequest("offset [4] is beyond the end of the result [3]", "offset", "4");
         // an error of the read, not of the parameters: the body is the last line of a stream
         Read body = read(beyond.getResponse());
         assertThat(body.last().get("status"), equalTo(400));
         assertThat(body.last().get("complete"), equalTo(false));
-        assertThat(body.last().get("next_offset"), equalTo(4));
+        assertThat(body.last(), not(hasKey("next_offset")));
     }
 
     public void testAcceptHeaderMustAllowNdjson() throws Exception {
@@ -565,15 +562,46 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
         request.cancel();
 
-        assertBusy(() -> assertThat("the GET ended without the pages of its read", getTasks(), empty()));
         // the client was told of the cancel: a response that never came would be a TimeoutException here
         ExecutionException e = expectThrows(ExecutionException.class, () -> response.get(30, TimeUnit.SECONDS));
         assertThat(e.getCause(), instanceOf(CancellationException.class));
+        assertBusy(() -> assertThat("the GET is cancelled", getTasks().getFirst().cancelled(), equalTo(true)));
+        assertThat("the GET waits for its read", getTasks(), hasSize(1));
 
-        // the read returns its pages after the GET ended
         PageReads.hold = false;
         PageReads.held.getAndSet(null).run();
+        assertBusy(() -> assertThat("the GET ended with its read", getTasks(), empty()));
         assertThat("no other page was read", PageReads.count.get(), equalTo(1));
+    }
+
+    public void testAClientThatDisconnectsWhileWaitingStopsTheWaitOnTheShard() throws Exception {
+        createStream("waiting");
+        awaitStored();
+        PlainActionFuture<Response> response = new PlainActionFuture<>();
+        Request get = new Request("GET", "/_query/stream/" + id("waiting"));
+        get.addParameter("wait_timeout", "5m");
+        Cancellable request = restClient(httpNode).performRequestAsync(get, new ResponseListener() {
+            @Override
+            public void onSuccess(Response r) {
+                response.onResponse(r);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                response.onFailure(e);
+            }
+        });
+        assertBusy(() -> assertThat("the read waits on the shard", pageReadTasks(TransportReadStreamPagesAction.NAME + "[s]"), hasSize(1)));
+        assertThat("the GET is running", getTasks(), hasSize(1));
+
+        request.cancel();
+
+        assertBusy(() -> {
+            assertThat("the GET ended", getTasks(), empty());
+            assertThat("the wait on the shard ended", pageReadTasks(TransportReadStreamPagesAction.NAME + "*"), empty());
+        });
+        ExecutionException e = expectThrows(ExecutionException.class, () -> response.get(30, TimeUnit.SECONDS));
+        assertThat(e.getCause(), instanceOf(CancellationException.class));
     }
 
     // ---- helpers
@@ -748,9 +776,13 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             Read read = get(label, "offset", Long.toString(offset), limitParams[0], limitParams[1]);
             assertThat("every response makes progress", read.values(), not(empty()));
             all.addAll(read.values());
-            assertThat(read.last().get("next_offset"), equalTo((int) (offset + read.values().size())));
             offset += read.values().size();
             complete = (boolean) read.last().get("complete");
+            if (complete) {
+                assertThat(read.last(), not(hasKey("next_offset")));
+            } else {
+                assertThat(read.last().get("next_offset"), equalTo((int) offset));
+            }
         }
         return all;
     }
@@ -821,6 +853,10 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
     private List<TaskInfo> getTasks() {
         return clusterAdmin().prepareListTasks().setActions(EsqlStreamGetResultAction.NAME).get().getTasks();
+    }
+
+    private List<TaskInfo> pageReadTasks(String actions) {
+        return clusterAdmin().prepareListTasks().setActions(actions).get().getTasks();
     }
 
     /** Counts the reads of pages, and holds one before it is sent when the test asks for it. */

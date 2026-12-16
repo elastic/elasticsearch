@@ -16,11 +16,11 @@ import org.elasticsearch.xpack.esql.action.EsqlStreamListener;
 import org.elasticsearch.xpack.esql.action.EsqlStreamSubscription;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
 
+import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -56,8 +56,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(request.hasRowLimit(), equalTo(false));
         assertThat(request.hasByteLimit(), equalTo(false));
         assertThat(request.statusOnly(), equalTo(false));
-        // an unset wait_timeout means no wait, as an unset wait_for_completion_timeout does in the async API
-        assertThat(request.waitTimeout().millis(), lessThanOrEqualTo(0L));
+        assertThat(request.waitTimeout(), equalTo(DEFAULT_WAIT_TIMEOUT));
     }
 
     public void testValidValues() {
@@ -116,6 +115,14 @@ public class GetStreamResultRequestTests extends ESTestCase {
         long negative = randomLongBetween(Long.MIN_VALUE, -2);
         expectThrows(IllegalArgumentException.class, containsString("[max_rows]"), () -> request(negative, NO_LIMIT));
         expectThrows(IllegalArgumentException.class, containsString("[max_bytes]"), () -> request(NO_LIMIT, negative));
+    }
+
+    public void testNegativeWaitTimeoutIsRejected() {
+        expectThrows(
+            IllegalArgumentException.class,
+            containsString("[wait_timeout] must be greater than or equal to 0"),
+            () -> new GetStreamResultRequest("id", 0, 1, 1, TimeValue.MINUS_ONE)
+        );
     }
 
     public void testWaitTimeoutUpperLimit() {

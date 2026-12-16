@@ -516,9 +516,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     /** The scan's column reaches the reader's context, in a form the reader can expand, beside the scan's columns. */
     public void testScanThatExpandsAListPassesItToTheReader() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
-        LocalExecutionPlanner planner = planner(
-            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
-        );
+        LocalExecutionPlanner planner = planner(capturingRegistry(captured));
         planner.plan(
             "test",
             FoldContext.small(),
@@ -539,9 +537,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
      */
     public void testScanNarrowedToNoElementFieldStillPassesTheColumn() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
-        LocalExecutionPlanner planner = planner(
-            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
-        );
+        LocalExecutionPlanner planner = planner(capturingRegistry(captured));
         DatasetField noField = ITEMS.pruneToExisting(List.of());
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
@@ -561,9 +557,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     public void testScanThatExpandsNothingPassesNoColumn() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
-        LocalExecutionPlanner planner = planner(
-            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
-        );
+        LocalExecutionPlanner planner = planner(capturingRegistry(captured));
         planner.plan(
             "test",
             FoldContext.small(),
@@ -573,6 +567,41 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             randomBoolean()
         );
         assertEquals(List.of(), captured.get().expandedColumns());
+    }
+
+    /** A source factory that hands no column to a reader's withExpansion refuses the scan rather than read it unexpanded. */
+    public void testScanThatExpandsAListIsRefusedByASourceThatCannotExpand() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(
+            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
+        );
+        UnsupportedOperationException e = expectThrows(
+            UnsupportedOperationException.class,
+            () -> planner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                scanThatExpandsItems(),
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            )
+        );
+        assertEquals("source type [file] cannot expand [items]", e.getMessage());
+        assertThat(captured.get(), nullValue());
+    }
+
+    /**
+     * Captures the context the planner builds, before the registry dispatches it: the file factory, the only one that
+     * expands, is not reachable from this package.
+     */
+    private static OperatorFactoryRegistry capturingRegistry(AtomicReference<SourceOperatorContext> captured) {
+        SourceOperatorFactoryProvider provider = capturingProvider(captured);
+        return new OperatorFactoryRegistry(Map.of(), Map.of(), Runnable::run) {
+            @Override
+            public SourceOperator.SourceOperatorFactory factory(SourceOperatorContext context) {
+                return provider.create(context);
+            }
+        };
     }
 
     public void testNoThresholdOnAFieldOfAnExpandedList() {

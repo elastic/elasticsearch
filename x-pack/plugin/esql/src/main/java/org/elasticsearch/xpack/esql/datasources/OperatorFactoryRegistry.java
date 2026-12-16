@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
@@ -70,6 +71,11 @@ public class OperatorFactoryRegistry {
         String sourceType = context.sourceType();
 
         ExternalSourceFactory sf = sourceType != null ? sourceFactories.get(sourceType) : null;
+        // Only the file factory hands the columns to a reader's withExpansion. Any other would read one row per source row.
+        if (context.expandedColumns().isEmpty() == false && sf instanceof FileSourceFactory == false && hasPluginFactory(sourceType)) {
+            List<String> names = context.expandedColumns().stream().map(DatasetField::name).toList();
+            throw new UnsupportedOperationException("source type [" + sourceType + "] cannot expand [" + String.join(", ", names) + "]");
+        }
         if (sf != null) {
             if (sf instanceof ConnectorFactory cf) {
                 Connector connector = cf.open(context.config());

@@ -25,9 +25,11 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -39,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrate
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -201,6 +204,77 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         List<List<Object>> rows = drive(factory(recording, false), context);
         assertEquals(List.of("id", "items.qty"), recording.reads.getFirst().projectedColumns());
         assertEquals(List.of(List.of(1L, 10L), List.of(1L, 20L), row(2L, null), List.of(3L, 30L)), rows);
+    }
+
+    /**
+     * A read of several files, each with its own read schema from the schema map, asks every file's reader for the children
+     * its schema does not list, and their values reach the page unchanged.
+     */
+    public void testAMultiFileReadAsksEachFileForTheChildrenItsSchemaDoesNotList() throws IOException {
+        Recording recording = new Recording();
+        long length = new InMemoryExpandingFormatReader.RowsObject(ROWS).length();
+        StoragePath first = StoragePath.of("s3://bucket/part-0.mem");
+        StoragePath second = StoragePath.of("s3://bucket/part-1.mem");
+        FileList files = GlobExpander.fileListOf(
+            List.of(new StorageEntry(first, length, Instant.EPOCH), new StorageEntry(second, length, Instant.EPOCH)),
+            "s3://bucket/*.mem"
+        );
+        SchemaReconciliation.FileSchemaInfo info = new SchemaReconciliation.FileSchemaInfo(
+            new ExternalSchema(splitReadSchema()),
+            new ColumnMapping(new int[] { 0, 1 }, null),
+            null
+        );
+        SourceOperatorContext context = context(List.of(id, qty)).expandedColumns(List.of(ITEMS_QTY))
+            .fileList(files)
+            .schemaMap(Map.of(first, info, second, info))
+            .build();
+        List<List<Object>> rows = drive(factory(recording, false), context);
+        assertEquals(2, recording.reads.size());
+        for (FormatReadContext read : recording.reads) {
+            assertEquals(List.of("id", "items.qty"), read.projectedColumns());
+        }
+        List<List<Object>> oneFile = List.of(List.of(1L, 10L), List.of(1L, 20L), row(2L, null), List.of(3L, 30L));
+        List<List<Object>> expected = new ArrayList<>(oneFile);
+        expected.addAll(oneFile);
+        assertEquals(expected, rows);
+    }
+
+    /** Only the file factory hands the columns to a reader; the registry refuses any other source that is asked to expand. */
+    public void testTheRegistryRefusesToExpandThroughAnotherSource() throws IOException {
+        Recording recording = new Recording();
+        List<SourceOperatorContext> otherContexts = new ArrayList<>();
+        SourceOperatorFactoryProvider other = context -> {
+            otherContexts.add(context);
+            return new SourceOperator.SourceOperatorFactory() {
+                @Override
+                public SourceOperator get(DriverContext driverContext) {
+                    throw new UnsupportedOperationException("not driven");
+                }
+
+                @Override
+                public String describe() {
+                    return "other";
+                }
+            };
+        };
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(
+            Map.of("file", factory(recording, false)),
+            Map.of("other", other),
+            Runnable::run
+        );
+
+        UnsupportedOperationException e = expectThrows(
+            UnsupportedOperationException.class,
+            () -> registry.factory(context(List.of(id, qty)).sourceType("other").expandedColumns(List.of(ITEMS_QTY)).build())
+        );
+        assertEquals("source type [other] cannot expand [items]", e.getMessage());
+        assertEquals("the source was never asked", List.of(), otherContexts);
+
+        registry.factory(context(List.of(id)).sourceType("other").build());
+        assertEquals("with nothing to expand it reads as before", 1, otherContexts.size());
+
+        registry.factory(context(List.of(id, qty)).expandedColumns(List.of(ITEMS_QTY)).build());
+        assertEquals("the file factory still expands", List.of(List.of(ITEMS_QTY)), recording.expansions);
     }
 
     /** Without the column, the split read keeps today's narrowing to the file's own columns. */

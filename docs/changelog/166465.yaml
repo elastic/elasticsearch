@@ -1,5 +1,0 @@
-area: Search
-issues: []
-pr: 166465
-summary: Add the rewritten source including semantic field embeddings to query capture
-type: enhancement

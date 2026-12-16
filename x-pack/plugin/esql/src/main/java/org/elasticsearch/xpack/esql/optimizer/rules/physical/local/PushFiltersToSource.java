@@ -331,8 +331,7 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
             pushableCandidates = filters;
         } else {
             for (Expression filter : filters) {
-                if (referencesAnyColumn(filter, partitionColumnNames)
-                    || filter.references().stream().anyMatch(a -> externalExec.isBelowExpandedList(a.name()))) {
+                if (referencesAnyColumn(filter, partitionColumnNames) || externalExec.referencesBelowExpandedList(filter)) {
                     heldConjuncts.add(filter);
                 } else {
                     pushableCandidates.add(filter);

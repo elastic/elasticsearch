@@ -18,8 +18,9 @@ import java.util.Map;
 
 /**
  * What a scan that expands a list keeps in step: the list it has, with the element fields to read, and its columns. Each of
- * those fields is a column named {@code <list>.<path>} by its name in the file. The names are made from the list, never the
- * list from the names: a column of the file can have such a name without being a field of the list.
+ * those fields is a column named {@code <list>.<path>} by its name in the file. A column of the file can have such a name
+ * without being a field of the list, so a column stands for a field only when its whole name is the path to it through
+ * structs: a name that stops at a struct, or goes through a list or a map of the element, stands for none.
  */
 public final class ExpandedListFields {
 
@@ -62,14 +63,17 @@ public final class ExpandedListFields {
             return;
         }
         for (Expression filter : pushed) {
-            for (Attribute reference : filter.references()) {
-                if (isBelow(expandedList, reference.name(), renames)) {
-                    throw new IllegalStateException(
-                        "a scan that expands [" + expandedList.name() + "] cannot give the reader the filter [" + filter + "]"
-                    );
-                }
+            if (referencesBelow(expandedList, filter, renames)) {
+                throw new IllegalStateException(
+                    "a scan that expands [" + expandedList.name() + "] cannot give the reader the filter [" + filter + "]"
+                );
             }
         }
+    }
+
+    /** Whether {@code expression} reads a column that is below {@code expandedList}; see {@link #isBelow}. */
+    public static boolean referencesBelow(@Nullable DatasetField expandedList, Expression expression, Map<String, String> renames) {
+        return expandedList != null && expression.references().stream().anyMatch(a -> isBelow(expandedList, a.name(), renames));
     }
 
     /**

@@ -243,6 +243,44 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(0, both.withAttributes(List.of(field("items.meta", DataType.KEYWORD))).expandedList().element().children().size());
     }
 
+    /** A top-level column whose name goes through a map or a list in the element keeps no part of it. */
+    public void testAColumnNamedThroughAMapOrAListIsNoColumnForItsParts() {
+        DatasetField attrs = DatasetField.map(
+            "attrs",
+            true,
+            DatasetField.value("key", DataType.KEYWORD, false),
+            DatasetField.value("value", DataType.LONG, true)
+        );
+        DatasetField sub = DatasetField.list(
+            "sub",
+            true,
+            DatasetField.struct("element", true, Map.of("x", DatasetField.value("x", DataType.LONG, true)))
+        );
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true), "attrs", attrs, "sub", sub))
+        );
+        List<Attribute> all = List.of(
+            field("items.qty", DataType.LONG),
+            field("items.attrs", DataType.UNSUPPORTED),
+            field("items.sub", DataType.UNSUPPORTED),
+            field("items.attrs._key", DataType.KEYWORD),
+            field("items.sub._element.x", DataType.LONG)
+        );
+        ExternalSourceExec expanding = plainScan().withAttributes(all).withExpandedList(items);
+        assertEquals(items, expanding.expandedList());
+
+        ExternalSourceExec narrowed = expanding.withAttributes(
+            List.of(
+                field("items.qty", DataType.LONG),
+                field("items.attrs._key", DataType.KEYWORD),
+                field("items.sub._element.x", DataType.LONG)
+            )
+        );
+        assertEquals(Set.of("qty"), narrowed.expandedList().element().children().keySet());
+    }
+
     /** A list cannot be set on a scan that already gave the reader a filter on one of its fields, or folded an aggregate. */
     public void testExpandedListRefusesWhatWasPushedBefore() {
         Expression onQty = new IsNotNull(Source.EMPTY, field("items.qty", DataType.LONG));

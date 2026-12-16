@@ -1310,7 +1310,8 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     }
 
     /**
-     * The row budget counts file rows. That is enough for a scan that expands a list, which gives at least one row for each,
+     * Pins what the rule list relies on, which is the same with or without a list. The row budget counts file rows. That is
+     * enough for a scan that expands a list, which gives at least one row for each,
      * but not once a filter sits between the limit and the scan: the budget must not reach discovery then.
      */
     public void testRowBudgetForAScanThatExpandsAList() {

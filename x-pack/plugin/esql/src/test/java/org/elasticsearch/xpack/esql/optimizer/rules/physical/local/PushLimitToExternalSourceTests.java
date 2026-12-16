@@ -71,7 +71,8 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * A filter on a field of an expanded list stays above the scan, and can drop any number of the rows the scan gives. The
+     * Pins what the rule list relies on, which is the same with or without a list. A filter on a field of an expanded list
+     * stays above the scan, and can drop any number of the rows the scan gives. The
      * limit must then stay above the filter: pushed into the scan it would stop the read after that many file rows, before
      * the filter has found that many matches.
      */

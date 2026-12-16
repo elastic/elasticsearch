@@ -137,7 +137,8 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
 
     /**
      * As {@link #prune}, but a path that names nothing is left out, and so is one that names a struct: a struct's children
-     * are kept only by their own paths.
+     * are kept only by their own paths. A list or a map below this field is kept whole or not at all, so a path that goes
+     * through one names nothing.
      */
     public DatasetField pruneToExisting(Collection<String> paths) {
         return keep(paths, false);
@@ -155,7 +156,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
                 kept.put(path, named);
             }
             forEachSplit(path, (child, rest) -> {
-                if (child.has(rest)) {
+                if ((wholeStructs || child.kind == Kind.STRUCT) && child.has(rest)) {
                     below.computeIfAbsent(child.name(), n -> new ArrayList<>()).add(rest);
                 }
                 return false;

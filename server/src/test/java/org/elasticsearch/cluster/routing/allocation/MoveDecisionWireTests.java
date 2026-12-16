@@ -61,7 +61,7 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
     @Override
     protected MoveDecision mutateInstance(MoveDecision instance) {
         if (instance.getClusterRebalanceDecision() != null) {
-            return switch (between(0, 5)) {
+            return switch (between(0, 6)) {
                 case 0 -> MoveDecision.rebalance(
                     instance.getCanRemainDecision(),
                     instance.getClusterRebalanceDecision(),
@@ -115,6 +115,14 @@ public class MoveDecisionWireTests extends AbstractWireSerializingTestCase<MoveD
                     instance.getTargetNode(),
                     instance.getCurrentNodeRanking(),
                     randomValueOtherThan(instance.getNodeDecisions(), () -> randomBoolean() ? null : List.of())
+                );
+                case 6 -> MoveDecision.rebalance(
+                    instance.getCanRemainDecision(),
+                    instance.getClusterRebalanceDecision(),
+                    instance.getAllocationDecision(),
+                    instance.getTargetNode() == null ? randomNode() : null,
+                    instance.getCurrentNodeRanking(),
+                    instance.getNodeDecisions()
                 );
                 default -> throw new AssertionError();
             };

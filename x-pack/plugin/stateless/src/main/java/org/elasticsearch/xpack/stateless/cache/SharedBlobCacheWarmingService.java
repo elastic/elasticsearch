@@ -1302,7 +1302,8 @@ public class SharedBlobCacheWarmingService {
         final var lifecycleOutcome = SearchRecoveryWaitOutcome.forShardLifecycle(indexShard);
         if (lifecycleOutcome != null) {
             logger.debug(
-                "{} ending the wait on search recovery warming, the shard closed or its recovery was cancelled before the wait started: [{}]",
+                "{} ending the wait on search recovery warming, the shard closed "
+                    + "or its recovery was cancelled before the wait started: [{}]",
                 indexShard.shardId(),
                 lifecycleOutcome
             );

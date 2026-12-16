@@ -248,7 +248,11 @@ final class ChildPageReader implements PageReader, Releasable {
         }
 
         void init(ByteBuffer levels, int maxLevel, int threshold, boolean lengthPrefixed) {
-            decoder.init(levels, maxLevel, threshold, lengthPrefixed);
+            try {
+                decoder.init(levels, maxLevel, threshold, lengthPrefixed);
+            } catch (IllegalArgumentException e) {
+                throw wrongLevels(e);
+            }
         }
 
         void read(int count) {
@@ -256,8 +260,12 @@ final class ChildPageReader implements PageReader, Releasable {
             try {
                 decoder.readBatch(count, mask, 0);
             } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException(kind + " levels: " + e.getMessage(), e);
+                throw wrongLevels(e);
             }
+        }
+
+        private IllegalArgumentException wrongLevels(IllegalArgumentException e) {
+            return new IllegalArgumentException(kind + " levels: " + e.getMessage(), e);
         }
 
         /** The {@code index}th 64 of the levels last read, as bits that are set for the ones below the threshold. */

@@ -256,9 +256,17 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * Release-build {@code WHERE | LIMIT} query that must refill through the last listing page
      * (only the last file matches). Runs with default pragmas (no snapshot-only
      * {@code external_paged_reducers}), so Page-1-only scan or planning-I/O accounting fails.
+     * Uses {@code partition_sample_size = 1} so the {@code LIMIT 1} schema warmup does not cache
+     * a complete unbounded listing that warm slicing would reuse instead of live paging.
      */
     public void testReleaseBuildLimitRefillProfile() throws Exception {
-        String dataset = registerCsvActionDataset("release_limit_refill_profile", FILES, ROWS_PER_FILE, f -> f == FILES - 1);
+        String dataset = registerCsvActionDataset(
+            "release_limit_refill_profile",
+            FILES,
+            ROWS_PER_FILE,
+            f -> f == FILES - 1,
+            Map.of("partition_sample_size", 1)
+        );
         String coordinator = internalCluster().getNodeNames()[0];
         query(coordinator, "FROM " + dataset + " | LIMIT 1", QueryPragmas.EMPTY).close();
 

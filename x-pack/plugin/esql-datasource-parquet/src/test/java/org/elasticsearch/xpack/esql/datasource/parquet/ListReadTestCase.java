@@ -43,7 +43,6 @@ import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.junit.After;
@@ -84,7 +83,7 @@ public abstract class ListReadTestCase extends ESTestCase {
         try (
             ParquetFileReader reader = ParquetFileReader.open(
                 new ParquetStorageObjectAdapter(
-                    ElementLeavesTests.storageObject(file),
+                    ExpansionPlanTests.storageObject(file),
                     FooterByteCache.fromSettings(Settings.EMPTY),
                     NoopCircuitBreaker.INSTANCE
                 ),
@@ -99,9 +98,9 @@ public abstract class ListReadTestCase extends ESTestCase {
     // ---- Hand-built pages of the children x and y ----
 
     /** x is the reference: both are longs, and it comes first. */
-    static Plan plan() {
+    static ExpansionPlan plan() {
         MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x; optional int64 y;"));
-        Plan plan = ElementLeaves.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.LONG)), FILE, new ArrayList<>());
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.LONG)), FILE).plan();
         assertSame(plan.fields().get(0).info(), plan.reference());
         return plan;
     }
@@ -115,7 +114,7 @@ public abstract class ListReadTestCase extends ESTestCase {
     }
 
     static PageReader pages(DataPage... pages) {
-        return new FakePages(Arrays.stream(pages).mapToInt(DataPage::getValueCount).sum(), List.of(pages));
+        return new FakePages(List.of(pages));
     }
 
     static DataPage page(int[] reps, int[] defs, long firstValue) {
@@ -124,8 +123,12 @@ public abstract class ListReadTestCase extends ESTestCase {
 
     /** A page whose values count up from {@code firstValue}. */
     static DataPageV1 v1(int[] reps, int[] defs, long firstValue) {
+        return v1(reps, 1, defs, firstValue);
+    }
+
+    static DataPageV1 v1(int[] reps, int repWidth, int[] defs, long firstValue) {
         try {
-            BytesInput r = levels(reps, 1);
+            BytesInput r = levels(reps, repWidth);
             BytesInput d = levels(defs, 3);
             BytesInput bytes = BytesInput.copy(
                 BytesInput.concat(BytesInput.fromInt((int) r.size()), r, BytesInput.fromInt((int) d.size()), d, values(defs, firstValue))
@@ -188,11 +191,11 @@ public abstract class ListReadTestCase extends ESTestCase {
     }
 
     static final class FakePages implements PageReader {
-        private final long declared;
+        private final long total;
         private final List<DataPage> pages;
 
-        FakePages(long declared, List<DataPage> pages) {
-            this.declared = declared;
+        FakePages(List<DataPage> pages) {
+            this.total = pages.stream().mapToLong(DataPage::getValueCount).sum();
             this.pages = new ArrayList<>(pages);
         }
 
@@ -203,7 +206,7 @@ public abstract class ListReadTestCase extends ESTestCase {
 
         @Override
         public long getTotalValueCount() {
-            return declared;
+            return total;
         }
 
         @Override
@@ -258,7 +261,7 @@ public abstract class ListReadTestCase extends ESTestCase {
         throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(ElementLeavesTests.outputFile(bytes))
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(ExpansionPlanTests.outputFile(bytes))
                 .withConf(new PlainParquetConfiguration())
                 .withCodecFactory(new PlainCompressionCodecFactory())
                 .withType(schema)

@@ -58,8 +58,8 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final Levels rows = new Levels();
     private final Levels entries = new Levels();
-    private final Levels elements = new Levels();
-    private final Levels lists = new Levels();
+    private final Levels noElementLevels = new Levels();
+    private final Levels noListLevels = new Levels();
 
     /** @param referenceOf the list whose missing elements are recorded, {@code null} to record only row starts */
     ChildPageReader(
@@ -68,7 +68,7 @@ final class ChildPageReader implements PageReader, Releasable {
         String name,
         String fileLocation,
         CircuitBreaker breaker,
-        @Nullable ElementLeaves.Plan referenceOf
+        @Nullable ExpansionPlan referenceOf
     ) {
         this.pages = pages;
         this.descriptor = descriptor;
@@ -124,6 +124,7 @@ final class ChildPageReader implements PageReader, Releasable {
     public DataPage readPage() {
         DataPage page = pages.readPage();
         if (page == null) {
+            assert allPagesRead() : "[" + name + "] has [" + levelsRead + "] of [" + totalLevels + "] entries";
             return null;
         }
         try {
@@ -138,16 +139,8 @@ final class ChildPageReader implements PageReader, Releasable {
     }
 
     private DataPage flatten(DataPageV1 page) throws IOException {
-        if (page.getRlEncoding() != Encoding.RLE) {
-            throw new IllegalArgumentException(
-                Strings.format(
-                    "Cannot read [%s] in file [%s]: its repetition levels use the unsupported encoding [%s]",
-                    name,
-                    fileLocation,
-                    page.getRlEncoding()
-                )
-            );
-        }
+        checkEncoding("repetition", page.getRlEncoding());
+        checkEncoding("definition", page.getDlEncoding());
         // Repetition levels, definition levels and values follow each other, the first two each after their length.
         ByteBuffer bytes = page.getBytes().toByteBuffer().slice().order(ByteOrder.LITTLE_ENDIAN);
         int levelsEnd = Integer.BYTES + bytes.getInt(0);
@@ -162,6 +155,20 @@ final class ChildPageReader implements PageReader, Releasable {
             page.getDlEncoding(),
             page.getValueEncoding()
         );
+    }
+
+    private void checkEncoding(String levels, Encoding encoding) {
+        if (encoding != Encoding.RLE) {
+            throw new IllegalArgumentException(
+                Strings.format(
+                    "Cannot read [%s] in file [%s]: its %s levels use the unsupported encoding [%s]",
+                    name,
+                    fileLocation,
+                    levels,
+                    encoding
+                )
+            );
+        }
     }
 
     private DataPage flatten(DataPageV2 page) throws IOException {
@@ -190,32 +197,32 @@ final class ChildPageReader implements PageReader, Releasable {
             entries.init(repetitionLevels, maxRep, 2, lengthPrefixed);
         }
         if (noElement != null) {
-            elements.init(definitionLevels, maxDef, elementDefLevel, lengthPrefixed);
+            noElementLevels.init(definitionLevels, maxDef, elementDefLevel, lengthPrefixed);
         }
         if (nullElement != null) {
-            lists.init(definitionLevels, maxDef, elementDefLevel - 1, lengthPrefixed);
+            noListLevels.init(definitionLevels, maxDef, elementDefLevel - 1, lengthPrefixed);
         }
-        for (int done = 0; done < count; done += CHUNK) {
-            int chunk = Math.min(CHUNK, count - done);
+        for (int left = count; left > 0; left -= CHUNK) {
+            int chunk = Math.min(CHUNK, left);
             rows.read(chunk);
             if (inInnerList) {
                 entries.read(chunk);
             }
             if (noElement != null) {
-                elements.read(chunk);
+                noElementLevels.read(chunk);
             }
             if (nullElement != null) {
-                lists.read(chunk);
+                noListLevels.read(chunk);
             }
             for (int w = 0, at = 0; at < chunk; w++, at += 64) {
                 int bits = Math.min(64, chunk - at);
                 long entry = inInnerList ? entries.mask.wordAt(w) : -1L >>> -bits;
                 append(rowStarts, rows.mask.wordAt(w), entry, inInnerList);
                 if (noElement != null) {
-                    append(noElement, elements.mask.wordAt(w), entry, inInnerList);
+                    append(noElement, noElementLevels.mask.wordAt(w), entry, inInnerList);
                 }
                 if (nullElement != null) {
-                    append(nullElement, elements.mask.wordAt(w) & ~lists.mask.wordAt(w), entry, inInnerList);
+                    append(nullElement, noElementLevels.mask.wordAt(w) & ~noListLevels.mask.wordAt(w), entry, inInnerList);
                 }
             }
         }

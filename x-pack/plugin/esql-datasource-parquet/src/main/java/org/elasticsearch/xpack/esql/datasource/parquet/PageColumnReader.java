@@ -985,7 +985,7 @@ final class PageColumnReader implements Releasable {
     }
 
     /** How many positions are left in the current page, loading the next one when it is used up; 0 after the last. */
-    int entriesLeftInPage() {
+    int positionsLeftInPage() {
         while (ensurePage()) {
             if (availableInPage() > 0) {
                 return availableInPage();

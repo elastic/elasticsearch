@@ -31,8 +31,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
-import static org.hamcrest.Matchers.containsString;
-
 /**
  * Lifecycle gate over {@link ParquetFormatReader}'s mutable state. Counters are now passed via
  * {@code FormatReadContext} rather than carried as reader fields, so all ordinary withers are stateless copies.
@@ -71,6 +69,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         "dynamicThreshold",
         "declaredDateFormats",
         "declaredTypeColumns",
+        "expansion",
         "codecFactory",
         "heapBufferPool"
     );
@@ -86,9 +85,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
          */
         CREATES_COPY,
         /** SPI default that returns {@code this}: no copy, so no state decision needed. */
-        IDENTITY_NO_COPY,
-        /** This reader cannot do what is asked and throws. */
-        REFUSES
+        IDENTITY_NO_COPY
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -105,7 +102,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withReadConfig", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withBlockFactory", WitherLifecycle.CREATES_COPY),
         Map.entry("withSchemaSampleShare", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withExpansion", WitherLifecycle.REFUSES)
+        Map.entry("withExpansion", WitherLifecycle.CREATES_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -172,9 +169,6 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
-            if (lifecycle == WitherLifecycle.REFUSES) {
-                continue;
-            }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -235,11 +229,18 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         }
     }
 
-    public void testExpansionIsRefused() {
+    public void testExpansionCopyCarriesTheRequest() throws Exception {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertThat(e.getMessage(), containsString("[items]"));
+        ParquetFormatReader copy = receiver.withExpansion(items());
+        assertTrue(copy.isExpanded("items"));
+        assertFalse(receiver.isExpanded("items"));
+        for (String field : List.of("footerBytes", "parsedFooters", "splitRanges", "ioWatermark", "heapBufferPool")) {
+            assertSame("[" + field + "] stays the node instance", fieldOf(receiver, field), fieldOf(copy, field));
+        }
+    }
+
+    private static DatasetField items() {
+        return DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
     }
 
     private static List<Method> witherMethods() {
@@ -296,6 +297,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
             case "withBlockFactory" -> new Object[] {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
+            case "withExpansion" -> new Object[] { items() };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

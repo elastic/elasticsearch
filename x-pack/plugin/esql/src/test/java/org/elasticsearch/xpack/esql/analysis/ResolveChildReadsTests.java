@@ -77,6 +77,40 @@ public class ResolveChildReadsTests extends ESTestCase {
         assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
     }
 
+    /**
+     * These commands take an expression, so a child there is read and adds no column.
+     */
+    public void testCommandsThatTakeAnExpressionTakeAChild() {
+        for (String command : List.of(
+            "DISSECT attrs.host \"%{a}-%{b}\"",
+            "GROK attrs.host \"%{WORD:a}\"",
+            "LIMIT 1 BY attrs.host",
+            "URI_PARTS u = attrs.host",
+            "REGISTERED_DOMAIN d = attrs.host",
+            "USER_AGENT ua = attrs.host",
+            "IP_LOCATION loc = attrs.host WITH { \"database_file\": \"GeoLite2-City.mmdb\" }",
+            "COMPLETION c = attrs.host WITH { \"inference_id\": \"completion-inference-id\" }",
+            "RERANK \"query\" ON attrs.host WITH { \"inference_id\": \"reranking-inference-id\" }",
+            "CHANGE_POINT id ON id BY attrs.host"
+        )) {
+            LogicalPlan plan = flat().addAnalysisTestsInferenceResolution().query("FROM flat | " + command);
+            assertThat(command, Expressions.names(plan.output()), not(hasItem("attrs.host")));
+            assertThat(command, mapOf(singleRead(plan)).name(), equalTo("attrs"));
+        }
+    }
+
+    /**
+     * The value and the key of a {@code CHANGE_POINT} are the names of columns, and so is the column that a command adds.
+     */
+    public void testNamesOfColumnsInCommandsThatTakeAnExpression() {
+        flat().error("FROM flat | CHANGE_POINT attrs.host ON id", containsString("Unknown column [attrs.host]"));
+        flat().error("FROM flat | CHANGE_POINT id ON attrs.host", containsString("Unknown column [attrs.host]"));
+        // The column that the command adds may have the name of a child, and is that column afterwards
+        LogicalPlan plan = flat().query("FROM flat | URI_PARTS attrs.u = attrs.host | KEEP attrs.u.*");
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+        assertThat(singleRead(plan).path(), equalTo("host"));
+    }
+
     public void testInlineStatsTakesAChild() {
         LogicalPlan plan = flat().query("FROM flat | INLINE STATS c = COUNT(*) BY attrs.host");
         assertThat(Expressions.names(plan.output()), hasItem("attrs.host"));

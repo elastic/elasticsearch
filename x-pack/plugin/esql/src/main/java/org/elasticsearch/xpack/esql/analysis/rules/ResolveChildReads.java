@@ -19,11 +19,18 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
+import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
@@ -42,9 +49,12 @@ import java.util.Set;
  * A column of the name always comes first. That includes the column that the index of a {@code FROM} has for a key of one of its
  * map-like fields that the query names. Only a name that neither is a column nor is under a map-like column is unmapped.
  * <p>
- * This rule replaces the name by that expression in a {@code WHERE}, an {@code EVAL}, a {@code SORT} and a {@code STATS}. It adds
- * no column, so after {@code WHERE a.host == "x"} the output has no {@code a.host}. A grouping {@code BY a.host} is named
- * {@code a.host}, like every grouping expression is named by its text.
+ * This rule replaces the name by that expression where a command takes an expression: in a {@code WHERE}, an {@code EVAL}, a
+ * {@code SORT}, a {@code STATS}, the groupings of a {@code LIMIT ... BY} and of a {@code CHANGE_POINT}, the input of a
+ * {@code DISSECT}, a {@code GROK}, a {@code URI_PARTS}, a {@code REGISTERED_DOMAIN}, a {@code USER_AGENT} and an
+ * {@code IP_LOCATION}, the prompt of a {@code COMPLETION} and the fields of a {@code RERANK}. It adds no column, so after
+ * {@code WHERE a.host == "x"} the output has no {@code a.host}. A grouping {@code BY a.host} is named {@code a.host}, like every
+ * grouping expression is named by its text.
  * <p>
  * A command that takes the name of a column, such as {@code KEEP}, {@code DROP}, {@code RENAME} or {@code MV_EXPAND}, does not take
  * a child, and the name stays an unknown column there. {@code EVAL h = a.host} makes the child a column.
@@ -128,23 +138,46 @@ public final class ResolveChildReads extends ParameterizedRule<LogicalPlan, Logi
     }
 
     private static LogicalPlan resolve(LogicalPlan plan) {
-        if (plan instanceof Eval eval) {
-            return inEval(eval);
-        }
-        if (plan instanceof Aggregate aggregate) {
-            return inAggregate(aggregate);
-        }
-        if (plan instanceof Filter || plan instanceof OrderBy) {
+        return switch (plan) {
+            case Eval eval -> inEval(eval);
+            case Aggregate aggregate -> inAggregate(aggregate);
             // Every name in these commands is in the place of an expression
-            return inExpressions((UnaryPlan) plan);
-        }
-        // Every other command is left alone
-        return plan;
+            case Filter filter -> inExpressions(filter);
+            case OrderBy orderBy -> inExpressions(orderBy);
+            case RegexExtract regexExtract -> inExpressions(regexExtract);
+            case LimitBy limitBy -> inExpressions(limitBy);
+            case CompoundOutputEval<?> compoundOutputEval -> inExpressions(compoundOutputEval);
+            // These also name the columns they add, which are names of columns and not expressions
+            case UnresolvedIpLocation ipLocation -> inExpressions(ipLocation, ipLocation.outputPrefix());
+            case Completion completion -> inExpressions(completion, completion.targetField());
+            case Rerank rerank -> inExpressions(rerank, rerank.scoreAttribute());
+            // The groupings are expressions; the value and the key are names of columns, like the two columns that it adds
+            case ChangePoint changePoint -> inExpressions(
+                changePoint,
+                changePoint.value(),
+                changePoint.key(),
+                changePoint.targetType(),
+                changePoint.targetPvalue()
+            );
+            // Every other command takes the names of columns, and a child is not a column
+            default -> plan;
+        };
     }
 
-    private static LogicalPlan inExpressions(UnaryPlan plan) {
+    /**
+     * Replaces every name of a child in the expressions of {@code plan}, except {@code columns}: the names that {@code plan} has in
+     * the place of a column, such as the one of the column it adds.
+     */
+    private static LogicalPlan inExpressions(UnaryPlan plan, Expression... columns) {
         List<Attribute> scope = plan.child().output();
-        return plan.transformExpressionsOnly(UnresolvedAttribute.class, name -> read(name, scope));
+        return plan.transformExpressionsOnly(UnresolvedAttribute.class, name -> {
+            for (Expression column : columns) {
+                if (column == name) {
+                    return name;
+                }
+            }
+            return read(name, scope);
+        });
     }
 
     /**

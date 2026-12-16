@@ -197,8 +197,12 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
     }
 
-    /** A dataset elsewhere in the query does not hide that the name is below an index's nested field. */
+    /** A dataset elsewhere in the query does not change what is said about an index's field. */
     public void testIndexFieldBesideADataset() {
+        assertError(
+            "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND id",
+            equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [id]")
+        );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items.sku",
             equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [items.sku]")

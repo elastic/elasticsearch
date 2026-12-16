@@ -2162,7 +2162,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /** Fails for a column that is not a list of structs or has lost its field, and for a name that has columns below it. */
         private static void checkNotADatasetColumn(NestedExpand expand, List<Attribute> childrenOutput) {
             String name = expand.target().name();
-            if (childrenOutput.stream().noneMatch(a -> inNestedPath(a.name(), name))) {
+            // An index's field is left to the check of mapped fields
+            if (childrenOutput.stream().noneMatch(a -> a instanceof FieldAttribute == false && inNestedPath(a.name(), name))) {
                 return;
             }
             String message = "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs";

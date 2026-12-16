@@ -2944,13 +2944,16 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a small budget splits deletes, which cost the entry overhead and no source, while keeping every id once and in order.
+     * Assert a small budget splits deletes while keeping every id once and in order. A delete adds only the entry overhead to the
+     * bulk, but the check sizes the next doc by its hit's source, so a bulk fits another delete while the overhead so far plus that
+     * source is within the budget.
      */
     public void testSmallBudgetSplitsDeletesWithoutLosingAny() {
         final int deletesPerBulk = between(1, 5);
-        useBulkBudget((long) deletesPerBulk * BULK_ENTRY_OVERHEAD_BYTES);
+        final int hitSourceBytes = between(1, 1000);
+        useBulkBudget((long) (deletesPerBulk - 1) * BULK_ENTRY_OVERHEAD_BYTES + hitSourceBytes);
         final int docs = between(2 * deletesPerBulk + 1, 8 * deletesPerBulk);
-        final var page = page(docs, between(1, 1000));
+        final var page = page(docs, hitSourceBytes);
 
         runPage(new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> request, true), page);
 

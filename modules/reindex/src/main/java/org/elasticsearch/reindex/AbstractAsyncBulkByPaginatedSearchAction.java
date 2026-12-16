@@ -435,11 +435,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     private record BulkChunk(BulkRequest request, int hitsTaken) {}
 
     /**
-     * Builds a bulk from the front of {@code docs}, stopping at about {@code budgetInBytes}. A doc is left for the next bulk when its
-     * source would take the bulk past the budget, except when it would be the bulk's only entry, so every bulk makes progress and a
-     * doc over the budget goes in a bulk of its own. The check runs before the script, using the source size of the request the
-     * script starts from, and leaves out the per-entry overhead. The bulk stops once it reaches the budget, so it can pass it by that
-     * overhead, or by however much a script grows a doc.
+     * Builds a bulk from the front of {@code docs}, stopping at about {@code bulkMaxSizeInBytes}. A doc is left for the next bulk
+     * when its source would take the bulk past that size, except when it would be the bulk's only entry, so every bulk makes progress
+     * and a doc over the size goes in a bulk of its own. The check runs before the script, using the size of the hit's source, so the
+     * bulk can pass the size by the per-entry overhead, or by however much a script grows a doc.
      *
      * @param bulkReservedBytes bytes reserved on the breaker for the bulk being built, added to as the bulk grows. The caller
      *                          releases them once the bulk completes or is abandoned.
@@ -448,9 +447,9 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      */
     private BulkChunk buildBulk(
         List<? extends PaginatedHitSource.Hit> docs,
-        long budgetInBytes,
         AtomicLong bulkReservedBytes,
-        boolean pageReserved
+        boolean pageReserved,
+        long bulkMaxSizeInBytes
     ) {
         BulkRequest bulkRequest = new BulkRequest();
         // Source bytes the requests reuse from a reserved page, which the page's reservation already covers
@@ -458,13 +457,13 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         int hitsTaken = 0;
         for (PaginatedHitSource.Hit doc : docs) {
             if (accept(doc)) {
-                RequestWrapper<?> built = copyMetadata(buildRequest(doc), doc);
-                // Stop before the doc that would take the bulk over budget, unless the bulk is empty. A doc bigger than
-                // the whole budget still has to go somewhere, so it goes out in a bulk of its own.
-                if (bulkRequest.requests().isEmpty() == false && bulkRequest.estimatedSizeInBytes() + sourceBytes(built) > budgetInBytes) {
+                // Stop before the doc that would take the bulk over its max size, unless the bulk is empty. A doc bigger than
+                // the whole max size still has to go somewhere, so it goes out in a bulk of its own.
+                long sourceBytes = doc.getSource() == null ? 0 : doc.getSource().length();
+                if (bulkRequest.requests().isEmpty() == false && bulkRequest.estimatedSizeInBytes() + sourceBytes > bulkMaxSizeInBytes) {
                     break;
                 }
-                RequestWrapper<?> request = scriptApplier.apply(built, doc);
+                RequestWrapper<?> request = scriptApplier.apply(copyMetadata(buildRequest(doc), doc), doc);
                 if (request != null) {
                     bulkRequest.add(request.self());
                     if (pageReserved && request.self() instanceof IndexRequest index && index.source() == doc.getSource()) {
@@ -478,9 +477,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 }
             }
             hitsTaken++;
-            if (bulkRequest.estimatedSizeInBytes() >= budgetInBytes) {
-                break;
-            }
         }
         // Reserve any bytes not yet covered by threshold checks above
         long remaining = bulkRequest.estimatedSizeInBytes() - sharedBytes - bulkReservedBytes.get();
@@ -489,13 +485,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             bulkReservedBytes.addAndGet(remaining);
         }
         return new BulkChunk(bulkRequest, hitsTaken);
-    }
-
-    /**
-     * The source bytes {@code request} adds to a bulk, which is zero for a request that carries no source, such as a delete.
-     */
-    private static long sourceBytes(RequestWrapper<?> request) {
-        return request.self() instanceof IndexRequest index ? index.indexSource().byteLength() : 0;
     }
 
     protected PaginatedHitSource buildPaginatedSearchResultSource(BackoffPolicy backoffPolicy, SearchRequest searchRequest) {
@@ -685,9 +674,9 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         try {
             built = buildBulk(
                 asyncResponse.peekHits(hitsAvailable),
-                reindexSettings.bulkMaxSizeInBytes(),
                 bulkReservedBytes,
-                asyncResponse.response().hasReservation()
+                asyncResponse.response().hasReservation(),
+                reindexSettings.bulkMaxSizeInBytes()
             );
         } catch (CircuitBreakingException e) {
             releaseBulkBytes.close();

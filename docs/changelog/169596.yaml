@@ -1,5 +1,5 @@
 area: Reindex
 issues: []
 pr: 169596
-summary: Split reindex pages into bulks bounded by a setting
+summary: Add a cluster.reindex.bulk_max_size setting so reindex, update-by-query and delete-by-query split large pages into several bulks
 type: enhancement

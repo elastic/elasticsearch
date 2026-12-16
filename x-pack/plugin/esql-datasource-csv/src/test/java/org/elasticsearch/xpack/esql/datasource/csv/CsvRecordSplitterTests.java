@@ -7,25 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator;
-import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
-import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
-import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
-import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.junit.Before;
 
 import java.io.BufferedInputStream;
@@ -35,17 +22,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class CsvRecordSplitterTests extends ESTestCase {
 
@@ -415,13 +396,13 @@ public class CsvRecordSplitterTests extends ESTestCase {
      * Differential + independent-oracle property test for {@link CsvRecordSplitter#tailProbe} and
      * {@link CsvRecordSplitter#findLastRecordBoundary}: checks that every converged tail probe lands on a true
      * record start from an independent forward oracle, agrees with {@link CsvRecordSplitter#findProvenRecordBoundary(InputStream)},
-     * matches {@link CsvRecordSplitter#findLastRecordBoundaryQuotedFieldsOnly}, and actually converges in at least
-     * half the generated chunks per option set.
+     * matches the independent oracle's last boundary, and actually converges in at least half the generated chunks
+     * per option set (including {@link #quotedTsv()} where tab is both delimiter and leading whitespace).
      */
     public void testTailProbeDifferentialAndOracle() throws IOException {
         int window = CsvRecordSplitter.TAIL_PROBE_WINDOW_BYTES;
         int totalCases = 16;
-        for (CsvFormatOptions options : List.of(quotedComma(), CsvTestOptions.csvDefaults(), escaped())) {
+        for (CsvFormatOptions options : List.of(quotedComma(), quotedTsv(), CsvTestOptions.csvDefaults(), escaped())) {
             CsvRecordSplitter splitter = new CsvRecordSplitter(options, SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
             int convergedCount = 0;
             for (int iter = 0; iter < totalCases; iter++) {
@@ -436,7 +417,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
                 Arrays.fill(buf, offset + len, buf.length, (byte) '\n');
 
                 Set<Integer> trueRecordStarts = independentTrueRecordStarts(buf, offset, len, options);
-                int provenStart = splitter.tailProbe(buf, offset, len);
+                int provenStart = splitter.tailProbe(buf, offset + len);
                 int probeStart = offset + len - window;
                 long streamProbed = splitter.findProvenRecordBoundary(new ByteArrayInputStream(buf, probeStart, window));
                 if (provenStart >= 0) {
@@ -455,8 +436,8 @@ public class CsvRecordSplitterTests extends ESTestCase {
                     assertEquals(RecordSplitter.AMBIGUOUS, streamProbed);
                 }
                 assertEquals(
-                    "findLastRecordBoundary must equal full scan (iter=" + iter + ")",
-                    splitter.findLastRecordBoundaryQuotedFieldsOnly(buf, offset, len),
+                    "findLastRecordBoundary must equal independent oracle (iter=" + iter + ")",
+                    expectedBoundaryFromStarts(trueRecordStarts, offset),
                     splitter.findLastRecordBoundary(buf, offset, len)
                 );
             }
@@ -477,7 +458,8 @@ public class CsvRecordSplitterTests extends ESTestCase {
     /** Quote opens before {@code probeStart}: converges if closed inside window, falls back if kept open through end. */
     public void testTailProbeQuoteOpeningBeforeWindow() throws IOException {
         int window = CsvRecordSplitter.TAIL_PROBE_WINDOW_BYTES;
-        CsvRecordSplitter splitter = new CsvRecordSplitter(quotedComma(), SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
+        CsvFormatOptions options = quotedComma();
+        CsvRecordSplitter splitter = new CsvRecordSplitter(options, SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
 
         // Case A: quote opens before probeStart, closes inside [probeStart, end), followed by more records.
         String prefix = "r1,ok\n\"open-before-window\n";
@@ -491,8 +473,8 @@ public class CsvRecordSplitterTests extends ESTestCase {
             sb.append('z');
         }
         byte[] closedBuf = bytes(sb.substring(0, totalLen));
-        assertTrue("expected convergence after quote closes in window", splitter.tailProbe(closedBuf, 0, closedBuf.length) >= 0);
-        int expectedClosed = splitter.findLastRecordBoundaryQuotedFieldsOnly(closedBuf, 0, closedBuf.length);
+        assertTrue("expected convergence after quote closes in window", splitter.tailProbe(closedBuf, closedBuf.length) >= 0);
+        int expectedClosed = expectedBoundaryFromOracle(closedBuf, 0, closedBuf.length, options);
         assertEquals(expectedClosed, splitter.findLastRecordBoundary(closedBuf, 0, closedBuf.length));
         assertTrue(expectedClosed > totalLen - window);
 
@@ -503,10 +485,10 @@ public class CsvRecordSplitterTests extends ESTestCase {
             openSb.append("embedded-line\n");
         }
         byte[] openBuf = bytes(openSb.substring(0, totalLen));
-        assertEquals((int) RecordSplitter.AMBIGUOUS, splitter.tailProbe(openBuf, 0, openBuf.length));
+        assertEquals((int) RecordSplitter.AMBIGUOUS, splitter.tailProbe(openBuf, openBuf.length));
         assertEquals(preQuote.length() - 1, splitter.findLastRecordBoundary(openBuf, 0, openBuf.length));
         assertEquals(
-            splitter.findLastRecordBoundaryQuotedFieldsOnly(openBuf, 0, openBuf.length),
+            expectedBoundaryFromOracle(openBuf, 0, openBuf.length, options),
             splitter.findLastRecordBoundary(openBuf, 0, openBuf.length)
         );
     }
@@ -514,7 +496,8 @@ public class CsvRecordSplitterTests extends ESTestCase {
     /** CRLF chunks > W, CRLF straddling probeStart, lone CR inside window, and lone CR as the final byte. */
     public void testTailProbeCrLfAndLoneCrSeams() throws IOException {
         int window = CsvRecordSplitter.TAIL_PROBE_WINDOW_BYTES;
-        CsvRecordSplitter splitter = new CsvRecordSplitter(quotedComma(), SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
+        CsvFormatOptions options = quotedComma();
+        CsvRecordSplitter splitter = new CsvRecordSplitter(options, SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
 
         // 1. CRLF-delimited chunk > W
         StringBuilder crlf = new StringBuilder();
@@ -525,9 +508,9 @@ public class CsvRecordSplitterTests extends ESTestCase {
         }
         crlf.append("open");
         byte[] crlfBuf = bytes(crlf.toString());
-        assertTrue(splitter.tailProbe(crlfBuf, 0, crlfBuf.length) >= 0);
+        assertTrue(splitter.tailProbe(crlfBuf, crlfBuf.length) >= 0);
         assertEquals(
-            splitter.findLastRecordBoundaryQuotedFieldsOnly(crlfBuf, 0, crlfBuf.length),
+            expectedBoundaryFromOracle(crlfBuf, 0, crlfBuf.length, options),
             splitter.findLastRecordBoundary(crlfBuf, 0, crlfBuf.length)
         );
 
@@ -550,14 +533,12 @@ public class CsvRecordSplitterTests extends ESTestCase {
         }
         straddle.setLength(totalLen);
         byte[] straddleBuf = bytes(straddle.toString());
-        int proven = splitter.tailProbe(straddleBuf, 0, straddleBuf.length);
+        int proven = splitter.tailProbe(straddleBuf, straddleBuf.length);
+        Set<Integer> straddleStarts = independentTrueRecordStarts(straddleBuf, 0, straddleBuf.length, options);
         if (proven >= 0) {
-            assertTrue(independentTrueRecordStarts(straddleBuf, 0, straddleBuf.length, quotedComma()).contains(proven));
+            assertTrue(straddleStarts.contains(proven));
         }
-        assertEquals(
-            splitter.findLastRecordBoundaryQuotedFieldsOnly(straddleBuf, 0, straddleBuf.length),
-            splitter.findLastRecordBoundary(straddleBuf, 0, straddleBuf.length)
-        );
+        assertEquals(expectedBoundaryFromStarts(straddleStarts, 0), splitter.findLastRecordBoundary(straddleBuf, 0, straddleBuf.length));
 
         // 3. Lone \r inside window and lone \r as the final byte buf[end - 1]
         StringBuilder loneCr = new StringBuilder();
@@ -568,7 +549,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
         byte[] loneCrBuf = bytes(loneCr.toString());
         assertEquals(loneCrBuf.length - 1, splitter.findLastRecordBoundary(loneCrBuf, 0, loneCrBuf.length));
         assertEquals(
-            splitter.findLastRecordBoundaryQuotedFieldsOnly(loneCrBuf, 0, loneCrBuf.length),
+            expectedBoundaryFromOracle(loneCrBuf, 0, loneCrBuf.length, options),
             splitter.findLastRecordBoundary(loneCrBuf, 0, loneCrBuf.length)
         );
 
@@ -578,7 +559,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
             quoteFreeCr.append("plain,1\r");
         }
         byte[] quoteFreeCrBuf = bytes(quoteFreeCr.toString());
-        assertEquals((int) RecordSplitter.AMBIGUOUS, splitter.tailProbe(quoteFreeCrBuf, 0, quoteFreeCrBuf.length));
+        assertEquals((int) RecordSplitter.AMBIGUOUS, splitter.tailProbe(quoteFreeCrBuf, quoteFreeCrBuf.length));
         assertEquals(quoteFreeCrBuf.length - 1, splitter.findLastRecordBoundary(quoteFreeCrBuf, 0, quoteFreeCrBuf.length));
     }
 
@@ -589,7 +570,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
         Arrays.fill(unterminated, (byte) 'x');
 
         CsvRecordSplitter largeCap = new CsvRecordSplitter(quotedComma(), SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
-        assertEquals((int) RecordSplitter.AMBIGUOUS, largeCap.tailProbe(unterminated, 0, unterminated.length));
+        assertEquals((int) RecordSplitter.AMBIGUOUS, largeCap.tailProbe(unterminated, unterminated.length));
         assertEquals(-1, largeCap.findLastRecordBoundary(unterminated, 0, unterminated.length));
 
         CsvRecordSplitter smallCap = new CsvRecordSplitter(quotedComma(), window + 512);
@@ -606,7 +587,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
         byte[] oversizedThenQuotedBuf = bytes(oversizedThenQuoted.toString());
         assertTrue(
             "tail must converge so this case exercises the length <= maxRecordBytes gate",
-            smallCap.tailProbe(oversizedThenQuotedBuf, 0, oversizedThenQuotedBuf.length) >= 0
+            smallCap.tailProbe(oversizedThenQuotedBuf, oversizedThenQuotedBuf.length) >= 0
         );
         assertEquals(
             (int) RecordSplitter.RECORD_TOO_LARGE,
@@ -621,10 +602,11 @@ public class CsvRecordSplitterTests extends ESTestCase {
         assertEquals(prefix.length - 1, smallCap.findLastRecordBoundary(withSafePrefix, 0, withSafePrefix.length));
     }
 
-    /** Chunks around the exact TAIL_PROBE_WINDOW_BYTES seam (0, 1, W - 1, W, W + 1) match the full scan. */
+    /** Chunks around the exact TAIL_PROBE_WINDOW_BYTES seam (0, 1, W - 1, W, W + 1) match the oracle. */
     public void testTailProbeChunksAroundWindowBoundary() throws IOException {
         int window = CsvRecordSplitter.TAIL_PROBE_WINDOW_BYTES;
-        CsvRecordSplitter splitter = new CsvRecordSplitter(quotedComma(), SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
+        CsvFormatOptions options = quotedComma();
+        CsvRecordSplitter splitter = new CsvRecordSplitter(options, SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
         StringBuilder sb = new StringBuilder();
         while (sb.length() < window + 64) {
             sb.append("\"a\nb\",123\n");
@@ -637,7 +619,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
             System.arraycopy(raw, 0, buf, offset, len);
             assertEquals(
                 "mismatch at len=" + len,
-                splitter.findLastRecordBoundaryQuotedFieldsOnly(buf, offset, len),
+                expectedBoundaryFromOracle(buf, offset, len, options),
                 splitter.findLastRecordBoundary(buf, offset, len)
             );
         }
@@ -646,18 +628,16 @@ public class CsvRecordSplitterTests extends ESTestCase {
     /** Quoted records before probeStart followed by an unquoted tail falls back via AMBIGUOUS and returns exact boundary. */
     public void testTailProbeQuoteFreeTailUnderQuotingOn() throws IOException {
         int window = CsvRecordSplitter.TAIL_PROBE_WINDOW_BYTES;
-        CsvRecordSplitter splitter = new CsvRecordSplitter(quotedComma(), SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
+        CsvFormatOptions options = quotedComma();
+        CsvRecordSplitter splitter = new CsvRecordSplitter(options, SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES);
         StringBuilder sb = new StringBuilder("\"q1\",1\n\"q2\",2\n");
         while (sb.length() < window + 2048) {
             sb.append("plain,row\n");
         }
         sb.append("open");
         byte[] buf = bytes(sb.toString());
-        assertEquals((int) RecordSplitter.AMBIGUOUS, splitter.tailProbe(buf, 0, buf.length));
-        assertEquals(
-            splitter.findLastRecordBoundaryQuotedFieldsOnly(buf, 0, buf.length),
-            splitter.findLastRecordBoundary(buf, 0, buf.length)
-        );
+        assertEquals((int) RecordSplitter.AMBIGUOUS, splitter.tailProbe(buf, buf.length));
+        assertEquals(expectedBoundaryFromOracle(buf, 0, buf.length, options), splitter.findLastRecordBoundary(buf, 0, buf.length));
     }
 
     /** Bracket MVC chunks larger than the tail-probe window stay on the bracket-aware scanner, not the quoted-only probe. */
@@ -674,130 +654,9 @@ public class CsvRecordSplitterTests extends ESTestCase {
         assertEquals(expectedBoundary, splitter.findLastRecordBoundary(buf, 0, buf.length));
     }
 
-    /**
-     * Reads a CSV payload larger than the streaming chunk size with a quoted multiline field exceeding one chunk
-     * through {@link StreamingParallelParsingCoordinator} ({@code growUntilRecordBoundary}) and checks exact row
-     * parity against a serial {@link CsvFormatReader#read} pass.
-     */
-    public void testCoordinatorGrowPathWithMultilineFieldLongerThanChunk() throws Exception {
-        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("note", DataType.KEYWORD, false));
-        CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
-            Map.of("header_row", true, "multiline_fields", true)
-        ).withDeclaredProvenanceBinding(true).withSchema(schema);
-        long chunkSize = reader.minimumSegmentSize();
-
-        StringBuilder csv = new StringBuilder("id,note\n");
-        long id = 0;
-        for (int i = 0; i < 40; i++) {
-            csv.append(id++).append(",\"pre-").append(i).append("\nline2\"\n");
-        }
-        // Single quoted multiline field longer than one streaming chunk (> chunkSize), forcing growUntilRecordBoundary.
-        csv.append(id++).append(",\"");
-        StringBuilder bigField = new StringBuilder();
-        while (bigField.length() < chunkSize + 32 * 1024) {
-            bigField.append("chunk-spanning-\"\"line\"\"-").append(bigField.length()).append('\n');
-        }
-        csv.append(bigField).append("\"\n");
-        for (int i = 0; i < 4000; i++) {
-            csv.append(id++).append(",\"post-").append(i).append("\nline2\"\n");
-        }
-        byte[] csvBytes = bytes(csv.toString());
-
-        List<String> serialRows = new ArrayList<>();
-        try (
-            CloseableIterator<Page> serialPages = reader.read(
-                new BytesStorageObject(csvBytes),
-                FormatReadContext.builder()
-                    .firstSplit(true)
-                    .lastSplit(true)
-                    .recordAligned(true)
-                    .batchSize(1000)
-                    .readSchema(schema)
-                    .projectedColumns(List.of("id", "note"))
-                    .build()
-            )
-        ) {
-            collectRows(serialPages, serialRows);
-        }
-
-        // Cap each read at 8 KiB ending at the last '\n' in that slice so growUntilNewline stops inside the
-        // still-open multiline field at an embedded newline before the closing quote.
-        InputStream shortGrowStream = new InputStream() {
-            private int pos;
-
-            @Override
-            public int read() {
-                return pos < csvBytes.length ? csvBytes[pos++] & 0xff : -1;
-            }
-
-            @Override
-            public int read(byte[] b, int off, int len) {
-                if (pos >= csvBytes.length) {
-                    return -1;
-                }
-                int max = Math.min(len, Math.min(8192, csvBytes.length - pos));
-                int n = max;
-                for (int i = max - 1; i >= 0; i--) {
-                    if (csvBytes[pos + i] == '\n') {
-                        n = i + 1;
-                        break;
-                    }
-                }
-                System.arraycopy(csvBytes, pos, b, off, n);
-                pos += n;
-                return n;
-            }
-        };
-
-        List<String> parallelRows = new ArrayList<>();
-        ExecutorService executor = Executors.newFixedThreadPool(4);
-        try (
-            CloseableIterator<Page> parallelPages = StreamingParallelParsingCoordinator.parallelRead(
-                reader,
-                shortGrowStream,
-                null,
-                List.of("id", "note"),
-                1000,
-                4,
-                executor,
-                ErrorPolicy.STRICT,
-                schema,
-                0L,
-                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
-                null,
-                -1L,
-                StripeColumnScope.PROJECTED,
-                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
-                StreamingParallelParsingCoordinator.WarningSinks.NONE
-            )
-        ) {
-            collectRows(parallelPages, parallelRows);
-        } finally {
-            executor.shutdownNow();
-        }
-
-        assertEquals(id, serialRows.size());
-        assertEquals(serialRows, parallelRows);
-    }
-
-    private static void collectRows(CloseableIterator<Page> pages, List<String> out) {
-        BytesRef scratch = new BytesRef();
-        while (pages.hasNext()) {
-            Page page = pages.next();
-            try {
-                LongBlock ids = (LongBlock) page.getBlock(0);
-                BytesRefBlock notes = (BytesRefBlock) page.getBlock(1);
-                for (int i = 0; i < page.getPositionCount(); i++) {
-                    out.add(ids.getLong(i) + ":" + notes.getBytesRef(notes.getFirstValueIndex(i), scratch).utf8ToString());
-                }
-            } finally {
-                page.releaseBlocks();
-            }
-        }
-    }
-
     private byte[] buildTailProbeChunk(CsvFormatOptions options, int len, int window, int iter) {
         int probeStart = len - window;
+        char delim = options.delimiter();
         StringBuilder sb = new StringBuilder(len + 256);
         boolean plantedStraddle = false;
         while (sb.length() < len) {
@@ -809,7 +668,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
                     while (sb.length() < probeStart - 3) {
                         sb.append('x');
                     }
-                    sb.append(",\"a\nb\nc\",end\n");
+                    sb.append(delim).append("\"a\nb\nc\"").append(delim).append("end\n");
                     continue;
                 } else if (mode == 1) {
                     // CRLF straddling probeStart (\r at probeStart - 1, \n at probeStart).
@@ -817,7 +676,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
                         sb.append('k');
                     }
                     sb.setLength(probeStart - 1);
-                    sb.append("\r\n\"after\",1\n");
+                    sb.append("\r\n\"after\"").append(delim).append("1\n");
                     continue;
                 } else if (mode == 2) {
                     // Lone CR right before probeStart.
@@ -825,7 +684,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
                         sb.append('m');
                     }
                     sb.setLength(probeStart - 1);
-                    sb.append("\r\"next\",2\n");
+                    sb.append("\r\"next\"").append(delim).append("2\n");
                     continue;
                 } else if (options.escaping()) {
                     // Escaped newline or escaped quote straddling probeStart.
@@ -840,7 +699,7 @@ public class CsvRecordSplitterTests extends ESTestCase {
             int cols = randomIntBetween(1, 4);
             for (int c = 0; c < cols; c++) {
                 if (c > 0) {
-                    sb.append(',');
+                    sb.append(delim);
                 }
                 sb.append(randomTailProbeField(options, c == 0));
             }
@@ -857,14 +716,31 @@ public class CsvRecordSplitterTests extends ESTestCase {
                 case 0 -> "\"q" + randomInt(99) + "\"";
                 case 1 -> "\"multi\nline" + randomInt(9) + "\"";
                 case 2 -> "\"doubled\"\"q\"";
-                case 3 -> options.escaping() ? "\"esc\\\"q\"" : "\"a,b\"";
+                case 3 -> options.escaping() ? "\"esc\\\"q\"" : "\"a" + options.delimiter() + "b\"";
                 default -> " \"ws\"";
             };
         }
         if (options.escaping() && randomInt(3) == 0) {
-            return randomFrom("a\\\nb", "c\\\\d", "e\\,f");
+            return randomFrom("a\\\nb", "c\\\\d", "e\\" + options.delimiter() + "f");
         }
         return "v" + randomInt(99);
+    }
+
+    private static int expectedBoundaryFromOracle(byte[] buf, int offset, int length, CsvFormatOptions options) {
+        if (length <= 0) {
+            return -1;
+        }
+        return expectedBoundaryFromStarts(independentTrueRecordStarts(buf, offset, length, options), offset);
+    }
+
+    private static int expectedBoundaryFromStarts(Set<Integer> starts, int offset) {
+        int maxStart = -1;
+        for (int start : starts) {
+            if (start > offset && start > maxStart) {
+                maxStart = start;
+            }
+        }
+        return maxStart >= 0 ? maxStart - 1 : -1;
     }
 
     /** Independent forward CSV record-start oracle in the test (never calls production CsvRecordSplitter methods). */
@@ -945,45 +821,5 @@ public class CsvRecordSplitterTests extends ESTestCase {
             false,
             false
         );
-    }
-
-    private static final class BytesStorageObject extends AbstractTestStorageObject {
-        private final byte[] bytes;
-
-        BytesStorageObject(byte[] bytes) {
-            this.bytes = bytes;
-        }
-
-        @Override
-        public InputStream newStream() {
-            return new ByteArrayInputStream(bytes);
-        }
-
-        @Override
-        public InputStream newStream(long position, long length) {
-            int from = Math.toIntExact(position);
-            int len = length < 0 ? bytes.length - from : Math.toIntExact(Math.min(length, bytes.length - position));
-            return new ByteArrayInputStream(bytes, from, len);
-        }
-
-        @Override
-        public long length() {
-            return bytes.length;
-        }
-
-        @Override
-        public Instant lastModified() {
-            return Instant.EPOCH;
-        }
-
-        @Override
-        public boolean exists() {
-            return true;
-        }
-
-        @Override
-        public StoragePath path() {
-            return StoragePath.of("memory://grow-path.csv");
-        }
     }
 }

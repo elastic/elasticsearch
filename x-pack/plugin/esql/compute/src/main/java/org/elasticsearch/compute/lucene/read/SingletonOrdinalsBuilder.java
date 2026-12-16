@@ -222,20 +222,30 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                     }
                     offsets[uniqueCount] = copies.length();
 
+                    // Remap once before allocating: copies contains each term only once, but the output repeats it for every match.
+                    long byteCount = 0;
+                    for (int i = 0; i < expectedCount; i++) {
+                        if (ords[i] != -1) {
+                            int o = Arrays.binarySearch(sortedOrds, 0, uniqueCount, ords[i]);
+                            assert 0 <= o && o < uniqueCount;
+                            ords[i] = o;
+                            byteCount += offsets[o + 1] - offsets[o];
+                        }
+                    }
+
                     /*
                      * It'd be better if BytesRefBlock could run off of a deduplicated list of
                      * blocks. It can't at the moment. So we copy many times.
                      */
                     BytesRef scratch = new BytesRef();
                     scratch.bytes = copies.bytes();
-                    try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount)) {
+                    try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount, byteCount)) {
                         for (int i = 0; i < expectedCount; i++) {
-                            if (ords[i] == -1) {
+                            int o = ords[i];
+                            if (o == -1) {
                                 builder.appendNull();
                                 continue;
                             }
-                            int o = Arrays.binarySearch(sortedOrds, 0, uniqueCount, ords[i]);
-                            assert 0 <= o && o < uniqueCount;
                             scratch.offset = offsets[o];
                             scratch.length = offsets[o + 1] - scratch.offset;
                             builder.appendBytesRef(scratch);

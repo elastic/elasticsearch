@@ -136,6 +136,35 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         assertMap(Arrays.stream(sortedOrds).mapToObj(Integer::valueOf).limit(uniqueLength).toList(), matchesList(expected));
     }
 
+    public void testRegularBlockSizesRepeatedOrdinalsAndNulls() throws IOException {
+        BytesRef shortValue = new BytesRef("apple");
+        BytesRef longValue = new BytesRef("watermelon");
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            writer.addDocument(List.of(new SortedDocValuesField("f", shortValue)));
+            writer.addDocument(List.of(new SortedDocValuesField("f", new BytesRef("pear"))));
+            writer.addDocument(List.of(new SortedDocValuesField("f", longValue)));
+            try (
+                IndexReader reader = DirectoryReader.open(writer);
+                var builder = new SingletonOrdinalsBuilder(
+                    blockFactory(),
+                    reader.leaves().getFirst().reader().getSortedDocValues("f"),
+                    4,
+                    false
+                )
+            ) {
+                builder.appendOrd(2).appendNull().appendOrd(0).appendOrd(2);
+                try (BytesRefBlock block = builder.buildRegularBlock()) {
+                    BytesRef scratch = new BytesRef();
+                    assertThat(block.getBytesRef(0, scratch), equalTo(longValue));
+                    assertThat(scratch.bytes.length, equalTo(2 * longValue.length + shortValue.length));
+                    assertTrue(block.isNull(1));
+                    assertThat(block.getBytesRef(block.getFirstValueIndex(2), scratch), equalTo(shortValue));
+                    assertThat(block.getBytesRef(block.getFirstValueIndex(3), scratch), equalTo(longValue));
+                }
+            }
+        }
+    }
+
     public void testAllNull() throws IOException {
         BlockFactory factory = blockFactory();
         int count = 1000;

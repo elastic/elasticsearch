@@ -29,18 +29,21 @@ record FileSliceReader(String filename, Directory directory, long length) implem
 
     private static final Logger logger = LogManager.getLogger(FileSliceReader.class);
 
+    private IOContext ioContext() {
+        // withHints replaces all existing hints, so re-include ReadOnceHint for segments files so that
+        // non-IndexDirectory wrappers (e.g. MockDirectoryWrapper in tests) see the context they require.
+        return filename.startsWith(IndexFileNames.SEGMENTS)
+            ? IOContext.READONCE.withHints(ReadOnceHint.INSTANCE, IndexDirectory.PreferLocalHint.INSTANCE)
+            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE);
+    }
+
     @Override
     public InputStream getInputStream(long offset, long maxLength) throws IOException {
         long fileLength = directory.fileLength(filename);
         assert length <= fileLength : "length [" + length + "] of the slice more than file length [" + fileLength + "]";
         assert offset < fileLength : "offset [" + offset + "] more than file length [" + fileLength + "]";
         long fileBytesToRead = Math.min(maxLength, fileLength - offset);
-        // withHints replaces all existing hints, so re-include ReadOnceHint for segments files so that
-        // non-IndexDirectory wrappers (e.g. MockDirectoryWrapper in tests) see the context they require.
-        var ioContext = filename.startsWith(IndexFileNames.SEGMENTS)
-            ? IOContext.READONCE.withHints(ReadOnceHint.INSTANCE, IndexDirectory.PreferLocalHint.INSTANCE)
-            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE);
-        IndexInput input = directory.openInput(filename, ioContext);
+        IndexInput input = directory.openInput(filename, ioContext());
         try {
             input.seek(offset);
             return new InputStreamIndexInput(input, fileBytesToRead) {
@@ -62,10 +65,7 @@ record FileSliceReader(String filename, Directory directory, long length) implem
     /// @throws IOException on an IO error opening the file (and the stream may throw CorruptIndexException on read)
     @Override
     public InputStream getInputStream() throws IOException {
-        var ioContext = filename.startsWith(IndexFileNames.SEGMENTS)
-            ? IOContext.READONCE.withHints(ReadOnceHint.INSTANCE, IndexDirectory.PreferLocalHint.INSTANCE)
-            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE);
-        Store.VerifyingIndexInput input = new Store.VerifyingIndexInput(directory.openInput(filename, ioContext));
+        Store.VerifyingIndexInput input = new Store.VerifyingIndexInput(directory.openInput(filename, ioContext()));
         logger.trace("opening validating input for {}", filename);
 
         return new InputStreamIndexInput(input, input.length()) {

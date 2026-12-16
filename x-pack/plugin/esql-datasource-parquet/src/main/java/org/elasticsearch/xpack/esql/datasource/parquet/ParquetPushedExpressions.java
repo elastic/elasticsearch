@@ -1622,7 +1622,7 @@ final class ParquetPushedExpressions {
             return false;
         }
         DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(ptype);
-        return DeclaredTypeCoercions.needsBlockCast(fileType, targetType, declaredFormat != null);
+        return ParquetColumnDecoding.needsBlockCast(fileType, targetType, declaredFormat != null);
     }
 
     /**

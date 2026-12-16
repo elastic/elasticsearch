@@ -658,10 +658,10 @@ final class CsvLogicalRecordReader {
             return drainRecord(counted, ch, inQuotes, bracketDepth, fieldHasNonWhitespace, consumed);
         }
         if (inQuotes) {
-            return drainOpenQuote(counted, ch);
+            return drainOpenQuote(counted, ch, consumed);
         }
         if (escapeAware) {
-            return drainPhysicalLineAware(counted, ch);
+            return drainPhysicalLineAware(counted, ch, consumed);
         }
         return drainPhysicalLine(counted, ch);
     }
@@ -754,11 +754,12 @@ final class CsvLogicalRecordReader {
     /**
      * Drains from inside an open quoted field. A line break before the quote closes fails the line-span contract.
      * Once the quote closes, the rest of the line is a single-line record that is only too large.
-     * {@code ch} is already included in {@code counted} and has not yet been applied to the quote state.
+     * {@code ch} is already included in {@code counted}; when {@code consumed} is {@code true}, {@code ch} is
+     * already consumed as the follower of a doubled quote or escape and must not be re-interpreted as starting one.
      */
-    private int drainOpenQuote(int counted, int ch) throws IOException {
+    private int drainOpenQuote(int counted, int ch, boolean consumed) throws IOException {
         int current = ch;
-        boolean pendingEscape = false;
+        boolean pendingEscape = consumed;
         while (true) {
             if (pendingEscape) {
                 pendingEscape = false;
@@ -772,7 +773,7 @@ final class CsvLogicalRecordReader {
                 }
                 counted += encodedWidth(next);
                 if (next != quoteChar) {
-                    return drainPhysicalLineAware(counted, next);
+                    return drainPhysicalLineAware(counted, next, false);
                 }
             } else {
                 failIfLineBreak(current);
@@ -788,11 +789,12 @@ final class CsvLogicalRecordReader {
 
     /**
      * Drains to the next unescaped line terminator. A backslash-escaped newline fails the line-span contract.
-     * {@code ch} is already included in {@code counted}.
+     * {@code ch} is already included in {@code counted}; when {@code consumed} is {@code true}, {@code ch} was
+     * already escaped and must not be re-interpreted as a delimiter, terminator, or new escape.
      */
-    private int drainPhysicalLineAware(int counted, int ch) throws IOException {
+    private int drainPhysicalLineAware(int counted, int ch, boolean consumed) throws IOException {
         int current = ch;
-        boolean pendingEscape = false;
+        boolean pendingEscape = consumed;
         while (true) {
             if (pendingEscape) {
                 pendingEscape = false;

@@ -16,6 +16,8 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.function.BiPredicate;
 
 /**
@@ -182,6 +184,28 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
             }
         }
         return false;
+    }
+
+    /**
+     * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
+     * value inside the struct {@code price}. A path has more than one of them when a field has a dot in its name, as
+     * {@code a.b} next to {@code b} inside {@code a}.
+     */
+    public SortedMap<String, List<DatasetField>> leaves() {
+        SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
+        collectLeaves("", leaves);
+        return leaves;
+    }
+
+    private void collectLeaves(String prefix, SortedMap<String, List<DatasetField>> leaves) {
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                child.collectLeaves(path + ".", leaves);
+            } else {
+                leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
+            }
+        }
     }
 
     /** This field under another name, with the same type, nullability and children. */

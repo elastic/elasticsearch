@@ -399,6 +399,14 @@ public class ExpansionPlanTests extends ESTestCase {
             "message m { optional group s.items { optional int64 y; }"
         );
         assertEquals(Set.of("s.items.list.element.x"), resolve(list, "s.items", value("x", DataType.LONG)).leafPaths());
+
+        // The struct is further down, in another field that the name starts with.
+        String deeper = "optional group a { optional group b.c { optional int64 z; } } optional group a.b { optional int64 c; }";
+        Resolved resolved = resolveItems(collection("standard", deeper, false), value("a.b.c", DataType.LONG));
+        assertEquals(List.of("a.b.c"), readChildren(resolved.plan()));
+        String column = "message m { optional group a { optional group b.items { optional int64 z; } } optional group a.b { "
+            + "optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } } } }";
+        assertEquals(Set.of("a.b.items.list.element.x"), resolve(column, "a.b.items", value("x", DataType.LONG)).leafPaths());
     }
 
     /** A field with a dot in its name is no struct, so there is nothing to say about a request for the part before the dot. */

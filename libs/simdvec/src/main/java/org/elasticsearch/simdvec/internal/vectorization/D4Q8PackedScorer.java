@@ -21,7 +21,8 @@ import java.io.IOException;
 /**
  * Scores the rows of the {@link AshD4Q8} layout against an int8 query, returning the raw score
  * {@code sum_j q8[j] * level[j]} of each row. Lucene's {@code VectorUtil.int4DotProductSinglePacked} takes a 4-bit query
- * over whole arrays; this scorer takes an int8 query and scores rows of a bulk.
+ * over whole arrays; this scorer takes an int8 query and scores rows of a bulk. This is the scalar implementation;
+ * {@link NativeD4Q8PackedScorer} scores rows with native kernels.
  */
 public final class D4Q8PackedScorer implements AshBlockScorer {
 

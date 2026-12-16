@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
+import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
@@ -122,7 +123,8 @@ public class TestRoutingAllocationFactory {
                 currentNanoTime,
                 false,
                 shardChangesObserver,
-                preserveDecisionLabels
+                preserveDecisionLabels,
+                RestoreService.RestoreInProgressUpdater.NOOP
             );
         }
     }

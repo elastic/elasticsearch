@@ -1,0 +1,35 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+apply plugin: 'elasticsearch.internal-es-plugin'
+
+esplugin {
+  name = 'esql-datasource-blobstore'
+  description = 'ESQL storage provider that reads external data through Elasticsearch blob stores (snapshot repository types)'
+  classname = 'org.elasticsearch.xpack.esql.datasource.blobstore.BlobStoreDataSourcePlugin'
+  extendedPlugins = ['x-pack-esql']
+}
+
+base {
+  archivesName = 'esql-datasource-blobstore'
+}
+
+dependencies {
+  // SPI interfaces from ESQL core; loaded at runtime through the extended x-pack-esql plugin's classloader.
+  compileOnly project(path: xpackModule('esql'))
+  compileOnly project(path: xpackModule('esql-core'))
+  compileOnly project(path: xpackModule('core'))
+  compileOnly project(':server')
+  compileOnly project(':libs:arrow')
+
+  testImplementation project(':test:framework')
+  testImplementation project(xpackModule('esql'))
+  testImplementation project(xpackModule('esql-core'))
+  testImplementation project(xpackModule('esql:compute'))
+  testImplementation project(':libs:arrow')
+  testImplementation(testArtifact(project(xpackModule('core'))))
+}

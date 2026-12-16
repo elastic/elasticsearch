@@ -16,7 +16,6 @@ import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cli.terminal.Terminal;
-import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
@@ -50,7 +49,7 @@ public class TruncateTranslogAction {
 
     public static Tuple<RemoveCorruptedShardDataCommand.CleanStatus, String> getCleanStatus(
         ShardPath shardPath,
-        ClusterState clusterState,
+        IndexMetadata indexMetadata,
         Directory indexDirectory
     ) throws IOException {
         final Path indexPath = shardPath.resolveIndex();
@@ -72,7 +71,7 @@ public class TruncateTranslogAction {
             throw new ElasticsearchException("shard must have a valid translog UUID but got: [null]");
         }
 
-        final boolean clean = isTranslogClean(shardPath, clusterState, translogUUID);
+        final boolean clean = isTranslogClean(shardPath, indexMetadata, translogUUID);
 
         if (clean) {
             return Tuple.tuple(RemoveCorruptedShardDataCommand.CleanStatus.CLEAN, null);
@@ -150,12 +149,11 @@ public class TruncateTranslogAction {
         IOUtils.fsync(translogPath, true);
     }
 
-    private static boolean isTranslogClean(ShardPath shardPath, ClusterState clusterState, String translogUUID) throws IOException {
+    private static boolean isTranslogClean(ShardPath shardPath, IndexMetadata indexMetadata, String translogUUID) throws IOException {
         // perform clean check of translog instead of corrupted marker file
         try {
             final Path translogPath = shardPath.resolveTranslog();
             final long translogGlobalCheckpoint = Translog.readGlobalCheckpoint(translogPath, translogUUID);
-            final IndexMetadata indexMetadata = clusterState.metadata().indexMetadata(shardPath.getShardId().getIndex());
             final IndexSettings indexSettings = new IndexSettings(indexMetadata, Settings.EMPTY);
             final TranslogConfig translogConfig = new TranslogConfig(
                 shardPath.getShardId(),

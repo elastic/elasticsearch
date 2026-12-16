@@ -562,7 +562,7 @@ public class RemoveCorruptedShardDataCommandIT extends ESIntegTestCase {
                 environmentByNodeName.get(nodeName),
                 environmentByNodeName.get(nodeName).dataDirs(),
                 state,
-                shardPath -> assertThat(shardPath.resolveIndex(), equalTo(indexPath))
+                (shardPath, indexMetadata) -> assertThat(shardPath.resolveIndex(), equalTo(indexPath))
             );
         }
     }

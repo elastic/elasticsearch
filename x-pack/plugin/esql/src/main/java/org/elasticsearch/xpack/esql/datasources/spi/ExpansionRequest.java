@@ -11,13 +11,16 @@ import java.util.Collections;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
-/**
- * A list of structs to expand into one row per element, checked and named in the same way for every format.
- *
- * @param column   the list's name
- * @param children the values to read from each element, by the name a projection uses: {@code <column>.<path>}
- */
-public record ExpansionRequest(String column, SortedMap<String, DatasetField> children) {
+/** A list of structs to expand into one row per element, checked and named in one way, whichever format reads it. */
+public final class ExpansionRequest {
+
+    private final String column;
+    private final SortedMap<String, DatasetField> children;
+
+    private ExpansionRequest(String column, SortedMap<String, DatasetField> children) {
+        this.column = column;
+        this.children = Collections.unmodifiableSortedMap(children);
+    }
 
     /**
      * @param list the list, with only the children to read
@@ -37,7 +40,17 @@ public record ExpansionRequest(String column, SortedMap<String, DatasetField> ch
             }
             children.put(name, child.withName(name));
         });
-        return new ExpansionRequest(list.name(), Collections.unmodifiableSortedMap(children));
+        return new ExpansionRequest(list.name(), children);
+    }
+
+    /** The list's name. */
+    public String column() {
+        return column;
+    }
+
+    /** The values to read from each element, by the name a projection uses: {@code <column>.<path>}. */
+    public SortedMap<String, DatasetField> children() {
+        return children;
     }
 
     /** Whether {@code name} is the list or a child to read, which only an expanding read can produce. */

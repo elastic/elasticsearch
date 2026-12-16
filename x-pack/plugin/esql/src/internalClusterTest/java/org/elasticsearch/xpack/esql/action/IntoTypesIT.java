@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.common.Strings;
@@ -41,6 +42,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.into.IntoTestTypes.TYPES;
 import static org.elasticsearch.xpack.esql.into.IntoTestTypes.WITHOUT_BATCH_SUPPORT;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThan;
 
@@ -231,6 +233,30 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
             }
         }
         assertThat(problems, equalTo(Map.of()));
+    }
+
+    /**
+     * A point is written as its {@code lat} and {@code lon}. An object that does not map them and is strict is not checked for them
+     * when the query is planned: it refuses the rows when they are written.
+     */
+    public void testPointIntoAStrictObjectWithoutItsFieldsIsRefusedByTheDestination() {
+        String destination = "geo-strict-object";
+        assertAcked(indicesAdmin().prepareCreate(destination).setMapping("""
+            {"dynamic": "strict", "properties": {"geo_point": {"properties": {"x": {"type": "keyword"}}}}}"""));
+        String refusal = "mapping set to strict, dynamic introduction of [lat] within [geo_point] is not allowed";
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> run("FROM " + SOURCE + " | KEEP geo_point | INTO " + destination).close()
+        );
+        assertThat(e.getMessage(), containsString(refusal));
+        try (
+            EsqlQueryResponse written = run("FROM " + SOURCE + " | KEEP geo_point | INTO " + destination + " WITH {\"keep_going\": true}")
+        ) {
+            // total, created, updated, version_conflicts, failures, failure_details
+            List<Object> stats = getValuesList(written).getFirst();
+            assertThat(stats.subList(0, 5), equalTo(List.of(1L, 0L, 0L, 0L, 1L)));
+            assertThat(stats.get(5).toString(), containsString(refusal));
+        }
     }
 
     private static String mappingJson(TypeCase type) {

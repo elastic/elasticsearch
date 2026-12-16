@@ -16,9 +16,9 @@ import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -43,10 +43,13 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.ToXContent;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -235,21 +238,19 @@ public class IncrementalBulkService {
          */
         private BulkResponse withSerializedCauses(BulkResponse response) {
             final BulkItemResponse[] items = response.getItems();
-            // the bounds of each distinct cause in the serialized causes
-            final Map<Exception, int[]> bounds = new IdentityHashMap<>();
+            // the offsets of each distinct cause in the serialized causes
+            final Map<Exception, int[]> offsets = new IdentityHashMap<>();
+            final BytesStreamOutput out = new BytesStreamOutput();
             final BytesReference serializedCauses;
-            try (BytesStreamOutput out = new BytesStreamOutput()) {
+            try {
                 for (BulkItemResponse item : items) {
-                    if (item.isFailed() && bounds.containsKey(item.getFailure().getCause()) == false) {
+                    if (item.isFailed() && offsets.containsKey(item.getFailure().getCause()) == false) {
                         final int start = Math.toIntExact(out.position());
                         ElasticsearchException.writeExceptionWithoutStackTrace(item.getFailure().getCause(), out);
-                        bounds.put(item.getFailure().getCause(), new int[] { start, Math.toIntExact(out.position()) - start });
+                        offsets.put(item.getFailure().getCause(), new int[] { start, Math.toIntExact(out.position()) - start });
                     }
                 }
-                // Copied into an array of the exact size, since the buffer has allocated more than it holds. The causes are not sliced
-                // out of one buffer shared with the other responses either: as it grows, it moves to a larger array, and the slices
-                // taken from it until then would keep the smaller ones on the heap.
-                serializedCauses = new BytesArray(BytesReference.toBytes(out.bytes()));
+                serializedCauses = out.bytes();
             } catch (Exception e) {
                 // Not expected, an exception that cannot be serialized is written as a wrapper. The response is still valid as it is, so
                 // prefer keeping it unaccounted for over failing a sub-request that has already been executed.
@@ -258,14 +259,14 @@ public class IncrementalBulkService {
                 return response;
             }
             // one stand-in per distinct cause, so that the items that share a cause still do
-            final Map<Exception, SerializedException> standIns = new IdentityHashMap<>(bounds.size());
+            final Map<Exception, SerializedException> standIns = new IdentityHashMap<>(offsets.size());
             final BulkItemResponse[] compactItems = new BulkItemResponse[items.length];
             for (int i = 0; i < items.length; i++) {
                 final BulkItemResponse item = items[i];
                 if (item.isFailed()) {
                     final BulkItemResponse.Failure failure = item.getFailure();
                     final SerializedException standIn = standIns.computeIfAbsent(failure.getCause(), cause -> {
-                        final int[] causeBounds = bounds.get(cause);
+                        final int[] causeBounds = offsets.get(cause);
                         return new SerializedException(serializedCauses.slice(causeBounds[0], causeBounds[1]));
                     });
                     // The status cannot be derived from the stand-in, so it is given explicitly. The constructor that takes it leaves
@@ -284,6 +285,7 @@ public class IncrementalBulkService {
                     compactItems[i] = item;
                 }
             }
+            // what the buffer has allocated, which the slices keep on the heap, and which is more than what has been written to it
             reservation.add(serializedCauses.ramBytesUsed());
             return new BulkResponse(compactItems, response.getTookInMillis(), response.getIngestTookInMillis());
         }
@@ -311,6 +313,9 @@ public class IncrementalBulkService {
      * A {@link BulkResponse} that runs an action once its last reference has been released. A plain {@link BulkResponse} is always
      * referenced, but the combined response to an incremental bulk request holds on to an indexing pressure reservation for its items,
      * which must be kept until the REST layer has written the response out and released it.
+     * <p>
+     * Its items must not be read once it has been released: they are no longer accounted for by then, so whoever still reads them is
+     * holding on to memory that the indexing pressure no longer knows about.
      */
     private static final class RefCountedBulkResponse extends BulkResponse {
 
@@ -319,6 +324,42 @@ public class IncrementalBulkService {
         RefCountedBulkResponse(BulkResponse response, Releasable onLastReferenceReleased) {
             super(response.getItems(), response.getTookInMillis(), response.getIngestTookInMillis(), response.getIncrementalState());
             this.refCounted = AbstractRefCounted.of(onLastReferenceReleased::close);
+        }
+
+        @Override
+        public boolean hasFailures() {
+            assert hasReferences() : "already released";
+            return super.hasFailures();
+        }
+
+        @Override
+        public String buildFailureMessage() {
+            assert hasReferences() : "already released";
+            return super.buildFailureMessage();
+        }
+
+        @Override
+        public BulkItemResponse[] getItems() {
+            assert hasReferences() : "already released";
+            return super.getItems();
+        }
+
+        @Override
+        public Iterator<BulkItemResponse> iterator() {
+            assert hasReferences() : "already released";
+            return super.iterator();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            assert hasReferences() : "already released";
+            super.writeTo(out);
+        }
+
+        @Override
+        public Iterator<? extends ToXContent> toXContentChunked(ToXContent.Params params) {
+            assert hasReferences() : "already released";
+            return super.toXContentChunked(params);
         }
 
         @Override
@@ -626,12 +667,7 @@ public class IncrementalBulkService {
          * this call, such as one that writes it to a REST channel, must acquire its own reference.
          */
         private void combinedResponse(ActionListener<BulkResponse> listener) {
-            final BulkResponse response = responses.build();
-            try {
-                listener.onResponse(response);
-            } finally {
-                response.decRef();
-            }
+            ActionListener.respondAndRelease(listener, responses.build());
         }
 
         private void handleBulkSuccess(BulkResponse bulkResponse) {

@@ -327,11 +327,12 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                     new IndexRequest("index").id("3").source("{}", XContentType.JSON)
                 ),
                 () -> {},
-                future
+                retaining(future)
             );
         }
 
-        BulkItemResponse[] items = future.actionGet().getItems();
+        BulkResponse response = future.actionGet();
+        BulkItemResponse[] items = response.getItems();
         assertThat(items.length, equalTo(3));
         assertFalse(items[0].isFailed());
         assertThat(items[1].getFailure().getId(), equalTo("2"));
@@ -339,6 +340,18 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         assertThat(items[1].getFailure().getCause().getMessage(), containsString("bulk failed"));
         assertThat(items[2].getFailure().getId(), equalTo("3"));
         assertThat(items[2].getFailure().getCause().getMessage(), containsString("bulk failed"));
+        assertTrue(response.decRef());
+    }
+
+    /**
+     * Acquires a reference to the response, which the caller must release. A response is only valid while the listener is called, as
+     * the handler releases its own reference afterwards, and it must not be read after that.
+     */
+    private static ActionListener<BulkResponse> retaining(ActionListener<BulkResponse> listener) {
+        return listener.map(response -> {
+            response.mustIncRef();
+            return response;
+        });
     }
 
     /**

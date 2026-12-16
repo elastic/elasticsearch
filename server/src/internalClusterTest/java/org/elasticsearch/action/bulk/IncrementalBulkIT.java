@@ -11,6 +11,7 @@ package org.elasticsearch.action.bulk;
 
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -100,10 +101,11 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
-        handler.lastItems(List.of(indexRequest), refCounted::decRef, future);
+        handler.lastItems(List.of(indexRequest), refCounted::decRef, retaining(future));
 
         BulkResponse bulkResponse = safeGet(future);
         assertNoFailures(bulkResponse);
+        bulkResponse.decRef();
 
         refresh(index);
 
@@ -170,8 +172,10 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             });
 
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-            handler.lastItems(List.of(indexRequest(index)), () -> {}, future);
-            assertNoFailures(safeGet(future));
+            handler.lastItems(List.of(indexRequest(index)), () -> {}, retaining(future));
+            BulkResponse bulkResponse = safeGet(future);
+            assertNoFailures(bulkResponse);
+            bulkResponse.decRef();
             assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(contextBytes));
 
             handler.close();
@@ -270,10 +274,11 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         assertThat(indexingPressure.stats().getHighWaterMarkSplits(), equalTo(highWaterMarkSplits));
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        handler.lastItems(List.of(indexRequest), refCounted::decRef, future);
+        handler.lastItems(List.of(indexRequest), refCounted::decRef, retaining(future));
 
         BulkResponse bulkResponse = safeGet(future);
         assertNoFailures(bulkResponse);
+        bulkResponse.decRef();
         assertFalse(refCounted.hasReferences());
         handler.close();
     }
@@ -341,9 +346,10 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         for (IncrementalBulkService.Handler h : handlers) {
             refCounted.incRef();
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-            h.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
+            h.lastItems(List.of(indexRequest(index)), refCounted::decRef, retaining(future));
             BulkResponse bulkResponse = safeGet(future);
             assertNoFailures(bulkResponse);
+            bulkResponse.decRef();
             h.close();
         }
 
@@ -366,6 +372,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
             BulkResponse bulkResponse = executeBulk(docs, index, handler, executorService);
             assertNoFailures(bulkResponse);
+            bulkResponse.decRef();
             handler.close();
 
             refresh(index);
@@ -446,7 +453,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 blockWriteCoordinationPool(threadPool, blockingLatch2);
                 fillWriteCoordinationQueue(threadPool);
 
-                handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
+                handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, retaining(future));
             } finally {
                 blockingLatch2.countDown();
             }
@@ -459,6 +466,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             BulkItemResponse[] items = bulkResponse.getItems();
             assertThat(Arrays.stream(items).filter(r -> r.isFailed() == false).count(), equalTo(hits.get()));
             assertThat(cause(items[items.length - 1]), instanceOf(EsRejectedExecutionException.class));
+            bulkResponse.decRef();
 
             refresh(index);
 
@@ -519,7 +527,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         assertBusy(() -> assertTrue(nextRequested.get()));
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
+        handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, retaining(future));
 
         BulkResponse bulkResponse = safeGet(future);
         handler.close();
@@ -538,6 +546,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 assertThat(cause(item).getCause(), instanceOf(EsRejectedExecutionException.class));
             }
         }
+        bulkResponse.decRef();
     }
 
     public void testShortCircuitShardLevelFailureWithIngestNodeHop() throws Exception {
@@ -613,7 +622,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         assertBusy(() -> assertTrue(nextRequested.get()));
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
+        handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, retaining(future));
 
         BulkResponse bulkResponse = safeGet(future);
         handler.close();
@@ -627,6 +636,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             assertTrue(item.isFailed());
             assertThat(cause(item).getCause(), instanceOf(EsRejectedExecutionException.class));
         }
+        bulkResponse.decRef();
     }
 
     public void testCancellableIncrementBulkServiceHandler() throws Exception {
@@ -744,7 +754,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 refCounted.incRef();
                 handler2.addItems(List.of(cancelledFirstRequest), refCounted::decRef, () -> {
                     refCounted.incRef();
-                    handler2.lastItems(List.of(cancelledLastItem), refCounted::decRef, future2);
+                    handler2.lastItems(List.of(cancelledLastItem), refCounted::decRef, retaining(future2));
                 });
 
                 try {
@@ -781,6 +791,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 rootCause.getMessage(),
                 is("task cancelled [after first additem() before second TransportShardBulkAction submit to write thread pool]")
             );
+            bulkResponse.decRef();
 
             primaryTransportService.clearAllRules();
             handler2.close();
@@ -917,7 +928,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
                 // Final chunk: observes cancellation -> per-item failure, no top-level exception.
                 PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-                handler.lastItems(List.of(indexRequest(index).id("after-timeout")), refCounted::decRef, future);
+                handler.lastItems(List.of(indexRequest(index).id("after-timeout")), refCounted::decRef, retaining(future));
 
                 BulkResponse bulkResponse = safeGet(future);
                 assertTrue(bulkResponse.hasFailures());
@@ -932,6 +943,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 assertThat(rootCause, notNullValue());
                 assertThat(rootCause.getMessage(), containsString("request timed out after"));
                 assertThat(byFailed.get(true).get(0).getFailure().getStatus(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+                bulkResponse.decRef();
                 assertFalse(refCounted.hasReferences());
                 // lastItems() unregisters the session task synchronously inside its finalListener, before the future resolves.
                 assertTrue(sessionTask(taskManager).isEmpty());
@@ -961,6 +973,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
                 BulkResponse bulkResponse = executeBulk(docs, index, handler, executorService);
                 assertNoFailures(bulkResponse);
+                bulkResponse.decRef();
                 handler.close();
                 // Verify that normal completion cancelled the pending timeout and unregistered the session task.
                 assertTrue(sessionTask(taskManager).isEmpty());
@@ -1044,6 +1057,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         queueFilled.set(true);
     }
 
+    // the caller must release the returned response
     private BulkResponse executeBulk(long docs, String index, IncrementalBulkService.Handler handler, ExecutorService executorService) {
         ConcurrentLinkedQueue<DocWriteRequest<?>> queue = new ConcurrentLinkedQueue<>();
         for (int i = 0; i < docs; i++) {
@@ -1064,7 +1078,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 }
 
                 if (queue.isEmpty()) {
-                    handler.lastItems(docs, refCounted::decRef, future);
+                    handler.lastItems(docs, refCounted::decRef, retaining(future));
                 } else {
                     refCounted.incRef();
                     handler.addItems(docs, refCounted::decRef, () -> executorService.execute(this));
@@ -1108,6 +1122,17 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             }
         }
         throw new AssertionError("IndexShard instance not found for shard " + new ShardId(index, shardId));
+    }
+
+    /**
+     * Acquires a reference to the response, which the caller must release once it is done with it. The response is otherwise only
+     * valid while the listener is called, since the handler releases its own reference afterwards, and it must not be read after that.
+     */
+    private static ActionListener<BulkResponse> retaining(ActionListener<BulkResponse> listener) {
+        return listener.map(response -> {
+            response.mustIncRef();
+            return response;
+        });
     }
 
     /**

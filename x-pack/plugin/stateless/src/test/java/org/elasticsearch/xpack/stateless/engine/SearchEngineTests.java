@@ -961,6 +961,10 @@ public class SearchEngineTests extends AbstractEngineTestCase {
 
             closeThread.join(TimeValue.timeValueSeconds(5).millis());
             registerThread.join(TimeValue.timeValueSeconds(5).millis());
+            assertFalse(closeThread.isAlive());
+            assertFalse(registerThread.isAlive());
+            // Both threads are done, so no registration is in flight and nothing may be left behind
+            assertThat(searchEngine.getSegmentGenerationListenersCount(), equalTo(0));
 
             // We registered a listener in the future, so it should always fail with an AlreadyClosedException
             var exception = expectThrows(Exception.class, () -> listenerResult.actionGet(TimeValue.timeValueSeconds(2)));

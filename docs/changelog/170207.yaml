@@ -1,0 +1,7 @@
+area: Security
+issues:
+ - 169939
+ - 169932
+pr: 170207
+summary: Only enable XML schema validation with a schema
+type: bug

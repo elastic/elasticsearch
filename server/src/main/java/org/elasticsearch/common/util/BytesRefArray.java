@@ -484,7 +484,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         private void growFirstPage() {
             byte[] oldPage = pages[0];
             final int newSize = ArrayUtil.oversize((int) size + 1, Integer.BYTES) * Integer.BYTES;
-            if (newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
+            if (newSize >= HALF_PAGE_SIZE) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
                 caches[0] = newPage;
@@ -752,8 +752,8 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
         private void growFirstPage(long minSize) {
             byte[] oldPage = pages[0];
-            final int newSize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Integer.BYTES) * Integer.BYTES;
-            if (newSize >= PageCacheRecycler.INT_PAGE_SIZE / 2) {
+            final int newSize = ArrayUtil.oversize((int) Math.min(minSize, PAGE_SIZE), Byte.BYTES);
+            if (newSize >= HALF_PAGE_SIZE) {
                 bigArrays.adjustBreaker(PAGE_SIZE, false);
                 Recycler.V<byte[]> newPage = recycler.bytePage(false);
                 caches[0] = newPage;

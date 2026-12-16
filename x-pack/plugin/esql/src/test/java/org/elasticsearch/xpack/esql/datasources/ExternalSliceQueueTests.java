@@ -1255,6 +1255,37 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(1, closedOnFailure.get());
     }
 
+    public void testFanOutHandleClosedOnTransitionOffFanOut() {
+        AtomicInteger closedOnTailTransition = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            fanOutContinuation(1, closedOnTailTransition::incrementAndGet),
+            0,
+            0
+        );
+        AtomicInteger refillCalls = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (refillCalls.getAndIncrement() == 0) {
+                listener.onResponse(pageOf("s3://bucket/b.csv", "tok-tail"));
+            } else {
+                listener.onResponse(pageOf("s3://bucket/c.csv", null));
+            }
+        });
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals("fanOut must close as soon as continuation transitions off fanOut", 1, closedOnTailTransition.get());
+        assertTrue(queue.needsRefill() || queue.remaining() > 0);
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals(1, closedOnTailTransition.get());
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        queue.close();
+        assertEquals(1, closedOnTailTransition.get());
+    }
+
     public void testAppendedPagesRecordRefillScanStats() {
         ExternalPlanningIo io = new ExternalPlanningIo();
         SplitDiscoveryContext seed = new SplitDiscoveryContext(

@@ -2497,6 +2497,9 @@ public class FileSplitProvider implements SplitProvider {
                     );
                 }
             }
+            if (warmPager != null && (result.resume() == null || result.resume().fanOut() != warmPager)) {
+                warmPager.close();
+            }
             return result.withPlanningReservation(pageReservation);
         } catch (Exception e) {
             Releasables.close(pageReservation);

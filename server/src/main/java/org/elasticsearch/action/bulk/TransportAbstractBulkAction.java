@@ -383,10 +383,7 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
         final long ingestStartTimeInNanos = relativeTimeNanos();
         final BulkRequestModifier bulkRequestModifier = new BulkRequestModifier(original);
         final Thread originalThread = Thread.currentThread();
-        // Held until every document finished its pipeline, which is when the ingest service completes its listener successfully. That
-        // also holds when it fails early with documents still in their pipelines, in which case it completes the listener later again.
-        expansionAccounting.incRef();
-        final ActionListener<Void> ingestListener = releasingOnSuccess(expansionAccounting, listener.delegateFailureAndWrap((l, unused) -> {
+        final ActionListener<Void> ingestListener = listener.delegateFailureAndWrap((l, unused) -> {
             long ingestTookInMillis = TimeUnit.NANOSECONDS.toMillis(relativeTimeNanos() - ingestStartTimeInNanos);
             BulkRequest bulkRequest = bulkRequestModifier.getBulkRequest();
             ActionListener<BulkResponse> actionListener = bulkRequestModifier.wrapActionListenerIfNeeded(ingestTookInMillis, l);
@@ -421,7 +418,15 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
                 }
             }
 
-        }));
+        });
+        // Held until every document finished its pipeline, which is when the ingest service completes its listener successfully. That
+        // also holds when it fails early with documents still in their pipelines, in which case it completes the listener later again.
+        expansionAccounting.incRef();
+        // A failure is passed on without releasing, as it can be reported while documents are still in their pipelines.
+        final ActionListener<Void> releasingIngestListener = ingestListener.delegateFailure((l, unused) -> {
+            expansionAccounting.decRef();
+            l.onResponse(null);
+        });
         getIngestService(original).executeBulkRequest(
             metadata.id(),
             original.numberOfActions(),
@@ -431,27 +436,8 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
             bulkRequestModifier::markItemForFailureStore,
             bulkRequestModifier::markItemAsFailed,
             expansionAccounting,
-            ingestListener
+            releasingIngestListener
         );
-    }
-
-    /**
-     * Releases the ingest's reference on the accounting when the ingest service reports that every document finished its pipeline. A
-     * failure is passed on without releasing as it can be reported while documents are still in their pipelines.
-     */
-    private static ActionListener<Void> releasingOnSuccess(IngestExpansionAccounting expansionAccounting, ActionListener<Void> delegate) {
-        return new ActionListener<>() {
-            @Override
-            public void onResponse(Void unused) {
-                expansionAccounting.decRef();
-                delegate.onResponse(unused);
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                delegate.onFailure(e);
-            }
-        };
     }
 
     /**

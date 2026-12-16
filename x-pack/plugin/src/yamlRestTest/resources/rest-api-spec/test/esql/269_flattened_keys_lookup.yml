@@ -7,8 +7,8 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [ flattened_keys, flattened_key_reads, join_lookup_v12 ]
-      reason: "A name under a flattened column is read from that column"
+          capabilities: [ flattened_keys, join_lookup_v12 ]
+      reason: "A name under a flattened field is a field"
   - do:
       indices.create:
         index: lk
@@ -42,6 +42,14 @@ setup:
 
 ---
 'a key only the lookup index holds':
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ flattened_key_reads ]
+      reason: "A name under a flattened column is read from that column"
   - do:
       esql.query:
         body:
@@ -61,6 +69,14 @@ setup:
 
 ---
 'a key never shadows a mapped field':
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ flattened_key_reads ]
+      reason: "A name under a flattened column is read from that column"
   - do:
       esql.query:
         body:

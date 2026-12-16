@@ -216,6 +216,25 @@ f1         | L            | L
 f2         | null         | null
 ;
 
+// The column [attributes.host] of the main index comes first. Once it is dropped, the name is read from the map that the join
+// brought in.
+readFromTheMapOfALookupIndexAfterDroppingTheColumn
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL before = attributes.host
+| DROP attributes.host
+| EVAL after = attributes.host
+| KEEP id, before, after
+;
+
+id:keyword | before:keyword | after:keyword
+k1         | k              | L
+;
+
 // Under load too, the map in scope answers. The name is not the source field literally named [a.host], which no document has.
 nameUnderARenamedMapIsItsChildUnderLoad
 required_capability: flattened_keys

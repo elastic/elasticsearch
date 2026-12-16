@@ -184,10 +184,14 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
     }
 
-    /** Deposits whose vectors are all their centroid complete the sample without variance: the sum is discarded. */
-    public void testDiscardsASumWithoutVariance() {
+    /**
+     * Deposits that complete the sample without variance, every vector its centroid, have their sum discarded; a flush that
+     * learns W from a full sample itself is not taken. Neither hands off a sum or holds anything.
+     */
+    public void testHandsOffNoSumWithoutVarianceOrOfAFullSampleFlush() {
         AsymmetricHashingQuantizer quantizer = quantizer();
-        int required = randomIntBetween(2 * quantizer.nDims(DIM), 2 * MAX_FLUSH_ROWS);
+        boolean noVariance = randomBoolean();
+        int required = randomIntBetween(2 * quantizer.nDims(DIM), noVariance ? 2 * MAX_FLUSH_ROWS : MAX_FLUSH_ROWS);
         SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
             "f",
             DIM,
@@ -195,128 +199,139 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             (a, sum) -> fail("handed off"),
             NoopCircuitBreaker.INSTANCE
         );
-        for (int deposited = 0; deposited < required;) {
-            Flush flush = Flush.ofCentroid(randomIntBetween(1, Math.min(required - 1, MAX_FLUSH_ROWS)));
-            flush.addTo(accumulator, quantizer);
-            deposited += flush.size();
+        if (noVariance) {
+            for (int deposited = 0; deposited < required;) {
+                Flush flush = Flush.ofCentroid(randomIntBetween(1, Math.min(required - 1, MAX_FLUSH_ROWS)));
+                flush.addTo(accumulator, quantizer);
+                deposited += flush.size();
+            }
+            assertThat("released", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+            Flush.ofRandom(randomIntBetween(1, required - 1)).addTo(accumulator, quantizer);
+            assertThat("discarded", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+        } else {
+            Flush.ofRandom(randomIntBetween(required, 2 * required)).addTo(accumulator, quantizer);
+            assertThat("not taken", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         }
-        assertThat("released", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
-        Flush.ofRandom(randomIntBetween(1, required - 1)).addTo(accumulator, quantizer);
-        assertThat("discarded", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
-    }
-
-    /** A flush that learns W from a full sample itself is not taken. */
-    public void testIgnoresFlushesWithAFullSample() {
-        AsymmetricHashingQuantizer quantizer = quantizer();
-        int required = randomIntBetween(2 * quantizer.nDims(DIM), MAX_FLUSH_ROWS);
-        SecondMomentAccumulator untouched = new SecondMomentAccumulator(
-            "f",
-            DIM,
-            required,
-            (a, sum) -> fail("handed off"),
-            NoopCircuitBreaker.INSTANCE
-        );
-        Flush.ofRandom(randomIntBetween(required, 2 * required)).addTo(untouched, quantizer);
-        assertThat(untouched.ramBytesUsed(), equalTo(SHALLOW_BYTES));
     }
 
     /**
-     * While a batch builds, which is counted in memory, deposits fill the buffer, and are dropped once it is full, without
-     * taking another batch. The batch is then summed along with the buffered rows if they complete the sample, or alone,
-     * leaving them for the next deposit, or discarded and dropped when summed.
+     * While a batch builds, flushes deposit until the buffer is full, or add matrices, and a failed deposit changes nothing;
+     * the batch is then summed, with the rows completing the sample, or dropped if the sample completed or was discarded.
      */
-    public void testDepositsWhileABatchBuildsFillTheBufferAndThenAreDropped() {
+    public void testFlushesContributeWhileABatchBuilds() throws IOException {
         AsymmetricHashingQuantizer quantizer = quantizer();
         List<Completed> completed = new ArrayList<>();
-        // the first batch, under BATCH_ROWS + MAX_FLUSH_ROWS rows, never completes the sample; the buffer may
+        // flushes that learn their own W add matrices while the batch builds, the others deposit
+        boolean matrices = randomBoolean();
+        // the first batch, under BATCH_ROWS + MAX_FLUSH_ROWS rows, never completes the sample; what follows may
         boolean completes = randomBoolean();
-        int required = completes ? randomIntBetween(BATCH_ROWS + MAX_FLUSH_ROWS, BATCH_ROWS + BUFFER_ROWS) : 4 * BUFFER_ROWS;
+        Flush first = Flush.ofRandom(randomIntBetween(BATCH_ROWS / 2, MAX_FLUSH_ROWS));
+        Flush second = Flush.ofRandom(randomIntBetween(BATCH_ROWS / 2, MAX_FLUSH_ROWS));
+        int required = completes == false ? 4 * BUFFER_ROWS
+            : matrices ? first.size() + second.size()
+            : randomIntBetween(BATCH_ROWS + MAX_FLUSH_ROWS, BATCH_ROWS + BUFFER_ROWS);
         SecondMomentAccumulator accumulator = accumulator(required, completed);
+        // a deposit fails before the batch is taken, after zero or one deposits, or while it builds
+        int failingFlush = randomIntBetween(0, 2);
+        List<Flush> flushes = new ArrayList<>();
         int deposited = 0;
         Optional<Batch> batch = Optional.empty();
         while (batch.isEmpty()) {
+            if (flushes.size() == failingFlush) {
+                assertFailedDepositChangesNothing(accumulator, quantizer);
+            }
             Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
             batch = flush.depositIn(accumulator, quantizer);
+            flushes.add(flush);
             deposited += flush.size();
         }
         assertThat(batch.get().size(), equalTo(deposited));
         // the sum is allocated as the first batch is taken
         long building = SHALLOW_BYTES + SUM_BYTES + buildingBytes(batch.get());
         assertThat(accumulator.ramBytesUsed(), equalTo(building));
+        if (failingFlush == 2) {
+            assertFailedDepositChangesNothing(accumulator, quantizer);
+        }
 
         int buffered = 0;
-        while (buffered < (completes ? required - deposited : BUFFER_ROWS)) {
-            Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-            assertThat("one batch builds at a time", flush.depositIn(accumulator, quantizer), isEmpty());
-            buffered = Math.min(buffered + flush.size(), BUFFER_ROWS);
+        if (matrices) {
+            accumulator.addSecondMoment(quantizer, first.secondMoment(quantizer), first.size());
+            assertThat(accumulator.ramBytesUsed(), equalTo(building));
+            accumulator.addSecondMoment(quantizer, second.secondMoment(quantizer), second.size());
+        } else {
+            while (buffered < (completes ? required - deposited : BUFFER_ROWS)) {
+                Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
+                assertThat("one batch builds at a time", flush.depositIn(accumulator, quantizer), isEmpty());
+                buffered = Math.min(buffered + flush.size(), BUFFER_ROWS);
+            }
+            if (completes == false) {
+                assertThat("dropped", Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer), isEmpty());
+            }
+            assertThat(accumulator.ramBytesUsed() - building, greaterThanOrEqualTo(bufferBytes(buffered)));
+            assertThat(accumulator.ramBytesUsed() - building, lessThanOrEqualTo(BUFFER_BYTES));
         }
-        if (completes == false) {
-            assertThat("dropped", Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer), isEmpty());
-        }
-        assertThat(accumulator.ramBytesUsed() - building, greaterThanOrEqualTo(bufferBytes(buffered)));
-        assertThat(accumulator.ramBytesUsed() - building, lessThanOrEqualTo(BUFFER_BYTES));
 
-        if (randomBoolean()) {
+        if (matrices && completes) {
+            assertThat("handed off without waiting for the batch", completed, hasSize(1));
+            assertThat(completed.getFirst().sampleSize(), equalTo(required));
+            assertSecondMomentOf(List.of(first, second), quantizer, completed.getFirst());
+            accumulator.sum(quantizer, batch.get());
+            assertThat("the batch is dropped", completed, hasSize(1));
+        } else if (randomBoolean()) {
             accumulator.discard();
             assertThat("the batch building only", accumulator.ramBytesUsed(), equalTo(building - SUM_BYTES));
             accumulator.sum(quantizer, batch.get());
             assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
             assertThat(Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer), isEmpty());
-            assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
             assertThat(completed, empty());
         } else if (completes) {
             accumulator.sum(quantizer, batch.get());
             assertThat("the completing rows are summed too", completed, hasSize(1));
             assertThat(completed.getFirst().sampleSize(), equalTo(deposited + buffered));
-            assertThat("released", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         } else {
             accumulator.sum(quantizer, batch.get());
             assertThat(completed, empty());
-            assertThat("the full buffer is left", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES + BUFFER_BYTES));
-            Optional<Batch> left = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer);
-            assertThat("taken by the next deposit", left.map(Batch::size), isPresentWith(BUFFER_ROWS));
-            accumulator.sum(quantizer, left.get());
-            assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES));
-            // the dropped rows are not counted
-            int summed = deposited + BUFFER_ROWS;
+            int summed = deposited;
+            if (matrices) {
+                flushes.add(first);
+                flushes.add(second);
+                summed += first.size() + second.size();
+            } else {
+                assertThat("the full buffer is left", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES + BUFFER_BYTES));
+                Optional<Batch> left = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer);
+                assertThat("taken by the next deposit", left.map(Batch::size), isPresentWith(BUFFER_ROWS));
+                accumulator.sum(quantizer, left.get());
+                assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES));
+                // the dropped rows are not counted
+                summed += BUFFER_ROWS;
+            }
             while (completed.isEmpty()) {
                 Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
                 flush.addTo(accumulator, quantizer);
+                flushes.add(flush);
                 summed += flush.size();
             }
             assertThat(completed, hasSize(1));
             assertThat(completed.getFirst().sampleSize(), equalTo(summed));
+            if (matrices) {
+                assertSecondMomentOf(flushes, quantizer, completed.getFirst());
+            }
         }
+        assertThat("released", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
     }
 
-    /** A deposit that fails to read its vectors leaves the accumulator as it was, and usable. */
-    public void testFailedDepositLeavesTheAccumulatorUsable() {
-        AsymmetricHashingQuantizer quantizer = quantizer();
-        Flush first = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-        Flush second = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-        int required = first.size() + second.size();
-        List<Completed> completed = new ArrayList<>();
-        SecondMomentAccumulator accumulator = accumulator(required, completed);
-        boolean firstFirst = randomBoolean();
-        if (firstFirst) {
-            first.addTo(accumulator, quantizer);
-        }
+    /** A deposit that fails to read its vectors leaves the accumulator's memory as it was; its rows are never counted. */
+    private static void assertFailedDepositChangesNothing(SecondMomentAccumulator accumulator, AsymmetricHashingQuantizer quantizer) {
+        Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
         long before = accumulator.ramBytesUsed();
-        int failAt = randomIntBetween(0, second.size() - 1);
-        expectThrows(IOException.class, () -> accumulator.add(quantizer, ord -> {
+        int failAt = randomIntBetween(0, flush.size() - 1);
+        expectThrows(IOException.class, () -> accumulator.deposit(quantizer, ord -> {
             if (ord >= failAt) {
                 throw new IOException("failed to read");
             }
-            return second.vectors()[ord];
-        }, second.size(), ord -> second.centroid()));
+            return flush.vectors()[ord];
+        }, flush.size(), ord -> flush.centroid()));
         assertThat(accumulator.ramBytesUsed(), equalTo(before));
-        if (firstFirst == false) {
-            first.addTo(accumulator, quantizer);
-        }
-        assertThat(completed, empty());
-        second.addTo(accumulator, quantizer);
-        assertThat(completed, hasSize(1));
-        assertThat(completed.getFirst().sampleSize(), equalTo(required));
     }
 
     /** Concurrent flushes whose samples fit the buffer all deposit, and their sum, of all their rows, is handed off once. */
@@ -441,56 +456,6 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat("summed, not buffered", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES));
     }
 
-    /**
-     * A matrix added while a batch builds is summed; if it completes the sample the sum is handed off once and the batch is
-     * dropped when its build ends, otherwise the batch is summed too.
-     */
-    public void testAddingAMatrixWhileABatchBuilds() throws IOException {
-        AsymmetricHashingQuantizer quantizer = quantizer();
-        List<Completed> completed = new ArrayList<>();
-        List<Flush> flushes = new ArrayList<>();
-        Flush first = Flush.ofRandom(randomIntBetween(BATCH_ROWS / 2, MAX_FLUSH_ROWS));
-        Flush second = Flush.ofRandom(randomIntBetween(BATCH_ROWS / 2, MAX_FLUSH_ROWS));
-        boolean completes = randomBoolean();
-        int required = completes ? first.size() + second.size() : 4 * BUFFER_ROWS;
-        SecondMomentAccumulator accumulator = accumulator(required, completed);
-        int deposited = 0;
-        Optional<Batch> batch = Optional.empty();
-        while (batch.isEmpty()) {
-            Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-            batch = flush.depositIn(accumulator, quantizer);
-            flushes.add(flush);
-            deposited += flush.size();
-        }
-        long building = SHALLOW_BYTES + buildingBytes(batch.get());
-
-        accumulator.addSecondMoment(quantizer, first.secondMoment(quantizer), first.size());
-        assertThat(accumulator.ramBytesUsed(), equalTo(building + SUM_BYTES));
-        accumulator.addSecondMoment(quantizer, second.secondMoment(quantizer), second.size());
-        if (completes) {
-            assertThat("handed off without waiting for the batch", completed, hasSize(1));
-            assertThat(completed.getFirst().sampleSize(), equalTo(required));
-            assertSecondMomentOf(List.of(first, second), quantizer, completed.getFirst());
-            accumulator.sum(quantizer, batch.get());
-            assertThat("the batch is dropped", completed, hasSize(1));
-        } else {
-            accumulator.sum(quantizer, batch.get());
-            flushes.add(first);
-            flushes.add(second);
-            int summed = deposited + first.size() + second.size();
-            while (completed.isEmpty()) {
-                Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-                flush.addTo(accumulator, quantizer);
-                flushes.add(flush);
-                summed += flush.size();
-            }
-            assertThat(completed, hasSize(1));
-            assertThat(completed.getFirst().sampleSize(), equalTo(summed));
-            assertSecondMomentOf(flushes, quantizer, completed.getFirst());
-        }
-        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
-    }
-
     /** The breaker holds what the accumulator counts as used, and {@code completedBytes} of sums handed off and not closed. */
     private static void assertReserved(CircuitBreaker breaker, SecondMomentAccumulator accumulator, long completedBytes) {
         assertThat(breaker.getUsed(), equalTo(accumulator.ramBytesUsed() - SHALLOW_BYTES + completedBytes));
@@ -535,33 +500,52 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** A refused reservation discards the accumulator, releasing all it reserved; later flushes add nothing. */
+    /**
+     * A refused reservation, of the sum before any build or of anything later, discards the accumulator, releasing all it
+     * reserved, without tripping the breaker when the share is what refuses; later flushes add nothing.
+     */
     public void testRefusedReservationReleasesEverything() {
         AsymmetricHashingQuantizer quantizer = quantizer();
-        // less than a first batch building needs, so a reservation is refused before the sample completes
-        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS)));
         List<Completed> completed = new ArrayList<>();
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
-            "f",
-            DIM,
-            4 * BUFFER_ROWS,
-            (a, sum) -> completed.add(sum),
-            breaker
-        );
-        while (accumulator.refused() == false) {
-            Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-            if (randomBoolean()) {
-                flush.addTo(accumulator, quantizer);
+        CircuitBreaker breaker;
+        SecondMomentAccumulator accumulator;
+        if (randomBoolean()) {
+            int first = randomIntBetween(1, MAX_FLUSH_ROWS);
+            int second = randomIntBetween(1, MAX_FLUSH_ROWS);
+            int grown = Math.min(BUFFER_ROWS, Math.max(first + second, 2 * first));
+            boolean batch = randomBoolean();
+            // half the limit fits the buffer, with the old one held while it grows, but not the sum on top of it
+            breaker = VectorTestUtils.segmentBuildBreaker(batch ? 2 * (bufferBytes(first) + bufferBytes(grown)) : 2 * SUM_BYTES - 2);
+            accumulator = new SecondMomentAccumulator("f", DIM, first + second, (a, sum) -> completed.add(sum), breaker);
+            if (batch) {
+                assertThat(Flush.ofRandom(first).depositIn(accumulator, quantizer), isEmpty());
+                assertThat("refused as the batch is taken", Flush.ofRandom(second).depositIn(accumulator, quantizer), isEmpty());
             } else {
+                Flush flush = Flush.ofRandom(first);
                 accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
             }
-            assertReserved(breaker, accumulator, 0);
+            assertThat(accumulator.refused(), is(true));
+            assertThat(breaker.getTrippedCount(), equalTo(0L));
+        } else {
+            // less than a first batch building needs, so a reservation is refused before the sample completes
+            breaker = VectorTestUtils.segmentBuildBreaker(randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS)));
+            accumulator = new SecondMomentAccumulator("f", DIM, 4 * BUFFER_ROWS, (a, sum) -> completed.add(sum), breaker);
+            while (accumulator.refused() == false) {
+                Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
+                if (randomBoolean()) {
+                    flush.addTo(accumulator, quantizer);
+                } else {
+                    accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
+                }
+                assertReserved(breaker, accumulator, 0);
+            }
         }
         assertThat(completed, empty());
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         assertThat(breaker.getUsed(), equalTo(0L));
         Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).addTo(accumulator, quantizer);
         assertThat("discarded", breaker.getUsed(), equalTo(0L));
+        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
     }
 
     /**
@@ -612,40 +596,5 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(breaker.getTrippedCount(), equalTo(0L));
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         assertThat(breaker.getUsed(), equalTo(others));
-    }
-
-    /**
-     * The sum is reserved up front, when a batch is taken or a matrix added, so it is refused in that call, before any
-     * build, and leaves nothing reserved.
-     */
-    public void testSumIsRefusedUpFront() {
-        AsymmetricHashingQuantizer quantizer = quantizer();
-        int first = randomIntBetween(1, MAX_FLUSH_ROWS);
-        int second = randomIntBetween(1, MAX_FLUSH_ROWS);
-        int grown = Math.min(BUFFER_ROWS, Math.max(first + second, 2 * first));
-        boolean batch = randomBoolean();
-        // half the limit fits the buffer, with the old one held while it grows, but not the sum on top of it
-        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(
-            batch ? 2 * (bufferBytes(first) + bufferBytes(grown)) : 2 * SUM_BYTES - 2
-        );
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
-            "f",
-            DIM,
-            first + second,
-            (a, sum) -> fail("handed off"),
-            breaker
-        );
-        if (batch) {
-            assertThat(Flush.ofRandom(first).depositIn(accumulator, quantizer), isEmpty());
-            assertThat(Flush.ofRandom(second).depositIn(accumulator, quantizer), isEmpty());
-        } else {
-            Flush flush = Flush.ofRandom(first);
-            float[] secondMoment = flush.secondMoment(quantizer);
-            accumulator.addSecondMoment(quantizer, secondMoment, flush.size());
-        }
-        assertThat(accumulator.refused(), is(true));
-        assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
-        assertThat(breaker.getUsed(), equalTo(0L));
-        assertThat(breaker.getTrippedCount(), equalTo(0L));
     }
 }

@@ -119,15 +119,14 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
         boolean interceptedCcsRequest
     ) {
         this.originalQuery = Objects.requireNonNull(originalQuery, "original query must not be null");
-        // No need to copy the map here since this is only called internally. We can safely assume that the caller will not modify the map.
         this.inferenceResultsMap = inferenceResultsMap;
         this.inferenceInfoFuture = inferenceInfoFuture;
         this.interceptedCcsRequest = interceptedCcsRequest;
     }
 
     /**
-     * Returns coordinator inference results for query capture, keyed by cluster and inference endpoint.
-     * An empty map means no results are available. The returned map is an unmodifiable view, and the results must be treated as read-only.
+     * Returns inference results.
+     * The returned map is an unmodifiable view, and the results must be treated as read-only.
      */
     public Map<FullyQualifiedInferenceId, InferenceResults> getInferenceResults() {
         return inferenceResultsMap == null ? Map.of() : Collections.unmodifiableMap(inferenceResultsMap);

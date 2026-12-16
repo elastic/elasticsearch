@@ -503,6 +503,19 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
+    /** An ordinary column's decoder takes a level above the maximum for a value, as before. */
+    public void testOrdinaryColumnsDoNotCheckTheMaximum() throws IOException {
+        int[] levels = { 0, 1, 2, 0, 1, 2, 3, 0 };
+        DefinitionLevelDecoder checking = newDecoder(levels, 2, false);
+        DefinitionLevelDecoder ordinary = new DefinitionLevelDecoder();
+        ordinary.init(encode(levels, 2, false), 2, false);
+        WordMask nulls = new WordMask();
+        nulls.reset(levels.length);
+        assertEquals(3, ordinary.readBatch(levels.length, nulls, 0));
+        nulls.reset(levels.length);
+        expectThrows(IllegalArgumentException.class, () -> checking.readBatch(levels.length, nulls, 0));
+    }
+
     /** A header of packed levels that says more groups than the page can hold, also where the byte count wraps around. */
     public void testPackedRunLongerThanThePageIsRefused() {
         byte[] wrapsNegative = { (byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08, 0, 0, 0 };
@@ -534,6 +547,12 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
 
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, int threshold, boolean withLengthPrefix)
         throws IOException {
+        DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
+        decoder.init(encode(defs, maxDefLevel, withLengthPrefix), maxDefLevel, threshold, withLengthPrefix);
+        return decoder;
+    }
+
+    private static ByteBuffer encode(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
         int bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (
@@ -559,10 +578,7 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
             } else {
                 buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
             }
-
-            DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
-            decoder.init(buf, maxDefLevel, threshold, withLengthPrefix);
-            return decoder;
+            return buf;
         }
     }
 

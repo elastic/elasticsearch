@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -28,6 +29,7 @@ import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * The lifecycle gate over {@link CsvFormatReader}'s mutable state — the CSV/TSV twin of
@@ -153,7 +155,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             "wither(s) "
                 + undeclared
                 + " with no declared lifecycle: decide how it treats state — SHARES_COUNTERS (all ordinary withers)"
-                + " or IDENTITY_NO_COPY (returns this) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
+                + " or IDENTITY_NO_COPY (returns this) or REFUSES (throws) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
                 + " add a pin to the status-snapshot suite",
             undeclared.isEmpty()
         );
@@ -168,6 +170,10 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
             if (lifecycle == WitherLifecycle.REFUSES) {
+                Object[] args = sampleArgsFor(m.getName()).getFirst();
+                Throwable refusal = expectThrows(InvocationTargetException.class, () -> m.invoke(receiver, args)).getCause();
+                assertThat(refusal, instanceOf(UnsupportedOperationException.class));
+                assertThat(refusal.getMessage(), containsString("[items]"));
                 continue;
             }
             Object product = invokeForcingACopy(m, receiver, lifecycle);
@@ -214,13 +220,6 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
     public void testEmptyConfigReturnsTheSameInstance() {
         CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
         assertSame(receiver, receiver.withConfigTrackingConsumedKeys(Map.of()).value());
-    }
-
-    public void testExpansionIsRefused() {
-        CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     /**
@@ -296,6 +295,9 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
             case "withPruningConditions" -> List.<Object[]>of(new Object[] { List.of() });
             case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
+            case "withExpansion" -> List.<Object[]>of(
+                new Object[] { DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())) }
+            );
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

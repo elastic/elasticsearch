@@ -241,99 +241,20 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
     }
 
-    public void testPruneKeepsOnlyTheNamedChildren() {
-        DatasetField meta = DatasetField.struct(
-            "meta",
-            true,
-            Map.of("code", DatasetField.value("code", DataType.KEYWORD, true), "note", DatasetField.value("note", DataType.KEYWORD, true))
-        );
-        DatasetField element = DatasetField.struct(
-            "e",
-            true,
-            Map.of(
-                "sku",
-                DatasetField.value("sku", DataType.KEYWORD, true),
-                "qty",
-                DatasetField.value("qty", DataType.INTEGER, true),
-                "meta",
-                meta
-            )
-        );
+    /** A child is named by its path below the field, through structs; a value keeps its own name. */
+    public void testLeaves() {
+        DatasetField code = DatasetField.value("code", DataType.KEYWORD, true);
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code));
+        DatasetField element = DatasetField.struct("e", true, Map.of("sku", LONG_VALUE.withName("sku"), "meta", meta));
         DatasetField items = DatasetField.list("items", true, element);
+        assertThat(items.leaves(), equalTo(Map.of("_element.meta.code", code, "_element.sku", LONG_VALUE.withName("sku"))));
+        assertThat(items.leaves().keySet(), contains("_element.meta.code", "_element.sku"));
+        assertThat(element.leaves().keySet(), contains("meta.code", "sku"));
 
-        DatasetField pruned = items.prune(List.of("_element.sku", "_element.meta.code"));
-
-        assertThat(pruned.name(), equalTo("items"));
-        assertThat(pruned.kind(), equalTo(DatasetField.Kind.LIST));
-        assertThat(pruned.leaves().keySet(), contains("_element.meta.code", "_element.sku"));
-        assertThat(pruned.leaves().get("_element.sku"), equalTo(DatasetField.value("sku", DataType.KEYWORD, true)));
-    }
-
-    public void testPruneKeepsEverythingBelowANamedChild() {
-        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("meta", meta)));
-        assertThat(items.prune(List.of("_element.meta")), equalTo(items));
-        assertThat(items.prune(List.of("_element")), equalTo(items));
-    }
-
-    public void testPruneToNothingKeepsAListsElement() {
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
-        );
-        DatasetField pruned = items.prune(List.of());
-        assertThat(pruned.element().kind(), equalTo(DatasetField.Kind.STRUCT));
-        assertTrue(pruned.element().children().isEmpty());
-        assertTrue(pruned.leaves().isEmpty());
-    }
-
-    public void testPruneAMap() {
-        DatasetField attrs = DatasetField.map(
-            "attrs",
-            true,
-            DatasetField.value("k", DataType.KEYWORD, false),
-            DatasetField.struct("v", true, Map.of("code", DatasetField.value("code", DataType.LONG, true)))
-        );
+        DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), meta);
         assertThat(attrs.leaves().keySet(), contains("_key", "_value.code"));
-        DatasetField keys = attrs.prune(List.of("_key"));
-        assertThat(keys.leaves().keySet(), contains("_key"));
-        assertNull(keys.value());
-    }
-
-    public void testPruneMatchesAChildNameThatHoldsADot() {
-        DatasetField element = DatasetField.struct(
-            "e",
-            true,
-            Map.of("a.b", DatasetField.value("a.b", DataType.LONG, true), "c", DatasetField.value("c", DataType.LONG, true))
-        );
-        DatasetField items = DatasetField.list("items", true, element);
-        assertThat(items.prune(List.of("_element.a.b")).leaves().keySet(), contains("_element.a.b"));
-    }
-
-    public void testPruneAListOfValues() {
-        DatasetField tags = DatasetField.list("tags", true, DatasetField.value("e", DataType.KEYWORD, true));
-        assertThat(tags.prune(List.of("_element")), equalTo(tags));
-        assertThat(tags.prune(List.of()), equalTo(tags));
-        assertThat(tags.leaves().keySet(), contains("_element"));
-    }
-
-    public void testPruneRefusesAnUnknownPath() {
-        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("meta", meta)));
-        for (String unknown : List.of("_element.sku", "_element.meta.sku", "_element.meta.code.x", "meta", "_element.met")) {
-            Exception e = expectThrows(IllegalArgumentException.class, () -> items.prune(List.of("_element.meta.code", unknown)));
-            assertThat(e.getMessage(), equalTo("field [items] has nothing at [" + unknown + "]"));
-        }
-    }
-
-    /** {@code a.b} names the child with the dot in its name, and {@code a.c} the one inside {@code a}. */
-    public void testPruneWhenADottedNameStartsLikeAStruct() {
-        DatasetField a = DatasetField.struct("a", true, Map.of("c", DatasetField.value("c", DataType.LONG, true)));
-        DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
-        assertThat(element.prune(List.of("a.b")).leaves().keySet(), contains("a.b"));
-        assertThat(element.prune(List.of("a.c")).leaves().keySet(), contains("a.c"));
-        assertThat(element.prune(List.of("a.b", "a.c")), equalTo(element));
+        assertThat(DatasetField.list("tags", true, LONG_VALUE).leaves().keySet(), contains("_element"));
+        assertTrue(LONG_VALUE.leaves().isEmpty());
     }
 
     public void testLeavesWithOnePathAreRefused() {

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
@@ -23,11 +24,11 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -225,7 +226,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         FormatReadContext context = FormatReadContext.builder().projectedColumns(List.of("v")).batchSize(1024).build();
         try (
             CloseableIterator<Page> pages = new ParquetFormatReader(blockFactory).read(
-                ElementLeavesTests.storageObject(file.data()),
+                ExpansionPlanTests.storageObject(file.data()),
                 context
             )
         ) {
@@ -266,30 +267,42 @@ public class ChildPageReaderTests extends ListReadTestCase {
         assertThat(e.getMessage(), containsString("column [items.qty]: cannot read [long] as [unsigned_long]"));
     }
 
-    public void testBitPackedRepetitionLevelsAreRefused() {
+    public void testBitPackedLevelsAreRefused() {
+        assertLevelsRefused("repetition", Encoding.BIT_PACKED, Encoding.RLE);
+        assertLevelsRefused("definition", Encoding.RLE, Encoding.BIT_PACKED);
+    }
+
+    private void assertLevelsRefused(String levels, Encoding repetition, Encoding definition) {
         DataPageV1 page = v1(reps(0), defs(4), 1);
-        DataPage bitPacked = new DataPageV1(
-            page.getBytes(),
-            1,
-            page.getUncompressedSize(),
-            statistics(),
-            Encoding.BIT_PACKED,
-            Encoding.RLE,
-            Encoding.PLAIN
-        );
+        int size = page.getUncompressedSize();
+        DataPage bitPacked = new DataPageV1(page.getBytes(), 1, size, statistics(), repetition, definition, Encoding.PLAIN);
         try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", null)) {
             assertEquals(
-                "Cannot read [items.x] in file [" + FILE + "]: its repetition levels use the unsupported encoding [BIT_PACKED]",
+                "Cannot read [items.x] in file [" + FILE + "]: its " + levels + " levels use the unsupported encoding [BIT_PACKED]",
                 expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
             );
         }
     }
 
-    private Plan plan(File file, DatasetField... read) {
-        return ElementLeaves.resolve(file.schema(), request(read), FILE, warnings);
+    public void testReadFailureNamesTheChildAndTheFile() {
+        InputStream broken = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("broken");
+            }
+        };
+        DataPage page = new DataPageV1(BytesInput.from(broken, 8), 1, 8, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", null)) {
+            Exception e = expectThrows(Exception.class, x::readPage);
+            assertThat(e.getMessage(), containsString("Failed to read the levels of [items.x] in [" + FILE + "]"));
+        }
     }
 
-    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, Plan referenceOf) {
+    private ExpansionPlan plan(File file, DatasetField... read) {
+        return ExpansionPlan.resolve(file.schema(), request(read), FILE).plan();
+    }
+
+    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, ExpansionPlan referenceOf) {
         return new ChildPageReader(pages, leaf, name, FILE, breaker, referenceOf);
     }
 
@@ -302,7 +315,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             List<Object> out = new ArrayList<>();
             ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, null);
             try (pages; PageColumnReader values = new PageColumnReader(pages, leaf, info, name, null, null, warnings::add)) {
-                for (int count = values.entriesLeftInPage(); count > 0; count = values.entriesLeftInPage()) {
+                for (int count = values.positionsLeftInPage(); count > 0; count = values.positionsLeftInPage()) {
                     try (Block block = values.readBatch(count, blockFactory)) {
                         out.addAll(values(block));
                     }
@@ -313,7 +326,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
     }
 
     /** What each entry of the reference is: {@code row} starts a row, {@code none} is no element, {@code null} a null one. */
-    private List<String> entries(File file, Plan plan) throws IOException {
+    private List<String> entries(File file, ExpansionPlan plan) throws IOException {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
             try (ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", plan)) {

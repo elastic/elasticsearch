@@ -1068,21 +1068,13 @@ public class IndicesService extends AbstractLifecycleComponent
         final RetentionLeaseSyncer retentionLeaseSyncer,
         final DiscoveryNode localNode,
         @Nullable final DiscoveryNode sourceNode,
-        long clusterStateVersion,
-        int localRecoveryRetries
+        long clusterStateVersion
     ) throws IOException {
         Objects.requireNonNull(retentionLeaseSyncer);
         ensureChangesAllowed();
         IndexService indexService = indexService(shardRouting.index());
         assert indexService != null;
-        IndexShard indexShard = indexService.createShard(
-            shardRouting,
-            localNode,
-            sourceNode,
-            globalCheckpointSyncer,
-            retentionLeaseSyncer,
-            localRecoveryRetries
-        );
+        IndexShard indexShard = indexService.createShard(shardRouting, localNode, sourceNode, globalCheckpointSyncer, retentionLeaseSyncer);
         indexShard.addShardFailureCallback(onShardFailure);
 
         throttlingRecoveryService.enqueue(projectId, recoveryListener, indexShard, indexService.getMetadata(), listener -> {

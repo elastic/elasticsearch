@@ -1341,8 +1341,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 retentionLeaseSyncer,
                 state.nodes().getLocalNode(),
                 sourceNode,
-                state.version(),
-                inFlightTicket.localRecoveryRetries()
+                state.version()
             );
             listener.onResponse(true);
         } catch (ShardLockObtainFailedException e) {
@@ -2301,7 +2300,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
          * @param targetNode             the node where this shard will be recovered
          * @param sourceNode             the source node to recover this shard from (it might be null)
          * @param clusterStateVersion    the cluster state version in which the shard was created
-         * @param localRecoveryRetries   how many times this shard's recovery has already failed and been retried locally
          * @throws IOException if an I/O exception occurs when creating the shard
          */
         void createShard(
@@ -2315,8 +2313,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             RetentionLeaseSyncer retentionLeaseSyncer,
             DiscoveryNode targetNode,
             @Nullable DiscoveryNode sourceNode,
-            long clusterStateVersion,
-            int localRecoveryRetries
+            long clusterStateVersion
         ) throws IOException;
 
         /**

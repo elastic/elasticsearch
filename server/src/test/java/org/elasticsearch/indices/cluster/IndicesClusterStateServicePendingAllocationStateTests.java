@@ -208,7 +208,8 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         deterministicTaskQueue.runAllRunnableTasks();
 
         assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(1));
+        // Local recovery retries are no longer tracked, so RecoveryState.getLocalRetries() is always 0.
+        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(0));
         // InFlight is held through recovery
         assertTrue(isInFlight(shardRouting));
         assertThat(indicesService.createShardCalls.get(), equalTo(createsBefore + 1));
@@ -219,30 +220,26 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertTrue(isAttemptConcluded(shardRouting));
     }
 
-    public void testConsecutiveRetriesIncrementLocalRetries() {
+    public void testConsecutiveRetriesIncrementAwaitingRecoveryRetryCount() {
         ShardRouting shardRouting = applyInitializingPrimary();
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(0));
 
         indicesService.failRecoveryViaListener(RETRY);
         assertThat(awaitingRecoveryRetryCount(shardRouting), equalTo(1));
         deterministicTaskQueue.runAllRunnableTasks();
         shardRouting = indicesService.getShardOrNull(shardRouting.shardId()).routingEntry();
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(1));
 
         indicesService.failRecoveryViaListener(RETRY);
         assertThat(awaitingRecoveryRetryCount(shardRouting), equalTo(2));
         deterministicTaskQueue.runAllRunnableTasks();
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(2));
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
 
-    public void testNewAllocationAfterRetryResetsLocalRetriesToZero() {
+    public void testNewAllocationAfterRetryIsRecreatedUnderNewAllocationId() {
         ShardRouting shardRouting = applyInitializingPrimary();
         indicesService.failRecoveryViaListener(RETRY);
         deterministicTaskQueue.runAllRunnableTasks();
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(1));
 
-        // New allocation id → context cleared; cluster-state create owns recreate with localRecoveryRetries=0.
+        // New allocation id → context cleared; cluster-state create owns the recreate.
         ShardRouting newAllocation = TestShardRouting.newShardRouting(
             shardRouting.shardId(),
             shardRouting.currentNodeId(),
@@ -252,7 +249,6 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertFalse(newAllocation.isSameAllocation(shardRouting));
         applyState(stateWithShardRouting(newAllocation));
 
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(0));
         assertThat(
             indicesService.getShardOrNull(shardRouting.shardId()).routingEntry().allocationId(),
             equalTo(newAllocation.allocationId())
@@ -415,10 +411,11 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertTrue(isAwaitingRecoveryRetry(shardRouting));
         assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
 
-        // Intervening cluster-state apply may recreate; context supplies localRecoveryRetries.
+        // Intervening cluster-state apply may recreate; context (not the retry applier) owns this create.
         applyState(ClusterState.builder(state).version(state.version() + 1).build());
         assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));
-        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(1));
+        // Local recovery retries are no longer tracked, so RecoveryState.getLocalRetries() is always 0.
+        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(0));
         assertThat(indicesService.createShardCalls.get(), equalTo(createsAfterFail + 1));
         assertTrue(isInFlight(shardRouting));
 
@@ -1405,7 +1402,8 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertNotNull(recreated);
         assertThat(recreated.routingEntry().relocatingNodeId(), nullValue());
         assertThat(recreated.routingEntry().allocationId(), equalTo(clearedRelocating.allocationId()));
-        assertThat(recreated.recoveryState().getLocalRetries(), equalTo(1));
+        // Local recovery retries are no longer tracked, so RecoveryState.getLocalRetries() is always 0.
+        assertThat(recreated.recoveryState().getLocalRetries(), equalTo(0));
         assertFalse(isAwaitingRecoveryRetry(shardRouting));
     }
 
@@ -1488,7 +1486,8 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         final var recreated = indicesService.getShardOrNull(replacement.shardId());
         assertNotNull(recreated);
         assertTrue(recreated.routingEntry().isSameAllocation(replacement));
-        assertThat(recreated.recoveryState().getLocalRetries(), equalTo(1));
+        // Local recovery retries are no longer tracked, so RecoveryState.getLocalRetries() is always 0.
+        assertThat(recreated.recoveryState().getLocalRetries(), equalTo(0));
         assertFalse(isAwaitingRecoveryRetry(replacement));
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
@@ -2078,8 +2077,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
             RetentionLeaseSyncer retentionLeaseSyncer,
             DiscoveryNode targetNode,
             DiscoveryNode sourceNode,
-            long clusterStateVersion,
-            int localRecoveryRetries
+            long clusterStateVersion
         ) throws IOException {
             createShardCalls.incrementAndGet();
             lastRecoveryListener = recoveryListener;
@@ -2101,8 +2099,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
                 retentionLeaseSyncer,
                 targetNode,
                 sourceNode,
-                clusterStateVersion,
-                localRecoveryRetries
+                clusterStateVersion
             );
         }
 

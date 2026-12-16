@@ -310,11 +310,10 @@ public abstract class AbstractIndicesClusterStateServiceTestCase extends ESTestC
             final RetentionLeaseSyncer retentionLeaseSyncer,
             final DiscoveryNode targetNode,
             final DiscoveryNode sourceNode,
-            long clusterStateVersion,
-            int localRecoveryRetries
+            long clusterStateVersion
         ) throws IOException {
             failRandomly();
-            RecoveryState recoveryState = new RecoveryState(shardRouting, targetNode, sourceNode, localRecoveryRetries);
+            RecoveryState recoveryState = new RecoveryState(shardRouting, targetNode, sourceNode);
             MockIndexService indexService = indexService(recoveryState.getShardId().getIndex());
             MockIndexShard indexShard = indexService.createShard(shardRouting);
             indexShard.recoveryState = recoveryState;

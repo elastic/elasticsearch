@@ -133,8 +133,7 @@ public class IndicesLifecycleListenerSingleNodeTests extends ESSingleNodeTestCas
                 localNode,
                 null,
                 IndexShardTestCase.NOOP_GCP_SYNCER,
-                RetentionLeaseSyncer.EMPTY,
-                0
+                RetentionLeaseSyncer.EMPTY
             );
             IndexShardTestCase.updateRoutingEntry(shard, newRouting);
             assertEquals(5, counter.get());
@@ -187,8 +186,7 @@ public class IndicesLifecycleListenerSingleNodeTests extends ESSingleNodeTestCas
                 localNode,
                 null,
                 IndexShardTestCase.NOOP_GCP_SYNCER,
-                RetentionLeaseSyncer.EMPTY,
-                0
+                RetentionLeaseSyncer.EMPTY
             );
             IndexShardTestCase.updateRoutingEntry(shard, newRouting);
             shard.markAsRecovering("store");
@@ -265,8 +263,7 @@ public class IndicesLifecycleListenerSingleNodeTests extends ESSingleNodeTestCas
                 getInstanceFromNode(ClusterService.class).localNode(),
                 null,
                 IndexShardTestCase.NOOP_GCP_SYNCER,
-                RetentionLeaseSyncer.EMPTY,
-                0
+                RetentionLeaseSyncer.EMPTY
             );
 
             // When the shard close is queued, the index close must stay pending until the queued task runs, whether or not the hook has

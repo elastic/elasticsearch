@@ -86,7 +86,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -208,12 +207,14 @@ public class ParquetListExpandTests extends ESTestCase {
         assertThat(String.join(";", warnings), not(containsString("items")));
     }
 
-    /** Every row group has the null elements, and the list is named once. */
-    public void testNullElementsAreWarnedAboutOnce() throws IOException {
-        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(null, new Elem(1L, "a")));
+    /** A null element is a row with null children, in every row group, and nothing warns. */
+    public void testNullElementsGiveRows() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(new Elem(1L, "a"), null, new Elem(2L, "b")));
         byte[] file = write("standard", rows, 5, 5, i -> "c");
-        assertEquals(Collections.nCopies(20, "1"), read(reader(X), storage(file), context(List.of("items.x"), 7)));
-        assertEquals(List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"), warnings);
+        List<String> perRow = List.of("c,1", "c,null", "c,2");
+        List<String> expected = Collections.nCopies(20, perRow).stream().flatMap(List::stream).toList();
+        assertEquals(expected, read(reader(X), storage(file), context(List.of("code", "items.x"), 7)));
+        assertEquals(List.of(), warnings);
     }
 
     /** A child the file's element lacks is null and warned about as a missing column is; a field nobody asked for is unread. */
@@ -616,7 +617,7 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** Rows of only null elements, split over batches or ending at a page end: each still gives its one row, with its other columns. */
+    /** Rows of only null elements, split over batches or ending at a page end: a row for each element, with its other columns. */
     public void testRowOfNullElementsOverSeveralBatches() throws IOException {
         List<List<Elem>> rows = List.of(
             Arrays.asList(null, null),
@@ -625,21 +626,18 @@ public class ParquetListExpandTests extends ESTestCase {
             Arrays.asList(new Elem(2L, "b"), null, null)
         );
         List<String> columns = List.of("id", "items.x");
-        assertEquals(List.of("0,null", "1,1", "2,null", "3,2"), expected(rows, columns, i -> true));
+        assertEquals(List.of("0,null", "0,null", "1,1", "2,null", "3,2", "3,null", "3,null"), expected(rows, columns, i -> true));
         for (int pageRows : new int[] { 1, 20_000 }) {
             byte[] file = write("standard", rows, pageRows, 4, i -> "c" + i);
             for (int batchSize : new int[] { 1, 2 }) {
                 warnings.clear();
                 assertEquals(expected(rows, columns, i -> true), read(reader(X), storage(file), context(columns, batchSize)));
-                assertEquals(
-                    List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"),
-                    warnings
-                );
+                assertEquals(List.of(), warnings);
             }
         }
     }
 
-    /** The last rows a limit fetches hold only null elements, which give their row only once the list has ended. */
+    /** A limit that ends inside a row of null elements: each of them is a row. */
     public void testLimitEndsOnARowOfNullElements() throws IOException {
         List<List<Elem>> rows = new ArrayList<>();
         for (int i = 0; i < 500; i++) {
@@ -911,6 +909,19 @@ public class ParquetListExpandTests extends ESTestCase {
             }
         }
 
+        // The second child is not asked for.
+        for (String name : List.of("items", "items.x", "items.s")) {
+            SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
+            try (DynamicThreshold threshold = new DynamicThreshold(name, ElementType.LONG, true, false, channel)) {
+                FormatReader sorted = reader(X).withDynamicThreshold(threshold);
+                IllegalStateException refused = expectThrows(
+                    IllegalStateException.class,
+                    () -> sorted.read(storage(file), context(List.of("id", "items.x"), 4))
+                );
+                assertEquals("a sort's threshold on [" + name + "] cannot be pushed to a read that expands it", refused.getMessage());
+            }
+        }
+
         ParquetMetadata footer;
         try (ParquetFileReader fileReader = openFile(file)) {
             footer = fileReader.getFooter();
@@ -942,6 +953,18 @@ public class ParquetListExpandTests extends ESTestCase {
         FormatReader reader = reader(X).withPushedFilter(new ParquetPushedExpressions(List.of(condition)));
         List<String> expected = List.of("0,0", "1,1", "2,2");
         assertEquals(expected, read(reader, storage(file), context(List.of("items.x", "items.meta.flag"), 4)));
+
+        // A file without that column: it is missing, as any column can be, and is no child of the list.
+        String without =
+            "message m { optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } } }";
+        byte[] lacking = writeSchema(
+            without,
+            10,
+            10,
+            (g, i) -> g.addGroup("items").addGroup("list").addGroup("element").add("x", (long) i)
+        );
+        List<String> nulls = IntStream.range(0, 10).mapToObj(i -> i + ",null").toList();
+        assertEquals(nulls, read(reader, storage(lacking), context(List.of("items.x", "items.meta.flag"), 4)));
     }
 
     /** A condition on a child must not be decided by the statistics of a top-level column that has the child's name. */
@@ -1029,12 +1052,10 @@ public class ParquetListExpandTests extends ESTestCase {
             if (keep.test(i) == false) {
                 continue;
             }
-            List<Elem> elements = new ArrayList<>(rows.get(i) == null ? List.of() : rows.get(i));
-            elements.removeIf(Objects::isNull);
-            if (elements.isEmpty()) {
-                elements.add(new Elem(null, null));
-            }
-            for (Elem element : elements) {
+            // A null or empty list is one entry without an element, and reads like a null element.
+            List<Elem> entries = rows.get(i) == null || rows.get(i).isEmpty() ? Arrays.asList((Elem) null) : rows.get(i);
+            for (Elem entry : entries) {
+                Elem element = entry == null ? new Elem(null, null) : entry;
                 List<String> values = new ArrayList<>();
                 for (String column : columns) {
                     values.add(switch (column) {

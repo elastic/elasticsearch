@@ -166,7 +166,7 @@ final class PageColumnReader implements Releasable {
     @Nullable
     private IntegerDictionaryIds lastIds;
 
-    private final DefinitionLevelDecoder defDecoder = new DefinitionLevelDecoder();
+    private final DefinitionLevelDecoder defDecoder;
     private final PlainValueDecoder plainDecoder = new PlainValueDecoder();
     private final DictionaryValueDecoder dictDecoder = new DictionaryValueDecoder();
     private ValuesReader fallbackReader;
@@ -218,19 +218,45 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
-        this(pageReader, descriptor, info, String.join(".", descriptor.getPath()), rowRanges, coercionWarnings, informationalWarningSink);
+        this(
+            pageReader,
+            descriptor,
+            info,
+            String.join(".", descriptor.getPath()),
+            rowRanges,
+            coercionWarnings,
+            informationalWarningSink,
+            new DefinitionLevelDecoder()
+        );
     }
 
-    /** As above, naming the column {@code name} rather than by its path in the file. */
-    PageColumnReader(
+    /**
+     * A reader of a child of a list, named as a query names it. Its definition levels are checked against the maximum: a level
+     * above it would bind the next value to an entry that has none.
+     */
+    static PageColumnReader ofListChild(
+        PageReader pageReader,
+        ColumnDescriptor descriptor,
+        ColumnInfo info,
+        String name,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink
+    ) {
+        DefinitionLevelDecoder levels = DefinitionLevelDecoder.checking(name);
+        return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink, levels);
+    }
+
+    private PageColumnReader(
         PageReader pageReader,
         ColumnDescriptor descriptor,
         ColumnInfo info,
         String name,
         @Nullable RowRanges rowRanges,
         @Nullable SkipWarnings coercionWarnings,
-        @Nullable Consumer<String> informationalWarningSink
+        @Nullable Consumer<String> informationalWarningSink,
+        DefinitionLevelDecoder defDecoder
     ) {
+        this.defDecoder = defDecoder;
         this.pageReader = pageReader;
         this.descriptor = descriptor;
         this.info = info;

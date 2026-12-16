@@ -60,7 +60,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         );
         assertEquals(Arrays.asList(1L, 2L, null, null, null, null, 4L), readChild(file, value("qty", DataType.LONG)));
         assertEquals(
-            List.of("row", "", "row none", "row none", "row", "row none null", ""),
+            List.of("row", "", "row none", "row none", "row", "row none", ""),
             entries(file, plan(file, value("qty", DataType.LONG)))
         );
     }
@@ -94,7 +94,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             List<Object> row = new ArrayList<>();
             for (int e = between(1, 6); e > 0; e--) {
                 boolean nullElement = nullElements && between(0, 9) == 0;
-                marks.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none null" : ""));
+                marks.add((row.isEmpty() ? "row" : "") + (nullElement ? (row.isEmpty() ? " " : "") + "none" : ""));
                 Long value = nullElement ? null : (long) values.size();
                 values.add(value);
                 row.add(nullElement ? null : Map.of("qty", value));
@@ -123,7 +123,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             Arrays.asList((Object) null),
             null
         );
-        assertEquals(List.of("row", "", "", "row", "row none null", "row none"), entries(file, plan(file)));
+        assertEquals(List.of("row", "", "", "row", "row none", "row none"), entries(file, plan(file)));
     }
 
     public void testEntriesOfAnInnerListInLongPages() throws IOException {
@@ -168,18 +168,18 @@ public class ChildPageReaderTests extends ListReadTestCase {
             try (
                 MissingElements missing = MissingElements.of(plan(), breaker);
                 ChildPageReader pages = childPages(pages(first, next), info.descriptor(), "items.x", missing);
-                PageColumnReader values = new PageColumnReader(pages, info.descriptor(), info, "items.x", null, null, warnings::add);
+                PageColumnReader values = PageColumnReader.ofListChild(pages, info.descriptor(), info, "items.x", null, warnings::add);
                 Block block = values.readBatch(5, blockFactory)
             ) {
                 assertEquals(Arrays.asList(1L, 2L, 3L, null, 4L), values(block));
                 List<Boolean> starts = new ArrayList<>();
-                List<Boolean> nulls = new ArrayList<>();
+                List<Boolean> none = new ArrayList<>();
                 for (int i = 0; i < 5; i++) {
                     starts.add(pages.rowStarts().get(i));
-                    nulls.add(missing.isNullElement(i));
+                    none.add(missing.isMissing(i));
                 }
                 assertEquals(List.of(true, false, false, false, true), starts);
-                assertEquals(List.of(false, false, false, true, false), nulls);
+                assertEquals(List.of(false, false, false, true, false), none);
             }
         }
     }
@@ -193,7 +193,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             assertTrue(page.getFirstRowIndex().isPresent());
             try (
                 ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", DefinitionLevels.IGNORED);
-                PageColumnReader values = new PageColumnReader(pages, info.descriptor(), info, "items.x", null, null, warnings::add)
+                PageColumnReader values = PageColumnReader.ofListChild(pages, info.descriptor(), info, "items.x", null, warnings::add)
             ) {
                 values.skipRows(3);
                 try (Block block = values.readBatch(2, blockFactory)) {
@@ -404,6 +404,33 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return (DataPageV2) v2(reps, defs, 1);
     }
 
+    /** The values of a child are read by the column reader, which refuses such a level too, also where it only skips. */
+    public void testDefinitionLevelAboveTheMaximumInAChildsValuesIsRefused() {
+        int[] reps = new int[16];
+        int[] defs = new int[16];
+        Arrays.fill(defs, VALUE);
+        defs[9] = VALUE + 1;
+        ColumnInfo info = plan().reference();
+        for (boolean v2 : new boolean[] { false, true }) {
+            for (boolean skip : new boolean[] { false, true }) {
+                DataPage page = v2 ? v2(reps, defs, 1) : v1(reps, defs, 1);
+                try (
+                    ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", DefinitionLevels.IGNORED);
+                    PageColumnReader values = PageColumnReader.ofListChild(pages, info.descriptor(), info, "items.x", null, warnings::add)
+                ) {
+                    Exception e = expectThrows(IllegalArgumentException.class, () -> {
+                        if (skip) {
+                            values.skipRows(16);
+                        } else {
+                            values.readBatch(16, blockFactory).close();
+                        }
+                    });
+                    assertEquals("definition levels of [items.x]: level [5] is outside [0, 4]", e.getMessage());
+                }
+            }
+        }
+    }
+
     /** A page that is cut off, or whose levels are said to be longer than it is. */
     public void testTruncatedPageIsRefused() {
         byte[] tooLong = new byte[8];
@@ -476,7 +503,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return onRowGroup(file.data(), rowGroup -> {
             List<Object> out = new ArrayList<>();
             ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, DefinitionLevels.IGNORED);
-            try (pages; PageColumnReader values = new PageColumnReader(pages, leaf, info, name, null, null, warnings::add)) {
+            try (pages; PageColumnReader values = PageColumnReader.ofListChild(pages, leaf, info, name, null, warnings::add)) {
                 for (int count = values.positionsLeftInPage(); count > 0; count = values.positionsLeftInPage()) {
                     try (Block block = values.readBatch(count, blockFactory)) {
                         out.addAll(values(block));
@@ -487,7 +514,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         });
     }
 
-    /** What each entry of the reference is: {@code row} starts a row, {@code none} is no element, {@code null} a null one. */
+    /** What each entry of the reference is: {@code row} starts a row, {@code none} has no element. */
     private List<String> entries(File file, ExpansionPlan plan) throws IOException {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
@@ -506,9 +533,6 @@ public class ChildPageReaderTests extends ListReadTestCase {
                         }
                         if (missing.isMissing(i)) {
                             marks.add("none");
-                        }
-                        if (missing.isNullElement(i)) {
-                            marks.add("null");
                         }
                         out.add(String.join(" ", marks));
                     }

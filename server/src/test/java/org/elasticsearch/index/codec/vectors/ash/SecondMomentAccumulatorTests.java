@@ -607,4 +607,48 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         assertThat(breaker.getUsed(), equalTo(others));
     }
+
+    /**
+     * A flush that learns its own W reserves the sum before its training, so half the breaker's limit need only fit the sum
+     * while the whole limit fits both: it starts the sum and learns the W {@link AsymmetricHashingQuantizer#train} learns.
+     */
+    public void testFlushThatLearnsItsOwnWReservesTheSumBeforeItsTraining() {
+        AsymmetricHashingQuantizer unrestricted = quantizer();
+        int nDims = unrestricted.nDims(DIM);
+        Flush flush = Flush.planted(VectorTestUtils.plantedSubspace(random(), DIM, nDims), randomIntBetween(2 * nDims, MAX_FLUSH_ROWS));
+        long training = AsymmetricHashingQuantizer.trainingBytes(flush.size(), DIM, nDims, unrestricted.trainingSize(flush.size(), DIM), 0);
+        // half the limit fits the sum but not the training on top of it, the whole limit both
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(2 * (SUM_BYTES + training) - 2);
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            0.5f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            null,
+            breaker
+        );
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            "f",
+            DIM,
+            MAX_FLUSH_ROWS + 1,
+            (a, sum) -> fail("handed off"),
+            breaker
+        );
+
+        AsymmetricHashingQuantizer.TrainedProjection trained = flush.trainIn(accumulator, quantizer, ord -> flush.vectors()[ord]);
+        AsymmetricHashingQuantizer.TrainedProjection expected;
+        try {
+            expected = unrestricted.train(ord -> flush.vectors()[ord], flush.size(), DIM, ord -> flush.centroid());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        assertThat(trained.wT(), equalTo(expected.wT()));
+        assertThat(accumulator.refused(), is(false));
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
+        assertThat("the sum is started", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES));
+        assertThat(breaker.getUsed(), equalTo(SUM_BYTES));
+    }
 }

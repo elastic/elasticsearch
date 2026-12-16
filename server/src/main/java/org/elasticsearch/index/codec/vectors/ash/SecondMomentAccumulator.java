@@ -37,10 +37,11 @@ import java.util.function.BiConsumer;
  * that ends after the sum completed or was discarded is dropped. The flush that completes the sum hands it off, unless it
  * has no variance.
  * <p>
- * The sum, from the first batch taken or matrix added, the buffer and a batch building are reserved on the breaker before
- * they are allocated. A handed-off sum keeps its reservation until closed; {@link #discard} releases the rest, a batch
- * building when its build ends. A reservation that would take the breaker beyond {@link #MAX_BREAKER_SHARE} of its limit,
- * or that the breaker refuses, discards the accumulator, which stays {@link #refused}; the flush trains as without it.
+ * The sum, from the first batch taken or the first flush that learns its own W, which {@link #reserveSumFor reserves} it
+ * before its training, the buffer and a batch building are reserved on the breaker before they are allocated. A handed-off
+ * sum keeps its reservation until closed; {@link #discard} releases the rest, a batch building when its build ends. A
+ * reservation that would take the breaker beyond {@link #MAX_BREAKER_SHARE} of its limit, or that the breaker refuses,
+ * discards the accumulator, which stays {@link #refused}; the flush trains as without it.
  */
 public final class SecondMomentAccumulator implements Accountable {
 
@@ -262,6 +263,33 @@ public final class SecondMomentAccumulator implements Accountable {
             taken = next;
         }
         handOff(complete);
+    }
+
+    /**
+     * Allocates the sum, reserving it if it isn't yet, for a flush that learns its own W from {@code sampleSize} rows to
+     * {@link #addSecondMoment add} its matrix to, unless the sum was already handed off or discarded, or the flush learns W
+     * from a full sample itself.
+     *
+     * @return whether the sum is allocated for the flush to add its matrix to
+     */
+    boolean reserveSumFor(int sampleSize) {
+        if (done || sampleSize >= requiredSampleSize) {
+            return false;
+        }
+        synchronized (mutex) {
+            if (done) {
+                return false;
+            }
+            try {
+                if (reserve(sumBytesToAllocate()) == false) {
+                    return false;
+                }
+                allocateSum();
+                return true;
+            } finally {
+                updateRamBytesUsed();
+            }
+        }
     }
 
     /**

@@ -477,9 +477,10 @@ public final class AsymmetricHashingQuantizer {
         }
         int nDims = nDims(originalDim);
         int trainingSize = trainingSize(count, originalDim);
+        boolean adds = accumulator.reserveSumFor(trainingSize);
         try (Releasable ignored = reserve(trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations), "ash_train")) {
             TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
-            if (AshUtils.trace(sample.secondMoment(), originalDim) > 0) {
+            if (adds && AshUtils.trace(sample.secondMoment(), originalDim) > 0) {
                 accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());
             }
             return learnedOrSeeded(sample, vectors, count, centroids, originalDim);

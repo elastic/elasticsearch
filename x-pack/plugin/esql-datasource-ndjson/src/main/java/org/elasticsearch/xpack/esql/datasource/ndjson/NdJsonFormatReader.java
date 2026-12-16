@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.datasources.spi.TextObjectCheck;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 
@@ -49,6 +50,7 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -406,7 +408,9 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         InputStream stream = openForSchemaInference(object, skipFirstLine, schemaSampleBytes);
         boolean drain = false;
         try {
-            CountingInputStream counted = new CountingInputStream(stream);
+            CountingInputStream counted = new CountingInputStream(
+                skipFirstLine ? stream : TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes)
+            );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
             NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
@@ -638,7 +642,9 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         // A failure aborts it: the rest of the range is not part of the sample.
         boolean drain = false;
         try {
-            CountingInputStream counted = new CountingInputStream(stream);
+            CountingInputStream counted = new CountingInputStream(
+                TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes)
+            );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
             NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(

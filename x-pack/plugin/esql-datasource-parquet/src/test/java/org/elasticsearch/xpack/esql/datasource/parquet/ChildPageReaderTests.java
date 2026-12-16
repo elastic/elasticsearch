@@ -147,6 +147,36 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /** The second page starts in the middle of a row, so only its third entry starts one. */
+    public void testRowGoesOnInTheNextPage() {
+        int nullElement = VALUE - 2;
+        ColumnInfo info = plan().reference();
+        for (boolean v2 : new boolean[] { false, true }) {
+            int[] firstReps = reps(0, 1);
+            int[] firstDefs = defs(VALUE, VALUE);
+            int[] nextReps = reps(1, 1, 0);
+            int[] nextDefs = defs(VALUE, nullElement, VALUE);
+            DataPage first = v2 ? v2(firstReps, firstDefs, 1) : v1(firstReps, firstDefs, 1);
+            DataPage next = v2 ? v2(nextReps, nextDefs, 3) : v1(nextReps, nextDefs, 3);
+            try (
+                MissingElements missing = MissingElements.of(plan(), breaker);
+                ChildPageReader pages = childPages(pages(first, next), info.descriptor(), "items.x", missing);
+                PageColumnReader values = new PageColumnReader(pages, info.descriptor(), info, "items.x", null, null, warnings::add);
+                Block block = values.readBatch(5, blockFactory)
+            ) {
+                assertEquals(Arrays.asList(1L, 2L, 3L, null, 4L), values(block));
+                List<Boolean> starts = new ArrayList<>();
+                List<Boolean> nulls = new ArrayList<>();
+                for (int i = 0; i < 5; i++) {
+                    starts.add(pages.rowStarts().get(i));
+                    nulls.add(missing.isNullElement(i));
+                }
+                assertEquals(List.of(true, false, false, false, true), starts);
+                assertEquals(List.of(false, false, false, true, false), nulls);
+            }
+        }
+    }
+
     /** A page of a file with page indexes says which row it starts at, which is no position among its entries. */
     public void testFirstRowOfAPageIsNotAPosition() {
         ColumnInfo info = plan().reference();

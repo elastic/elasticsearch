@@ -47,7 +47,7 @@ final class ChildPageReader implements PageReader, Releasable {
     private final DefinitionLevels definitionLevels;
 
     private final Levels rows = new Levels();
-    private final Levels entries = new Levels();
+    private final Entries entries;
 
     /** @param definitionLevels gets the definition levels of each page that is read */
     ChildPageReader(
@@ -65,6 +65,7 @@ final class ChildPageReader implements PageReader, Releasable {
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.definitionLevels = definitionLevels;
+        this.entries = descriptor.getMaxRepetitionLevel() > 1 ? new EntriesAroundAnInnerList() : new Entries();
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -159,23 +160,17 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private void readLevels(int count, ByteBuffer repetitionLevels, ByteBuffer definitions, boolean lengthPrefixed) {
         int maxRep = descriptor.getMaxRepetitionLevel();
-        // In an inner list, a level above 1 continues an element's inner list and is no entry of the expanded one.
-        boolean inInnerList = maxRep > 1;
         rows.init(repetitionLevels, maxRep, 1, lengthPrefixed);
-        if (inInnerList) {
-            entries.init(repetitionLevels, maxRep, 2, lengthPrefixed);
-        }
+        entries.startPage(repetitionLevels, maxRep, lengthPrefixed);
         definitionLevels.startPage(definitions, descriptor.getMaxDefinitionLevel(), lengthPrefixed);
         for (int left = count; left > 0; left -= CHUNK) {
             int chunk = Math.min(CHUNK, left);
             rows.read(chunk);
-            if (inInnerList) {
-                entries.read(chunk);
-            }
+            entries.readChunk(chunk);
             definitionLevels.readChunk(chunk);
             for (int w = 0, at = 0; at < chunk; w++, at += 64) {
                 int bits = Math.min(64, chunk - at);
-                long entry = inInnerList ? entries.word(w) : -1L >>> -bits;
+                long entry = entries.word(w, bits);
                 rowStarts.appendSelected(rows.word(w), entry);
                 definitionLevels.append(w, entry);
             }
@@ -209,6 +204,39 @@ final class ChildPageReader implements PageReader, Releasable {
 
         /** Takes the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
         void append(int word, long entries);
+    }
+
+    /** Which levels are entries of the list: all of them. */
+    private static class Entries {
+
+        void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {}
+
+        void readChunk(int levels) {}
+
+        /** The {@code index}th 64 levels of the chunk, of which it has {@code count}. */
+        long word(int index, int count) {
+            return -1L >>> -count;
+        }
+    }
+
+    /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
+    private static final class EntriesAroundAnInnerList extends Entries {
+        private final Levels levels = new Levels();
+
+        @Override
+        void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {
+            levels.init(repetitionLevels, maxRepLevel, 2, lengthPrefixed);
+        }
+
+        @Override
+        void readChunk(int count) {
+            levels.read(count);
+        }
+
+        @Override
+        long word(int index, int count) {
+            return levels.word(index);
+        }
     }
 
     /** A run over one page's levels that marks the ones below a threshold. */

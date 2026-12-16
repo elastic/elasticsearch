@@ -17,7 +17,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberType;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -1244,12 +1246,26 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /**
-     * A coerced empty string with no {@code null_value} inside an array records a null slot in the row path's offsets sidecar,
-     * which the columnar sidecar cannot emit, so it falls back to the row path.
-     */
-    public void testEmptyStringWithOffsetsBailsOutOfColumnarPath() throws IOException {
+    /** From {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} a coerced empty string in an array takes no offsets slot. */
+    public void testEmptyStringWithOffsets() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "long").endObject()),
+            multiValueColumnarSettings(),
+            batch(
+                "empty strings in arrays",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"\",\"5\"]}"),
+                doc("d2", 2L, "{\"f\":[\"\"]}"),
+                doc("d3", 3L, "{\"f\":[\"7\",\"\",\"8\"]}"),
+                doc("d4", 4L, "{\"f\":[\"1\",\"2\"]}")
+            )
+        );
+    }
+
+    /** Before that version a coerced empty string in an array takes an offsets slot the batch cannot write, so it falls back. */
+    public void testEmptyStringWithOffsetsBailsOutOfColumnarPathOnLegacyIndex() throws IOException {
         final var mapperService = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             multiValueColumnarSettings(),
             mapping(b -> b.startObject(FIELD).field("type", "long").endObject())
         );

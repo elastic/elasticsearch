@@ -16,6 +16,8 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -264,11 +266,7 @@ public class DateFieldMapperColumnarCompatibilityTests extends AbstractColumnarM
         );
     }
 
-    /**
-     * As {@link #testMultiValue}, for a null value. A null makes the column a UNION rather than a
-     * plain STRING, which the same kind switch rejects.
-     */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement null date values; UNION columns fall back to the row path")
+    /** A null makes the column a UNION rather than a plain STRING; with {@code null_value} the null reads as that date. */
     public void testNullValue() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "date").field("null_value", "2024-01-01T00:00:00.000Z").endObject()),
@@ -280,6 +278,114 @@ public class DateFieldMapperColumnarCompatibilityTests extends AbstractColumnarM
                 doc("d2", 2L, "{\"f\":null}"),
                 doc("d3", 3L, "{}")
             )
+        );
+    }
+
+    /** Without {@code null_value} a null is the field being absent, whatever mix of strings and epoch numbers the chunk holds. */
+    public void testNullWithoutNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "date").endObject()),
+            columnarSettings(),
+            batch(
+                "nulls with strings and epochs",
+                1L,
+                doc("d1", 1L, "{\"f\":\"2024-05-01T00:00:00.000Z\"}"),
+                doc("d2", 2L, "{\"f\":null}"),
+                doc("d3", 3L, "{\"f\":1714521600000}"),
+                doc("d4", 4L, "{}")
+            ),
+            batch("only nulls", 1L, doc("d1", 1L, "{\"f\":null}"), doc("d2", 2L, "{}"))
+        );
+    }
+
+    /** Each scalar kind datesFromUnion accepts beside a null; epoch_second longs go through the format parser. */
+    public void testNullBesideEachScalarKind() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "date").field("format", "epoch_millis").endObject()),
+            columnarSettings(),
+            batch(
+                "small and large epochs",
+                1L,
+                doc("d1", 1L, "{\"f\":5}"),
+                doc("d2", 2L, "{\"f\":null}"),
+                doc("d3", 3L, "{\"f\":1705320000000}")
+            )
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "date").field("format", "epoch_second").endObject()),
+            columnarSettings(),
+            batch("epoch_second with null", 1L, doc("d1", 1L, "{\"f\":1705320000}"), doc("d2", 2L, "{\"f\":null}"), doc("d3", 3L, "{}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "date").field("format", "yyyy-MM-dd").endObject()),
+            columnarSettings(),
+            batch("custom format with null", 1L, doc("d1", 1L, "{\"f\":\"2024-03-21\"}"), doc("d2", 2L, "{\"f\":null}"))
+        );
+    }
+
+    /** A bare null is absent in every index version, so datesFromUnion needs no version check. */
+    public void testNullOnLegacyIndex() throws IOException {
+        assertColumnarMatchesXContent(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            mapping(b -> b.startObject(FIELD).field("type", "date").endObject()),
+            columnarSettings(),
+            batch(
+                "nulls on a legacy index",
+                1L,
+                doc("d1", 1L, "{\"f\":\"2024-05-01T00:00:00.000Z\"}"),
+                doc("d2", 2L, "{\"f\":null}"),
+                doc("d3", 3L, "{\"f\":1714521600000}")
+            )
+        );
+    }
+
+    /** Time series is not a strict columnar mode, so nulls are not dropped there, yet a bare null must still match the row path. */
+    public void testNullInTimeSeriesMode() throws IOException {
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "date").field("null_value", randomBoolean() ? "2024-01-01T00:00:00.000Z" : null).endObject();
+        }),
+            tsdbSettings(),
+            batch(
+                "null in time series",
+                1L,
+                doc(
+                    TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A),
+                    ST_ROUTING,
+                    ST_TSID,
+                    1L,
+                    "{\"@timestamp\":" + ST_TS_A + ",\"f\":\"2024-05-01T00:00:00.000Z\"}"
+                ),
+                doc(
+                    TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_B),
+                    ST_ROUTING,
+                    ST_TSID,
+                    2L,
+                    "{\"@timestamp\":" + ST_TS_B + ",\"f\":null}"
+                )
+            )
+        );
+    }
+
+    /** A fractional number has no date reading in the batch path, so a UNION that holds one falls back. */
+    public void testFractionalNumberInUnionBailsOut() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "date").endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":null}", "{\"f\":1.5}"));
+    }
+
+    /** Arrays in a UNION column, like fractional epochs, are still left to the row path. */
+    public void testArrayInUnionBailsOut() throws IOException {
+        final var mapperService = createMapperService(
+            multiValueColumnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "date").endObject())
+        );
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":null}", "{\"f\":[\"2024-05-01T00:00:00.000Z\"]}")
         );
     }
 

@@ -3058,7 +3058,8 @@ public class NumberFieldMapper extends FieldMapper {
                 coerce(),
                 ctx.recycler(),
                 nullSortableLong,
-                recordsOffsets,
+                // Where nulls are dropped, an empty-string element takes no offsets slot on the row path either.
+                recordsOffsets && ColumnarNullPolicy.dropsNulls(indexSettings) == false,
                 ctx::addResource,
                 malformedDocs
             );

@@ -46,6 +46,7 @@ import org.elasticsearch.index.fielddata.plain.SortedNumericIndexFieldData;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocValuesFieldFactory;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -890,7 +891,12 @@ public class UnsignedLongFieldMapper extends FieldMapper {
             case EscfColumnKind.ARRAY -> switch (source.leafValueKind()) {
                 case EscfColumnKind.LONG -> shiftedFromLongs(source, ctx.recycler());
                 case EscfColumnKind.DOUBLE -> shiftedFromDoubles(source, ctx.recycler());
-                case EscfColumnKind.STRING -> shiftedFromStrings(source, ctx.recycler(), recordsOffsets);
+                case EscfColumnKind.STRING -> shiftedFromStrings(
+                    source,
+                    ctx.recycler(),
+                    // Where nulls are dropped, an empty-string element takes no offsets slot on the row path either.
+                    recordsOffsets && ColumnarNullPolicy.dropsNulls(indexSettings) == false
+                );
                 default -> throw new UnsupportedOperationException(
                     Strings.format(
                         "mapColumnBatch: ESCF array element kind [%s] is not yet supported for field [%s]",

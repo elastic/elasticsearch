@@ -35,11 +35,8 @@ import java.util.function.ToDoubleFunction;
 import java.util.function.ToIntFunction;
 
 /**
- * Publishes which search nodes and copies have not reported demand or capacity, and how far measured demand sits from an equal split.
- * <p>
- * One update is given to every gauge and recorded once. A newer update waits until every gauge has recorded, so they describe the
- * same moment. Coverage is counted for the whole cluster. Deflection is reported for each search node that has at least one copy
- * with its own demand.
+ * Publishes which search nodes and copies have not reported demand or capacity, and how far each search node's demand sits from an
+ * equal split.
  */
 public class SearchLoadMetrics {
 
@@ -50,8 +47,13 @@ public class SearchLoadMetrics {
     public static final String COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME =
         "es.allocator.search_load.input_coverage.copies_without_measured_demand.current";
     public static final String SHARDS_MISSING_DEMAND_METRIC_NAME = "es.allocator.search_load.input_coverage.shards_missing_demand.current";
-    public static final String ARS_DEFLECTION_CPU_METRIC_NAME = "es.allocator.search_load.ars_deflection.cpu.current";
-    public static final String ARS_DEFLECTION_THREADS_METRIC_NAME = "es.allocator.search_load.ars_deflection.threads.current";
+    // The deflection metrics are twofold, one for the net sum (where positive and negative deflection of each search copy cancels out
+    // for a node), and the absolute sum, an indication of how skewed the current allocation is based on search load
+    public static final String ARS_DEFLECTION_CPU_NET_METRIC_NAME = "es.allocator.search_load.ars_deflection.cpu.net.current";
+    public static final String ARS_DEFLECTION_CPU_ABSOLUTE_METRIC_NAME = "es.allocator.search_load.ars_deflection.cpu.absolute.current";
+    public static final String ARS_DEFLECTION_THREADS_NET_METRIC_NAME = "es.allocator.search_load.ars_deflection.threads.net.current";
+    public static final String ARS_DEFLECTION_THREADS_ABSOLUTE_METRIC_NAME =
+        "es.allocator.search_load.ars_deflection.threads.absolute.current";
 
     private final ClusterService clusterService;
     private final AtomicReference<ClusterInfo> latestClusterInfo = new AtomicReference<>();
@@ -59,8 +61,10 @@ public class SearchLoadMetrics {
     private final AtomicReference<InputCoverage> pendingCopiesWithMeasuredDemand = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingCopiesWithoutMeasuredDemand = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingShardsMissingDemand = new AtomicReference<>();
-    private final AtomicReference<InputCoverage> pendingCpuDeflection = new AtomicReference<>();
-    private final AtomicReference<InputCoverage> pendingThreadsDeflection = new AtomicReference<>();
+    private final AtomicReference<InputCoverage> pendingCpuNetDeflection = new AtomicReference<>();
+    private final AtomicReference<InputCoverage> pendingCpuAbsoluteDeflection = new AtomicReference<>();
+    private final AtomicReference<InputCoverage> pendingThreadsNetDeflection = new AtomicReference<>();
+    private final AtomicReference<InputCoverage> pendingThreadsAbsoluteDeflection = new AtomicReference<>();
 
     public SearchLoadMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
         this.clusterService = clusterService;
@@ -90,18 +94,30 @@ public class SearchLoadMetrics {
             this::recordShardsMissingDemand
         );
         meterRegistry.registerDoubleAsyncGauge(
-            ARS_DEFLECTION_CPU_METRIC_NAME,
-            "How far this search node's measured CPU demand is from an equal split of each shard. Positive means adaptive "
-                + "replica selection is sending this node less CPU than an equal share.",
-            "vCPU",
-            this::recordCpuDeflection
+            ARS_DEFLECTION_CPU_NET_METRIC_NAME,
+            "How far this search node's CPU demand sits from an equal split. "
+                + "Positive means adaptive replica selection is sending the node less than an equal share.",
+            "1",
+            this::recordCpuNetDeflection
         );
         meterRegistry.registerDoubleAsyncGauge(
-            ARS_DEFLECTION_THREADS_METRIC_NAME,
-            "How far this search node's measured thread demand is from an equal split of each shard. Positive means adaptive "
-                + "replica selection is sending this node fewer threads than an equal share.",
-            "threads",
-            this::recordThreadsDeflection
+            ARS_DEFLECTION_CPU_ABSOLUTE_METRIC_NAME,
+            "The absolute sum of this node's CPU deflection.",
+            "1",
+            this::recordCpuAbsoluteDeflection
+        );
+        meterRegistry.registerDoubleAsyncGauge(
+            ARS_DEFLECTION_THREADS_NET_METRIC_NAME,
+            "How far this search node's thread demand sits from an equal split. "
+                + "Positive means adaptive replica selection is sending the node less than an equal share.",
+            "1",
+            this::recordThreadsNetDeflection
+        );
+        meterRegistry.registerDoubleAsyncGauge(
+            ARS_DEFLECTION_THREADS_ABSOLUTE_METRIC_NAME,
+            "The absolute sum of this node's threads deflection.",
+            "1",
+            this::recordThreadsAbsoluteDeflection
         );
     }
 
@@ -123,8 +139,10 @@ public class SearchLoadMetrics {
             || pendingCopiesWithMeasuredDemand.get() != null
             || pendingCopiesWithoutMeasuredDemand.get() != null
             || pendingShardsMissingDemand.get() != null
-            || pendingCpuDeflection.get() != null
-            || pendingThreadsDeflection.get() != null) {
+            || pendingCpuNetDeflection.get() != null
+            || pendingCpuAbsoluteDeflection.get() != null
+            || pendingThreadsNetDeflection.get() != null
+            || pendingThreadsAbsoluteDeflection.get() != null) {
             return;
         }
         final ClusterInfo clusterInfo = latestClusterInfo.getAndSet(null);
@@ -136,8 +154,10 @@ public class SearchLoadMetrics {
         pendingCopiesWithMeasuredDemand.set(coverage);
         pendingCopiesWithoutMeasuredDemand.set(coverage);
         pendingShardsMissingDemand.set(coverage);
-        pendingCpuDeflection.set(coverage);
-        pendingThreadsDeflection.set(coverage);
+        pendingCpuNetDeflection.set(coverage);
+        pendingCpuAbsoluteDeflection.set(coverage);
+        pendingThreadsNetDeflection.set(coverage);
+        pendingThreadsAbsoluteDeflection.set(coverage);
     }
 
     /**
@@ -147,8 +167,8 @@ public class SearchLoadMetrics {
      *     <li>Search nodes that have not reported capacity</li>
      *     <li>Active search copies that have reported their own demand, and active search copies that have not</li>
      *     <li>Shards that have not reported any demand</li>
-     *     <li>For each search node with at least one copy that has reported its own demand, it also records how far that demand
-     *     sits from an equal split</li>
+     *     <li>For each search node with at least one active search copy, how far its measured demand sits from an equal split, as a
+     *     fraction of the share allocated to that node</li>
      * </ol>
      * A relocating search copy is counted on the node it is leaving.
      */
@@ -170,23 +190,29 @@ public class SearchLoadMetrics {
             if (nodeSearchCapacities.containsKey(routingNode.nodeId()) == false) {
                 nodesMissingCapacity++;
             }
+            ArsDeflectionSum nodeDeflection = null;
             for (ShardRouting shardRouting : routingNode) {
                 if (shardRouting.active() == false || shardRouting.role() != ShardRouting.Role.SEARCH_ONLY) {
                     continue;
+                }
+                if (nodeDeflection == null) {
+                    nodeDeflection = new ArsDeflectionSum();
+                    deflection.put(routingNode.nodeId(), nodeDeflection);
                 }
                 final ShardId shardId = shardRouting.shardId();
                 // A shard that has not reported demand is counted once, however many search copies it has.
                 if (perShardDemands.containsKey(shardId) == false) {
                     shardsMissingDemand.add(shardId);
                 }
+                final SearchCopyDemand share = RoutingAllocation.perReplicaDemand(metadata, perShardDemands, shardId);
+                nodeDeflection.addAllocatedShare(share);
                 final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(routingNode.nodeId(), shardId));
                 if (measured == null) {
                     copiesWithoutMeasuredDemand++;
                     continue;
                 }
                 copiesWithMeasuredDemand++;
-                deflection.computeIfAbsent(routingNode.nodeId(), ignored -> new ArsDeflectionSum())
-                    .add(RoutingAllocation.perReplicaDemand(metadata, perShardDemands, shardId), measured);
+                nodeDeflection.addMeasuredGap(share, measured);
             }
         }
 
@@ -210,16 +236,39 @@ public class SearchLoadMetrics {
 
     /** How far the copies that have reported demand on one node currently sit from an equal split. */
     private static final class ArsDeflectionSum {
-        private double cpu;
-        private double threads;
+        private double netCpu;
+        private double netThreads;
+        private double absoluteCpu;
+        private double absoluteThreads;
+        private double allocatedCpu;
+        private double allocatedThreads;
 
-        private void add(SearchCopyDemand share, SearchCopyDemand measured) {
-            cpu += share.cpuDemand() - measured.cpuDemand();
-            threads += share.threadDemand() - measured.threadDemand();
+        private void addAllocatedShare(SearchCopyDemand share) {
+            allocatedCpu += share.cpuDemand();
+            allocatedThreads += share.threadDemand();
+        }
+
+        private void addMeasuredGap(SearchCopyDemand share, SearchCopyDemand measured) {
+            final double cpuGap = share.cpuDemand() - measured.cpuDemand();
+            final double threadGap = share.threadDemand() - measured.threadDemand();
+            netCpu += cpuGap;
+            netThreads += threadGap;
+            absoluteCpu += Math.abs(cpuGap);
+            absoluteThreads += Math.abs(threadGap);
         }
 
         private ArsDeflection toDeflection() {
-            return new ArsDeflection(cpu, threads);
+            return new ArsDeflection(
+                fraction(netCpu, allocatedCpu),
+                fraction(netThreads, allocatedThreads),
+                fraction(absoluteCpu, allocatedCpu),
+                fraction(absoluteThreads, allocatedThreads)
+            );
+        }
+
+        /** A node whose allocated share is zero publishes zero for both the net and the absolute. */
+        private static double fraction(double numerator, double allocatedShare) {
+            return allocatedShare == 0d ? 0d : numerator / allocatedShare;
         }
     }
 
@@ -244,13 +293,23 @@ public class SearchLoadMetrics {
     }
 
     // visible for testing
-    final void recordCpuDeflection(DoubleAsyncMeasurement measurement) {
-        recordDeflectionForEachNode(pendingCpuDeflection, measurement, ArsDeflection::cpu);
+    final void recordCpuNetDeflection(DoubleAsyncMeasurement measurement) {
+        recordDeflectionForEachNode(pendingCpuNetDeflection, measurement, ArsDeflection::netCpu);
     }
 
     // visible for testing
-    final void recordThreadsDeflection(DoubleAsyncMeasurement measurement) {
-        recordDeflectionForEachNode(pendingThreadsDeflection, measurement, ArsDeflection::threads);
+    final void recordCpuAbsoluteDeflection(DoubleAsyncMeasurement measurement) {
+        recordDeflectionForEachNode(pendingCpuAbsoluteDeflection, measurement, ArsDeflection::absoluteCpu);
+    }
+
+    // visible for testing
+    final void recordThreadsNetDeflection(DoubleAsyncMeasurement measurement) {
+        recordDeflectionForEachNode(pendingThreadsNetDeflection, measurement, ArsDeflection::netThreads);
+    }
+
+    // visible for testing
+    final void recordThreadsAbsoluteDeflection(DoubleAsyncMeasurement measurement) {
+        recordDeflectionForEachNode(pendingThreadsAbsoluteDeflection, measurement, ArsDeflection::absoluteThreads);
     }
 
     private void recordCount(AtomicReference<InputCoverage> pending, LongAsyncMeasurement measurement, ToIntFunction<InputCoverage> value) {
@@ -287,15 +346,15 @@ public class SearchLoadMetrics {
     }
 
     /**
-     * How completely search demand and capacity were reported, and how far each search node that has reported demand sits from an
-     * equal split.
+     * How completely search demand and capacity were reported, and how far each search node that has an active search copy sits
+     * from an equal split.
      *
      * @param nodesMissingCapacity        search nodes that have not reported their capacity
      * @param copiesWithMeasuredDemand    active search copies that have reported their own demand
      * @param copiesWithoutMeasuredDemand active search copies that have not reported their own demand
      * @param shardsMissingDemand         shards that have a started search copy and have not reported any demand, so those copies are
      *                                    charged zero
-     * @param arsDeflection               deflection by node, for nodes with at least one measured copy
+     * @param arsDeflection               deflection by node, for each search node that has at least one active search copy
      */
     public record InputCoverage(
         int nodesMissingCapacity,
@@ -314,18 +373,25 @@ public class SearchLoadMetrics {
     }
 
     /**
-     * How far one search node's measured demand is from an equal split of each shard. A positive value means adaptive replica
-     * selection is sending this node less than an equal share. Copies that have not reported their own demand are left out.
+     * How far one search node's demand sits from an equal split.
+     * Net is the sum of each measured search copy's deflection.
+     * Absolute is the absolute sum of each measured search copy's deflection.
+     * Both of these values are normalised by the sum of every active search copy on the node, including copies that have not reported
+     * their own demand.
      *
-     * @param cpu     how far this search node's measured CPU demand is from an equal split of each shard. Positive means adaptive
-     *                replica selection is sending this node less CPU than an equal share
-     * @param threads how far this search node's measured thread demand is from an equal split of each shard. Positive means
-     *                adaptive replica selection is sending this node fewer threads than an equal share
+     * @param netCpu          how far this node's CPU demand sits from an equal split, as a fraction of the CPU share allocated to
+     *                        it. Positive means adaptive replica selection is sending the node less than an equal share
+     * @param netThreads      how far this node's thread demand sits from an equal split, as a fraction of the thread share
+     *                        allocated to it. Positive means adaptive replica selection is sending the node less than an equal share
+     * @param absoluteCpu     how large this node's CPU gaps are in total, as a fraction of the CPU share allocated to it
+     * @param absoluteThreads how large this node's thread gaps are in total, as a fraction of the thread share allocated to it
      */
-    public record ArsDeflection(double cpu, double threads) {
+    public record ArsDeflection(double netCpu, double netThreads, double absoluteCpu, double absoluteThreads) {
         public ArsDeflection {
-            assert Double.isFinite(cpu) : "cpu deflection must be finite: " + cpu;
-            assert Double.isFinite(threads) : "thread deflection must be finite: " + threads;
+            assert Double.isFinite(netCpu) : "net cpu deflection must be finite: " + netCpu;
+            assert Double.isFinite(netThreads) : "net thread deflection must be finite: " + netThreads;
+            assert Double.isFinite(absoluteCpu) : "absolute cpu deflection must be finite: " + absoluteCpu;
+            assert Double.isFinite(absoluteThreads) : "absolute thread deflection must be finite: " + absoluteThreads;
         }
     }
 }

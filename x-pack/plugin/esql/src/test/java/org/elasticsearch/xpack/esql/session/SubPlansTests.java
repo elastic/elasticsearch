@@ -538,7 +538,8 @@ public class SubPlansTests extends ESTestCase {
 
     /**
      * Runs a sub-plan as the session does: its result goes to its own join, and each sub-plan that shares it gets a page of its own
-     * on the same blocks. Every page is made before the first join sees the result, which it may release.
+     * on the same blocks. Every page is made, and held where the test releases it, before the first join sees the result, which it
+     * may release or fail on.
      */
     private void runShared(SubPlans subPlans, SubPlans.SubPlan subPlan, int value) {
         LocalRelation result = result(subPlan.plan(), value);
@@ -546,13 +547,14 @@ public class SubPlansTests extends ESTestCase {
         for (int b = 0; b < page.getBlockCount(); b++) {
             sharedBlocks.add(page.getBlock(b));
         }
-        List<Page> copies = new ArrayList<>();
+        SubPlanJoin.ResultContext context = context(page);
+        List<SubPlanJoin.ResultContext> sharedContexts = new ArrayList<>();
         for (int i = 0; i < subPlan.sharedWith().size(); i++) {
-            copies.add(page.shallowCopy());
+            sharedContexts.add(context(page.shallowCopy()));
         }
-        subPlans.complete(subPlan.id(), result, context(page));
-        for (int i = 0; i < copies.size(); i++) {
-            subPlans.shareResult(subPlan.sharedWith().get(i), subPlan.plan(), Source.EMPTY, context(copies.get(i)));
+        subPlans.complete(subPlan.id(), result, context);
+        for (int i = 0; i < sharedContexts.size(); i++) {
+            subPlans.shareResult(subPlan.sharedWith().get(i), Source.EMPTY, sharedContexts.get(i));
         }
     }
 

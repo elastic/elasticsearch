@@ -213,6 +213,27 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * The input of a {@code ROW} subquery is in its plan, and is released once the subquery has run. The second use takes the result
+     * without that plan being read again. Both subqueries give 2, and the document with id 2 has lang 2.
+     */
+    @TestLogging(value = SUB_PLANS_LOGGER + ":DEBUG", reason = "asserts that a sub-plan takes the result of another one")
+    public void testSameRowSubqueryRunsInOnePhase() {
+        createIndex();
+        String subquery = """
+            (ROW x = ["a", "bb"] | MV_EXPAND x | STATS n = COUNT_DISTINCT(x) | EVAL n = n::integer | KEEP n)""";
+        String query = format("""
+            FROM emps
+            | WHERE id IN %s
+            | WHERE lang IN %s
+            | KEEP id
+            """, subquery, subquery);
+        assertThat(phases(profileTakingAResult(query, 1)), contains("subplan-0", "main"));
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(2))));
+        }
+    }
+
+    /**
      * Two {@code FUSE} that differ only in their options are two queries. The {@code rank_constant} of the first keeps every score
      * above the filter, that of the second none, so the {@code IN} keeps every row and the {@code NOT IN} removes none.
      */

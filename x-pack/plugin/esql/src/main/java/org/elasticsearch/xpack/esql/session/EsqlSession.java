@@ -1733,7 +1733,6 @@ public class EsqlSession {
                     );
                     subPlans.shareResult(
                         next.sharedWith().get(i),
-                        next.plan(),
                         resultWrapper.source(),
                         new SubPlanJoin.ResultContext(
                             resolveInSubqueryHashJoinThreshold(configuration),

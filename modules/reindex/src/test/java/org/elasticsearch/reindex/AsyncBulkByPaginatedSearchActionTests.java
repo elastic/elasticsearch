@@ -2944,16 +2944,14 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a small budget splits deletes while keeping every id once and in order. A delete adds only the entry overhead to the
-     * bulk, but the check sizes the next doc by its hit's source, so a bulk fits another delete while the overhead so far plus that
-     * source is within the budget.
+     * Assert a small budget splits deletes while keeping every id once and in order. Delete by query doesn't fetch the source, so
+     * its hits have none and a delete only adds its entry overhead, which a bulk fits while the overhead so far is within the budget.
      */
     public void testSmallBudgetSplitsDeletesWithoutLosingAny() {
         final int deletesPerBulk = between(1, 5);
-        final int hitSourceBytes = between(1, 1000);
-        useBulkBudget((long) (deletesPerBulk - 1) * BULK_ENTRY_OVERHEAD_BYTES + hitSourceBytes);
+        useBulkBudget((long) deletesPerBulk * BULK_ENTRY_OVERHEAD_BYTES - 1);
         final int docs = between(2 * deletesPerBulk + 1, 8 * deletesPerBulk);
-        final var page = page(docs, hitSourceBytes);
+        final var page = page(docs, 0);
 
         runPage(new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> request, true), page);
 
@@ -3408,11 +3406,14 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         }
     }
 
+    /** A page with a hit per size in {@code sourceBytes}, where a size of 0 is a hit with no source, as a delete by query returns. */
     private SplitPage page(boolean reserved, int... sourceBytes) {
         final List<CountingHit> hits = new ArrayList<>();
         for (int i = 0; i < sourceBytes.length; i++) {
             CountingHit hit = new CountingHit("id-" + i);
-            hit.setSource(new BytesArray(new byte[sourceBytes[i]]), XContentType.JSON);
+            if (sourceBytes[i] > 0) {
+                hit.setSource(new BytesArray(new byte[sourceBytes[i]]), XContentType.JSON);
+            }
             hits.add(hit);
         }
         final var response = createPaginatedResponse(false, false, emptyList(), hits.size(), hits, null, null);

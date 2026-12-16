@@ -14,9 +14,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -26,7 +28,11 @@ import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -72,6 +78,64 @@ public final class NestedChildSearch {
     /** Whether {@code condition} holds a full-text function that searches one of {@code columns}. */
     public static boolean hasSearchOfChildColumn(Expression condition, Set<NameId> columns) {
         return condition.anyMatch(expression -> isSearchOfChildColumn(expression, columns));
+    }
+
+    /** The expansion a filter's searches of child columns read, and the columns of it that the child documents hold. */
+    public record Search(NestedExpandExec expand, Set<NameId> columns) {}
+
+    /**
+     * The expansion that {@code filter} searches the child documents of, or {@code null} when it searches none. A search of an
+     * expanded column that the child documents cannot give is refused.
+     */
+    @Nullable
+    public static Search of(FilterExec filter) {
+        if (filter.condition().anyMatch(NestedChildSearch::isIndexSearch) == false) {
+            return null;
+        }
+        NestedExpandExec expand = expansionBelow(filter.child());
+        Set<NameId> columns = expand == null ? Set.of() : childDocumentColumnIds(expand);
+        rejectSearchOfUnreadableColumns(filter, columns);
+        return hasSearchOfChildColumn(filter.condition(), columns) ? new Search(expand, columns) : null;
+    }
+
+    private static boolean isIndexSearch(Expression expression) {
+        return expression instanceof SingleFieldFullTextFunction function && function.isRuntimeSearch() == false;
+    }
+
+    /**
+     * Only the expansion that directly precedes a filter gives the child documents its rows read, and only for the fields it
+     * maps as one type, so a search of any other column of an expansion would search the parents of its rows.
+     */
+    private static void rejectSearchOfUnreadableColumns(FilterExec filter, Set<NameId> childDocumentColumns) {
+        Set<NameId> unreadable = new HashSet<>();
+        filter.forEachDown(NestedExpandExec.class, other -> other.expanded().forEach(column -> unreadable.add(column.id())));
+        unreadable.removeAll(childDocumentColumns);
+        filter.condition().forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (isIndexSearch(function)
+                && function instanceof Knn == false
+                && function.field().anyMatch(e -> e instanceof Attribute column && unreadable.contains(column.id()))) {
+                throw NestedPredicate.cannotSearch(
+                    "NESTED_EXPAND",
+                    function,
+                    Expressions.name(function.field()),
+                    "only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched"
+                );
+            }
+        });
+    }
+
+    /** The expansion {@code node} reads its rows from, when only field extractions and evaluations separate them. */
+    @Nullable
+    private static NestedExpandExec expansionBelow(PhysicalPlan node) {
+        while (true) {
+            if (node instanceof FieldExtractExec extract) {
+                node = extract.child();
+            } else if (node instanceof EvalExec eval) {
+                node = eval.child();
+            } else {
+                return node instanceof NestedExpandExec expand ? expand : null;
+            }
+        }
     }
 
     /**

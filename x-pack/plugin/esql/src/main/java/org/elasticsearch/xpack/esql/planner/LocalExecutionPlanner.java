@@ -193,13 +193,10 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
-import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
@@ -2967,25 +2964,20 @@ public class LocalExecutionPlanner {
     private record ChildSearch(Set<NameId> columns, int channel, String path) {}
 
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
-        if (filter.condition().anyMatch(LocalExecutionPlanner::isIndexSearch) == false) {
-            return planFilter(filter, plan(filter.child(), context), null, context);
-        }
-        NestedExpandExec expand = findExpansionBelow(filter.child());
-        Set<NameId> columns = expand == null ? Set.of() : NestedChildSearch.childDocumentColumnIds(expand);
-        rejectSearchOfUnreadableColumns(filter, columns);
-        if (NestedChildSearch.hasSearchOfChildColumn(filter.condition(), columns)) {
+        NestedChildSearch.Search search = NestedChildSearch.of(filter);
+        if (search != null) {
             ReferenceAttribute childDocs = new ReferenceAttribute(Source.EMPTY, "$child_doc", DataType.DOC_DATA_TYPE);
-            PhysicalOperation source = planWithChildDocs(filter.child(), expand, childDocs, context);
-            ChildSearch childSearch = new ChildSearch(columns, source.layout.get(childDocs.id()).channel(), expand.path());
+            PhysicalOperation source = planWithChildDocs(filter.child(), search.expand(), childDocs, context);
+            ChildSearch childSearch = new ChildSearch(
+                search.columns(),
+                source.layout.get(childDocs.id()).channel(),
+                search.expand().path()
+            );
             PhysicalOperation filtered = planFilter(filter, source, childSearch, context);
             List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
             return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
         }
         return planFilter(filter, plan(filter.child(), context), null, context);
-    }
-
-    private static boolean isIndexSearch(Expression expression) {
-        return expression instanceof SingleFieldFullTextFunction function && function.isRuntimeSearch() == false;
     }
 
     private PhysicalOperation planFilter(
@@ -3079,42 +3071,6 @@ public class LocalExecutionPlanner {
                 toEvaluator
             );
         return filterOperation.with(new ScoreOperator.ScoreOperatorFactory(scorer, scoreBlock), filterOperation.layout);
-    }
-
-    /**
-     * Only the expansion that directly precedes a filter gives the child documents its rows read, and only for the fields it
-     * maps as one type, so a search of any other column of an expansion would search the parents of its rows.
-     */
-    private static void rejectSearchOfUnreadableColumns(FilterExec filter, Set<NameId> childDocumentColumns) {
-        Set<NameId> unreadable = new HashSet<>();
-        filter.forEachDown(NestedExpandExec.class, other -> other.expanded().forEach(column -> unreadable.add(column.id())));
-        unreadable.removeAll(childDocumentColumns);
-        filter.condition().forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (isIndexSearch(function)
-                && function instanceof Knn == false
-                && function.field().anyMatch(e -> e instanceof Attribute column && unreadable.contains(column.id()))) {
-                throw NestedPredicate.cannotSearch(
-                    "NESTED_EXPAND",
-                    function,
-                    Expressions.name(function.field()),
-                    "only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched"
-                );
-            }
-        });
-    }
-
-    /** The expansion {@code node} reads its rows from, when only field extractions and evaluations separate them. */
-    @Nullable
-    private static NestedExpandExec findExpansionBelow(PhysicalPlan node) {
-        while (true) {
-            if (node instanceof FieldExtractExec extract) {
-                node = extract.child();
-            } else if (node instanceof EvalExec eval) {
-                node = eval.child();
-            } else {
-                return node instanceof NestedExpandExec expand ? expand : null;
-            }
-        }
     }
 
     private PhysicalOperation planWithChildDocs(

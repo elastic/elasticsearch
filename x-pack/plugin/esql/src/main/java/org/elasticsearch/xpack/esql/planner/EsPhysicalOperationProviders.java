@@ -41,6 +41,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
@@ -887,11 +888,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Nullable
         private final UnmappedFields.Walk sourceWalk;
         private final LongAdder rowsEmitted;
-        /** Whether this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
-        private final boolean selectsChildDocuments;
-        /** The nested path whose child documents a query of {@link #selectsChildDocuments} is kept to, or {@code null} for every one. */
+        /** Set when this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
         @Nullable
-        private final String childPath;
+        private final ChildDocuments childDocuments;
 
         public DefaultShardContext(int index, Releasable releasable, SearchExecutionContext ctx, AliasFilter aliasFilter) {
             this(index, releasable, ctx, aliasFilter, new LongAdder());
@@ -913,16 +912,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = ctx.stats();
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
-            this.selectsChildDocuments = false;
-            this.childPath = null;
+            this.childDocuments = null;
         }
 
-        private DefaultShardContext(
-            DefaultShardContext context,
-            UnmappedFields.Walk sourceWalk,
-            boolean selectsChildDocuments,
-            @Nullable String childPath
-        ) {
+        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk, @Nullable ChildDocuments childDocuments) {
             this.index = context.index;
             this.releasable = context.releasable;
             this.ctx = context.ctx;
@@ -931,13 +924,24 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = context.shardSearchStats;
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
-            this.selectsChildDocuments = selectsChildDocuments;
-            this.childPath = childPath;
+            this.childDocuments = childDocuments;
+        }
+
+        /** The query of a context that selects child documents, kept to those of the nested field at {@code path} when it is set. */
+        private record ChildDocuments(@Nullable String path) {
+            Query keep(Query query, IndexVersion indexVersion) {
+                if (path == null) {
+                    return query;
+                }
+                return new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)
+                    .add(NestedPathFieldMapper.filter(indexVersion, path), BooleanClause.Occur.FILTER)
+                    .build();
+            }
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
         DefaultShardContext withSourceWalk(@Nullable UnmappedFields.Walk sourceWalk) {
-            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, selectsChildDocuments, childPath);
+            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, childDocuments);
         }
 
         /**
@@ -946,7 +950,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * match the children of parents that were already selected.
          */
         public DefaultShardContext childDocuments() {
-            return selectsChildDocuments && childPath == null ? this : new DefaultShardContext(this, sourceWalk, true, null);
+            return childDocuments != null ? this : new DefaultShardContext(this, sourceWalk, new ChildDocuments(null));
         }
 
         /**
@@ -954,7 +958,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * document that is not one of them, such as a parent that indexes a field of the same name, does not match.
          */
         public DefaultShardContext childDocuments(String path) {
-            return new DefaultShardContext(this, sourceWalk, true, path);
+            return new DefaultShardContext(this, sourceWalk, new ChildDocuments(path));
         }
 
         /** The context this shard resolves field names with. */
@@ -1122,13 +1126,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Query toQuery(QueryBuilder queryBuilder) {
             Query query = ctx.toQuery(queryBuilder).query();
-            if (selectsChildDocuments) {
-                if (childPath == null) {
-                    return query;
-                }
-                return new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)
-                    .add(NestedPathFieldMapper.filter(ctx.indexVersionCreated(), childPath), BooleanClause.Occur.FILTER)
-                    .build();
+            if (childDocuments != null) {
+                return childDocuments.keep(query, ctx.indexVersionCreated());
             }
             if (ctx.nestedLookup() != NestedLookup.EMPTY && NestedHelper.mightMatchNestedDocs(query, ctx)) {
                 // filter out nested documents

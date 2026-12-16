@@ -30,6 +30,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.core.TimeValue;
@@ -91,6 +92,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase {
 
@@ -373,6 +375,50 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         safeAwait(firstPage);
         subscriptionRef.get().fail(new ElasticsearchException("the consumer failed"));
 
+        expectThrows(ElasticsearchException.class, containsString("the consumer failed"), () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+    }
+
+    public void testConsumerFailureAfterTheQueryFinishedFailsTheAction() throws Exception {
+        AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
+        AtomicReference<Throwable> streamError = new AtomicReference<>();
+        CountDownLatch firstPage = new CountDownLatch(1);
+        var consumer = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                subscriptionRef.set(subscription);
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(Page page) {
+                page.releaseBlocks();
+                firstPage.countDown();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(StreamFooter footer, Throwable throwable) {
+                streamError.set(throwable);
+            }
+        };
+        ActionFuture<ActionResponse.Empty> future = client().execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"), consumer, false)
+        );
+
+        safeAwait(firstPage);
+        assertBusy(
+            () -> assertThat(
+                client().admin().cluster().prepareListTasks().setActions(DriverTaskRunner.ACTION_NAME).get().getTasks(),
+                empty()
+            )
+        );
+        ElasticsearchException failure = new ElasticsearchException("the consumer failed");
+        subscriptionRef.get().fail(failure);
+
+        assertThat(streamError.get(), sameInstance(failure));
         expectThrows(ElasticsearchException.class, containsString("the consumer failed"), () -> future.actionGet(TEST_REQUEST_TIMEOUT));
     }
 

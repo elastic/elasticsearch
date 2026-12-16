@@ -540,7 +540,14 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     result.completionInfo(),
                     QueryMetricsListener.Outcome.SUCCESS
                 );
-                listener.onResponse(ActionResponse.Empty.INSTANCE);
+                publisher.addCloseListener(ActionListener.running(() -> {
+                    Exception consumerFailure = publisher.failure();
+                    if (consumerFailure != null) {
+                        listener.onFailure(consumerFailure);
+                    } else {
+                        listener.onResponse(ActionResponse.Empty.INSTANCE);
+                    }
+                }));
             }, failure -> {
                 computeDone.set(true);
                 Exception consumerFailure = publisher.failure();

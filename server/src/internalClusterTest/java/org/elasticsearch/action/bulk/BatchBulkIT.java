@@ -5398,6 +5398,59 @@ public class BatchBulkIT extends ESIntegTestCase {
         return result;
     }
 
+    /**
+     * In {@code logsdb_columnar}, which has an index sort, a bulk without nested values is written by {@code addBatch}, and a bulk with
+     * nested values by {@code addDocuments} as blocks, into the same shard. A sorted merge of them must keep the blocks, which needs
+     * the parent field on every root document. The twin index, written with batch indexing off, is the oracle.
+     */
+    public void testNestedBlocksAndFlatDocumentsSurviveASortedMerge() throws IOException {
+        final IndexMode mode = IndexMode.LOGSDB_COLUMNAR;
+        final SourceFieldMapper.Mode sourceMode = randomFrom(SourceFieldMapper.Mode.SYNTHETIC, SourceFieldMapper.Mode.COLUMNAR_STORED);
+        final String batched = "test-nested-sorted-merge-batched";
+        final String sequential = "test-nested-sorted-merge-sequential";
+        createNestedIndex(batched, mode, sourceMode);
+        createNestedIndex(sequential, mode, sourceMode);
+
+        final List<Map<String, String>> bulks = new ArrayList<>();
+        for (String prefix : new String[] { "flat-a-", "flat-b-" }) {
+            final Map<String, String> flat = new LinkedHashMap<>();
+            for (int i = 0; i < 10; i++) {
+                flat.put(prefix + i, withTimestamp(mode, "\"host\":\"host-" + (i % 7) + "\""));
+            }
+            bulks.add(flat);
+        }
+        bulks.add(1, nestedSources(mode, 20));
+
+        final String coordinatingNode = findCoordinatingNode();
+        for (Map<String, String> bulk : bulks) {
+            assertNestedBulkIsBatched(batched, bulk);
+            refresh(batched);
+        }
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
+        try {
+            for (Map<String, String> bulk : bulks) {
+                assertNoFailures(client(coordinatingNode).bulk(bulkOf(sequential, bulk)).actionGet());
+                refresh(sequential);
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+
+        assertNoFailures(indicesAdmin().prepareForceMerge(batched, sequential).setMaxNumSegments(1).get());
+        refresh(batched, sequential);
+
+        final QueryBuilder byAuthor = QueryBuilders.nestedQuery(
+            "comments",
+            QueryBuilders.termQuery("comments.author", "author-1"),
+            ScoreMode.None
+        );
+        assertSameHits(batched, sequential, byAuthor, "nested term query after the merge");
+        assertSameHits(batched, sequential, QueryBuilders.matchAllQuery(), "match all after the merge");
+        for (String id : bulks.get(1).keySet()) {
+            assertThat("source of [" + id + "]", sourceOf(batched, id), equalTo(sourceOf(sequential, id)));
+        }
+    }
+
     /** Bulk-indexes {@code sources} and asserts that the batch path indexed them, without a failed batch mapping. */
     private void assertNestedBulkIsBatched(String index, Map<String, String> sources) {
         final Logger indexerLogger = LogManager.getLogger(ShardBatchIndexer.class);

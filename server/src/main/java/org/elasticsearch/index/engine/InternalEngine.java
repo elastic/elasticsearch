@@ -1705,20 +1705,12 @@ public class InternalEngine extends Engine {
         IndexResult[] allResults
     ) throws IOException {
         // A document with nested children is a block of Lucene documents, children first; Lucene indexes a block together.
-        final boolean withChildren = colSlice.hasChildren();
-        final MappedColumns.RowCursor cursor = withChildren ? null : colSlice.rowCursor();
-        final MappedColumns.BlockCursor blocks = withChildren ? colSlice.blockCursor() : null;
+        final MappedColumns.BlockCursor blocks = colSlice.blockCursor();
 
         for (int i = 0; i < subBatchSize; i++) {
             // advance() must be called unconditionally to keep all column cursors correctly positioned,
             // even for documents that will not be written to Lucene.
-            final List<LuceneDocument> block;
-            if (withChildren) {
-                block = blocks.advance();
-            } else {
-                cursor.advance();
-                block = null;
-            }
+            final List<LuceneDocument> block = blocks.advance();
 
             final int originalIdx = subBatchIdx + i;
             if (allResults[originalIdx] != null) {
@@ -1731,11 +1723,7 @@ public class InternalEngine extends Engine {
             final Index op = subBatch.toIndexOp(i);
 
             if (plan.indexIntoLucene || plan.addStaleOpToLucene) {
-                allResults[originalIdx] = writeLuceneDocuments(
-                    op,
-                    plan,
-                    withChildren ? block : List.of(new LuceneDocument(cursor.fields()))
-                );
+                allResults[originalIdx] = writeLuceneDocuments(op, plan, block);
             } else {
                 allResults[originalIdx] = new IndexResult(
                     plan.versionForIndexing,
@@ -1849,7 +1837,7 @@ public class InternalEngine extends Engine {
                 }
             }
             if (requiresRowPath(colSlice, plans, subBatchSize)) {
-                // Sub-batch contains a doc needing update or stale-op semantics; fall back to per-doc row path.
+                // Sub-batch contains a doc needing update or stale-op semantics, or with nested children; fall back to per-doc row path.
                 indexColumnRowSubBatch(colSlice, subBatch, plans, subBatchIdx, subBatchSize, assignedSeqNos, allResults);
             } else {
                 final FixedBitSet filter = buildColumnBatchFilter(colSlice, plans, allResults, subBatchIdx, subBatchSize);

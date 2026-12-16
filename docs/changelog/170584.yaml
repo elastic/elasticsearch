@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 170584
+summary: Forbid all deletes on readonly repositories
+type: bug

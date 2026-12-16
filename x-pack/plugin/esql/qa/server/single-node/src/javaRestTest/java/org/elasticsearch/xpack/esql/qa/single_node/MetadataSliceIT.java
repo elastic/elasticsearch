@@ -10,6 +10,7 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
@@ -325,7 +326,7 @@ public class MetadataSliceIT extends ESRestTestCase {
 
     private void createSliceIndex(String index, boolean columnarId) throws IOException {
         Request createIndex = new Request("PUT", "/" + index);
-        createIndex.setJsonEntity("""
+        createIndex.setJsonEntity(Strings.format("""
             {
               "settings": {
                 "index.slice.enabled": true,
@@ -333,7 +334,7 @@ public class MetadataSliceIT extends ESRestTestCase {
                 "index.number_of_shards": 1
               }
             }
-            """.formatted(columnarId));
+            """, columnarId));
         assertOK(client().performRequest(createIndex));
         ensureYellowAndNoInitializingShards(index, null);
     }

@@ -12,6 +12,7 @@ package org.elasticsearch.cluster.routing.allocation;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.NodeSearchCapacity;
 import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -21,8 +22,10 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.component.Lifecycle;
 import org.elasticsearch.index.IndexVersion;
@@ -34,17 +37,22 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.cluster.routing.ShardRoutingState.INITIALIZING;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.UNASSIGNED;
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
+import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
@@ -466,4 +474,606 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         int replicas,
         Map<String, NodeSearchCapacity> capacities
     ) {}
+
+    /**
+     * A search copy that has reported its own demand should be charged that measurement
+     */
+    public void testInputCoverageWithMeasuredSearchCopy() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String hostingNodeName = randomIdentifier();
+        final String otherSearchNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThanMany(
+            Set.of(hostingNodeName, otherSearchNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand shardTotal = retainedShardTotal(measured);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(new ClusterInfo.NodeAndShard(hostingNodeName, shardId), measured),
+            Map.of(hostingNodeName, randomNodeSearchCapacity(), otherSearchNodeName, randomNodeSearchCapacity()),
+            Map.of(shardId, shardTotal),
+            indexMetadata,
+            Map.of(otherSearchNodeName, Set.of(DiscoveryNodeRole.SEARCH_ROLE), primaryNodeName, Set.of(DiscoveryNodeRole.INDEX_ROLE)),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED)
+        );
+
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.nodesMissingCapacity(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(1));
+        assertThat(coverage.arsDeflection().get(hostingNodeName), equalTo(deflection(equalShare(shardTotal, numberOfReplicas), measured)));
+        assertThat(coverage.arsDeflection(), not(hasKey(otherSearchNodeName)));
+        assertThat(coverage.arsDeflection(), not(hasKey(primaryNodeName)));
+    }
+
+    /**
+     * A search copy that has not reported its own demand should be charged an equal share when the shard has reported demand.
+     * That node should have no deflection
+     */
+    public void testInputCoverageWithUnmeasuredSearchCopy() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String hostingNodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(),
+            Map.of(hostingNodeName, randomNodeSearchCapacity()),
+            Map.of(shardId, randomSearchcopyDemand()),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED)
+        );
+
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(1));
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(0));
+    }
+
+    /**
+     * A node that hosts one search copy publishing search demand and one search copy without should publish deflection metrics
+     * only for the search copy that published a search demand.
+     */
+    public void testInputCoverageDeflectionIgnoresUnmeasuredCopy() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(2, numberOfReplicas);
+        final String searchNodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
+        final ShardId measuredShardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardId unmeasuredShardId = new ShardId(indexMetadata.getIndex(), 1);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand measuredTotal = retainedShardTotal(measured);
+        final SearchCopyDemand unmeasuredTotal = retainedShardTotal(randomSearchcopyDemand());
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(new ClusterInfo.NodeAndShard(searchNodeName, measuredShardId), measured),
+            Map.of(searchNodeName, randomNodeSearchCapacity()),
+            Map.of(measuredShardId, measuredTotal, unmeasuredShardId, unmeasuredTotal),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildPrimary(indexMetadata, 1, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 1, searchNodeName, STARTED)
+        );
+
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(1));
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(1));
+        assertThat(
+            coverage.arsDeflection().get(searchNodeName),
+            equalTo(deflection(equalShare(measuredTotal, numberOfReplicas), measured))
+        );
+    }
+
+    /**
+     * When a search copy's reported demand matches an equal share of its shard, deflection should be zero
+     */
+    public void testInputCoverageDeflectionWhenMeasurementMatchesEqualShare() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String searchNodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand shardTotal = randomSearchcopyDemand();
+        final SearchCopyDemand measured = equalShare(shardTotal, numberOfReplicas);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(new ClusterInfo.NodeAndShard(searchNodeName, shardId), measured),
+            Map.of(searchNodeName, randomNodeSearchCapacity()),
+            Map.of(shardId, shardTotal),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED)
+        );
+
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.arsDeflection().get(searchNodeName), equalTo(new SearchLoadDeciderInputMetrics.ArsDeflection(0d, 0d)));
+    }
+
+    /**
+     * Replicas that are still unassigned should stay in the configured replica count. Deflection should use that count, not the number
+     * of copies that have actually started.
+     */
+    public void testInputCoverageDeflectionWithUnassignedReplicas() {
+        final int numberOfReplicas = randomIntBetween(2, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String searchNodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand shardTotal = retainedShardTotal(measured);
+        final ShardRouting[] shards = new ShardRouting[numberOfReplicas + 1];
+        shards[0] = buildPrimary(indexMetadata, 0, primaryNodeName);
+        shards[1] = buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED);
+        for (int replica = 1; replica < numberOfReplicas; replica++) {
+            shards[replica + 1] = buildUnassignedSearchCopy(indexMetadata, 0);
+        }
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(new ClusterInfo.NodeAndShard(searchNodeName, shardId), measured),
+            Map.of(searchNodeName, randomNodeSearchCapacity()),
+            Map.of(shardId, shardTotal),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            shards
+        );
+
+        final SearchCopyDemand configuredShare = equalShare(shardTotal, numberOfReplicas);
+        assertThat(configuredShare, not(equalTo(equalShare(shardTotal, 1))));
+        assertThat(coverage.arsDeflection().get(searchNodeName), equalTo(deflection(configuredShare, measured)));
+    }
+
+    /**
+     * A relocating search copy should be counted once, on the node it is leaving, when that node has reported the copy's demand.
+     * Demand reported for the copy that is still starting should be ignored.
+     */
+    public void testInputCoverageWithRelocatingSource() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String sourceNodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThanMany(
+            Set.of(sourceNodeName, targetNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand shardTotal = retainedShardTotal(measured);
+        final ShardRouting relocating = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED).relocate(
+            targetNodeName,
+            randomLongBetween(0, 1_000),
+            RecoveryPriority.RELOCATION_CAN_REMAIN_NO
+        );
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(
+                new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
+                measured,
+                new ClusterInfo.NodeAndShard(targetNodeName, shardId),
+                randomSearchcopyDemand()
+            ),
+            Map.of(sourceNodeName, randomNodeSearchCapacity(), targetNodeName, randomNodeSearchCapacity()),
+            Map.of(shardId, shardTotal),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            relocating
+        );
+
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(1));
+        assertThat(coverage.arsDeflection().get(sourceNodeName), equalTo(deflection(equalShare(shardTotal, numberOfReplicas), measured)));
+        assertThat(coverage.arsDeflection(), not(hasKey(targetNodeName)));
+    }
+
+    /**
+     * A search copy that is still starting, and is not the target of a relocation, should not be counted. Non search copies should
+     * also be ignored. Demand reported for them should not change the metrics.
+     */
+    public void testInputCoverageIgnoresInitializingAndNonSearchCopies() {
+        final IndexMetadata indexMetadata = buildIndexMetadata(2, 1);
+        final String searchNodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
+        final ShardId initializingShardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardId defaultShardId = new ShardId(indexMetadata.getIndex(), 1);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(
+                new ClusterInfo.NodeAndShard(searchNodeName, initializingShardId),
+                randomSearchcopyDemand(),
+                new ClusterInfo.NodeAndShard(searchNodeName, defaultShardId),
+                randomSearchcopyDemand()
+            ),
+            Map.of(searchNodeName, randomNodeSearchCapacity()),
+            Map.of(),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildPrimary(indexMetadata, 1, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, searchNodeName, INITIALIZING),
+            shardRoutingBuilder(defaultShardId, searchNodeName, false, STARTED).withRole(ShardRouting.Role.DEFAULT).build()
+        );
+
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(0));
+    }
+
+    /**
+     * A search node with no shards that has not reported capacity should be counted as missing.
+     * A search node that has reported capacity should not be considered missing, nor should an index node that has not reported capacity.
+     */
+    public void testInputCoverageWithMissingNodes() {
+        final String missingNodeName = randomIdentifier();
+        final String capacitatedNodeName = randomValueOtherThan(missingNodeName, ESTestCase::randomIdentifier);
+        final String indexNodeName = randomValueOtherThanMany(
+            Set.of(missingNodeName, capacitatedNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(),
+            Map.of(capacitatedNodeName, randomNodeSearchCapacity()),
+            Map.of(),
+            indexMetadata,
+            Map.of(
+                missingNodeName,
+                Set.of(DiscoveryNodeRole.SEARCH_ROLE),
+                capacitatedNodeName,
+                Set.of(DiscoveryNodeRole.SEARCH_ROLE),
+                indexNodeName,
+                Set.of(DiscoveryNodeRole.INDEX_ROLE)
+            ),
+            buildPrimary(indexMetadata, 0, indexNodeName)
+        );
+
+        assertThat(coverage.nodesMissingCapacity(), equalTo(1));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(0));
+    }
+
+    /**
+     * A shard that has not reported any demand should be counted once. A copy of it that has not reported its own demand should be
+     * charged an equal share.
+     */
+    public void testInputCoverageWithMissingShards() {
+        final int numberOfReplicas = randomIntBetween(2, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(2, numberOfReplicas);
+        final String unmeasuredNodeName = randomIdentifier();
+        final String otherUnmeasuredNodeName = randomValueOtherThan(unmeasuredNodeName, ESTestCase::randomIdentifier);
+        final String measuredNodeName = randomValueOtherThanMany(
+            Set.of(unmeasuredNodeName, otherUnmeasuredNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final String primaryNodeName = randomValueOtherThanMany(
+            Set.of(unmeasuredNodeName, otherUnmeasuredNodeName, measuredNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final ShardId measuredShardId = new ShardId(indexMetadata.getIndex(), 1);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(new ClusterInfo.NodeAndShard(measuredNodeName, measuredShardId), measured),
+            Map.of(
+                unmeasuredNodeName,
+                randomNodeSearchCapacity(),
+                otherUnmeasuredNodeName,
+                randomNodeSearchCapacity(),
+                measuredNodeName,
+                randomNodeSearchCapacity()
+            ),
+            Map.of(),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildPrimary(indexMetadata, 1, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, unmeasuredNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 0, otherUnmeasuredNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 1, measuredNodeName, STARTED)
+        );
+
+        assertThat(coverage.shardsMissingDemand(), equalTo(2));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(2));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
+        assertThat(coverage.arsDeflection(), aMapWithSize(1));
+        assertThat(
+            coverage.arsDeflection().get(measuredNodeName),
+            equalTo(new SearchLoadDeciderInputMetrics.ArsDeflection(-measured.cpuDemand(), -measured.threadDemand()))
+        );
+        assertThat(coverage.arsDeflection(), not(hasKey(unmeasuredNodeName)));
+        assertThat(coverage.arsDeflection(), not(hasKey(otherUnmeasuredNodeName)));
+    }
+
+    /**
+     * A shard that reported zero demand has reported, so it should not be considered missing.
+     * A copy that has not reported its own demand should still be charged an equal share.
+     */
+    public void testInputCoverageWithZeroDemand() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String searchNodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(),
+            Map.of(searchNodeName, randomNodeSearchCapacity()),
+            Map.of(shardId, new SearchCopyDemand(0d, 0d)),
+            indexMetadata,
+            indexRole(primaryNodeName),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED)
+        );
+
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(1));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(0));
+    }
+
+    /**
+     * An index node, even one with a published search demand, is not a search node. Every coverage count should stay zero.
+     * I don't think this can ever happen in practice, but a sanity check nonetheless
+     */
+    public void testInputCoverageWithNoSearchNodes() {
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
+        final String indexNodeName = randomIdentifier();
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+
+        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+            Map.of(new ClusterInfo.NodeAndShard(indexNodeName, shardId), randomSearchcopyDemand()),
+            Map.of(),
+            Map.of(shardId, randomSearchcopyDemand()),
+            indexMetadata,
+            indexRole(indexNodeName),
+            buildPrimary(indexMetadata, 0, indexNodeName)
+        );
+
+        assertThat(coverage.nodesMissingCapacity(), equalTo(0));
+        assertThat(coverage.copiesWithMeasuredDemand(), equalTo(0));
+        assertThat(coverage.copiesWithoutMeasuredDemand(), equalTo(0));
+        assertThat(coverage.shardsMissingDemand(), equalTo(0));
+        assertThat(coverage.arsDeflection(), aMapWithSize(0));
+    }
+
+    public void testInputCoverageValidation() {
+        final int nodesMissingCapacity = randomIntBetween(0, 1_000);
+        final int copiesWithMeasuredDemand = randomIntBetween(0, 1_000);
+        final int copiesWithoutMeasuredDemand = randomIntBetween(0, 1_000);
+        final int shardsMissingDemand = randomIntBetween(0, 1_000);
+        final Map<String, SearchLoadDeciderInputMetrics.ArsDeflection> deflection = new HashMap<>();
+        deflection.put(
+            randomIdentifier(),
+            new SearchLoadDeciderInputMetrics.ArsDeflection(
+                randomDoubleBetween(-1_000d, 1_000d, true),
+                randomDoubleBetween(-1_000d, 1_000d, true)
+            )
+        );
+
+        final SearchLoadDeciderInputMetrics.InputCoverage legal = new SearchLoadDeciderInputMetrics.InputCoverage(
+            nodesMissingCapacity,
+            copiesWithMeasuredDemand,
+            copiesWithoutMeasuredDemand,
+            shardsMissingDemand,
+            deflection
+        );
+        assertThat(legal.nodesMissingCapacity(), equalTo(nodesMissingCapacity));
+        assertThat(legal.copiesWithMeasuredDemand(), equalTo(copiesWithMeasuredDemand));
+        assertThat(legal.copiesWithoutMeasuredDemand(), equalTo(copiesWithoutMeasuredDemand));
+        assertThat(legal.shardsMissingDemand(), equalTo(shardsMissingDemand));
+        assertThat(legal.arsDeflection(), equalTo(deflection));
+
+        final int negativeNodes = randomIntBetween(-1_000, -1);
+        final AssertionError nodesError = expectThrows(
+            AssertionError.class,
+            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+                negativeNodes,
+                copiesWithMeasuredDemand,
+                copiesWithoutMeasuredDemand,
+                shardsMissingDemand,
+                deflection
+            )
+        );
+        assertThat(nodesError.getMessage(), containsString("nodesMissingCapacity must be non-negative"));
+
+        final int negativeMeasured = randomIntBetween(-1_000, -1);
+        final AssertionError measuredError = expectThrows(
+            AssertionError.class,
+            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+                nodesMissingCapacity,
+                negativeMeasured,
+                copiesWithoutMeasuredDemand,
+                shardsMissingDemand,
+                deflection
+            )
+        );
+        assertThat(measuredError.getMessage(), containsString("copiesWithMeasuredDemand must be non-negative"));
+
+        final int negativeEqualShare = randomIntBetween(-1_000, -1);
+        final AssertionError equalShareError = expectThrows(
+            AssertionError.class,
+            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+                nodesMissingCapacity,
+                copiesWithMeasuredDemand,
+                negativeEqualShare,
+                shardsMissingDemand,
+                deflection
+            )
+        );
+        assertThat(equalShareError.getMessage(), containsString("copiesWithoutMeasuredDemand must be non-negative"));
+
+        final int negativeMissingShards = randomIntBetween(-1_000, -1);
+        final AssertionError missingShardsError = expectThrows(
+            AssertionError.class,
+            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+                nodesMissingCapacity,
+                copiesWithMeasuredDemand,
+                copiesWithoutMeasuredDemand,
+                negativeMissingShards,
+                deflection
+            )
+        );
+        assertThat(missingShardsError.getMessage(), containsString("shardsMissingDemand must be non-negative"));
+    }
+
+    public void testArsDeflectionValidation() {
+        final double cpu = randomNegativeDouble();
+        final double threads = randomDoubleBetween(-1_000d, 1_000d, true);
+        final SearchLoadDeciderInputMetrics.ArsDeflection legal = new SearchLoadDeciderInputMetrics.ArsDeflection(cpu, threads);
+        assertThat(legal.cpu(), equalTo(cpu));
+        assertThat(legal.threads(), equalTo(threads));
+
+        for (double invalid : new double[] { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY }) {
+            final AssertionError cpuError = expectThrows(
+                AssertionError.class,
+                () -> new SearchLoadDeciderInputMetrics.ArsDeflection(invalid, threads)
+            );
+            assertThat(cpuError.getMessage(), containsString("cpu deflection must be finite"));
+
+            final AssertionError threadError = expectThrows(
+                AssertionError.class,
+                () -> new SearchLoadDeciderInputMetrics.ArsDeflection(cpu, invalid)
+            );
+            assertThat(threadError.getMessage(), containsString("thread deflection must be finite"));
+        }
+    }
+
+    private static SearchLoadDeciderInputMetrics.InputCoverage coverageOf(
+        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands,
+        Map<String, NodeSearchCapacity> capacities,
+        Map<ShardId, SearchCopyDemand> perShardDemands,
+        IndexMetadata index,
+        Map<String, Set<DiscoveryNodeRole>> nodeRoles,
+        ShardRouting... shards
+    ) {
+        return SearchLoadDeciderInputMetrics.inputCoverage(
+            clusterState(index, nodeRoles, shards),
+            searchClusterInfo(demands, capacities, perShardDemands)
+        );
+    }
+
+    /** The equal share of a shard's reported demand, using the configured number of replicas. */
+    private static SearchCopyDemand equalShare(SearchCopyDemand total, int replicas) {
+        return new SearchCopyDemand(total.cpuDemand() / replicas, total.threadDemand() / replicas);
+    }
+
+    private static SearchLoadDeciderInputMetrics.ArsDeflection deflection(SearchCopyDemand share, SearchCopyDemand measured) {
+        return new SearchLoadDeciderInputMetrics.ArsDeflection(
+            share.cpuDemand() - measured.cpuDemand(),
+            share.threadDemand() - measured.threadDemand()
+        );
+    }
+
+    private static Map<String, Set<DiscoveryNodeRole>> indexRole(String nodeId) {
+        return Map.of(nodeId, Set.of(DiscoveryNodeRole.INDEX_ROLE));
+    }
+
+    private static ShardRouting buildUnassignedSearchCopy(IndexMetadata index, int shard) {
+        return shardRoutingBuilder(new ShardId(index.getIndex(), shard), null, false, UNASSIGNED).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+    }
+
+    /** Search demand plus disk totals, free bytes, and shard sizes that the assertions do not read. */
+    private static ClusterInfo searchClusterInfo(
+        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands,
+        Map<String, NodeSearchCapacity> capacities,
+        Map<ShardId, SearchCopyDemand> perShardDemands
+    ) {
+        final String nodeId = randomIdentifier();
+        final long totalBytes = randomLongBetween(1L, 1_000_000_000L);
+        final long freeBytes = randomLongBetween(0L, totalBytes);
+        final DiskUsage diskUsage = new DiskUsage(nodeId, randomIdentifier(), randomIdentifier(), totalBytes, freeBytes);
+        return ClusterInfo.builder()
+            .leastAvailableSpaceUsage(Map.of(nodeId, diskUsage))
+            .mostAvailableSpaceUsage(Map.of(nodeId, diskUsage))
+            .shardSizes(Map.of(randomIdentifier(), randomLongBetween(0L, totalBytes)))
+            .searchCopyDemands(demands)
+            .nodeSearchCapacities(capacities)
+            .perShardDemands(perShardDemands)
+            .build();
+    }
+
+    /** A shard total that is not the sum of the published copy demands. */
+    private static SearchCopyDemand retainedShardTotal(SearchCopyDemand... copies) {
+        double cpu = 1d;
+        double threads = 1d;
+        for (SearchCopyDemand copy : copies) {
+            cpu += copy.cpuDemand();
+            threads += copy.threadDemand();
+        }
+        return new SearchCopyDemand(cpu, threads);
+    }
+
+    private static ClusterState clusterState(IndexMetadata index, ShardRouting... shards) {
+        return clusterState(index, Map.of(), shards);
+    }
+
+    private static ClusterState clusterState(IndexMetadata index, Map<String, Set<DiscoveryNodeRole>> nodeRoles, ShardRouting... shards) {
+        final Set<String> nodeIds = new HashSet<>(nodeRoles.keySet());
+        for (ShardRouting shard : shards) {
+            if (shard.currentNodeId() != null) {
+                nodeIds.add(shard.currentNodeId());
+            }
+            if (shard.relocatingNodeId() != null) {
+                nodeIds.add(shard.relocatingNodeId());
+            }
+        }
+        final DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
+        for (String nodeId : nodeIds) {
+            final Set<DiscoveryNodeRole> roles = nodeRoles.getOrDefault(nodeId, Set.of(DiscoveryNodeRole.SEARCH_ROLE));
+            nodes.add(DiscoveryNodeUtils.builder(nodeId).name(nodeId).roles(roles).build());
+        }
+        final IndexRoutingTable.Builder indexRouting = IndexRoutingTable.builder(index.getIndex());
+        for (ShardRouting shard : shards) {
+            indexRouting.addShard(shard);
+        }
+        return ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(nodes)
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().add(indexRouting.build()))
+            .build();
+    }
+
+    private static IndexMetadata buildIndexMetadata(int shards, int replicas) {
+        return IndexMetadata.builder(randomIdentifier()).settings(indexSettings(IndexVersion.current(), shards, replicas)).build();
+    }
+
+    private static ShardRouting buildPrimary(IndexMetadata index, int shard, String nodeId) {
+        return shardRoutingBuilder(new ShardId(index.getIndex(), shard), nodeId, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY)
+            .build();
+    }
+
+    private static ShardRouting buildSearchCopy(IndexMetadata index, int shard, String nodeId, ShardRoutingState state) {
+        return shardRoutingBuilder(new ShardId(index.getIndex(), shard), nodeId, false, state).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+    }
+
+    private static SearchCopyDemand randomSearchcopyDemand() {
+        return new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true));
+    }
+
+    /** A finite value strictly below zero. */
+    private static double randomNegativeDouble() {
+        return randomDoubleBetween(-1_000d, 0d, true);
+    }
+
+    private static NodeSearchCapacity randomNodeSearchCapacity() {
+        return new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true));
+    }
 }

@@ -267,18 +267,24 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         if (cached != null) {
             return cached;
         }
-        final int replicas = metadata().findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
-        final SearchCopyDemand searchCopyDemand;
-        if (replicas < 1) {
-            searchCopyDemand = NO_DEMAND;
-        } else {
-            final SearchCopyDemand total = clusterInfo.getPerShardDemands().get(shardId);
-            final double cpu = total == null ? 0d : total.cpuDemand();
-            final double threads = total == null ? 0d : total.threadDemand();
-            searchCopyDemand = new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
-        }
+        final SearchCopyDemand searchCopyDemand = perReplicaDemand(metadata(), clusterInfo.getPerShardDemands(), shardId);
         final SearchCopyDemand raced = perReplicaDemandCache.putIfAbsent(shardId, searchCopyDemand);
         return raced == null ? searchCopyDemand : raced;
+    }
+
+    /**
+     * The equal share of one shard across its configured replicas.
+     * A shard that has not reported a total is zero. An index that is gone, or that has fewer than one replica, is zero.
+     */
+    static SearchCopyDemand perReplicaDemand(Metadata metadata, Map<ShardId, SearchCopyDemand> perShardDemands, ShardId shardId) {
+        final int replicas = metadata.findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
+        if (replicas < 1) {
+            return NO_DEMAND;
+        }
+        final SearchCopyDemand total = perShardDemands.get(shardId);
+        final double cpu = total == null ? 0d : total.cpuDemand();
+        final double threads = total == null ? 0d : total.threadDemand();
+        return new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

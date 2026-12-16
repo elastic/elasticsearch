@@ -69,6 +69,24 @@ record ColumnInfo(
         this(descriptor, parquetType, esqlType, maxDefLevel, maxRepLevel, logicalType, null);
     }
 
+    /** The leaf {@code descriptor} read as {@code esqlType}. */
+    static ColumnInfo of(ColumnDescriptor descriptor, DataType esqlType, @Nullable DateFormatter dateFormatter) {
+        PrimitiveType primitive = descriptor.getPrimitiveType();
+        return new ColumnInfo(
+            descriptor,
+            primitive.getPrimitiveTypeName(),
+            esqlType,
+            descriptor.getMaxDefinitionLevel(),
+            descriptor.getMaxRepetitionLevel(),
+            primitive.getLogicalTypeAnnotation(),
+            dateFormatter,
+            // The file's own ESQL rendering of the leaf primitive (the element type for LIST
+            // columns) — the physical half of a declared-type coercion. When it differs from
+            // the attribute's declared type, the decode paths read at this type and coerce.
+            ParquetFormatReader.convertParquetTypeToEsql(primitive)
+        );
+    }
+
     /**
      * A view of this column that decodes at the file's own type ({@code esqlType == fileEsqlType}):
      * the physical half of the coerce-after-decode split — decode paths read this view natively,

@@ -205,7 +205,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
         assertError(
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items",
-            equalTo("1:47: NESTED_EXPAND cannot read [items]: it is already expanded")
+            equalTo("1:47: NESTED_EXPAND cannot read [items]: it is not a list of structs")
         );
         // Another column has the name since
         assertError(

@@ -18,6 +18,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
@@ -45,7 +46,7 @@ final class BlobSlices {
     /// @param readerWrapper applied to the reader of a slice each time [#openStream] or [#openRange] opens it, to change how its stream is
     ///                      opened. [#writeRange] reads the slices as they are.
     BlobSlices(UnaryOperator<BlobSliceReader> readerWrapper) {
-        this.readerWrapper = readerWrapper;
+        this.readerWrapper = Objects.requireNonNull(readerWrapper);
     }
 
     /// Appends a slice at the end of the blob, which is as long as its slices.

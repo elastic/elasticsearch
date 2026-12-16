@@ -440,7 +440,7 @@ public class SubPlansExecutorTests extends ESTestCase {
         assertTrue("root local exchange must be registered", exchangeService.sourceKeys().contains("test-session"));
 
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue("STOP must find and finish the root exchange", stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
@@ -465,7 +465,7 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.execInfo.markAsStopped();
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue(stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);

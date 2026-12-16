@@ -2885,6 +2885,9 @@ public class FileSplitProvider implements SplitProvider {
         long probedFileBytes,
         SplitDiscoveryContext context,
         Map<String, DataType> reconciledTypes,
+        // Columns the query has as unsupported, and the read schemas narrowed for them, shared by files of one schema.
+        Set<String> unsupportedColumns,
+        Map<ExternalSchema, ExternalSchema> narrowedReadSchemas,
         Map<ColumnMapping, ColumnMapping> mappingCache,
         boolean anchorPinnedFirstFileWins,
         ExternalSchema fileBackedQuerySchema,
@@ -3083,6 +3086,8 @@ public class FileSplitProvider implements SplitProvider {
             probedFileBytes,
             context,
             reconciledTypes,
+            unifiedSchema == null ? Set.of() : AsyncExternalSourceOperatorFactory.unsupportedColumns(unifiedSchema),
+            new ConcurrentHashMap<>(),
             mappingCache,
             anchorPinnedFirstFileWins,
             fileBackedQuerySchema,
@@ -3328,6 +3333,22 @@ public class FileSplitProvider implements SplitProvider {
         }
     }
 
+    /**
+     * {@code fileSchema} without the columns it has a type for and the query has as unsupported, which is what files that
+     * disagree on a column make it. The split says the file lacks such a column, so a node of any version reads it as null;
+     * a node that does not know the rule would cast the file's values, and fail. A file with no other column keeps its
+     * schema, because a split without one leaves the reader to find its own.
+     */
+    private static ExternalSchema withoutTypedColumns(ExternalSchema fileSchema, Set<String> unsupportedColumns) {
+        List<DatasetField> kept = new ArrayList<>(fileSchema.size());
+        for (DatasetField column : fileSchema) {
+            if (column.dataType() == DataType.UNSUPPORTED || unsupportedColumns.contains(column.name()) == false) {
+                kept.add(column);
+            }
+        }
+        return kept.isEmpty() || kept.size() == fileSchema.size() ? fileSchema : new ExternalSchema(kept);
+    }
+
     private ResolvedFile resolveSurvivor(SurvivorBatch batch, int slot) {
         SplitDiscoveryContext context = batch.context();
         FileList fileList = context.fileList();
@@ -3344,13 +3365,24 @@ public class FileSplitProvider implements SplitProvider {
             inferredFileTypes = fileSchemaInfo.inferredTypes();
             fileStatistics = fileSchemaInfo.statistics();
             ColumnMapping mapping = fileSchemaInfo.mapping();
+            ExternalSchema fileSchema = fileSchemaInfo.fileSchema();
+            if (batch.unsupportedColumns().isEmpty() == false) {
+                ExternalSchema narrowed = batch.narrowedReadSchemas()
+                    .computeIfAbsent(fileSchema, schema -> withoutTypedColumns(schema, batch.unsupportedColumns()));
+                if (narrowed.size() != fileSchema.size()) {
+                    fileSchema = narrowed;
+                    if (mapping != null) {
+                        mapping = SchemaReconciliation.computeMapping(unifiedSchema.attributes(), fileSchema.attributes());
+                    }
+                }
+            }
             if (mapping != null && unifiedSchema != null && batch.fileBackedQuerySchema().isEmpty() == false) {
-                mapping = mapping.pruneToPerFileQuery(unifiedSchema, fileSchemaInfo.fileSchema(), batch.fileBackedQuerySchema());
+                mapping = mapping.pruneToPerFileQuery(unifiedSchema, fileSchema, batch.fileBackedQuerySchema());
             }
             if (mapping != null && mapping.isIdentity() == false) {
                 columnMapping = batch.mappingCache().computeIfAbsent(mapping, k -> k);
             }
-            readSchema = fileSchemaInfo.fileSchema().attributes();
+            readSchema = fileSchema.attributes();
         }
         boolean unknownNativeTypes = ExternalSourceResolver.nativeTypesUnknown(fileSchemaInfo, batch.anchorPinnedFirstFileWins());
         return new ResolvedFile(
@@ -5518,6 +5550,7 @@ public class FileSplitProvider implements SplitProvider {
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
+        stats = withoutUnreadColumns(stats, readSchema, reconciledTypes);
         // Type authority for the raw footer values. Prefer inferredFileTypes when set (pre-pin / pre-overlay):
         // a text UNION_BY_NAME pin stores the reconciled type on readSchema, which would make
         // file == reconciled and skip the LONG->DOUBLE convert. Fall back to readSchema when nothing
@@ -5606,6 +5639,30 @@ public class FileSplitProvider implements SplitProvider {
             declaredReadSpec.declaredTypeColumns()
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+    }
+
+    /**
+     * {@code stats} without the counts and extrema of the columns {@link #withoutTypedColumns} took out of the read schema.
+     * They describe values the query reads as null.
+     */
+    private static Map<String, Object> withoutUnreadColumns(
+        Map<String, Object> stats,
+        List<DatasetField> readSchema,
+        Map<String, DataType> reconciledTypes
+    ) {
+        Set<String> unread = new HashSet<>();
+        for (Map.Entry<String, DataType> column : reconciledTypes.entrySet()) {
+            if (column.getValue() == DataType.UNSUPPORTED) {
+                unread.add(column.getKey());
+            }
+        }
+        if (unread.isEmpty()) {
+            return stats;
+        }
+        for (DatasetField column : readSchema) {
+            unread.remove(column.name());
+        }
+        return SourceStatisticsSerializer.removeColumnStatFamilies(stats, unread, false);
     }
 
     /**

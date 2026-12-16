@@ -139,9 +139,10 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A row-reading {@code LIMIT} over the same hive glob. Schema listing is one {@code listObjects};
-     * paged split discovery does not reuse that cache, so LIMIT pays one extra {@code listObjectsPage}.
-     * A discarded bounded pass that then re-lists unbounded would be two {@code listObjects} and zero pages.
+     * A row-reading {@code LIMIT} over the same hive glob. Schema listing is one {@code listObjects} that
+     * drains all 9 matching folders untruncated (under the default {@code partition_sample_size}) and
+     * publishes the complete {@code UNBOUNDED} listing; paged split discovery reuses that cached listing via
+     * synthetic paging with zero extra {@code listObjectsPage} calls.
      */
     public void testRowReadingQueryDoesNotListRepeatedly() throws Exception {
         String dataset = registerCountingDataset("pass_rows", PADDING_FOLDERS);
@@ -153,11 +154,11 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         }
 
         assertThat(
-            "schema listing plus one paged LIMIT LIST; not a discarded unbounded re-list",
+            "schema listing populates UNBOUNDED and paged LIMIT reuses it; no discarded re-list",
             CountingStorageProvider.listingPasses(),
-            equalTo(2L)
+            equalTo(1L)
         );
-        assertThat("the extra pass is a LIST page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("paged LIMIT hits the cached listing without issuing LIST pages", CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**

@@ -583,6 +583,29 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** Rows of only null elements, in batches too small for them: each still gives its one row, with its other columns. */
+    public void testRowOfNullElementsOverSeveralBatches() throws IOException {
+        List<List<Elem>> rows = List.of(
+            Arrays.asList(null, null),
+            List.of(new Elem(1L, "a")),
+            Arrays.asList((Elem) null),
+            Arrays.asList(new Elem(2L, "b"), null, null)
+        );
+        List<String> columns = List.of("id", "items.x");
+        assertEquals(List.of("0,null", "1,1", "2,null", "3,2"), expected(rows, columns));
+        for (int pageRows : new int[] { 1, 20_000 }) {
+            byte[] file = write("standard", rows, pageRows, 4, i -> "c" + i);
+            for (int batchSize : new int[] { 1, 2 }) {
+                warnings.clear();
+                assertEquals(expected(rows, columns), read(reader(X), storage(file), context(columns, batchSize)));
+                assertEquals(
+                    List.of("Expanded lists hold null elements; dropping them", "column [items]: lists with null elements"),
+                    warnings
+                );
+            }
+        }
+    }
+
     /** The last rows a limit fetches hold only null elements, which give their row only once the list has ended. */
     public void testLimitEndsOnARowOfNullElements() throws IOException {
         List<List<Elem>> rows = new ArrayList<>();
@@ -596,7 +619,7 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** While a failed read of a row group is tried again, nothing of the row group before it is read. */
+    /** A failed read of a row group is tried again, and the rows come out the same. */
     public void testReadOfARowGroupIsTriedAgain() throws IOException {
         List<List<Elem>> rows = randomRows(90, true);
         // Large, as a small file is read whole at the start.

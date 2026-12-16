@@ -17,12 +17,15 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.elasticsearch.compute.data.UninitializedArrays;
+import org.elasticsearch.core.Nullable;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Computes {@link RowRanges} from a Parquet {@link FilterPredicate} by evaluating per-page
@@ -99,6 +102,121 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
             return RowRanges.all(rowGroupRowCount);
         }
         return result;
+    }
+
+    /**
+     * Returns the dot-string column paths whose {@link ColumnIndex} and {@link OffsetIndex} this
+     * computer may consult to narrow page ranges for {@code predicate}. Returns an empty set when
+     * {@code predicate} always evaluates to {@link RowRanges#all(long)} (e.g. standalone
+     * {@link UserDefinedPredicate}s, {@link Operators.Not}, {@link Operators.NotIn}, or an
+     * {@link Operators.Or} with an unnarrowable branch), so callers can skip unused {@code ColumnIndex}
+     * prefetches and avoid marking {@code page_index_used}.
+     */
+    static Set<String> pageRangeColumns(@Nullable FilterPredicate predicate) {
+        if (predicate == null) {
+            return Set.of();
+        }
+        return predicate.accept(PageRangeColumnVisitor.INSTANCE);
+    }
+
+    private static final class PageRangeColumnVisitor implements FilterPredicate.Visitor<Set<String>> {
+
+        private static final PageRangeColumnVisitor INSTANCE = new PageRangeColumnVisitor();
+
+        private static Set<String> col(Operators.Column<?> column) {
+            return Set.of(column.getColumnPath().toDotString());
+        }
+
+        private static Set<String> union(Set<String> left, Set<String> right) {
+            if (left.isEmpty()) {
+                return right;
+            }
+            if (right.isEmpty()) {
+                return left;
+            }
+            Set<String> both = new HashSet<>(left);
+            both.addAll(right);
+            return both;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Eq<T> eq) {
+            return eq.getValue() == null ? Set.of() : col(eq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.NotEq<T> notEq) {
+            T value = notEq.getValue();
+            return value == null || value instanceof Double ? Set.of() : col(notEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Lt<T> lt) {
+            return col(lt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.LtEq<T> ltEq) {
+            return col(ltEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Gt<T> gt) {
+            return col(gt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.GtEq<T> gtEq) {
+            return col(gtEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.In<T> in) {
+            return col(in.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.NotIn<T> notIn) {
+            return Set.of();
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Contains<T> contains) {
+            return Set.of();
+        }
+
+        @Override
+        public Set<String> visit(Operators.And and) {
+            return union(and.getLeft().accept(this), and.getRight().accept(this));
+        }
+
+        @Override
+        public Set<String> visit(Operators.Or or) {
+            Set<String> left = or.getLeft().accept(this);
+            if (left.isEmpty()) {
+                return Set.of();
+            }
+            Set<String> right = or.getRight().accept(this);
+            if (right.isEmpty()) {
+                return Set.of();
+            }
+            return union(left, right);
+        }
+
+        @Override
+        public Set<String> visit(Operators.Not not) {
+            return Set.of();
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Set<String> visit(Operators.UserDefined<T, U> udp) {
+            return Set.of();
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Set<String> visit(Operators.LogicalNotUserDefined<T, U> udp) {
+            return Set.of();
+        }
     }
 
     private RowRanges all() {

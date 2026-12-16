@@ -14555,6 +14555,49 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertTrue("no FilterPredicate -> no offset index must be fetched", paths.offsetIndexPaths().isEmpty());
     }
 
+    /**
+     * Unnarrowable filter (e.g. standalone IP UDP): ColumnIndex is skipped, predicate OffsetIndex is
+     * skipped, projection-only OffsetIndex is preserved for late-materialization clipping, and any
+     * dynamic TopN threshold column keeps both indexes.
+     */
+    public void testComputeIndexColumnPathsUnnarrowableUdpAndLateMat() {
+        ParquetFormatReader.IndexColumnPaths standalone = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of(),
+            true,
+            Set.of("a"),
+            null,
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertTrue(standalone.columnIndexPaths().isEmpty());
+        assertEquals(Set.of("b", "c"), standalone.offsetIndexPaths());
+
+        ParquetFormatReader.IndexColumnPaths withThreshold = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of(),
+            true,
+            Set.of("a"),
+            "b",
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertEquals(Set.of("b"), withThreshold.columnIndexPaths());
+        assertEquals(Set.of("b", "c"), withThreshold.offsetIndexPaths());
+
+        ParquetFormatReader.IndexColumnPaths withSibling = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of("b"),
+            true,
+            Set.of("a", "b"),
+            null,
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertEquals(Set.of("b"), withSibling.columnIndexPaths());
+        assertEquals(Set.of("a", "b", "c"), withSibling.offsetIndexPaths());
+    }
+
     // --- Temporal stats decode regression ---
 
     /**

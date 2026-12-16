@@ -659,6 +659,9 @@ final class ParquetPushedExpressions {
             }
             String name = ne.name();
             DataType dataType = ne.dataType();
+            if (dataType == DataType.IP && bc.right().dataType() != DataType.IP) {
+                return TranslatedExpr.NONE;
+            }
             Object value = literalValueOf(bc.right());
 
             if (value == null) {
@@ -862,6 +865,9 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
+            if (ne.dataType() == DataType.IP && mvContains.right().dataType() != DataType.IP) {
+                return TranslatedExpr.NONE;
+            }
             Object value = scalarBoundOf(mvContains.right());
             if (value == null || value instanceof List) {
                 return TranslatedExpr.NONE; // a list-valued mv_contains is "contains all of these" — not the equality bound
@@ -898,6 +904,9 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
+            if (ne.dataType() == DataType.IP && mvIntersects.right().dataType() != DataType.IP) {
+                return TranslatedExpr.NONE;
+            }
             // The value set arrives as ONE list-valued Literal, unlike In, which carries a list of literals.
             Object value = literalValueOrNull(mvIntersects.right());
             List<Object> rawValues = new ArrayList<>();
@@ -932,6 +941,9 @@ final class ParquetPushedExpressions {
         }
         if (expr instanceof MvInRange mvInRange && mvInRange.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            if (ne.dataType() == DataType.IP) {
                 return TranslatedExpr.NONE;
             }
             // Both bounds pushed INCLUSIVE regardless of the include_lower / include_upper options: a closed interval
@@ -987,6 +999,9 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
+            if (ne.dataType() == DataType.IP && mvGreater.bound().dataType() != DataType.IP) {
+                return TranslatedExpr.NONE;
+            }
             Object bound = scalarBoundOf(mvGreater.bound());
             FilterPredicate fp = bound == null
                 ? null
@@ -1010,6 +1025,9 @@ final class ParquetPushedExpressions {
         }
         if (expr instanceof MvLess mvLess && mvLess.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            if (ne.dataType() == DataType.IP && mvLess.bound().dataType() != DataType.IP) {
                 return TranslatedExpr.NONE;
             }
             Object bound = scalarBoundOf(mvLess.bound());
@@ -1301,8 +1319,73 @@ final class ParquetPushedExpressions {
             }
             case DATETIME -> buildDatetimePredicate(columnName, value, op, schema, formats);
             case DATE_NANOS -> buildDateNanosPredicate(columnName, value, op, schema, formats);
+            case IP -> allowBinary ? buildIpPredicate(columnName, value, op, resolved.type(), schema) : null;
             default -> null;
         };
+    }
+
+    /**
+     * Single source of truth for whether a resolved physical leaf stores string-encoded IP text
+     * compatible with {@link IpIntervalSetPredicate} (excludes {@code FIXED_LEN_BYTE_ARRAY},
+     * {@code UUID}, {@code DECIMAL}, {@code BSON}, {@code FLOAT16}, {@code INTERVAL}, etc.).
+     */
+    static boolean isStringBackedIpLeaf(PrimitiveType ptype) {
+        if (ptype.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.BINARY) {
+            return false;
+        }
+        LogicalTypeAnnotation logical = ptype.getLogicalTypeAnnotation();
+        return logical == null
+            || logical instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.EnumLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.JsonLogicalTypeAnnotation;
+    }
+
+    @Nullable
+    private static FilterPredicate buildIpPredicate(
+        String columnName,
+        @Nullable Object value,
+        PredicateOp op,
+        PrimitiveType ptype,
+        MessageType schema
+    ) {
+        if (value == null) {
+            // IS NULL declines: string-backed BINARY can decode unparseable text to null (ParquetColumnDecoding.decodeCanNull).
+            return op == PredicateOp.NOT_EQ && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
+                ? FilterApi.notEq(binaryColumn(schema, columnName), null)
+                : null;
+        }
+        if (isStringBackedIpLeaf(ptype) == false) {
+            return null;
+        }
+        byte[] ip = IpIntervalSetPredicate.extractIpBytes(value);
+        if (ip == null
+            || (op == PredicateOp.LT && IpIntervalSetPredicate.isAll(ip, (byte) 0))
+            || (op == PredicateOp.GT && IpIntervalSetPredicate.isAll(ip, (byte) 0xFF))) {
+            return null;
+        }
+        IpIntervalSetPredicate udp = switch (op) {
+            case EQ, NOT_EQ -> IpIntervalSetPredicate.points(ip);
+            case GT, GTE -> IpIntervalSetPredicate.bound(ip, true, op == PredicateOp.GTE);
+            case LT, LTE -> IpIntervalSetPredicate.bound(ip, false, op == PredicateOp.LTE);
+        };
+        FilterPredicate fp = FilterApi.userDefined(binaryColumn(schema, columnName), udp);
+        return op == PredicateOp.NOT_EQ ? FilterApi.not(fp) : fp;
+    }
+
+    @Nullable
+    private static FilterPredicate translateIpIn(String columnName, List<Object> rawValues, PrimitiveType ptype, MessageType schema) {
+        if (isStringBackedIpLeaf(ptype) == false) {
+            return null;
+        }
+        byte[][] points = new byte[rawValues.size()][];
+        for (int i = 0; i < rawValues.size(); i++) {
+            byte[] ip = IpIntervalSetPredicate.extractIpBytes(rawValues.get(i));
+            if (ip == null) {
+                return null;
+            }
+            points[i] = ip;
+        }
+        return FilterApi.userDefined(binaryColumn(schema, columnName), IpIntervalSetPredicate.points(points));
     }
 
     /**
@@ -1974,6 +2057,9 @@ final class ParquetPushedExpressions {
             if (item instanceof Literal lit) {
                 Object val = lit.value();
                 if (val != null) {
+                    if (dataType == DataType.IP && lit.dataType() != DataType.IP) {
+                        return null;
+                    }
                     rawValues.add(val);
                 }
             } else {
@@ -2042,6 +2128,7 @@ final class ParquetPushedExpressions {
                 : null;
             case DATETIME -> translateDatetimeIn(columnName, rawValues, schema, formats);
             case DATE_NANOS -> translateDateNanosIn(columnName, rawValues, schema, formats);
+            case IP -> allowBinary ? translateIpIn(columnName, rawValues, resolved.type(), schema) : null;
             default -> null;
         };
     }
@@ -2245,6 +2332,9 @@ final class ParquetPushedExpressions {
         boolean allowBinary,
         @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
+        if (dataType == DataType.IP) {
+            return null;
+        }
         Object lower = literalValueOf(range.lower());
         Object upper = literalValueOf(range.upper());
 

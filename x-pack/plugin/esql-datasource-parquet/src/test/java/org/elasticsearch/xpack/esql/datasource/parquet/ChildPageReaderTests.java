@@ -309,7 +309,11 @@ public class ChildPageReaderTests extends ListReadTestCase {
         DataPage bitPacked = new DataPageV1(page.getBytes(), 1, size, statistics(), repetition, definition, Encoding.PLAIN);
         try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
             assertEquals(
-                "Cannot read [items.x] in file [" + FILE + "]: its " + levels + " levels use the unsupported encoding [BIT_PACKED]",
+                "Failed to read the levels of [items.x] in ["
+                    + FILE
+                    + "]: the "
+                    + levels
+                    + " levels use the unsupported encoding [BIT_PACKED]",
                 expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
             );
         }
@@ -323,7 +327,31 @@ public class ChildPageReaderTests extends ListReadTestCase {
         Arrays.fill(defs, VALUE);
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
             try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
-                assertEquals("level [2] is outside [0, 1]", expectThrows(IllegalArgumentException.class, x::readPage).getMessage());
+                assertEquals(
+                    "Failed to read the levels of [items.x] in [" + FILE + "]: in the repetition levels: level [2] is outside [0, 1]",
+                    expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+                );
+            }
+        }
+    }
+
+    /** A page that is cut off, or whose levels are said to be longer than it is. */
+    public void testTruncatedPageIsRefused() {
+        byte[] tooLong = new byte[8];
+        tooLong[0] = 100;
+        for (byte[] bytes : List.of(new byte[2], tooLong, new byte[] { -1, -1, -1, -1, 0, 0 })) {
+            DataPage page = new DataPageV1(
+                BytesInput.from(bytes),
+                1,
+                bytes.length,
+                statistics(),
+                Encoding.RLE,
+                Encoding.RLE,
+                Encoding.PLAIN
+            );
+            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
+                String message = expectThrows(IllegalArgumentException.class, x::readPage).getMessage();
+                assertThat(message, containsString("Failed to read the levels of [items.x] in [" + FILE + "]: the "));
             }
         }
     }

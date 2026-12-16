@@ -22,7 +22,7 @@ import java.nio.ByteBuffer;
 class MissingElements implements ChildPageReader.DefinitionLevels, Releasable {
 
     private final int elementDefLevel;
-    private final ChildPageReader.Levels noElement = new ChildPageReader.Levels();
+    private final ChildPageReader.Levels noElement = new ChildPageReader.Levels("definition");
     private final EntryBits missing;
 
     private MissingElements(int elementDefLevel, CircuitBreaker breaker) {
@@ -70,7 +70,7 @@ class MissingElements implements ChildPageReader.DefinitionLevels, Releasable {
 
     private static final class WithNullElements extends MissingElements {
 
-        private final ChildPageReader.Levels noListEntry = new ChildPageReader.Levels();
+        private final ChildPageReader.Levels noListEntry = new ChildPageReader.Levels("definition");
         private final EntryBits nullElements;
 
         private WithNullElements(int elementDefLevel, CircuitBreaker breaker) {

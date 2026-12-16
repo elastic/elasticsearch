@@ -16,23 +16,40 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
+import org.elasticsearch.common.network.CIDRUtils;
+import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ConstantDoubleVector;
+import org.elasticsearch.compute.data.ConstantIntVector;
+import org.elasticsearch.compute.data.ConstantLongVector;
+import org.elasticsearch.compute.data.DoubleArrayVector;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.DoubleVectorBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.IntVectorBlock;
+import org.elasticsearch.compute.data.LongArrayVector;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongVector;
+import org.elasticsearch.compute.data.LongVectorBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
+import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -44,6 +61,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
@@ -79,6 +97,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
@@ -123,6 +142,15 @@ final class ParquetPushedExpressions {
      * automaton run, which executes outside the lock against the immutable {@link ByteRunAutomaton}.
      */
     private final IdentityHashMap<WildcardLike, CompiledWildcard> automatonCache = new IdentityHashMap<>();
+    private static final byte[][] INVALID_CIDR_INTERVALS = new byte[0][];
+    private final IdentityHashMap<CIDRMatch, byte[][]> cidrIntervalCache = new IdentityHashMap<>();
+
+    /**
+     * Literal sets of the {@link In} and {@link MvIntersects} expressions, built once instead of on every batch. Keyed and
+     * locked like {@link #automatonCache}, so it holds one entry per such expression of this instance. A file whose
+     * filters are reminted gets its own instance, hence its own cache.
+     */
+    private final IdentityHashMap<Expression, InLiterals> inLiteralsCache = new IdentityHashMap<>();
 
     /**
      * Compiled form of a {@link WildcardLike}: the runnable matcher, a flag indicating that the
@@ -211,6 +239,17 @@ final class ParquetPushedExpressions {
         return "ParquetPushedExpressions[expressions=" + expressions + "]";
     }
 
+    record TranslatedFilter(
+        @Nullable FilterPredicate predicate,
+        boolean allConjunctsExact,
+        Set<ColumnPath> temporalBoundsColumns,
+        Set<ColumnPath> nonNegativeLongColumns
+    ) {}
+
+    private record TranslatedExpr(@Nullable FilterPredicate predicate, boolean exact) {
+        private static final TranslatedExpr NONE = new TranslatedExpr(null, false);
+    }
+
     /**
      * Translates the held expressions to a combined Parquet {@link FilterPredicate} using
      * the actual file schema for type-correct value conversion.
@@ -218,9 +257,8 @@ final class ParquetPushedExpressions {
      * @param schema the Parquet file's MessageType schema (from footer metadata)
      * @return a combined FilterPredicate, or null if no expressions could be translated
      */
-    /** Formatter-free overload: a read with no declared date formats binds exactly as it did before. */
     FilterPredicate toFilterPredicate(MessageType schema) {
-        return toFilterPredicate(schema, Map.of());
+        return toTranslatedFilter(schema, Map.of()).predicate();
     }
 
     /**
@@ -231,7 +269,7 @@ final class ParquetPushedExpressions {
      *                            push a decoded-unit bound at raw stats and prune row groups the query matches.
      */
     FilterPredicate toFilterPredicate(MessageType schema, Map<String, String> declaredDateFormats) {
-        return toFilterPredicateInner(schema, declaredDateFormats == null ? Map.of() : declaredDateFormats, true, null, null);
+        return toTranslatedFilter(schema, declaredDateFormats).predicate();
     }
 
     @Nullable
@@ -241,12 +279,42 @@ final class ParquetPushedExpressions {
         @Nullable Set<String> boundColumns,
         @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
-        return toFilterPredicateInner(
+        return toTranslatedFilterInner(
             schema,
             declaredDateFormats == null ? Map.of() : declaredDateFormats,
+            Set.of(),
             false,
             boundColumns,
             boundPhysicalPaths
+        ).predicate();
+    }
+
+    /**
+     * Translates the held expressions to a combined Parquet {@link FilterPredicate} and reports in
+     * the same pass whether every conjunct translated with exact decoded-domain row semantics (no
+     * dropped expressions, no dropped {@code AND} arms, and no looser pruning bounds or unmodeled
+     * decode coercions). When {@code allConjunctsExact} is {@code true}:
+     * <ul>
+     *   <li>{@code temporalBoundsColumns} carries any decode-nullable temporal columns (such as
+     *       {@code TIMESTAMP(MICROS)} read as {@code DATE_NANOS}) whose row-group bounds must be
+     *       verified non-overflowing per row group before taking the trivially-passes shortcut.</li>
+     *   <li>{@code nonNegativeLongColumns} carries any plain/signed {@code INT64} columns read as
+     *       {@code UNSIGNED_LONG}, whose row-group minimum must be verified {@code >= 0} per row
+     *       group before taking the trivially-passes shortcut.</li>
+     * </ul>
+     */
+    TranslatedFilter toTranslatedFilter(MessageType schema, Map<String, String> declaredDateFormats) {
+        return toTranslatedFilter(schema, declaredDateFormats, Set.of());
+    }
+
+    TranslatedFilter toTranslatedFilter(MessageType schema, Map<String, String> declaredDateFormats, Set<String> declaredTypeColumns) {
+        return toTranslatedFilterInner(
+            schema,
+            declaredDateFormats == null ? Map.of() : declaredDateFormats,
+            declaredTypeColumns == null ? Set.of() : declaredTypeColumns,
+            true,
+            null,
+            null
         );
     }
 
@@ -258,96 +326,268 @@ final class ParquetPushedExpressions {
      * translation's map, missing the lookup, and pushing a raw-unit bound. (An immutable final field set once in
      * {@code withDeclaredDateFormats} would be race-free too; threading keeps the map off this object's identity.)
      */
-    private FilterPredicate toFilterPredicateInner(
+    private TranslatedFilter toTranslatedFilterInner(
         MessageType schema,
         Map<String, String> formats,
+        Set<String> declaredTypeColumns,
         boolean allowBinary,
         @Nullable Set<String> boundColumns,
         @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
+        if (expressions.isEmpty()) {
+            return new TranslatedFilter(null, false, Set.of(), Set.of());
+        }
         List<FilterPredicate> translated = new ArrayList<>();
+        Set<ColumnPath> temporalBoundsColumns = new HashSet<>();
+        Set<ColumnPath> nonNegativeLongColumns = new HashSet<>();
+        boolean allExact = true;
         for (Expression expr : expressions) {
             if (ParquetFilterPushdownSupport.canConvert(expr) == false) {
+                allExact = false;
                 continue;
             }
-            FilterPredicate fp = translateExpression(expr, schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
-            if (fp != null) {
-                translated.add(fp);
+            TranslatedExpr te = translateExpressionWithExactness(
+                expr,
+                schema,
+                formats,
+                declaredTypeColumns,
+                false,
+                allowBinary,
+                boundColumns,
+                boundPhysicalPaths,
+                temporalBoundsColumns,
+                nonNegativeLongColumns
+            );
+            if (te.predicate() != null) {
+                translated.add(te.predicate());
             }
+            allExact &= te.exact();
         }
         if (translated.isEmpty()) {
-            return null;
+            return new TranslatedFilter(null, false, Set.of(), Set.of());
         }
         FilterPredicate combined = translated.get(0);
         for (int i = 1; i < translated.size(); i++) {
             combined = FilterApi.and(combined, translated.get(i));
         }
-        return combined;
+        return new TranslatedFilter(
+            combined,
+            allExact,
+            allExact ? Set.copyOf(temporalBoundsColumns) : Set.of(),
+            allExact ? Set.copyOf(nonNegativeLongColumns) : Set.of()
+        );
     }
 
-    /**
-     * Returns {@code true} when at least one held conjunct is YES-eligible per
-     * {@link ParquetFilterPushdownSupport#isFullyEvaluable(Expression)} (so {@code FilterExec}
-     * has been dropped for it) AND its translation to a Parquet
-     * {@link FilterPredicate} for {@code schema} is {@code null} (so it is not represented in
-     * the {@link #toFilterPredicate} output).
-     *
-     * <p>Consumers of {@link #toFilterPredicate} that bypass {@link #evaluateFilter} on the basis
-     * of stats reasoning over the predicate (e.g. the trivially-passes shortcut in
-     * {@code OptimizedParquetColumnIterator}) MUST disable that shortcut when this method returns
-     * {@code true}: the YES conjunct is silently absent from the predicate they reasoned about
-     * and would otherwise leak rows it does not match. RECHECK conjuncts that fail to translate
-     * are excluded from this check on purpose — their downstream {@code FilterExec} still
-     * re-applies them, masking the shortcut's over-inclusion.
-     *
-     * <p>Today the canConvert-but-not-translatable expressions that matter here are the LIKE-family
-     * predicates {@link WildcardLike}, {@code Contains}, {@code EndsWith} and any {@code Not} over them —
-     * none representable as a Parquet {@link FilterPredicate}. {@link StartsWith} and its
-     * negation both translate (bare → prefix range; negated → {@code FilterApi.not(range)}).
-     * All YES-eligible LIKE-family conjuncts that land here are untranslatable. A {@code Not} over a
-     * multivalue comparison function is untranslatable too, but it is RECHECK rather than YES, so the
-     * rule above already excludes it and its {@code FilterExec} still re-applies it.
-     *
-     * <p>YES is determined here by {@link ParquetFilterPushdownSupport#isFullyEvaluable(Expression)}
-     * rather than the full {@code canPush} check. The full check additionally probes
-     * {@code canCompileAllPatterns}; a pattern that fails that probe at plan time is downgraded
-     * to RECHECK and stays in {@code FilterExec}, so it would not be a YES conjunct at runtime.
-     * Using only {@code isFullyEvaluable} here is therefore conservative — it may flag an
-     * expression as YES that the planner already downgraded, suppressing the shortcut for that
-     * file. The wasted work is bounded: at most one extra {@code evaluateFilter} pass per
-     * trivially-passing row group, which is exactly the cost the shortcut was saving.
-     *
-     * <p><b>Do not weaken this method.</b> Returning {@code false} when it should return
-     * {@code true} causes silent wrong-results: rows that do not match a YES conjunct (today:
-     * a {@code LIKE} pattern) are emitted as if they did, because the trivially-passes shortcut
-     * routes them around the late-mat evaluator and there is no downstream {@code FilterExec}
-     * to catch the over-inclusion. The contract is exercised by
-     * {@code ParquetPushedExpressionsTests#testHasYesConjunctOutsideFilterPredicate*} and the
-     * integration regression test
-     * {@code OptimizedFilteredReaderTests#testPushedExpressionsLikeWithStatsTrivialEqDoesNotLeak}.
-     */
-    boolean hasYesConjunctOutsideFilterPredicate(MessageType schema) {
-        for (Expression expr : expressions) {
-            // No formats needed: isFullyEvaluable admits only the LIKE family, which never reaches a temporal arm.
-            if (ParquetFilterPushdownSupport.isFullyEvaluable(expr)
-                && translateExpression(expr, schema, Map.of(), true, null, null) == null) {
+    private enum BinaryCheckMode {
+        /** Null-only checks ({@code IS NULL}, {@code IS NOT NULL}), or non-binary predicates. */
+        NONE,
+        /**
+         * Positive equality / membership / prefix ({@code EQ}, {@code IN}, {@code MV_CONTAINS},
+         * {@code MV_INTERSECTS}, {@code STARTS_WITH}): exact when literals are well-formed UTF-8,
+         * including {@code U+FFFD}, because raw bytes equal to a valid encoding decode unchanged.
+         */
+        POSITIVE_EXACT,
+        /**
+         * Negated equality / membership / prefix ({@code NOT_EQ}, {@code NOT(EQ)}, {@code NOT IN},
+         * {@code NOT STARTS_WITH}): requires well-formed UTF-8 without {@code U+FFFD}, because
+         * sanitization can map malformed bytes to {@code U+FFFD} and flip truth values.
+         */
+        NO_REPLACEMENT_CHAR,
+        /**
+         * Ordered comparisons ({@code GT}, {@code GTE}, {@code LT}, {@code LTE}, {@code Range},
+         * inclusive {@code MV_GREATER}/{@code MV_LESS}, closed {@code MV_IN_RANGE}): exact when
+         * every bound literal is pure ASCII, because sanitization preserves ASCII prefixes and maps
+         * bytes {@code >= 0x80} to sequences starting with {@code >= 0xC2}.
+         */
+        ASCII_ONLY
+    }
+
+    private static boolean differsOnlyInLastByte(BytesRef prefix, @Nullable BytesRef upper) {
+        if (upper == null || upper.length != prefix.length || prefix.length == 0) {
+            return false;
+        }
+        int last = prefix.length - 1;
+        return Arrays.equals(prefix.bytes, prefix.offset, prefix.offset + last, upper.bytes, upper.offset, upper.offset + last)
+            && prefix.bytes[prefix.offset + last] != upper.bytes[upper.offset + last];
+    }
+
+    private static boolean containsNullLiteral(In in) {
+        for (Expression item : in.list()) {
+            if (item.foldable() && literalValueOf(item) == null) {
                 return true;
             }
         }
         return false;
     }
 
+    private static boolean containsReplacementChar(@Nullable Object value) {
+        if (value instanceof BytesRef bytesRef) {
+            return bytesRef.utf8ToString().indexOf('\uFFFD') >= 0;
+        }
+        return value != null && value.toString().indexOf('\uFFFD') >= 0;
+    }
+
+    private static boolean isWellFormedBinaryLiteral(@Nullable Object value) {
+        if (value instanceof BytesRef bytesRef) {
+            return Utf8Sanitizer.isWellFormed(bytesRef.bytes, bytesRef.offset, bytesRef.length);
+        }
+        return value != null;
+    }
+
+    private static boolean isAsciiBinaryLiteral(@Nullable Object value) {
+        if (value instanceof BytesRef bytesRef) {
+            return Utf8Sanitizer.isAllAscii(bytesRef.bytes, bytesRef.offset, bytesRef.length);
+        }
+        if (value == null) {
+            return false;
+        }
+        String s = value.toString();
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isBinaryLiteralValid(Object val, BinaryCheckMode mode) {
+        return switch (mode) {
+            case NONE -> true;
+            case POSITIVE_EXACT -> isWellFormedBinaryLiteral(val);
+            case NO_REPLACEMENT_CHAR -> isWellFormedBinaryLiteral(val) && containsReplacementChar(val) == false;
+            case ASCII_ONLY -> isAsciiBinaryLiteral(val);
+        };
+    }
+
+    private static boolean binaryLiteralsExact(
+        BinaryCheckMode mode,
+        @Nullable Object literal1,
+        @Nullable Object literal2,
+        @Nullable List<?> literalList
+    ) {
+        if (mode == BinaryCheckMode.NONE) {
+            return true;
+        }
+        if (literal1 != null && isBinaryLiteralValid(literal1, mode) == false) {
+            return false;
+        }
+        if (literal2 != null && isBinaryLiteralValid(literal2, mode) == false) {
+            return false;
+        }
+        if (literalList != null) {
+            for (Object item : literalList) {
+                Object val = item instanceof Expression e ? (e.foldable() ? literalValueOf(e) : null) : item;
+                if (val != null && isBinaryLiteralValid(val, mode) == false) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns {@code true} when decoding {@code ne} in {@code schema} preserves the exact truth set
+     * of a pushed {@link FilterPredicate}:
+     * <ul>
+     *   <li>No declared date format is applied (format parsing can fail or coerce).</li>
+     *   <li>For temporal columns ({@code DATETIME} / {@code DATE_NANOS}), {@code INT64} columns follow
+     *       {@link ParquetColumnDecoding#rawDecodeRelation}: total {@code Identity} and
+     *       {@code ScaleDown} relations (including plain {@code INT64} or {@code TIMESTAMP(MICROS)}
+     *       declared {@code date}) keep exactness; {@code ScaleUp} keeps exactness only for inferred
+     *       {@code DATE_NANOS} value predicates with {@link ParquetColumnDecoding#hasTemporalStatEncoding}
+     *       (recording the column in {@code temporalBoundsColumns} for per-row-group overflow checks),
+     *       while {@code IS NOT NULL} declines; {@code INT32} requires matching inferred type with
+     *       non-nulling decode.</li>
+     *   <li>For {@code BINARY} value predicates on {@code KEYWORD}/{@code TEXT} columns (checked only
+     *       for {@code BINARY}-backed string columns, never numeric/temporal {@code IN} lists):
+     *       positive {@code EQ}, {@code IN}, {@code MV_CONTAINS}, {@code MV_INTERSECTS}, and
+     *       {@code STARTS_WITH} stay exact for any well-formed UTF-8 literal (including {@code U+FFFD});
+     *       negated {@code NOT_EQ}, {@code NOT(EQ)}, {@code NOT IN}, and {@code NOT STARTS_WITH}
+     *       decline when a literal contains {@code U+FFFD}; ordered comparisons ({@code GT}, {@code GTE},
+     *       {@code LT}, {@code LTE}, {@code Range}, inclusive {@code MV_GREATER}/{@code MV_LESS}, and
+     *       closed {@code MV_IN_RANGE}) stay exact iff every literal is pure ASCII.</li>
+     *   <li>For non-temporal columns, the decoded type agrees with the file's inferred type (allowing
+     *       lossless {@code INTEGER -> LONG} widening, {@code KEYWORD <-> TEXT}, and plain/signed
+     *       {@code INT64 -> UNSIGNED_LONG} when recorded in {@code nonNegativeLongColumns} for
+     *       per-row-group {@code min >= 0} checks).</li>
+     * </ul>
+     */
+    private static boolean exactDecodedDomain(
+        NamedExpression ne,
+        MessageType schema,
+        Map<String, String> formats,
+        Set<String> declaredTypeColumns,
+        boolean valuePredicate,
+        BinaryCheckMode binaryCheckMode,
+        @Nullable Object binaryLiteral1,
+        @Nullable Object binaryLiteral2,
+        @Nullable List<?> binaryLiteralList,
+        Set<ColumnPath> temporalBoundsColumns,
+        Set<ColumnPath> nonNegativeLongColumns
+    ) {
+        if (formats.get(ne.name()) != null) {
+            return false;
+        }
+        PrimitiveType ptype = resolveNestedPrimitive(schema, ne.name());
+        if (ptype == null) {
+            return false;
+        }
+        DataType declaredType = ne.dataType();
+        DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(ptype);
+        boolean isDeclared = declaredTypeColumns.contains(ne.name());
+        if (declaredType == DataType.DATETIME || declaredType == DataType.DATE_NANOS) {
+            if (ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT64) {
+                DeclaredTypeCoercions.RawDecodeRelation relation = ParquetColumnDecoding.rawDecodeRelation(ptype, declaredType, null);
+                if (relation instanceof DeclaredTypeCoercions.RawDecodeRelation.Identity
+                    || relation instanceof DeclaredTypeCoercions.RawDecodeRelation.ScaleDown) {
+                    return fileType == declaredType || isDeclared;
+                }
+                if (relation instanceof DeclaredTypeCoercions.RawDecodeRelation.ScaleUp) {
+                    if (fileType == declaredType && valuePredicate && ParquetColumnDecoding.hasTemporalStatEncoding(ptype)) {
+                        temporalBoundsColumns.add(ColumnPath.get(filterPath(schema, ne.name())));
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+            if (fileType != declaredType) {
+                return false;
+            }
+            return ParquetColumnDecoding.decodeCanNull(ptype, declaredType, null) == false;
+        }
+        if (fileType == DataType.INTEGER && declaredType == DataType.LONG) {
+            return true;
+        }
+        if (isDeclared
+            && fileType == DataType.LONG
+            && declaredType == DataType.UNSIGNED_LONG
+            && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT64) {
+            nonNegativeLongColumns.add(ColumnPath.get(filterPath(schema, ne.name())));
+            return true;
+        }
+        if ((fileType == DataType.KEYWORD || fileType == DataType.TEXT)
+            && (declaredType == DataType.KEYWORD || declaredType == DataType.TEXT)) {
+            if (valuePredicate
+                && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
+                && binaryLiteralsExact(binaryCheckMode, binaryLiteral1, binaryLiteral2, binaryLiteralList) == false) {
+                return false;
+            }
+            return true;
+        }
+        return fileType == declaredType;
+    }
+
     /**
      * Returns {@code true} when {@code expr} translates to a Parquet {@link FilterPredicate}
      * with no silent-drop branch — i.e. the resulting predicate has the same matching set as
-     * {@code expr} (modulo TVL on nulls, which apache-mr handles compatibly for the basic
-     * comparators below). Used by {@link #translateExpression}'s {@code Not} branch to
-     * refuse pushing a negation over an expression that would silently drop a sub-arm:
-     * negation flips a looser-than-truth predicate into a STRICTER-than-truth one, which
-     * leaks rows during stats-based pruning.
+     * {@code expr} (modulo three-valued logic on nulls). Used by
+     * {@link #translateExpressionWithExactness}'s {@code Not} branch to refuse pushing a negation
+     * over an expression that would silently drop a sub-arm: negation flips a looser-than-truth
+     * predicate into a STRICTER-than-truth one, which leaks rows during stats-based pruning.
      *
      * <p>Today this whitelist mirrors the leaf cases handled directly in
-     * {@link #translateExpression} (no recursion into {@code And}/{@code Or}/{@code Not}).
+     * {@link #translateExpressionWithExactness} (no recursion into {@code And}/{@code Or}/{@code Not}).
      * That keeps the rule simple and obviously correct; it can be relaxed later (e.g. allow
      * {@code Not(And(translatable, translatable))}) once we have explicit test coverage for
      * the additional shapes.
@@ -369,7 +609,7 @@ final class ParquetPushedExpressions {
             return true;
         }
         // StartsWith is a leaf (no child sub-expressions that could untranslatably drop); its
-        // translateExpression path produces a pure prefix-range FilterPredicate, so Not(StartsWith)
+        // translation path produces a pure prefix-range FilterPredicate, so Not(StartsWith)
         // can safely push as FilterApi.not(range) for row-group/page pruning instead of relying
         // solely on the late-mat evaluator. EndsWith/Contains/WildcardLike are NOT exactly
         // translatable (they have no native FilterPredicate form at all).
@@ -401,27 +641,31 @@ final class ParquetPushedExpressions {
         return boundColumns == null || boundColumns.contains(ne.name());
     }
 
-    private FilterPredicate translateExpression(
+    private TranslatedExpr translateExpressionWithExactness(
         Expression expr,
         MessageType schema,
         Map<String, String> formats,
+        Set<String> declaredTypeColumns,
+        boolean underNot,
         boolean allowBinary,
         @Nullable Set<String> boundColumns,
-        @Nullable Map<String, String[]> boundPhysicalPaths
+        @Nullable Map<String, String[]> boundPhysicalPaths,
+        Set<ColumnPath> temporalBoundsColumns,
+        Set<ColumnPath> nonNegativeLongColumns
     ) {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne && bc.right().foldable()) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             String name = ne.name();
             DataType dataType = ne.dataType();
             Object value = literalValueOf(bc.right());
 
             if (value == null) {
-                return null;
+                return TranslatedExpr.NONE;
             }
 
-            return switch (bc) {
+            FilterPredicate fp = switch (bc) {
                 case Equals ignored -> buildPredicate(
                     name,
                     dataType,
@@ -484,26 +728,129 @@ final class ParquetPushedExpressions {
                 );
                 default -> null;
             };
+            BinaryCheckMode checkMode = switch (bc) {
+                case Equals ignored -> underNot ? BinaryCheckMode.NO_REPLACEMENT_CHAR : BinaryCheckMode.POSITIVE_EXACT;
+                case NotEquals ignored -> BinaryCheckMode.NO_REPLACEMENT_CHAR;
+                default -> BinaryCheckMode.ASCII_ONLY;
+            };
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    checkMode,
+                    value,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
-            return isBound(boundColumns, ne)
-                ? translateIn(ne.name(), ne.dataType(), inExpr.list(), schema, formats, allowBinary, boundPhysicalPaths)
-                : null;
+            if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = translateIn(ne.name(), ne.dataType(), inExpr.list(), schema, formats, allowBinary, boundPhysicalPaths);
+            BinaryCheckMode checkMode = underNot ? BinaryCheckMode.NO_REPLACEMENT_CHAR : BinaryCheckMode.POSITIVE_EXACT;
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    checkMode,
+                    null,
+                    null,
+                    inExpr.list(),
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof IsNull isNull && isNull.field() instanceof NamedExpression ne) {
-            return isBound(boundColumns, ne)
-                ? buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.EQ, schema, formats, allowBinary, boundPhysicalPaths)
-                : null;
+            if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = buildPredicate(
+                ne.name(),
+                ne.dataType(),
+                null,
+                PredicateOp.EQ,
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths
+            );
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    false,
+                    BinaryCheckMode.NONE,
+                    null,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof IsNotNull isNotNull && isNotNull.field() instanceof NamedExpression ne) {
-            return isBound(boundColumns, ne)
-                ? buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.NOT_EQ, schema, formats, allowBinary, boundPhysicalPaths)
-                : null;
+            if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = buildPredicate(
+                ne.name(),
+                ne.dataType(),
+                null,
+                PredicateOp.NOT_EQ,
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths
+            );
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    false,
+                    BinaryCheckMode.NONE,
+                    null,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof Range range && range.value() instanceof NamedExpression ne) {
-            return isBound(boundColumns, ne)
-                ? translateRange(ne.name(), ne.dataType(), range, schema, formats, allowBinary, boundPhysicalPaths)
-                : null;
+            if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = translateRange(ne.name(), ne.dataType(), range, schema, formats, allowBinary, boundPhysicalPaths);
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    BinaryCheckMode.ASCII_ONLY,
+                    literalValueOf(range.lower()),
+                    literalValueOf(range.upper()),
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         // ---- multivalue comparison functions -------------------------------------------------
         // STATISTICS path. Each bound here is the scalar sibling's, pushed inclusive where the form is one-sided or
@@ -513,17 +860,43 @@ final class ParquetPushedExpressions {
         // pre-warm.
         if (expr instanceof MvContains mvContains && mvContains.left() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             Object value = scalarBoundOf(mvContains.right());
             if (value == null || value instanceof List) {
-                return null; // a list-valued mv_contains is "contains all of these" — not the equality bound
+                return TranslatedExpr.NONE; // a list-valued mv_contains is "contains all of these" — not the equality bound
             }
-            return buildPredicate(ne.name(), ne.dataType(), value, PredicateOp.EQ, schema, formats, allowBinary, boundPhysicalPaths);
+            // resolveNestedPrimitive inside buildPredicate rejects repeated/list columns, so on a flat
+            // non-null column scalar equality matches mv_contains identically.
+            FilterPredicate fp = buildPredicate(
+                ne.name(),
+                ne.dataType(),
+                value,
+                PredicateOp.EQ,
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths
+            );
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    BinaryCheckMode.POSITIVE_EXACT,
+                    value,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             // The value set arrives as ONE list-valued Literal, unlike In, which carries a list of literals.
             Object value = literalValueOrNull(mvIntersects.right());
@@ -537,13 +910,29 @@ final class ParquetPushedExpressions {
             } else if (value != null) {
                 rawValues.add(value);
             }
-            return rawValues.isEmpty()
-                ? null
-                : translateRawIn(ne.name(), ne.dataType(), rawValues, schema, formats, allowBinary, boundPhysicalPaths);
+            if (rawValues.isEmpty()) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = translateRawIn(ne.name(), ne.dataType(), rawValues, schema, formats, allowBinary, boundPhysicalPaths);
+            boolean exact = fp != null
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    BinaryCheckMode.POSITIVE_EXACT,
+                    null,
+                    null,
+                    rawValues,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof MvInRange mvInRange && mvInRange.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             // Both bounds pushed INCLUSIVE regardless of the include_lower / include_upper options: a closed interval
             // is a superset of a half-open one, so it prunes strictly fewer units and never drops a matching row,
@@ -551,7 +940,7 @@ final class ParquetPushedExpressions {
             Object lower = scalarBoundOf(mvInRange.lower());
             Object upper = scalarBoundOf(mvInRange.upper());
             if (lower == null || upper == null) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             FilterPredicate lowerBound = buildPredicate(
                 ne.name(),
@@ -575,50 +964,143 @@ final class ParquetPushedExpressions {
             );
             // Mirrors translateRange: if either bound declines, the whole range declines.
             if (lowerBound != null && upperBound != null) {
-                return FilterApi.and(lowerBound, upperBound);
+                boolean exact = mvInRange.includeLower()
+                    && mvInRange.includeUpper()
+                    && exactDecodedDomain(
+                        ne,
+                        schema,
+                        formats,
+                        declaredTypeColumns,
+                        true,
+                        BinaryCheckMode.ASCII_ONLY,
+                        lower,
+                        upper,
+                        null,
+                        temporalBoundsColumns,
+                        nonNegativeLongColumns
+                    );
+                return new TranslatedExpr(FilterApi.and(lowerBound, upperBound), exact);
             }
-            return null;
+            return TranslatedExpr.NONE;
         }
         if (expr instanceof MvGreater mvGreater && mvGreater.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             Object bound = scalarBoundOf(mvGreater.bound());
-            return bound == null
+            FilterPredicate fp = bound == null
                 ? null
                 : buildPredicate(ne.name(), ne.dataType(), bound, PredicateOp.GTE, schema, formats, allowBinary, boundPhysicalPaths);
+            boolean exact = fp != null
+                && mvGreater.includeBound()
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    BinaryCheckMode.ASCII_ONLY,
+                    bound,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof MvLess mvLess && mvLess.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             Object bound = scalarBoundOf(mvLess.bound());
-            return bound == null
+            FilterPredicate fp = bound == null
                 ? null
                 : buildPredicate(ne.name(), ne.dataType(), bound, PredicateOp.LTE, schema, formats, allowBinary, boundPhysicalPaths);
+            boolean exact = fp != null
+                && mvLess.includeBound()
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    BinaryCheckMode.ASCII_ONLY,
+                    bound,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         if (expr instanceof And and) {
             // For AND, dropping an arm produces a LOOSER predicate (one that admits at least
-            // as many rows). That is safe for stats pruning, RowRanges, and the
-            // trivially-passes shortcut, all of which require a SUPERSET of the truth.
-            FilterPredicate leftPred = translateExpression(and.left(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
-            FilterPredicate rightPred = translateExpression(and.right(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
-            if (leftPred != null && rightPred != null) {
-                return FilterApi.and(leftPred, rightPred);
+            // as many rows). That is safe for stats pruning and RowRanges (where downstream
+            // FilterExec re-checks), though NOT for the trivially-passes shortcut, which is
+            // gated by allConjunctsExact.
+            TranslatedExpr left = translateExpressionWithExactness(
+                and.left(),
+                schema,
+                formats,
+                declaredTypeColumns,
+                underNot,
+                allowBinary,
+                boundColumns,
+                boundPhysicalPaths,
+                temporalBoundsColumns,
+                nonNegativeLongColumns
+            );
+            TranslatedExpr right = translateExpressionWithExactness(
+                and.right(),
+                schema,
+                formats,
+                declaredTypeColumns,
+                underNot,
+                allowBinary,
+                boundColumns,
+                boundPhysicalPaths,
+                temporalBoundsColumns,
+                nonNegativeLongColumns
+            );
+            if (left.predicate() != null && right.predicate() != null) {
+                return new TranslatedExpr(FilterApi.and(left.predicate(), right.predicate()), left.exact() && right.exact());
             }
-            return leftPred != null ? leftPred : rightPred;
+            FilterPredicate kept = left.predicate() != null ? left.predicate() : right.predicate();
+            return new TranslatedExpr(kept, false);
         }
         if (expr instanceof Or or) {
             // For OR, BOTH arms must translate or the predicate is unsafe. Dropping one OR
             // arm yields a STRICTER predicate (the surviving arm alone), which would prune
             // rows the original would have matched via the dropped arm. Return null so the
             // shortcut/RowRanges path skips this expression entirely.
-            FilterPredicate leftPred = translateExpression(or.left(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
-            FilterPredicate rightPred = translateExpression(or.right(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
-            if (leftPred != null && rightPred != null) {
-                return FilterApi.or(leftPred, rightPred);
+            TranslatedExpr left = translateExpressionWithExactness(
+                or.left(),
+                schema,
+                formats,
+                declaredTypeColumns,
+                underNot,
+                allowBinary,
+                boundColumns,
+                boundPhysicalPaths,
+                temporalBoundsColumns,
+                nonNegativeLongColumns
+            );
+            TranslatedExpr right = translateExpressionWithExactness(
+                or.right(),
+                schema,
+                formats,
+                declaredTypeColumns,
+                underNot,
+                allowBinary,
+                boundColumns,
+                boundPhysicalPaths,
+                temporalBoundsColumns,
+                nonNegativeLongColumns
+            );
+            if (left.predicate() != null && right.predicate() != null) {
+                return new TranslatedExpr(FilterApi.or(left.predicate(), right.predicate()), left.exact() && right.exact());
             }
-            return null;
+            return TranslatedExpr.NONE;
         }
         if (expr instanceof Not not) {
             // Negation flips the looser/stricter polarity of any silent drop in the inner
@@ -640,19 +1122,23 @@ final class ParquetPushedExpressions {
             // Regression tests live in {@code ParquetReaderFilterDifferentialTests} (see the
             // randomized {@code NOT(AND(LIKE, ...))} cases that surfaced this bug).
             if (isExactlyTranslatable(not.field()) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             if (not.field() instanceof IsNotNull isNotNull) {
                 // NOT (x IS NOT NULL) inverts FilterApi.notEq(null) into FilterApi.eq(null),
                 // bypassing buildDatetimePredicate / nullPredicateOrDecline's decodeCanNull gate.
                 // Translate as IsNull so the decodeCanNull gate applies symmetrically.
-                return translateExpression(
+                return translateExpressionWithExactness(
                     new IsNull(not.source(), isNotNull.field()),
                     schema,
                     formats,
+                    declaredTypeColumns,
+                    underNot,
                     allowBinary,
                     boundColumns,
-                    boundPhysicalPaths
+                    boundPhysicalPaths,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
                 );
             }
             // parquet-java inverts FilterApi.not via LogicalInverseRewriter. For DOUBLE,
@@ -660,36 +1146,69 @@ final class ParquetPushedExpressions {
             // {finite, NaN} group because Parquet min/max omit NaN. IEEE NaN
             // comparisons are all false, so NOT (d > 5) must keep NaN rows.
             if (isDoubleColumnPredicate(not.field())) {
-                return null;
+                return TranslatedExpr.NONE;
             }
-            FilterPredicate inner = translateExpression(not.field(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
-            return inner != null ? FilterApi.not(inner) : null;
+            TranslatedExpr inner = translateExpressionWithExactness(
+                not.field(),
+                schema,
+                formats,
+                declaredTypeColumns,
+                true,
+                allowBinary,
+                boundColumns,
+                boundPhysicalPaths,
+                temporalBoundsColumns,
+                nonNegativeLongColumns
+            );
+            if (inner.predicate() == null) {
+                return TranslatedExpr.NONE;
+            }
+            boolean exact = inner.exact() && (not.field() instanceof In in && containsNullLiteral(in)) == false;
+            return new TranslatedExpr(FilterApi.not(inner.predicate()), exact);
         }
         if (allowBinary && expr instanceof StartsWith sw && sw.singleValueField() instanceof NamedExpression ne && sw.prefix().foldable()) {
             if (isBound(boundColumns, ne) == false) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             Object prefixValue = literalValueOf(sw.prefix());
             if (prefixValue == null) {
-                return null;
+                return TranslatedExpr.NONE;
             }
             BytesRef prefix = (BytesRef) prefixValue;
             if (binaryStatsHoldKeyword(schema, ne.name()) == false) {
-                return null; // declared keyword over a non-string physical: decline, let FilterExec re-apply
+                return TranslatedExpr.NONE; // declared keyword over a non-string physical: decline, let FilterExec re-apply
             }
             var col = binaryColumn(schema, ne.name());
             FilterPredicate lower = FilterApi.gtEq(col, toBinary(prefix));
             BytesRef upper = StringPrefixUtils.nextPrefixUpperBound(prefix);
-            if (upper != null) {
-                return FilterApi.and(lower, FilterApi.lt(col, toBinary(upper)));
-            }
-            return lower;
+            FilterPredicate fp = upper != null ? FilterApi.and(lower, FilterApi.lt(col, toBinary(upper))) : lower;
+            // Positive STARTS_WITH is exact only when [prefix, upper) admits strictly raw byte strings
+            // starting with prefix. When nextPrefixUpperBound returns null (trailing U+10FFFF) or
+            // changes length/earlier bytes (e.g. "\x7F" -> C2 80, "¿" C2 BF -> C3 80), malformed
+            // byte sequences inside [prefix, upper) sanitize to U+FFFD and fail startsWith; decline
+            // exactness so FilterExec re-checks.
+            BinaryCheckMode checkMode = underNot ? BinaryCheckMode.NO_REPLACEMENT_CHAR : BinaryCheckMode.POSITIVE_EXACT;
+            boolean exact = (underNot || differsOnlyInLastByte(prefix, upper))
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    checkMode,
+                    prefix,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
+            return new TranslatedExpr(fp, exact);
         }
         // WildcardLike has no native Parquet FilterPredicate translation: Parquet only supports
         // ordered comparisons, equality, and IN. The pattern is evaluated during late materialization
         // by evaluateWildcardLike. A future enhancement could derive a prefix range from
         // WildcardPattern#extractPrefix to enable row-group skipping for patterns like "https*google*".
-        return null;
+        return TranslatedExpr.NONE;
     }
 
     // -----------------------------------------------------------------------------------
@@ -1103,7 +1622,7 @@ final class ParquetPushedExpressions {
             return false;
         }
         DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(ptype);
-        return DeclaredTypeCoercions.needsBlockCast(fileType, targetType, declaredFormat != null);
+        return ParquetColumnDecoding.needsBlockCast(fileType, targetType, declaredFormat != null);
     }
 
     /**
@@ -1771,7 +2290,16 @@ final class ParquetPushedExpressions {
     Set<String> predicateColumnNames() {
         Set<String> names = new HashSet<>();
         for (Expression expr : expressions) {
-            collectColumnNames(expr, names);
+            collectRootColumnNames(expr, names);
+        }
+        return names;
+    }
+
+    /** The columns of the leaves testing values, not only nullness: those {@link #evaluateOnDictionary} can serve. */
+    Set<String> dictionaryIdColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expr : expressions) {
+            collectColumnNames(expr, names, true);
         }
         return names;
     }
@@ -1782,29 +2310,48 @@ final class ParquetPushedExpressions {
      */
     static Set<String> columnNamesOf(Expression expr) {
         Set<String> names = new HashSet<>();
-        collectColumnNames(expr, names);
+        collectRootColumnNames(expr, names);
         return names;
     }
 
+    private static void collectRootColumnNames(Expression expr, Set<String> names) {
+        if (ParquetFilterPushdownSupport.isRootCidr(expr)) {
+            CIDRMatch cm = (CIDRMatch) (expr instanceof Not not ? not.field() : expr);
+            if (cm.ipField() instanceof NamedExpression ne) {
+                names.add(ne.name());
+            }
+            return;
+        }
+        collectColumnNames(expr, names);
+    }
+
     private static void collectColumnNames(Expression expr, Set<String> names) {
+        collectColumnNames(expr, names, false);
+    }
+
+    private static void collectColumnNames(Expression expr, Set<String> names, boolean valueLeavesOnly) {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof IsNull isNull && isNull.field() instanceof NamedExpression ne) {
-            names.add(ne.name());
+            if (valueLeavesOnly == false) {
+                names.add(ne.name());
+            }
         } else if (expr instanceof IsNotNull isNotNull && isNotNull.field() instanceof NamedExpression ne) {
-            names.add(ne.name());
+            if (valueLeavesOnly == false) {
+                names.add(ne.name());
+            }
         } else if (expr instanceof Range range && range.value() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof And and) {
-            collectColumnNames(and.left(), names);
-            collectColumnNames(and.right(), names);
+            collectColumnNames(and.left(), names, valueLeavesOnly);
+            collectColumnNames(and.right(), names, valueLeavesOnly);
         } else if (expr instanceof Or or) {
-            collectColumnNames(or.left(), names);
-            collectColumnNames(or.right(), names);
+            collectColumnNames(or.left(), names, valueLeavesOnly);
+            collectColumnNames(or.right(), names, valueLeavesOnly);
         } else if (expr instanceof Not not) {
-            collectColumnNames(not.field(), names);
+            collectColumnNames(not.field(), names, valueLeavesOnly);
         } else if (expr instanceof MvContains mvContains && mvContains.left() instanceof NamedExpression ne) {
             names.add(ne.name());
         } else if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof NamedExpression ne) {
@@ -1847,6 +2394,8 @@ final class ParquetPushedExpressions {
      *
      * <p>A {@code null} cache is permitted and preserves the original per-batch behavior;
      * this matters for callers that do not know the row-group lifecycle (e.g. unit tests).
+     * An {@link IntegerDictionaryIds.RowGroupMemo} also lets integer leaves be tested per
+     * dictionary entry.
      */
     WordMask evaluateFilter(
         Map<String, Block> predicateBlocks,
@@ -1874,7 +2423,9 @@ final class ParquetPushedExpressions {
         lastEvaluateExpressionCalls = 0;
         int evaluated = 0;
         for (Expression expr : subset) {
-            WordMask exprResult = evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
+            WordMask exprResult = ParquetFilterPushdownSupport.isRootCidrStructure(expr)
+                ? evaluateRootCidr(expr, predicateBlocks, rowCount)
+                : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
             evaluated++;
             if (exprResult != null) {
                 reusable.and(exprResult);
@@ -1990,11 +2541,7 @@ final class ParquetPushedExpressions {
             if (block == null) {
                 return null;
             }
-            // No dictionary cache threaded here: evaluateRange currently only handles numeric
-            // blocks (Int/Long/Double), which are not dictionary-encoded. If ever extended to
-            // BytesRef ranges over OrdinalBytesRefBlock, the cache would need to be wired in
-            // alongside the other dictionary-aware predicate evaluators.
-            return evaluateRange(range, block, rowCount);
+            return evaluateRange(range, range, block, rowCount, dictCache);
         }
         // ---- multivalue comparison functions ----------------------------------------------------
         // Each form is an any-value existential, and each is answered by the arm of its scalar sibling. That is exact
@@ -2023,23 +2570,7 @@ final class ParquetPushedExpressions {
             if (block == null) {
                 return null;
             }
-            // One list-valued Literal, unlike In's list of literals. A null element can match nothing, and leaving it
-            // in would give In its three-valued "null when unmatched", so it is dropped.
-            Object value = literalValueOrNull(mv.right());
-            List<Expression> literals = new ArrayList<>();
-            if (value instanceof List<?> values) {
-                for (Object v : values) {
-                    if (v != null) {
-                        literals.add(new Literal(mv.source(), v, mv.left().dataType()));
-                    }
-                }
-            } else if (value != null) {
-                literals.add(new Literal(mv.source(), value, mv.left().dataType()));
-            }
-            if (literals.isEmpty()) {
-                return null;
-            }
-            return evaluateIn(mv, new In(mv.source(), mv.left(), literals), block, rowCount, dictCache);
+            return evaluateIn(mv, block, rowCount, dictCache);
         }
         if (expr instanceof MvInRange mv) {
             Block block = singleValuedBlock(mv.field(), blocks);
@@ -2047,7 +2578,7 @@ final class ParquetPushedExpressions {
                 return null;
             }
             Range exact = new Range(mv.source(), mv.field(), mv.lower(), mv.includeLower(), mv.upper(), mv.includeUpper(), null);
-            return evaluateRange(exact, block, rowCount);
+            return evaluateRange(mv, exact, block, rowCount, dictCache);
         }
         if (expr instanceof MvGreater mv) {
             Block block = singleValuedBlock(mv.field(), blocks);
@@ -2354,7 +2885,105 @@ final class ParquetPushedExpressions {
         return block.areAllValuesNull();
     }
 
-    private static WordMask evaluateComparison(
+    @Nullable
+    static byte[][] parseCidrIntervals(CIDRMatch cm) {
+        if (!(cm.ipField() instanceof NamedExpression field)
+            || PushdownPredicates.isVirtualColumn(field)
+            || field.dataType() != DataType.IP
+            || cm.matches() == null
+            || cm.matches().isEmpty()) {
+            return null;
+        }
+        byte[][] intervals = new byte[cm.matches().size() * 2][];
+        for (int i = 0; i < cm.matches().size(); i++) {
+            if (!(cm.matches().get(i) instanceof Literal lit)) {
+                return null;
+            }
+            Object val = lit.value();
+            String cidr = val instanceof BytesRef br ? br.utf8ToString() : (val instanceof String s ? s : null);
+            if (cidr == null) {
+                return null;
+            }
+            try {
+                if (cidr.contains("/")) {
+                    Tuple<byte[], byte[]> range = CIDRUtils.getLowerUpper(InetAddresses.parseCidr(cidr));
+                    intervals[2 * i] = CIDRUtils.encode(range.v1());
+                    intervals[2 * i + 1] = CIDRUtils.encode(range.v2());
+                } else {
+                    byte[] addr = CIDRUtils.encode(InetAddresses.forString(cidr).getAddress());
+                    intervals[2 * i] = addr;
+                    intervals[2 * i + 1] = addr;
+                }
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        return intervals;
+    }
+
+    @Nullable
+    private byte[][] cachedCidrIntervals(CIDRMatch cm) {
+        synchronized (cidrIntervalCache) {
+            byte[][] cached = cidrIntervalCache.get(cm);
+            if (cached != null) {
+                return cached == INVALID_CIDR_INTERVALS ? null : cached;
+            }
+            byte[][] parsed = parseCidrIntervals(cm);
+            cidrIntervalCache.put(cm, parsed != null ? parsed : INVALID_CIDR_INTERVALS);
+            return parsed;
+        }
+    }
+
+    @Nullable
+    private WordMask evaluateRootCidr(Expression expr, Map<String, Block> blocks, int rowCount) {
+        lastEvaluateExpressionCalls++;
+        boolean negated = expr instanceof Not;
+        CIDRMatch cm = (CIDRMatch) (negated ? ((Not) expr).field() : expr);
+        Block block = namedBlock(cm.ipField(), blocks);
+        if (block == null) {
+            return cachedCidrIntervals(cm) == null ? null : missingColumnMask(cm.ipField(), blocks, rowCount);
+        }
+        WordMask mask = evaluateCidrMatch(cm, block, rowCount);
+        if (mask == null) {
+            return null;
+        }
+        return negated ? tvlNegate(mask, block, rowCount) : mask;
+    }
+
+    @Nullable
+    private WordMask evaluateCidrMatch(CIDRMatch cm, Block block, int rowCount) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        if (allNullShortCircuit(block, rowCount, mask)) {
+            return mask;
+        }
+        byte[][] intervals = cachedCidrIntervals(cm);
+        if (intervals == null || !(block instanceof BytesRefBlock bb)) {
+            return null;
+        }
+        // Phase 1 declared ip blocks hold 16-byte StringUtils.parseIP-encoded BytesRefs; decline non-16-byte values.
+        boolean mayHaveMv = block.mayHaveMultivaluedFields();
+        BytesRef scratch = new BytesRef();
+        for (int i = 0; i < rowCount; i++) {
+            if (mayHaveMv ? block.getValueCount(i) != 1 : block.isNull(i)) {
+                continue;
+            }
+            BytesRef br = bb.getBytesRef(mayHaveMv ? block.getFirstValueIndex(i) : i, scratch);
+            if (br.length != 16) {
+                return null;
+            }
+            for (int j = 0; j < intervals.length; j += 2) {
+                if (Arrays.compareUnsigned(br.bytes, br.offset, br.offset + 16, intervals[j], 0, 16) >= 0
+                    && Arrays.compareUnsigned(br.bytes, br.offset, br.offset + 16, intervals[j + 1], 0, 16) <= 0) {
+                    mask.set(i);
+                    break;
+                }
+            }
+        }
+        return mask;
+    }
+
+    static WordMask evaluateComparison(
         EsqlBinaryComparison bc,
         Block block,
         Object literal,
@@ -2384,7 +3013,12 @@ final class ParquetPushedExpressions {
         }
         if (block instanceof IntBlock ib) {
             int val = ((Number) literal).intValue();
-            if (block.mayHaveMultivaluedFields()) {
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
+                return mask;
+            }
+            if (ib instanceof IntVectorBlock ivb) {
+                evaluateIntVectorComparison(ivb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Integer.compare(ib.getInt(block.getFirstValueIndex(i)), val), bc)) {
                         mask.set(i);
@@ -2403,7 +3037,12 @@ final class ParquetPushedExpressions {
                 return null;
             }
             long val = boxed;
-            if (block.mayHaveMultivaluedFields()) {
+            if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
+                return mask;
+            }
+            if (lb instanceof LongVectorBlock lvb) {
+                evaluateLongVectorComparison(lvb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && compareResult(Long.compare(lb.getLong(block.getFirstValueIndex(i)), val), bc)) {
                         mask.set(i);
@@ -2418,7 +3057,9 @@ final class ParquetPushedExpressions {
             }
         } else if (block instanceof DoubleBlock db) {
             double val = ((Number) literal).doubleValue();
-            if (block.mayHaveMultivaluedFields()) {
+            if (db instanceof DoubleVectorBlock dvb) {
+                evaluateDoubleVectorComparison(dvb.asVector(), val, bc, rowCount, mask);
+            } else if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && ieeeCompare(db.getDouble(block.getFirstValueIndex(i)), val, bc)) {
                         mask.set(i);
@@ -2479,6 +3120,180 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static void evaluateIntVectorComparison(IntVector vec, int val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantIntVector civ) {
+            if (rowCount > 0 && compareResult(Integer.compare(civ.getInt(0), val), bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof IntArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getInt(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (compareResult(Integer.compare(av.getInt(i), val), bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (compareResult(Integer.compare(vec.getInt(i), val), bc)) {
+                    mask.set(i);
+                }
+            }
+        }
+    }
+
+    private static void evaluateLongVectorComparison(LongVector vec, long val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantLongVector clv) {
+            if (rowCount > 0 && compareResult(Long.compare(clv.getLong(0), val), bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof LongArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getLong(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (compareResult(Long.compare(av.getLong(i), val), bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (compareResult(Long.compare(vec.getLong(i), val), bc)) {
+                    mask.set(i);
+                }
+            }
+        }
+    }
+
+    private static void evaluateDoubleVectorComparison(DoubleVector vec, double val, EsqlBinaryComparison bc, int rowCount, WordMask mask) {
+        if (vec instanceof ConstantDoubleVector cdv) {
+            if (rowCount > 0 && ieeeCompare(cdv.getDouble(0), val, bc)) {
+                mask.setAll(rowCount);
+            }
+        } else if (vec instanceof DoubleArrayVector av) {
+            if (bc instanceof Equals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) == val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof NotEquals) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) != val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) < val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof LessThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) <= val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThan) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) > val) {
+                        mask.set(i);
+                    }
+                }
+            } else if (bc instanceof GreaterThanOrEqual) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (av.getDouble(i) >= val) {
+                        mask.set(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    if (ieeeCompare(av.getDouble(i), val, bc)) {
+                        mask.set(i);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                if (ieeeCompare(vec.getDouble(i), val, bc)) {
+                    mask.set(i);
+                }
+            }
+        }
     }
 
     /**
@@ -2572,33 +3387,132 @@ final class ParquetPushedExpressions {
         return new BytesRef(literal.toString());
     }
 
-    private static WordMask evaluateIn(In inExpr, Block block, int rowCount, @Nullable Map<Expression, boolean[]> dictCache) {
-        return evaluateIn(inExpr, inExpr, block, rowCount, dictCache);
+    /**
+     * The non-null literal values of one IN-like expression ({@code null} when it is not evaluated here) and their sets,
+     * one per block type, each built on first use. A set is fully built before it is published and never changed after,
+     * so racing first uses may only build it more than once (benign).
+     */
+    private static final class InLiterals {
+        @Nullable
+        private final List<Object> values;
+        private volatile Set<Integer> ints;
+        private volatile Set<Long> longs;
+        private volatile Set<Double> doubles;
+        private volatile Set<BytesRef> refs;
+        private volatile Set<Boolean> bools;
+        private int builds; // test-only, see inLiteralSetBuildsForTesting
+
+        InLiterals(@Nullable List<Object> values) {
+            this.values = values;
+        }
+
+        Set<Integer> ints() {
+            Set<Integer> set = ints;
+            if (set == null) {
+                ints = set = convert(v -> ((Number) v).intValue());
+            }
+            return set;
+        }
+
+        Set<Long> longs() {
+            Set<Long> set = longs;
+            if (set == null) {
+                longs = set = convert(v -> ((Number) v).longValue());
+            }
+            return set;
+        }
+
+        Set<Double> doubles() {
+            Set<Double> set = doubles;
+            if (set == null) {
+                doubles = set = convert(v -> ((Number) v).doubleValue());
+            }
+            return set;
+        }
+
+        Set<BytesRef> refs() {
+            Set<BytesRef> set = refs;
+            if (set == null) {
+                refs = set = convert(ParquetPushedExpressions::toByteRef);
+            }
+            return set;
+        }
+
+        Set<Boolean> bools() {
+            Set<Boolean> set = bools;
+            if (set == null) {
+                bools = set = convert(v -> (Boolean) v);
+            }
+            return set;
+        }
+
+        // A bare HashSet: Set.copyOf probes with a floorMod and an unmodifiable view adds a shared call site, both per row.
+        private <T> Set<T> convert(Function<Object, T> converter) {
+            builds++;
+            Set<T> set = new HashSet<>();
+            for (Object v : values) {
+                set.add(converter.apply(v));
+            }
+            return set;
+        }
     }
 
-    /** As above, with the dictionary cache keyed on {@code cacheKey}; see {@link #evaluateComparison}. */
-    private static WordMask evaluateIn(
-        Expression cacheKey,
-        In inExpr,
-        Block block,
-        int rowCount,
-        @Nullable Map<Expression, boolean[]> dictCache
-    ) {
+    private InLiterals inLiteralsFor(Expression expr) {
+        synchronized (inLiteralsCache) {
+            return inLiteralsCache.computeIfAbsent(expr, e -> new InLiterals(inValues(e)));
+        }
+    }
+
+    /**
+     * The non-null literal values of an {@link In} or {@link MvIntersects}, or {@code null} when there are none or
+     * when an {@code In} item is not a literal (e.g. a column reference carried through partial AND): skipping only
+     * that item would drop matching rows, whereas null keeps all rows for the retained FilterExec under RECHECK.
+     * Null elements are dropped, since they can match nothing.
+     */
+    @Nullable
+    private static List<Object> inValues(Expression expr) {
         List<Object> values = new ArrayList<>();
-        for (Expression item : inExpr.list()) {
-            if (item instanceof Literal lit) {
-                Object val = lit.value();
-                if (val != null) {
-                    values.add(val);
+        if (expr instanceof In in) {
+            for (Expression item : in.list()) {
+                if (item instanceof Literal lit) {
+                    values.add(lit.value());
+                } else {
+                    return null;
                 }
+            }
+        } else if (expr instanceof MvIntersects mv) {
+            // One list-valued Literal, unlike In's list of literals.
+            Object value = literalValueOrNull(mv.right());
+            if (value instanceof List<?> list) {
+                values.addAll(list);
             } else {
-                // Decline non-literal IN items (e.g. a column reference carried through partial AND):
-                // skipping only that item would drop matching rows, whereas null keeps all rows
-                // for the retained FilterExec under RECHECK.
-                return null;
+                values.add(value);
             }
         }
-        if (values.isEmpty()) {
+        values.removeIf(Objects::isNull);
+        return values.isEmpty() ? null : values;
+    }
+
+    // Test hooks: IN-like expressions seen, and literal sets built across them (exact when single-threaded).
+    int inLiteralsCacheSizeForTesting() {
+        synchronized (inLiteralsCache) {
+            return inLiteralsCache.size();
+        }
+    }
+
+    int inLiteralSetBuildsForTesting() {
+        synchronized (inLiteralsCache) {
+            return inLiteralsCache.values().stream().mapToInt(l -> l.builds).sum();
+        }
+    }
+
+    /**
+     * Evaluates an {@link In} or {@link MvIntersects} {@code expr} (also the dictionary cache key, see
+     * {@link #evaluateComparison}) with its literal set from {@link #inLiteralsFor}.
+     */
+    private WordMask evaluateIn(Expression expr, Block block, int rowCount, @Nullable Map<Expression, boolean[]> dictCache) {
+        InLiterals literals = inLiteralsFor(expr);
+        if (literals.values == null) {
             return null;
         }
         WordMask mask = new WordMask();
@@ -2607,9 +3521,9 @@ final class ParquetPushedExpressions {
             return mask;
         }
         if (block instanceof IntBlock ib) {
-            Set<Integer> intSet = new HashSet<>();
-            for (Object v : values) {
-                intSet.add(((Number) v).intValue());
+            Set<Integer> intSet = literals.ints();
+            if (evaluateOnDictionary(dictCache, expr, block, v -> intSet.contains((int) v), false, mask, rowCount)) {
+                return mask;
             }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -2625,9 +3539,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof LongBlock lb) {
-            Set<Long> longSet = new HashSet<>();
-            for (Object v : values) {
-                longSet.add(((Number) v).longValue());
+            Set<Long> longSet = literals.longs();
+            if (evaluateOnDictionary(dictCache, expr, block, longSet::contains, false, mask, rowCount)) {
+                return mask;
             }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -2643,10 +3557,7 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof DoubleBlock db) {
-            Set<Double> doubleSet = new HashSet<>();
-            for (Object v : values) {
-                doubleSet.add(((Number) v).doubleValue());
-            }
+            Set<Double> doubleSet = literals.doubles();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && doubleSet.contains(db.getDouble(block.getFirstValueIndex(i)))) {
@@ -2661,17 +3572,11 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof OrdinalBytesRefBlock obb && shouldShortCircuitOnDictionary(obb)) {
-            Set<BytesRef> refSet = new HashSet<>();
-            for (Object v : values) {
-                refSet.add(toByteRef(v));
-            }
-            boolean[] dictMatches = memoizedDictionaryMatches(dictCache, cacheKey, obb.getDictionaryVector(), refSet::contains);
+            Set<BytesRef> refSet = literals.refs();
+            boolean[] dictMatches = memoizedDictionaryMatches(dictCache, expr, obb.getDictionaryVector(), refSet::contains);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
         } else if (block instanceof BytesRefBlock bb) {
-            Set<BytesRef> refSet = new HashSet<>();
-            for (Object v : values) {
-                refSet.add(toByteRef(v));
-            }
+            Set<BytesRef> refSet = literals.refs();
             BytesRef scratch = new BytesRef();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -2687,10 +3592,7 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof BooleanBlock boolBlock) {
-            Set<Boolean> boolSet = new HashSet<>();
-            for (Object v : values) {
-                boolSet.add((Boolean) v);
-            }
+            Set<Boolean> boolSet = literals.bools();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1 && boolSet.contains(boolBlock.getBoolean(block.getFirstValueIndex(i)))) {
@@ -2710,7 +3612,14 @@ final class ParquetPushedExpressions {
         return mask;
     }
 
-    private static WordMask evaluateRange(Range range, Block block, int rowCount) {
+    /** {@code cacheKey} keys the dictionary matches, as in {@link #evaluateComparison}. */
+    private static WordMask evaluateRange(
+        Expression cacheKey,
+        Range range,
+        Block block,
+        int rowCount,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
         Object lower = literalValueOf(range.lower());
         Object upper = literalValueOf(range.upper());
         if (lower == null && upper == null) {
@@ -2728,6 +3637,9 @@ final class ParquetPushedExpressions {
             boolean hasHi = upper != null;
             int lo = hasLo ? ((Number) lower).intValue() : 0;
             int hi = hasHi ? ((Number) upper).intValue() : 0;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, inRange(hasLo, lo, incLo, hasHi, hi, incHi), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1) {
@@ -2752,6 +3664,9 @@ final class ParquetPushedExpressions {
             boolean hasHi = upper != null;
             long lo = hasLo ? ((Number) lower).longValue() : 0;
             long hi = hasHi ? ((Number) upper).longValue() : 0;
+            if (evaluateOnDictionary(dictCache, cacheKey, block, inRange(hasLo, lo, incLo, hasHi, hi, incHi), true, mask, rowCount)) {
+                return mask;
+            }
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
                     if (block.getValueCount(i) == 1) {
@@ -2804,6 +3719,10 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static LongPredicate inRange(boolean hasLo, long lo, boolean incLo, boolean hasHi, long hi, boolean incHi) {
+        return v -> (hasLo == false || (incLo ? v >= lo : v > lo)) && (hasHi == false || (incHi ? v <= hi : v < hi));
     }
 
     private static <T extends Comparable<T>> boolean inRange(T val, T lower, T upper, boolean includeLower, boolean includeUpper) {
@@ -3224,6 +4143,59 @@ final class ParquetPushedExpressions {
         synchronized (automatonCache) {
             return automatonCache.size();
         }
+    }
+
+    int cidrIntervalCacheSizeForTesting() {
+        synchronized (cidrIntervalCache) {
+            return cidrIntervalCache.size();
+        }
+    }
+
+    /**
+     * Tests {@code test} once per dictionary entry of an integer predicate block decoded from dictionary pages and sets
+     * {@code mask} from each row's id; rows read off PLAIN pages are tested on their value. Returns {@code false},
+     * leaving the mask untouched, when the block has no {@link IntegerDictionaryIds} or its dictionary is not worth
+     * testing (see {@link IntegerDictionaryIds.ChunkDictionary#matches}). {@code test} must be exactly the caller's
+     * per-row predicate. A {@code cheapTest} (a comparison) costs about what an id lookup does, so it only takes the
+     * dictionary path when every entry, or none, matches and the rows need not be looked at; it keeps no match table.
+     */
+    private static boolean evaluateOnDictionary(
+        @Nullable Map<Expression, boolean[]> dictCache,
+        Expression cacheKey,
+        Block block,
+        LongPredicate test,
+        boolean cheapTest,
+        WordMask mask,
+        int rowCount
+    ) {
+        IntegerDictionaryIds ids = dictCache instanceof IntegerDictionaryIds.RowGroupMemo memo ? memo.idsOf(block) : null;
+        if (ids == null || (cheapTest && ids.hasPlainRows())) {
+            return false;
+        }
+        IntegerDictionaryIds.Matches matches = ids.dictionary().matches(cacheKey, test, cheapTest, rowCount);
+        if (matches == null) {
+            return false;
+        }
+        assert block.getPositionCount() == rowCount && block.mayHaveMultivaluedFields() == false : "flat batch of " + rowCount;
+        DictionaryMatchShape shape = ids.hasPlainRows() ? DictionaryMatchShape.MIXED : matches.shape();
+        if (shape == DictionaryMatchShape.NONE) {
+            return true;
+        }
+        if (shape == DictionaryMatchShape.ALL) {
+            maskNonNullRowsInto(block, rowCount, mask);
+            return true;
+        }
+        if (cheapTest) {
+            return false;
+        }
+        int[] rowIds = ids.ids();
+        boolean[] byEntry = matches.byEntry();
+        for (int i = 0; i < rowCount; i++) {
+            if (block.isNull(i) == false && (rowIds[i] >= 0 ? byEntry[rowIds[i]] : test.test(ids.value(i)))) {
+                mask.set(i);
+            }
+        }
+        return true;
     }
 
     /**

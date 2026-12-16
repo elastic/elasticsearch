@@ -1468,7 +1468,7 @@ public final class StreamingParallelParsingCoordinator {
                 if (readSchema != null) {
                     long bytes = 0;
                     for (DatasetField attribute : schema) {
-                        bytes += HeapEstimates.columnBytes(attribute.name().length());
+                        bytes += HeapEstimates.columnBytes(attribute);
                     }
                     chargeRetainedSchema(bytes);
                 }

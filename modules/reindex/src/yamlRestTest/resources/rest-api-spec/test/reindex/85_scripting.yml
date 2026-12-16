@@ -181,6 +181,53 @@
   - match: { _source.user: foo }
 
 ---
+"Script rejects an invalid _slice":
+  - requires:
+      cluster_features: ["index.slice_indexing"]
+      reason: "requires _slice validation in reindex script metadata"
+
+  - do:
+      index:
+        index:  twitter
+        id:     "1"
+        body:   { "user": "kimchy" }
+  - do:
+      indices.refresh: {}
+
+  - do:
+      indices.create:
+        index: new_twitter
+        body:
+          settings:
+            index.slice.enabled: true
+
+  - do:
+      catch: /invalid.\[_slice\].value.\[bad name!\]/
+      reindex:
+        body:
+          source:
+            index: twitter
+          dest:
+            index: new_twitter
+          script:
+            lang: painless
+            source: ctx._slice = "bad name!"
+
+  - do:
+      reindex:
+        refresh: true
+        body:
+          source:
+            index: twitter
+          dest:
+            index: new_twitter
+          script:
+            lang: painless
+            source: ctx._slice = "valid-slice.1"
+  - match: {created: 1}
+  - match: {failures: []}
+
+---
 "Script that does not assign _slice keeps the destination slice":
   - requires:
       cluster_features: ["index.slice_indexing"]

@@ -14,7 +14,6 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
@@ -27,7 +26,6 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
-import static org.hamcrest.Matchers.containsString;
 
 /**
  * The lifecycle gate over {@link CsvFormatReader}'s mutable state — the CSV/TSV twin of
@@ -78,9 +76,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
          */
         SHARES_COUNTERS,
         /** SPI default that returns {@code this}: no copy, so no counter decision needed. */
-        IDENTITY_NO_COPY,
-        /** This reader cannot do what is asked and throws. */
-        REFUSES
+        IDENTITY_NO_COPY
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -99,8 +95,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withExpansion", WitherLifecycle.REFUSES)
+        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -167,9 +162,6 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
-            if (lifecycle == WitherLifecycle.REFUSES) {
-                continue;
-            }
             Object product = invokeForcingACopy(m, receiver, lifecycle);
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -214,13 +206,6 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
     public void testEmptyConfigReturnsTheSameInstance() {
         CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
         assertSame(receiver, receiver.withConfigTrackingConsumedKeys(Map.of()).value());
-    }
-
-    public void testExpansionIsRefused() {
-        CsvFormatReader receiver = new CsvFormatReader(BLOCK_FACTORY);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     /**

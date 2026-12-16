@@ -14,7 +14,6 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
@@ -26,7 +25,6 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
-import static org.hamcrest.Matchers.containsString;
 
 /**
  * The lifecycle gate over {@link NdJsonFormatReader}'s mutable state. Counters are now passed via
@@ -78,9 +76,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
          */
         SHARES_COUNTERS,
         /** SPI default that returns {@code this}: no copy, so no counter decision needed. */
-        IDENTITY_NO_COPY,
-        /** This reader cannot do what is asked and throws. */
-        REFUSES
+        IDENTITY_NO_COPY
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -96,8 +92,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredProvenanceBinding", WitherLifecycle.SHARES_COUNTERS),
-        Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withExpansion", WitherLifecycle.REFUSES)
+        Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     /** Every declared instance field must be classified: immutable/config, or shared-mutable. */
@@ -175,9 +170,6 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
-            if (lifecycle == WitherLifecycle.REFUSES) {
-                continue;
-            }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -221,13 +213,6 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
     public void testEmptyConfigReturnsTheSameInstance() {
         NdJsonFormatReader receiver = new NdJsonFormatReader(null, BLOCK_FACTORY);
         assertSame(receiver, receiver.withConfigTrackingConsumedKeys(Map.of()).value());
-    }
-
-    public void testExpansionIsRefused() {
-        NdJsonFormatReader receiver = new NdJsonFormatReader(null, BLOCK_FACTORY);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withExpansion(items));
-        assertThat(e.getMessage(), containsString("[items]"));
     }
 
     private static List<Method> witherMethods() {

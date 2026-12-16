@@ -5114,7 +5114,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
     }
 
-    private static boolean isListMapOrVariant(GroupType group) {
+    static boolean isListMapOrVariant(GroupType group) {
         return isList(group) || isMap(group) || isVariant(group);
     }
 
@@ -5123,7 +5123,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * is not a LIST with a single repeated field.
      */
     @Nullable
-    private static Type listElement(GroupType group) {
+    static Type listElement(GroupType group) {
         if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
             || group.getFieldCount() != 1) {
             return null;

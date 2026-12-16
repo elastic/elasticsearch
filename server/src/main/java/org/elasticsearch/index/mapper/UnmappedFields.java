@@ -909,6 +909,12 @@ public final class UnmappedFields {
         return storedFields.shared(walk, fields -> {
             Source source = fields.source();
             BytesReference sourceBytes = source.internalSourceRef();
+            XContentType sourceType = source.sourceContentType();
+            if (sourceType == null) {
+                // A format cannot be told from the bytes, e.g. YAML stored without its leading "---": there is nothing to walk, as
+                // when _source is disabled. Failing here would fail the whole request on that one document.
+                return new Found(null, Map.of());
+            }
             // Covers the JSON that is built and, up to the allowance below, the values held to build it. Neither is bounded by the
             // serialized size: a short value costs many times what it takes there, and the JSON spells each leaf as its full path, so
             // what is held or written beyond its share of the reservation is charged as it is held or written (see HeldValues). The
@@ -920,7 +926,7 @@ public final class UnmappedFields {
             long allowance = reservation - jsonAllowance;
             breaker.addEstimateBytesAndMaybeBreak(reservation, "unmapped fields source");
             try {
-                return walk(sourceBytes, source.sourceContentType(), walk, breaker, allowance, jsonAllowance);
+                return walk(sourceBytes, sourceType, walk, breaker, allowance, jsonAllowance);
             } finally {
                 breaker.addWithoutBreaking(-reservation);
             }

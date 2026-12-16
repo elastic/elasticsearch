@@ -321,9 +321,8 @@ public class IncrementalBulkService {
     }
 
     /**
-     * A {@link BulkResponse} that runs an action once its last reference has been released. A plain {@link BulkResponse} is always
-     * referenced, but the combined response to an incremental bulk request holds on to an indexing pressure reservation for its items,
-     * which must be kept until the REST layer has written the response out and released it.
+     * A {@link BulkResponse} that runs an action once its last reference has been released
+     * (because a plain {@link BulkResponse} is always referenced).
      * <p>
      * Its items must not be read once it has been released: they are no longer accounted for by then, so whoever still reads them is
      * holding on to memory that the indexing pressure no longer knows about.

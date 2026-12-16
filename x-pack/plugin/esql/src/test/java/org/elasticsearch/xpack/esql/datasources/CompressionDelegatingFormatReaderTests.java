@@ -697,30 +697,6 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
-    public void testWithExpansionReachesTheInnerReader() {
-        ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
-        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("e", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true)))
-        );
-
-        FormatReader configured = delegating.withExpansion(items);
-
-        assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
-        FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
-        assertThat(unwrapped, instanceOf(ExpansionRecordingFormatReader.class));
-        assertEquals(items, ((ExpansionRecordingFormatReader) unwrapped).expansion);
-    }
-
-    public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
-        FormatReader gz = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> gz.withExpansion(items));
-        assertThat(e.getMessage(), Matchers.containsString("[items]"));
-    }
-
     public void testSchemaSampleSizeIsForwardedByTheWrapper() {
         FormatReader configured = new CsvFormatReader(blockFactory).withConfig(Map.of("schema_sample_size", 800));
         FormatReader compressed = new CompressionDelegatingFormatReader(configured, new GzipDecompressionCodec());
@@ -835,46 +811,6 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         public void close() {}
     }
 
-    /** Records the expansion the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
-    private static class ExpansionRecordingFormatReader implements NoConfigFormatReader {
-        DatasetField expansion;
-
-        @Override
-        public RowPositionStrategy rowPositionStrategy() {
-            return PassThroughRowPositionStrategy.INSTANCE;
-        }
-
-        @Override
-        public FormatReader withExpansion(DatasetField column) {
-            ExpansionRecordingFormatReader configured = new ExpansionRecordingFormatReader();
-            configured.expansion = column;
-            return configured;
-        }
-
-        @Override
-        public SourceMetadata metadata(StorageObject object) {
-            return new SimpleSourceMetadata(List.of(), "parquet", object.path().toString());
-        }
-
-        @Override
-        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
-            throw new UnsupportedOperationException("not used by this test");
-        }
-
-        @Override
-        public String formatName() {
-            return "parquet";
-        }
-
-        @Override
-        public List<String> fileExtensions() {
-            return List.of(".parquet");
-        }
-
-        @Override
-        public void close() {}
-    }
-
     /** Records the factory the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
     private static class BlockFactoryRecordingFormatReader implements NoConfigFormatReader {
         BlockFactory lastFactory;
@@ -916,9 +852,9 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, or to
-     * refusing, and this wrapper must override each one to hand the call down and re-wrap — otherwise a compressed file
-     * quietly loses warmth, or is refused a request its reader supports. That has happened once already, for the
+     * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, and this
+     * wrapper must override each one to hand the call down and re-wrap — otherwise the inner reader is never
+     * configured and only warmth quietly disappears for compressed files. That has happened once already, for the
      * read-configuration stamp. A test pinning one wither would not stop the eighth from repeating it, so enumerate
      * them: every default method on {@link FormatReader} returning a {@link FormatReader} must be overridden here.
      */
@@ -945,7 +881,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
         assertEquals(
             "the compression wrapper must forward every SPI wither and re-wrap the result; an unforwarded one is "
-                + "not configured for compressed files only, mostly without an error",
+                + "silent — the inner reader is never configured and warmth disappears for compressed files only",
             List.of(),
             unforwarded
         );

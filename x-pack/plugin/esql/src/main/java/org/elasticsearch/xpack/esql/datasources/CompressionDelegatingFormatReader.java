@@ -139,12 +139,6 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
-    public FormatReader withExpansion(DatasetField column) {
-        FormatReader configured = inner.withExpansion(column);
-        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
-    }
-
-    @Override
     public FormatReader withReadConfig(String readConfig) {
         // Delegate: a compressed .csv.gz is read exactly like the plain file, so its harvest must carry the same
         // read configuration. Without this the interface default returns the wrapper, the inner reader stamps nothing, and its

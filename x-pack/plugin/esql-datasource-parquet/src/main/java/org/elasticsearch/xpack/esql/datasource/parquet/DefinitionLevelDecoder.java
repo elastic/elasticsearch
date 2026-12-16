@@ -29,7 +29,7 @@ import java.nio.ByteOrder;
 final class DefinitionLevelDecoder {
 
     private boolean nonNullable;
-    private int maxDefLevel;
+    private int threshold;
     private int bitWidth;
     private ByteBuffer in;
 
@@ -47,13 +47,24 @@ final class DefinitionLevelDecoder {
     DefinitionLevelDecoder() {}
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
-        this.maxDefLevel = maxDefLevel;
+        init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
+    }
+
+    /**
+     * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
+     * Repetition levels have the same encoding: below 1 are the values that start a row.
+     *
+     * @param threshold from 1 to {@code maxDefLevel}
+     */
+    void init(ByteBuffer defLevelBytes, int maxDefLevel, int threshold, boolean hasLengthPrefix) {
+        this.threshold = threshold;
         if (maxDefLevel <= 0) {
             this.nonNullable = true;
             this.in = null;
             return;
         }
         this.nonNullable = false;
+        assert threshold >= 1 && threshold <= maxDefLevel : threshold;
         this.bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteBuffer source = defLevelBytes.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         if (hasLengthPrefix) {
@@ -95,7 +106,7 @@ final class DefinitionLevelDecoder {
                     continue;
                 }
                 int take = Math.min(rleLeft, count - produced);
-                if (rleValue < maxDefLevel) {
+                if (rleValue < threshold) {
                     nulls.setRange(offset + produced, offset + produced + take);
                     nullCount += take;
                 }
@@ -131,7 +142,7 @@ final class DefinitionLevelDecoder {
                     continue;
                 }
                 int take = Math.min(rleLeft, count - skipped);
-                if (rleValue < maxDefLevel) {
+                if (rleValue < threshold) {
                     nullCount += take;
                 }
                 skipped += take;
@@ -238,7 +249,7 @@ final class DefinitionLevelDecoder {
             }
             int inGroup = Math.min(8 - groupNext, remaining);
             for (int i = 0; i < inGroup; i++) {
-                if (groupValues[groupNext + i] < maxDefLevel) {
+                if (groupValues[groupNext + i] < threshold) {
                     mask.set(outOffset + i);
                     nullCount++;
                 }
@@ -300,7 +311,7 @@ final class DefinitionLevelDecoder {
             }
             int inGroup = Math.min(8 - groupNext, remaining);
             for (int i = 0; i < inGroup; i++) {
-                if (groupValues[groupNext + i] < maxDefLevel) {
+                if (groupValues[groupNext + i] < threshold) {
                     nullCount++;
                 }
             }

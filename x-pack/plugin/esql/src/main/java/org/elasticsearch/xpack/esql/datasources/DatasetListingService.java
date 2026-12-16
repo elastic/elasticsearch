@@ -361,7 +361,7 @@ public final class DatasetListingService {
         }, listener::onFailure));
     }
 
-    private static ListingCacheKey listingCacheKey(
+    static ListingCacheKey listingCacheKey(
         String path,
         StoragePath storagePath,
         String storageIdentity,

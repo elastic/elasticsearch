@@ -1,6 +1,14 @@
 import copy
 import unittest
-from comparative_evaluation import compare, evaluate_and_promote, fingerprint, rollback
+from comparative_evaluation import compare as raw_compare, evaluate_and_promote as raw_promote, fingerprint, rollback
+
+
+def compare(*args, **kwargs):
+    return raw_compare(*args, verify_complete=lambda payload, response: True, **kwargs)
+
+
+def evaluate_and_promote(*args, **kwargs):
+    return raw_promote(*args, verify_complete=lambda payload, response: True, **kwargs)
 
 
 def payload(query="old"):
@@ -62,8 +70,8 @@ class ComparativeEvaluationTests(unittest.TestCase):
 
 
     def test_latency_gate(self):
-        times = iter([0, .1, .1, .4])
-        replies = iter([response(.6), response(.8)])
+        times = iter([0, .1, .1, .4, .4, .7, .7, .8])
+        replies = iter([response(.6), response(.8), response(.8), response(.6)])
         result = compare(lambda *a: next(replies), "products", payload(), payload("new"),
                          max_latency_increase_ms=50, clock=lambda: next(times))
         self.assertFalse(result["accepted"])
@@ -97,6 +105,23 @@ class ComparativeEvaluationTests(unittest.TestCase):
         self.assertTrue(result["accepted"])
         self.assertFalse(result["promoted"])
         self.assertEqual(["GET", "POST", "POST"], calls)
+
+
+    def test_unverified_rank_eval_fails_closed(self):
+        replies = iter([response(.6), response(.8)])
+        result = raw_compare(lambda *a: next(replies), "products", payload(), payload("new"))
+        self.assertFalse(result["accepted"])
+        self.assertFalse(result["search_completeness_verified"])
+
+    def test_latency_order_is_counterbalanced(self):
+        calls = []
+        def call(method, path, body):
+            calls.append(body)
+            return response(.8)
+        times = iter([0, .1, .1, .2, .2, .3, .3, .4])
+        compare(call, "products", payload(), payload("new"),
+                max_latency_increase_ms=50, clock=lambda: next(times))
+        self.assertEqual([payload(), payload("new"), payload("new"), payload()], calls)
 
 
 if __name__ == "__main__":

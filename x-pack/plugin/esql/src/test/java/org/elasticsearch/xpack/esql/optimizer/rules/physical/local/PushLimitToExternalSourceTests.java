@@ -16,8 +16,10 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -66,6 +68,28 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
         ExternalSourceExec resultExt = (ExternalSourceExec) result.child();
         assertEquals(10, resultExt.pushedLimit());
         assertEquals(items, resultExt.expandedList());
+    }
+
+    /**
+     * A filter on a field of an expanded list stays above the scan, and can drop any number of the rows the scan gives. The
+     * limit must then stay above the filter: pushed into the scan it would stop the read after that many file rows, before
+     * the filter has found that many matches.
+     */
+    public void testLimitNotPushedPastAFilterAboveAScanThatExpandsAList() {
+        ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
+        List<Attribute> attrs = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER), qty);
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
+        );
+        ExternalSourceExec ext = new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", attrs, Map.of(), Map.of(), null)
+            .withExpandedList(items);
+        FilterExec filter = new FilterExec(Source.EMPTY, ext, new IsNotNull(Source.EMPTY, qty));
+        LimitExec limit = new LimitExec(Source.EMPTY, filter, literal(10), null);
+
+        assertSame(limit, applyRule(limit));
+        assertEquals(FormatReader.NO_LIMIT, ext.pushedLimit());
     }
 
     public void testLimitNotPushedToNonExternalSource() {

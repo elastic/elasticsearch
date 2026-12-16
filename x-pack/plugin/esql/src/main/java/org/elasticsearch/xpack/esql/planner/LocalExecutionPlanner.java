@@ -2722,7 +2722,10 @@ public class LocalExecutionPlanner {
         Federation.ensureEnabled(settings);
 
         if (externalSource.expandedList() != null) {
-            // No reader is told of the list, so the scan would return one row per file row.
+            // No reader is told of the list, so the scan would return one row per file row. Three things below this point
+            // still take the scan's columns for columns of the file, and have to learn of the list before this goes: the
+            // pruning conditions given to the reader, the row counts a read reports for the per-file statistics cache, and
+            // the read of no columns at all, which a scan narrowed to no field of the list becomes.
             throw new IllegalStateException("cannot read a scan that expands [" + externalSource.expandedList().name() + "]");
         }
 

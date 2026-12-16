@@ -1309,6 +1309,27 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         }
     }
 
+    /**
+     * The row budget counts file rows. That is enough for a scan that expands a list, which gives at least one row for each,
+     * but not once a filter sits between the limit and the scan: the budget must not reach discovery then.
+     */
+    public void testRowBudgetForAScanThatExpandsAList() {
+        Attribute id = fieldAttr("id", DataType.INTEGER);
+        Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
+        ExternalSourceExec exec = createExternalSourceExec(createFileList(1), "parquet").withAttributes(List.of(id, qty))
+            .withExpandedList(ITEMS);
+        Literal ten = new Literal(SRC, 10, DataType.INTEGER);
+
+        RecordingSplitProvider unfiltered = new RecordingSplitProvider();
+        SplitDiscoveryPhase.resolveExternalSplits(new LimitExec(SRC, exec, ten, null), Map.of("parquet", testFactory(unfiltered)));
+        assertEquals(10, unfiltered.lastContext.rowLimit());
+
+        RecordingSplitProvider filtered = new RecordingSplitProvider();
+        FilterExec filter = new FilterExec(SRC, exec, new IsNotNull(SRC, qty));
+        SplitDiscoveryPhase.resolveExternalSplits(new LimitExec(SRC, filter, ten, null), Map.of("parquet", testFactory(filtered)));
+        assertEquals(FormatReader.NO_LIMIT, filtered.lastContext.rowLimit());
+    }
+
     public void testOnlyFileColumnsReachDiscoveryWhenAListIsExpanded() {
         Attribute id = fieldAttr("id", DataType.INTEGER);
         Attribute qty = fieldAttr("items.qty", DataType.INTEGER);

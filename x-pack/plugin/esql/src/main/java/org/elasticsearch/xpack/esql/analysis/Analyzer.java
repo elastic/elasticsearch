@@ -102,6 +102,7 @@ import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.AggregateMetricDoubleNativeSupport;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.TimestampBoundsAware;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -148,6 +149,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToUnsignedLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
@@ -1060,9 +1062,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. A dataset's relation
-     * always holds it, so it is dropped from every dataset relation, while an indexed relation loses it only when a query uses
-     * it. The attributes
-     * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
+     * holds it only for a query that uses nested, and then it is dropped from every dataset relation, while an indexed relation
+     * loses it only when a query uses it. The attributes are synthetic, so name resolution already ignores them; removing them
+     * keeps them from being extracted as parent columns.
      * Every node that lists them above the relation loses them too, or it would reference attributes its child no longer
      * outputs: a {@code Project} that a {@code RENAME} or {@code DROP} placed there, and the output of a {@code FORK} or other
      * merge, which holds them as synthetic reference attributes of the same name.
@@ -1148,7 +1150,31 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class ResolveExternalRelations extends ParameterizedAnalyzerRule<UnresolvedExternalRelation, AnalyzerContext> {
 
         @Override
+        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
+            boolean nestedScope = usesNested(plan);
+            return plan.transformUp(
+                UnresolvedExternalRelation.class,
+                relation -> relation.analyzed() || relation.resolved() ? relation : resolve(relation, context, nestedScope)
+            );
+        }
+
+        @Override
         protected LogicalPlan rule(UnresolvedExternalRelation plan, AnalyzerContext context) {
+            return resolve(plan, context, true);
+        }
+
+        private static boolean usesNested(LogicalPlan plan) {
+            boolean[] found = { plan.anyMatch(NestedExpand.class::isInstance) };
+            plan.forEachExpressionDown(Expression.class, expression -> {
+                if (expression instanceof NestedAny
+                    || expression instanceof UnresolvedFunction unresolved && unresolved.name().equalsIgnoreCase("nested_any")) {
+                    found[0] = true;
+                }
+            });
+            return found[0];
+        }
+
+        private static LogicalPlan resolve(UnresolvedExternalRelation plan, AnalyzerContext context, boolean nestedScope) {
             String tablePath = extractTablePath(plan.tablePath());
             if (tablePath == null) {
                 // Path is not a simple literal (e.g., it's a parameter reference)
@@ -1186,7 +1212,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             dropShadowedColumns(attributes, metadata, plan.datasetName(), context);
             Set<String> columns = attributes.stream().map(Attribute::name).collect(Collectors.toSet());
             attributes.addAll(metadata);
-            attributes.addAll(DatasetNestedScope.attributes(plan.source(), sourceMetadata.schema(), columns));
+            if (nestedScope) {
+                attributes.addAll(DatasetNestedScope.attributes(plan.source(), sourceMetadata.schema(), columns));
+            }
 
             return new ExternalRelation(
                 plan.source(),

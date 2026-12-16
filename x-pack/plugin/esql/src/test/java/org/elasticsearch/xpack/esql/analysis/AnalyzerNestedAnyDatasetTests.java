@@ -351,6 +351,23 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
     }
 
+    public void testMergedSchemaNestedExpandHasNoCollection() {
+        Map<StoragePath, SourceMetadata> files = new LinkedHashMap<>();
+        files.put(StoragePath.of("s3://bucket/a.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/a.parquet"));
+        files.put(StoragePath.of("s3://bucket/b.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/b.parquet"));
+        ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(files, WarningSinks.FAILING).unifiedSchema();
+        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, merged.attributes())
+            .minimumTransportVersion(NestedPredicate.VERSION);
+        error(analyzer, "FROM dns | NESTED_EXPAND answers", containsString("NESTED_EXPAND requires a mapped nested field, not [answers]"));
+    }
+
+    public void testPredicateAboveAUnionLeavesItUnbound() {
+        error(
+            "FROM dns, (FROM dns | WHERE ttl_cap > 1) | WHERE NESTED_ANY(answers.ttl < 60)",
+            containsString("Unknown column [answers.ttl]")
+        );
+    }
+
     public void testListOfValuesHasNoScope() {
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
             project(),

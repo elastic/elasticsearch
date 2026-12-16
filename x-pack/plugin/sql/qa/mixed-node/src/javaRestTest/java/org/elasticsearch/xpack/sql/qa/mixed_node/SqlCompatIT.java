@@ -202,6 +202,9 @@ public class SqlCompatIT extends BaseRestSqlTestCase {
      * Tests covering https://github.com/elastic/elasticsearch/issues/83581
      */
     public void testCreateCursorWithFormatTxt(RestClient client) throws IOException {
+        // a dynamic mapping update may not have reached every node when the query resolves its columns
+        createIndex("test", null, """
+            "properties": {"foo": {"type": "long"}}""");
         index("{\"foo\":1}", "{\"foo\":2}");
 
         Request query = new Request("POST", "_sql");

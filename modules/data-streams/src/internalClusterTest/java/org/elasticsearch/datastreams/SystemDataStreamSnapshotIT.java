@@ -12,6 +12,8 @@ import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
+import org.elasticsearch.action.admin.indices.template.delete.TransportDeleteComposableIndexTemplateAction;
+import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.action.datastreams.DeleteDataStreamAction;
 import org.elasticsearch.action.datastreams.GetDataStreamAction;
@@ -35,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.datastreams.SystemDataStreamSnapshotIT.SystemDataStreamTestPlugin.SYSTEM_DATA_STREAM_NAME;
+import static org.elasticsearch.datastreams.SystemDataStreamSnapshotIT.SystemDataStreamTestPlugin.UNMANAGED_DATA_STREAM_NAME;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.empty;
@@ -68,6 +71,25 @@ public class SystemDataStreamSnapshotIT extends AbstractSnapshotIntegTestCase {
             assertTrue(response.isAcknowledged());
         }
 
+        // The template of an unmanaged system data stream is part of the global state, not of its feature state
+        assertAcked(
+            client().execute(
+                TransportPutComposableIndexTemplateAction.TYPE,
+                new TransportPutComposableIndexTemplateAction.Request("unmanaged-template").indexTemplate(
+                    ComposableIndexTemplate.builder()
+                        .indexPatterns(List.of(UNMANAGED_DATA_STREAM_NAME))
+                        .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                        .build()
+                )
+            )
+        );
+        assertAcked(
+            client().execute(
+                CreateDataStreamAction.INSTANCE,
+                new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, UNMANAGED_DATA_STREAM_NAME)
+            )
+        );
+
         // Index a doc so that a concrete backing index will be created
         DocWriteResponse indexRepsonse = prepareIndex(SYSTEM_DATA_STREAM_NAME).setId("42")
             .setSource("{ \"@timestamp\": \"2099-03-08T11:06:07.000Z\", \"name\": \"my-name\" }", XContentType.JSON)
@@ -97,11 +119,17 @@ public class SystemDataStreamSnapshotIT extends AbstractSnapshotIntegTestCase {
         {
             DeleteDataStreamAction.Request request = new DeleteDataStreamAction.Request(
                 TEST_REQUEST_TIMEOUT,
-                new String[] { SYSTEM_DATA_STREAM_NAME }
+                new String[] { SYSTEM_DATA_STREAM_NAME, UNMANAGED_DATA_STREAM_NAME }
             );
             AcknowledgedResponse response = client().execute(DeleteDataStreamAction.INSTANCE, request).get();
             assertTrue(response.isAcknowledged());
         }
+        assertAcked(
+            client().execute(
+                TransportDeleteComposableIndexTemplateAction.TYPE,
+                new TransportDeleteComposableIndexTemplateAction.Request("unmanaged-template")
+            )
+        );
 
         {
             GetIndexResponse indicesRemaining = indicesAdmin().prepareGetIndex(TEST_REQUEST_TIMEOUT).addIndices("_all").get();
@@ -146,6 +174,9 @@ public class SystemDataStreamSnapshotIT extends AbstractSnapshotIntegTestCase {
             assertThat(response.getDataStreams(), hasSize(1));
             assertTrue(response.getDataStreams().get(0).getDataStream().isSystem());
         }
+
+        // The unmanaged system data stream is restored with its template, so it can roll over
+        assertAcked(indicesAdmin().prepareRolloverIndex(UNMANAGED_DATA_STREAM_NAME));
 
         // Attempting to restore again without specifying indices or global/feature states should work, as the wildcard should not be
         // resolved to system indices/data streams.
@@ -261,6 +292,7 @@ public class SystemDataStreamSnapshotIT extends AbstractSnapshotIntegTestCase {
     public static class SystemDataStreamTestPlugin extends Plugin implements SystemIndexPlugin {
 
         static final String SYSTEM_DATA_STREAM_NAME = ".test-data-stream";
+        static final String UNMANAGED_DATA_STREAM_NAME = ".test-unmanaged-data-stream";
 
         @Override
         public Collection<SystemDataStreamDescriptor> getSystemDataStreamDescriptors() {
@@ -277,6 +309,16 @@ public class SystemDataStreamSnapshotIT extends AbstractSnapshotIntegTestCase {
                     Collections.singletonList("test"),
                     "test",
                     new ExecutorNames(ThreadPool.Names.SYSTEM_CRITICAL_READ, ThreadPool.Names.SYSTEM_READ, ThreadPool.Names.SYSTEM_WRITE)
+                ),
+                new SystemDataStreamDescriptor(
+                    UNMANAGED_DATA_STREAM_NAME,
+                    "an unmanaged system data stream for testing",
+                    SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+                    null,
+                    Map.of(),
+                    List.of("test"),
+                    "test",
+                    null
                 )
             );
         }

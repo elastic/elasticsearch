@@ -621,6 +621,30 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
+    public void testAFieldWithASharedPathDoesNotBlockTheOtherFields() {
+        DatasetField element = DatasetField.struct(
+            "e",
+            true,
+            Map.of(
+                "a",
+                DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", LONG, true))),
+                "a.b",
+                DatasetField.value("a.b", LONG, true),
+                "c",
+                DatasetField.value("c", LONG, true)
+            )
+        );
+        List<DatasetField> columns = List.of(DatasetField.value("question", KEYWORD, true), DatasetField.list("answers", true, element));
+        for (String query : List.of(
+            "FROM dns | WHERE NESTED_ANY(answers, answers.c < 60)",
+            "FROM dns | WHERE NESTED_ANY(answers.c < 60)"
+        )) {
+            NestedPredicate predicate = predicate(bind(columns, query));
+            assertThat(predicate.path(), equalTo("answers"));
+            assertThat(predicate.relativePaths(), contains("c"));
+        }
+    }
+
     public void testListOfValuesHasNoScope() {
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(
             project(),

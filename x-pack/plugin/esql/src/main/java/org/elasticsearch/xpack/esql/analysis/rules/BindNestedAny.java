@@ -415,27 +415,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * The list column of {@code output} that holds the field {@code name} reads below its elements: the column the predicate names
-     * when it holds the field, else the one with the longest name, so the choice does not depend on the order of the output. A column
-     * whose elements have two fields with one path does not hold the field, and is reported only when no other column does.
+     * when it holds the field, else the one with the longest name, so the choice does not depend on the order of the output.
      */
     private static DatasetFieldAttribute datasetOwner(Attribute name, List<Attribute> output, String named) {
         DatasetFieldAttribute owner = null;
-        DatasetFieldAttribute ambiguous = null;
         for (Attribute candidate : output) {
-            if (candidate instanceof DatasetFieldAttribute column && name.name().startsWith(column.name() + ".")) {
-                Boolean holds = holds(column, name);
-                if (holds == null) {
-                    ambiguous = longer(column, ambiguous);
-                } else if (holds) {
-                    if (column.name().equals(named)) {
-                        return column;
-                    }
-                    owner = longer(column, owner);
+            if (candidate instanceof DatasetFieldAttribute column && name.name().startsWith(column.name() + ".") && holds(column, name)) {
+                if (column.name().equals(named)) {
+                    return column;
                 }
+                owner = longer(column, owner);
             }
-        }
-        if (owner == null && ambiguous != null) {
-            datasetLeaves(ambiguous, name);
         }
         return owner;
     }
@@ -444,18 +434,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return current == null || column.name().length() > current.name().length() ? column : current;
     }
 
-    /**
-     * Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. {@code null} when two fields
-     * of the elements have one path.
-     */
-    private static Boolean holds(DatasetFieldAttribute column, Attribute name) {
+    /** Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. */
+    private static boolean holds(DatasetFieldAttribute column, Attribute name) {
         String relative = name.name().substring(column.name().length() + 1);
-        SortedMap<String, DatasetField> leaves;
-        try {
-            leaves = leavesOf(column);
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
+        SortedMap<String, List<DatasetField>> leaves = leavesOf(column);
         return leaves.containsKey(relative) || leaves.keySet().stream().anyMatch(path -> path.startsWith(relative + "."));
     }
 
@@ -466,8 +448,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Set<String> assigned
     ) {
         String relative = attribute.name().substring(column.name().length() + 1);
-        SortedMap<String, DatasetField> leaves = datasetLeaves(column, attribute);
-        DatasetField field = leaves.get(relative);
+        DatasetField field = datasetField(column, relative, attribute);
         if (assigned.contains(column.name())
             || assigned.contains(attribute.name())
             || output.stream().anyMatch(other -> other.synthetic() == false && other.name().equals(attribute.name()))) {
@@ -492,16 +473,22 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return new ReferenceAttribute(attribute.source(), null, attribute.name(), field.dataType(), Nullability.TRUE, null, true);
     }
 
-    /** The values, lists and maps below the elements of {@code column}, by their path below an element. */
-    private static SortedMap<String, DatasetField> datasetLeaves(DatasetFieldAttribute column, Expression reader) {
-        try {
-            return leavesOf(column);
-        } catch (IllegalArgumentException e) {
-            throw error(reader, "NESTED_ANY cannot read [" + column.name() + "]: " + e.getMessage());
+    /**
+     * The field {@code relative}, a path below an element of {@code column}, names, or {@code null} for an object or an unknown path. A
+     * path that two fields share is refused here, so only a query that reads it fails.
+     */
+    private static DatasetField datasetField(DatasetFieldAttribute column, String relative, Expression reader) {
+        List<DatasetField> fields = leavesOf(column).get(relative);
+        if (fields == null) {
+            return null;
         }
+        if (fields.size() > 1) {
+            throw error(reader, "NESTED_ANY cannot read [" + column.name() + "]: more than one field has the path [" + relative + "]");
+        }
+        return fields.getFirst();
     }
 
-    private static SortedMap<String, DatasetField> leavesOf(DatasetFieldAttribute column) {
+    private static SortedMap<String, List<DatasetField>> leavesOf(DatasetFieldAttribute column) {
         return listOfStructs(column) ? column.field().element().leaves() : new TreeMap<>();
     }
 
@@ -558,7 +545,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             }
             column = owner;
             String relative = attribute.name().substring(owner.name().length() + 1);
-            DatasetField read = datasetLeaves(owner, nested).get(relative);
+            DatasetField read = datasetField(owner, relative, nested);
             if (read == null || read.kind() != DatasetField.Kind.VALUE) {
                 throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + attribute.name() + "]");
             }

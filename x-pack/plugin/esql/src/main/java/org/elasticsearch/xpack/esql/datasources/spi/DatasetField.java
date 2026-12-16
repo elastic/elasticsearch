@@ -131,6 +131,16 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         return leaves;
     }
 
+    /**
+     * {@link #leaves()} by the name a query uses for each: {@code name}, a dot, and the path. The name is given, because the
+     * walk starts at a list's element, which does not have the list's name, and a column can be renamed.
+     */
+    public SortedMap<String, List<DatasetField>> qualifiedLeaves(String name) {
+        SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
+        collectLeaves(name + ".", leaves);
+        return leaves;
+    }
+
     private void collectLeaves(String prefix, SortedMap<String, List<DatasetField>> leaves) {
         for (DatasetField child : children.values()) {
             String path = prefix + child.name();

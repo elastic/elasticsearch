@@ -33,8 +33,7 @@ public final class ExpansionRequest {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
         SortedMap<String, DatasetField> children = new TreeMap<>();
-        element.leaves().forEach((path, fields) -> {
-            String name = list.name() + "." + path;
+        element.qualifiedLeaves(list.name()).forEach((name, fields) -> {
             if (fields.size() > 1) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
             }

@@ -2220,10 +2220,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<DatasetField>> leaves = element.leaves();
             List<Attribute> expanded = new ArrayList<>();
-            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
-                String childName = name + "." + leaf.getKey();
+            for (Map.Entry<String, List<DatasetField>> leaf : element.qualifiedLeaves(name).entrySet()) {
+                String childName = leaf.getKey();
                 List<DatasetField> fields = leaf.getValue();
                 if (fields.size() == 1) {
                     // Nullable whatever the field says: a row whose list has no elements is kept with nulls
@@ -2236,7 +2235,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(element.leaves().keySet()));
         }
 
         /**

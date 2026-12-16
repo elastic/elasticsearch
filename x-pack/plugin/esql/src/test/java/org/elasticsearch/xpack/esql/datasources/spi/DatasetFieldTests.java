@@ -268,6 +268,19 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(element.leaves().get("a.b"), containsInAnyOrder(b, dotted));
     }
 
+    public void testQualifiedLeaves() {
+        DatasetField b = DatasetField.value("b", DataType.LONG, true);
+        DatasetField dotted = DatasetField.value("a.b", DataType.KEYWORD, true);
+        DatasetField sku = LONG_VALUE.withName("sku");
+        DatasetField a = DatasetField.struct("a", true, Map.of("b", b));
+        DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", dotted, "sku", sku));
+        assertThat(element.qualifiedLeaves("orders.items").keySet(), contains("orders.items.a.b", "orders.items.sku"));
+        assertThat(element.qualifiedLeaves("orders.items").get("orders.items.a.b"), containsInAnyOrder(b, dotted));
+        // The fields keep their own names.
+        assertThat(element.qualifiedLeaves("renamed").get("renamed.sku"), contains(sku));
+        assertTrue(LONG_VALUE.qualifiedLeaves("x").isEmpty());
+    }
+
     public void testLeavesStopAtAnInnerList() {
         DatasetField tags = DatasetField.list("tags", true, DatasetField.struct("t", true, Map.of("x", LONG_VALUE.withName("x"))));
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("tags", tags)));

@@ -348,7 +348,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {
-        Attribute datasetChild = datasetChild(attribute, output, assigned, named);
+        Attribute datasetChild = attribute.name().equals(named) ? null : datasetChild(attribute, output, assigned, named);
         if (datasetChild != null) {
             return datasetChild;
         }

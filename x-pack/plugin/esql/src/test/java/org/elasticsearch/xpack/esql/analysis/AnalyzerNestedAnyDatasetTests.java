@@ -251,6 +251,28 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         }
     }
 
+    public void testNamedCollectionIsNotReadAsAChildOfAnotherList() {
+        DatasetField a = DatasetField.list(
+            "a",
+            true,
+            DatasetField.struct(
+                "e",
+                true,
+                Map.of("b", DatasetField.struct("b", true, Map.of("ttl", DatasetField.value("ttl", LONG, true))))
+            )
+        );
+        DatasetField ab = DatasetField.list(
+            "a.b",
+            true,
+            DatasetField.struct("e", true, Map.of("ttl", DatasetField.value("ttl", LONG, true)))
+        );
+        for (List<DatasetField> columns : List.of(List.of(a, ab), List.of(ab, a))) {
+            NestedPredicate predicate = predicate(bind(columns, "FROM dns | WHERE NESTED_ANY(a.b, a.b.ttl < 60)"));
+            assertThat(predicate.path(), equalTo("a.b"));
+            assertThat(predicate.relativePaths(), contains("ttl"));
+        }
+    }
+
     public void testSeveralListsInOnePredicateAreRefused() {
         DatasetField a = DatasetField.list("a", true, DatasetField.struct("e", true, Map.of("x", DatasetField.value("x", LONG, true))));
         DatasetField ab = DatasetField.list(

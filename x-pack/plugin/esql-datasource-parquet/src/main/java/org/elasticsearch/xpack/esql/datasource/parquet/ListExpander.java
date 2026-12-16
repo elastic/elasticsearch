@@ -95,10 +95,20 @@ final class ListExpander implements Releasable {
 
     /** A leaf whose values are read too. */
     private final class Child extends Leaf {
+        /** Its place among the fields of the plan. */
+        private final int slot;
         private final PageColumnReader values;
 
-        Child(String name, ChildPageReader pages, ColumnInfo info, @Nullable SkipWarnings coercion, @Nullable Consumer<String> sink) {
+        Child(
+            int slot,
+            String name,
+            ChildPageReader pages,
+            ColumnInfo info,
+            @Nullable SkipWarnings coercion,
+            @Nullable Consumer<String> sink
+        ) {
             super(name, pages);
+            this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = new PageColumnReader(pages, info.descriptor(), info, name, null, coercion, sink);
         }
@@ -131,8 +141,8 @@ final class ListExpander implements Releasable {
 
     /** Every leaf that is read. */
     private final List<Leaf> leaves = new ArrayList<>();
-    /** The leaves whose values are read: one per field of the plan, {@code null} for a field that is null in every element. */
-    private final Child[] children;
+    /** The leaves whose values are read. A field of the plan without one is null in every element. */
+    private final List<Child> children = new ArrayList<>();
     /** The leaf that drives the batches. */
     private final Leaf reference;
     private final MissingElements missingElements;
@@ -169,10 +179,9 @@ final class ListExpander implements Releasable {
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.nullElementWarnings = nullElementWarnings;
-        this.children = new Child[plan.fields().size()];
         this.missingElements = MissingElements.of(plan, breaker);
         Leaf reference = null;
-        for (int slot = 0; slot < children.length; slot++) {
+        for (int slot = 0; slot < plan.fields().size(); slot++) {
             Field field = plan.fields().get(slot);
             ColumnInfo info = field.info();
             if (info != null) {
@@ -185,9 +194,10 @@ final class ListExpander implements Releasable {
                     breaker,
                     isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
-                children[slot] = new Child(field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
-                leaves.add(children[slot]);
-                reference = isReference ? children[slot] : reference;
+                Child child = new Child(slot, field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
+                children.add(child);
+                leaves.add(child);
+                reference = isReference ? child : reference;
             }
         }
         if (reference == null) {
@@ -298,14 +308,12 @@ final class ListExpander implements Releasable {
             reference.pages.rowStarts().rowOfEach(rowOf, entries);
             lastRowGiven = false;
         }
-        Block[] blocks = new Block[children.length];
+        Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
-            for (int slot = 0; slot < children.length; slot++) {
-                if (children[slot] != null) {
-                    blocks[slot] = children[slot].read(blockFactory);
-                    checkRowStarts(children[slot]);
-                }
+            for (Child child : children) {
+                blocks[child.slot] = child.read(blockFactory);
+                checkRowStarts(child);
             }
             int length = dropNullElements(blocks, rowOf, blockFactory);
             for (int slot = 0; slot < blocks.length; slot++) {
@@ -314,6 +322,10 @@ final class ListExpander implements Releasable {
                 }
             }
             rowsRead += rows;
+            if (missingElements.hasNullElement(entries)) {
+                // Only now: a read that threw gave no answer, so there is nothing to warn of.
+                nullElementWarnings.addOnce(ParquetColumnDecoding.nullListElementsMessage(plan.column()));
+            }
             leaves.forEach(leaf -> leaf.pages.drop(entries));
             missingElements.drop(entries);
             success = true;
@@ -326,7 +338,7 @@ final class ListExpander implements Releasable {
     }
 
     private Block[] nullRow(BlockFactory blockFactory) {
-        Block[] blocks = new Block[children.length];
+        Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
             Arrays.setAll(blocks, i -> blockFactory.newConstantNullBlock(1));
@@ -393,14 +405,11 @@ final class ListExpander implements Releasable {
             given = true;
         }
         lastRowGiven = given;
-        nullElementWarnings.addOnce(ParquetColumnDecoding.nullListElementsMessage(plan.column()));
         if (length < entries) {
-            for (int slot = 0; slot < blocks.length; slot++) {
-                if (blocks[slot] != null) {
-                    Block all = blocks[slot];
-                    blocks[slot] = null;
-                    blocks[slot] = PageColumnReader.filterAndRelease(all, output, length, blockFactory);
-                }
+            for (Child child : children) {
+                Block all = blocks[child.slot];
+                blocks[child.slot] = null;
+                blocks[child.slot] = PageColumnReader.filterAndRelease(all, output, length, blockFactory);
             }
             for (int i = 0; i < length; i++) {
                 rowOf[i] = rowOf[output[i]];
@@ -412,11 +421,11 @@ final class ListExpander implements Releasable {
     private void checkNoValues(Block[] blocks) {
         int entry = missingElements.nextMissing(0, entries);
         while (entry < entries) {
-            for (int slot = 0; slot < blocks.length; slot++) {
-                if (blocks[slot] != null && blocks[slot].isNull(entry) == false) {
+            for (Child child : children) {
+                if (blocks[child.slot].isNull(entry) == false) {
                     throw malformed(
                         "[%s] has a value in row [%d] where [%s] has no element",
-                        children[slot].name,
+                        child.name,
                         rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1),
                         reference.name
                     );

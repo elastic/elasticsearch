@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -584,6 +585,7 @@ public class ParquetListExpandTests extends ESTestCase {
         // Empty strings: the pages hold no column either.
         List<String> expected = Collections.nCopies(expected(rows, List.of(), i -> true).size(), "");
         assertEquals(expected, read(reader(), storage(file), context(List.of(), 9)));
+        assertSame(AggregatePushdownSupport.UNSUPPORTED, reader().aggregatePushdownSupport());
         assertEquals(expected, read(reader(X, S), storage(file), context(List.of(), 9)));
     }
 

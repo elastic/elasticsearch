@@ -303,6 +303,24 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /** Wherever the command is in the query. */
+    public void testDatasetIsRefusedInABranchAndASubquery() {
+        List<String> queries = new ArrayList<>(
+            List.of(
+                "FROM ds | FORK (NESTED_EXPAND items | KEEP id) (WHERE id == \"1\" | KEEP id)",
+                "FROM ne_orders | WHERE id IN (FROM ds | NESTED_EXPAND items | KEEP id)"
+            )
+        );
+        if (EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled()) {
+            queries.add("FROM ne_orders | LEFT OUTER JOIN (FROM ds | NESTED_EXPAND items | KEEP id) ON id");
+        }
+        for (String query : queries) {
+            LogicalPlan plan = analyzeDataset(query);
+            VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
+            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"));
+        }
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));

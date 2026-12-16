@@ -2083,7 +2083,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             if (root == null) {
                 if (expand.child().anyMatch(ExternalRelation.class::isInstance)) {
-                    return resolveNotAListOfStructs(expand, childrenOutput);
+                    checkNotADatasetColumn(target, childrenOutput);
                 }
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
                     throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
@@ -2158,21 +2158,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
-        /** A column that is not a list of structs, or has lost its field, fails here. A name that is no column stays unresolved. */
-        private LogicalPlan resolveNotAListOfStructs(NestedExpand expand, List<Attribute> childrenOutput) {
-            String name = expand.target().name();
-            for (Attribute attribute : childrenOutput) {
-                if (attribute.name().equals(name)) {
-                    String message = "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs";
-                    throw nestedExpandError(
-                        expand.target(),
-                        attribute.dataType() == UNSUPPORTED
-                            ? message + ", or it comes from a FORK, a JOIN subquery or several sources; use NESTED_EXPAND there instead"
-                            : message
-                    );
-                }
+        /** Fails for a column that is not a list of structs or has lost its field, and for a name that has columns below it. */
+        private static void checkNotADatasetColumn(NamedExpression target, List<Attribute> childrenOutput) {
+            String name = target.name();
+            if (childrenOutput.stream().noneMatch(a -> inNestedPath(a.name(), name))) {
+                return;
             }
-            return resolveExpressions(expand, childrenOutput);
+            String message = "NESTED_EXPAND cannot read [" + name + "]: it is not a list of structs";
+            if (childrenOutput.stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED)) {
+                message += ", or it comes from a FORK, a JOIN subquery or several sources; use NESTED_EXPAND there instead";
+            }
+            throw nestedExpandError(target, message);
         }
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */

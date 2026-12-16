@@ -415,6 +415,9 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             if (acceptDocs != null) {
                 planned.set(acceptDocs);
                 plan.search(collector, acceptDocs);
+                // The parts share these and only read them, so their bits and slice range are built here, on one thread. After
+                // the plan: built before it, the bits would change its estimate of the filter's size from a lone search's.
+                acceptDocs.bits();
             }
         }, collector -> {
             AcceptDocs acceptDocs = filterWeight == null ? splitLeafAcceptDocs(ctx, null) : planned.get();

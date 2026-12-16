@@ -25,8 +25,9 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFa
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 
 /**
- * DiskBBQ's parallel scan in a node: a segment of many posting lists, searched with parts allowed to score a single vector, is
- * split into parts. That its hits are at least as good as those of a search without it is checked in {@code IVFParallelScanTests}.
+ * DiskBBQ's parallel scan in a node, set up so that the segment searched can be split: it holds many posting lists, and parts may
+ * score a single vector. A response does not say whether a leaf was split; {@code IVFParallelScanTests} checks that leaves split,
+ * and that their hits are at least as good as those of a search without the scan.
  */
 @LuceneTestCase.SuppressCodecs("*")
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
